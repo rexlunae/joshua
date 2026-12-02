@@ -874,20 +874,19 @@ fn legacy_reppen() -> bool {
 /// `Send + Sync`, so a single `Arc<Engine>` can be shared across threads.
 pub struct Engine {
     cache_epoch: String,
-    /// Path to the `.gguf` file.
+    /// Path to the GGUF file or SLLM descriptor.
     model_path: PathBuf,
-    /// The GGUF file memory-mapped into the process address space.
-    ///
-    /// All model loads read weights directly out of this mapping, so the OS
-    /// page cache backs every request and engine clones share the same
-    /// physical pages.
-    mmap: Arc<Mmap>,
+    /// Shared GGUF mapping and tokenizer, or the persistent SLLM worker.
+    mmap: Option<Arc<Mmap>>,
+    /// Kept as a field for the internal draft helper; SLLM never uses it.
+    tokenizer: Arc<Tokenizer>,
+    /// Present only for SLLM checkpoints, which have neither GGUF weights nor
+    /// a Joshua tokenizer.
+    sllm: Option<crate::sllm::SllmBackend>,
     /// The model file itself, kept so the deepseek4 prefill can run a
     /// layer-ahead `pread` prefetch thread against it.  `None` when the model
     /// was loaded into anonymous huge pages (nothing to prefetch).
     model_file: Option<Arc<File>>,
-    /// Stateless tokenizer, shared across all inference calls.
-    tokenizer: Arc<Tokenizer>,
     /// The `tokenizer.json` this engine was loaded from; used to build the
     /// structured-output grammar environment lazily.
     tokenizer_path: PathBuf,
@@ -2271,23 +2270,31 @@ impl ByteWindowDecoder {
 }
 
 impl Engine {
-    /// Load a GGUF model using a 4 096-token context window.
+    /// Load a GGUF model or an SLLM descriptor.
     ///
     /// `model_path` can be either the path to a `.gguf` file or a directory
-    /// that contains one.  A `tokenizer.json` must exist in the same directory
-    /// as the `.gguf` file.
+    /// that contains one. A `tokenizer.json` must exist beside a GGUF file;
+    /// SLLM descriptors use the worker's native context window.
     pub fn new(model_path: impl AsRef<Path>) -> Result<Self> {
         Self::with_options(model_path, EngineOptions::default())
     }
 
-    /// Load a GGUF model with a custom context-window size.
+    /// Load a GGUF model or SLLM descriptor with the supplied context size.
     pub fn with_n_ctx(model_path: impl AsRef<Path>, n_ctx: u32) -> Result<Self> {
         Self::with_options(model_path, EngineOptions::with_n_ctx(n_ctx))
     }
 
-    /// Load a GGUF model with full [`EngineOptions`] (context size and the
-    /// huge-page backing strategy).
+    /// Load a GGUF model or SLLM descriptor with full [`EngineOptions`].
     pub fn with_options(model_path: impl AsRef<Path>, options: EngineOptions) -> Result<Self> {
+        let raw_path = if model_path.as_ref().is_dir() {
+            find_model_in_dir(model_path.as_ref())?
+        } else {
+            model_path.as_ref().to_path_buf()
+        };
+        if is_sllm_path(&raw_path) {
+            let backend = crate::sllm::SllmBackend::load(&raw_path)?;
+            return Self::with_sllm_backend(raw_path, options, backend);
+        }
         let n_ctx = options.resolved_n_ctx();
         let pin_hot_experts = options.pin_hot_experts;
         let expert_cache_auto = options.expert_cache_auto;
@@ -2314,14 +2321,8 @@ impl Engine {
         // demand; only then is a speculative expert prefetch worth its advice
         // calls (on a resident model every hint would be a no-op syscall).
         let predict_experts = options.pin_hot_weights || options.lazy_weights;
-        let raw_path = model_path.as_ref().to_path_buf();
-
         // Resolve the actual .gguf file path.
-        let gguf_path = if raw_path.is_dir() {
-            find_gguf_in_dir(&raw_path)?
-        } else {
-            raw_path
-        };
+        let gguf_path = raw_path;
 
         tracing::info!("Loading model from {:?}", gguf_path);
 
@@ -3049,9 +3050,10 @@ impl Engine {
         let template_override = options.chat_template.clone();
         let engine = Self {
             model_path: gguf_path,
-            mmap: Arc::new(mmap),
-            model_file,
+            mmap: Some(Arc::new(mmap)),
             tokenizer: Arc::new(tokenizer),
+            sllm: None,
+            model_file,
             tokenizer_path,
             constraints: std::sync::OnceLock::new(),
             byte_level_decode,
@@ -3127,13 +3129,186 @@ impl Engine {
         })
     }
 
+    /// Load an SLLM descriptor with an explicit worker executable.
+    pub fn with_sllm_runner(
+        model_path: impl AsRef<Path>,
+        options: EngineOptions,
+        runner: impl AsRef<Path>,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let path = model_path.as_ref().to_path_buf();
+        let backend = crate::sllm::SllmBackend::load_with_runner(&path, runner.as_ref(), timeout)?;
+        Self::with_sllm_backend(path, options, backend)
+    }
+
+    fn with_sllm_backend(
+        model_path: PathBuf,
+        options: EngineOptions,
+        backend: crate::sllm::SllmBackend,
+    ) -> Result<Self> {
+        if !matches!(options.backend, ComputeBackend::Auto | ComputeBackend::Cpu) {
+            return Err(JoshuaError::InvalidRequest(
+                "SLLM checkpoints use the SLLM worker's CPU backend; select --device cpu or auto"
+                    .into(),
+            ));
+        }
+        if options.chat_template.is_some() {
+            return Err(JoshuaError::InvalidRequest(
+                "SLLM checkpoints use native prompt conditioning and do not support chat templates"
+                    .into(),
+            ));
+        }
+        if options.speculative.is_some() || options.mtp != 0 || options.draft_model.is_some() {
+            return Err(JoshuaError::InvalidRequest(
+                "SLLM checkpoints do not support token speculative decoding".into(),
+            ));
+        }
+        if backend.metadata().device != "cpu" {
+            return Err(JoshuaError::InvalidRequest(
+                "this Joshua SLLM integration requires a CPU sllm-worker build".into(),
+            ));
+        }
+        let model_name = sanitize_model_name(backend.model_name())
+            .ok_or_else(|| JoshuaError::ModelLoad("SLLM model name is empty".into()))?;
+        let n_ctx = backend.context_window();
+        let max_output_tokens = DEFAULT_MAX_OUTPUT_TOKENS.min(backend.metadata().max_nodes);
+        Ok(Self {
+            cache_epoch: uuid::Uuid::new_v4().to_string(),
+            model_path,
+            mmap: None,
+            tokenizer: Arc::new(Tokenizer::new(tokenizers::models::bpe::BPE::default())),
+            sllm: Some(backend),
+            model_file: None,
+            tokenizer_path: PathBuf::new(),
+            constraints: std::sync::OnceLock::new(),
+            byte_level_decode: false,
+            eos_token_ids: Vec::new(),
+            chat_template: None,
+            trust_request_chat_template: false,
+            special_tokens: Vec::new(),
+            template_tokens: (String::new(), String::new()),
+            reasoning_format: crate::reasoning::ReasoningFormat::None,
+            reasoning_tags: None,
+            gguf_sampling: Default::default(),
+            cli_sampling: options.sampling,
+            fim: Default::default(),
+            vocab_pieces: std::sync::OnceLock::new(),
+            vocab_len: std::sync::OnceLock::new(),
+            plain_tokenizer: std::sync::OnceLock::new(),
+            embed_model: Mutex::new(None),
+            model_cache: Mutex::new(Vec::new()),
+            kv_reuses: AtomicU64::new(0),
+            kv_tokens_reused: AtomicU64::new(0),
+            kv_edit_reuses: AtomicU64::new(0),
+            npu: None,
+            in_flight: AdmissionGate::new(),
+            max_concurrency: 1,
+            queue_timeout: Duration::from_millis(options.queue_timeout_ms),
+            admission_queue_depth: if options.admission_queue_depth == 0 {
+                DEFAULT_ADMISSION_QUEUE_DEPTH
+            } else {
+                options.admission_queue_depth
+            },
+            max_output_tokens,
+            model_name,
+            gguf_facts: Default::default(),
+            n_ctx,
+            pin_hot_experts: 0,
+            expert_cache_auto: false,
+            device_expert_cache: None,
+            ssd_expert_cache: options.ssd_expert_cache,
+            engram_tier: options.engram_tier,
+            prefill_chunk: DEFAULT_PREFILL_CHUNK,
+            prefill_budget: Duration::ZERO,
+            prefill_cost: Mutex::new(crate::prefill_cost::PrefillCostModel::new(
+                crate::prefill_cost::MIN_CHUNK,
+                DEFAULT_PREFILL_CHUNK,
+            )),
+            prefix_checkpoints: 0,
+            prefix_cache: Mutex::new(crate::prefix_cache::PrefixCache::new(0)),
+            prefix_cache_root_min: DEFAULT_PREFIX_CACHE_ROOT_MIN,
+            tool_orders: Default::default(),
+            env_to_user: false,
+            predict_experts: false,
+            device: Device::Cpu,
+            dense_device: Device::Cpu,
+            expert_device: Device::Cpu,
+            weights_template: Mutex::new(None),
+            lora: Default::default(),
+            lora_slots: std::sync::OnceLock::new(),
+            device_session_cap: None,
+            remote_pool_cap: None,
+            remote_capacity: None,
+            arch: None,
+            speculative: None,
+            mtp: 0,
+            draft: None,
+            draft_max: 0,
+            tool_call_parser: None,
+            spec_drafted: AtomicU64::new(0),
+            spec_accepted: AtomicU64::new(0),
+            spec_verify_steps: AtomicU64::new(0),
+            arch_error: Some("SLLM checkpoints use tree generation".into()),
+        })
+    }
+
+    /// Whether this engine is backed by an SLLM descriptor.
+    pub fn is_sllm(&self) -> bool {
+        self.sllm.is_some()
+    }
+
+    /// Confine SLLM checkpoint loads, including worker restarts, to this directory.
+    pub fn with_model_directory(mut self, root: impl AsRef<Path>) -> Result<Self> {
+        if let Some(backend) = &mut self.sllm {
+            backend.set_model_directory(root.as_ref())?;
+        }
+        Ok(self)
+    }
+
+    /// Generation defaults compatible with the SLLM worker's sampling API.
+    pub fn default_generation_options(&self) -> GenerationOptions {
+        if self.is_sllm() {
+            GenerationOptions {
+                top_p: 1.0,
+                top_k: 0,
+                min_p: 0.0,
+                repetition_penalty: 1.0,
+                ..GenerationOptions::default()
+            }
+        } else {
+            GenerationOptions::default()
+        }
+    }
+
+    fn tokenizer(&self) -> Result<&Tokenizer> {
+        if self.is_sllm() {
+            Err(JoshuaError::InvalidRequest(
+                "SLLM generates tree actions and has no text-tokenizer API".into(),
+            ))
+        } else {
+            Ok(&self.tokenizer)
+        }
+    }
+
+    fn mmap(&self) -> Result<&Arc<Mmap>> {
+        if self.is_sllm() {
+            Err(JoshuaError::InvalidRequest(
+                "SLLM checkpoints are not GGUF tensor models".into(),
+            ))
+        } else {
+            self.mmap
+                .as_ref()
+                .ok_or_else(|| JoshuaError::ModelLoad("GGUF model mapping is unavailable".into()))
+        }
+    }
+
     /// Set the maximum number of concurrent generations/embeddings.
     ///
     /// Requests beyond this cap are rejected with [`JoshuaError::Overloaded`]
     /// (HTTP 503) rather than queued, bounding peak memory from concurrent
     /// model instances.  Values below 1 are treated as 1.
     pub fn with_max_concurrency(mut self, max: usize) -> Self {
-        self.max_concurrency = max.max(1);
+        self.max_concurrency = if self.is_sllm() { 1 } else { max.max(1) };
         self.fit_remote_capacity();
         self
     }
@@ -3161,7 +3336,11 @@ impl Engine {
     /// of the client-supplied `max_tokens`.  Values below 1 are treated as 1
     /// (see [`output_cap`]).
     pub fn with_max_output_tokens(mut self, max: u32) -> Self {
-        self.max_output_tokens = output_cap(Some(max));
+        self.max_output_tokens = output_cap(Some(max)).min(
+            self.sllm
+                .as_ref()
+                .map_or(u32::MAX, |backend| backend.metadata().max_nodes),
+        );
         self
     }
 
@@ -3183,7 +3362,10 @@ impl Engine {
         let (bos, eos) = self.template_tokens.clone();
         let template =
             ChatTemplate::new(source, bos, eos).with_special_tokens(self.special_tokens.clone());
-        let (format, tags) = detect_reasoning(Some(template.source()), &self.tokenizer);
+        let (format, tags) = match self.tokenizer() {
+            Ok(tokenizer) => detect_reasoning(Some(template.source()), tokenizer),
+            Err(_) => (crate::reasoning::ReasoningFormat::None, None),
+        };
         self.chat_template = Some(template);
         self.reasoning_format = format;
         self.reasoning_tags = tags;
@@ -3549,17 +3731,17 @@ impl Engine {
         }
     }
 
-    /// Absolute path of the loaded `.gguf` file.
+    /// Absolute path of the loaded GGUF file or SLLM descriptor.
     pub fn model_path(&self) -> &Path {
         &self.model_path
     }
 
     pub(crate) fn embedding_revision(&self) -> Option<String> {
         use sha2::{Digest, Sha256};
-        let tokenizer = self.tokenizer.to_string(false).ok()?;
+        let tokenizer = self.tokenizer().ok()?.to_string(false).ok()?;
         let mut digest = Sha256::new();
         digest.update(b"joshua-embedding-v1");
-        digest.update(&self.mmap[..]);
+        digest.update(&self.mmap().ok()?[..]);
         digest.update(tokenizer.as_bytes());
         digest.update(self.n_ctx.to_le_bytes());
         Some(format!("{:x}", digest.finalize()))
@@ -3567,8 +3749,12 @@ impl Engine {
 
     pub(crate) fn supports_embeddings(&self) -> bool {
         use crate::model::Architecture;
-        !self.remote_only()
-            && matches!(self.arch, Some(Architecture::Llama | Architecture::Qwen2 | Architecture::Qwen3))
+        !self.is_sllm()
+            && !self.remote_only()
+            && matches!(
+                self.arch,
+                Some(Architecture::Llama | Architecture::Qwen2 | Architecture::Qwen3)
+            )
     }
 
     /// Context-window size in tokens.
@@ -3601,7 +3787,7 @@ impl Engine {
     /// controls the tokenizer's BOS/EOS wrapper; chat prompts formatted by
     /// the engine already contain their special tokens.
     pub fn tokenize(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
-        self.tokenizer
+        self.tokenizer()?
             .encode(text, add_special_tokens)
             .map(|encoding| encoding.get_ids().to_vec())
             .map_err(|e| JoshuaError::Tokenization(e.to_string()))
@@ -3728,10 +3914,14 @@ impl Engine {
                 "reranking needs the CPU/GPU backend, which this model has none of".into(),
             ));
         }
-        let (Some(yes), Some(no)) = (
-            self.tokenizer.token_to_id("yes"),
-            self.tokenizer.token_to_id("no"),
-        ) else {
+        if self.is_sllm() {
+            return Err(JoshuaError::InvalidRequest(
+                "SLLM checkpoints do not support reranking".into(),
+            ));
+        }
+        let tokenizer = self.tokenizer()?;
+        let (Some(yes), Some(no)) = (tokenizer.token_to_id("yes"), tokenizer.token_to_id("no"))
+        else {
             return Err(JoshuaError::InvalidRequest(
                 "this model cannot rerank: its vocabulary has no `yes` and `no` tokens".into(),
             ));
@@ -3903,7 +4093,10 @@ impl Engine {
         entries: &mut [crate::types::TokenLogprob],
         skip_special: bool,
     ) -> usize {
-        let mut text = self.tokenizer.decode_stream(skip_special);
+        let Ok(tokenizer) = self.tokenizer() else {
+            return 0;
+        };
+        let mut text = tokenizer.decode_stream(skip_special);
         let (mut bytes, mut chars) = (0, 0);
         for entry in entries {
             entry.start = bytes;
@@ -3927,7 +4120,7 @@ impl Engine {
     /// tokenizer rather than silently skipped, so a caller that passed the
     /// wrong model gets an error instead of plausible-looking text.
     pub fn detokenize(&self, tokens: &[u32], skip_special_tokens: bool) -> Result<String> {
-        self.tokenizer
+        self.tokenizer()?
             .decode(tokens, skip_special_tokens)
             .map_err(|e| JoshuaError::Tokenization(e.to_string()))
     }
@@ -3937,8 +4130,9 @@ impl Engine {
     /// their byte, a word-initial marker gives its space, and a special
     /// token gives its name.
     pub fn token_piece(&self, id: u32) -> Vec<u8> {
-        self.tokenizer
-            .id_to_token(id)
+        self.tokenizer()
+            .ok()
+            .and_then(|tokenizer| tokenizer.id_to_token(id))
             .map(|token| token_bytes(&token))
             .unwrap_or_default()
     }
@@ -3958,7 +4152,7 @@ impl Engine {
                 Ok(match with.strip_prefix(before.as_str()) {
                     Some(piece) if !piece.contains('\u{FFFD}') => piece.as_bytes().to_vec(),
                     _ => self
-                        .tokenizer
+                        .tokenizer()?
                         .id_to_token(ids[i])
                         .map(|token| token_bytes(&token))
                         .unwrap_or_default(),
@@ -3971,7 +4165,13 @@ impl Engine {
     /// the checks on requested token ids.  Counted once: the tokenizer
     /// builds its whole vocabulary map to count it.
     pub fn vocab_size(&self) -> usize {
-        *self.vocab_len.get_or_init(|| self.tokenizer.get_vocab_size(true))
+        if self.is_sllm() {
+            0
+        } else {
+            *self
+                .vocab_len
+                .get_or_init(|| self.tokenizer.get_vocab_size(true))
+        }
     }
 
     /// Count the prompt tokens a chat request will use, without running the
@@ -3983,6 +4183,15 @@ impl Engine {
         tools: Option<&[Tool]>,
         options: &GenerationOptions,
     ) -> Result<u32> {
+        if self.is_sllm() {
+            self.validate_generation_request(messages, tools, options)?;
+            let count = messages
+                .iter()
+                .map(|message| message.content.split_whitespace().count())
+                .sum::<usize>();
+            return u32::try_from(count)
+                .map_err(|_| JoshuaError::InvalidRequest("prompt is too large".into()));
+        }
         self.tokenize_chat(messages, tools, options)
             .map(|tokens| tokens.len() as u32)
     }
@@ -4041,14 +4250,19 @@ impl Engine {
     /// model has one.
     pub fn bos_token(&self) -> Option<u32> {
         let bos = self.template_tokens.0.as_str();
-        (!bos.is_empty()).then(|| self.tokenizer.token_to_id(bos)).flatten()
+        (!bos.is_empty())
+            .then(|| self.tokenizer().ok()?.token_to_id(bos))
+            .flatten()
     }
 
     /// Each token's vocabulary entry as the tokenizer spells it (vLLM's
     /// `/tokenize` `token_strs`), e.g. `Ġhello` for a byte-level BPE.
     pub fn token_strings(&self, ids: &[u32]) -> Vec<String> {
+        let Ok(tokenizer) = self.tokenizer() else {
+            return Vec::new();
+        };
         ids.iter()
-            .map(|&id| self.tokenizer.id_to_token(id).unwrap_or_default())
+            .map(|&id| tokenizer.id_to_token(id).unwrap_or_default())
             .collect()
     }
 
@@ -4100,6 +4314,11 @@ impl Engine {
     /// [`RawPrompt::add_special_tokens`] is set.  Token ids outside the
     /// vocabulary are rejected.
     pub fn tokenize_prompt(&self, prompt: &RawPrompt) -> Result<Vec<u32>> {
+        if self.is_sllm() {
+            return Err(JoshuaError::InvalidRequest(
+                "SLLM checkpoints do not expose tokenization".into(),
+            ));
+        }
         let has_ids = prompt
             .parts
             .iter()
@@ -4144,8 +4363,9 @@ impl Engine {
         spm: bool,
         add_bos: bool,
     ) -> Result<Vec<u32>> {
+        let tokenizer = self.tokenizer()?;
         let plain = self.plain_tokenizer.get_or_init(|| {
-            let mut t = (*self.tokenizer).clone();
+            let mut t = tokenizer.clone();
             t.set_encode_special_tokens(true);
             t
         });
@@ -4575,6 +4795,150 @@ impl Engine {
         self.complete_chat_inner(messages, tools, options, Some(cancel), None)
     }
 
+    pub fn validate_generation_request(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[Tool]>,
+        options: &GenerationOptions,
+    ) -> Result<()> {
+        if !self.is_sllm() {
+            return Ok(());
+        }
+        if self.npu.is_some() || self.speculative.is_some() {
+            return Err(JoshuaError::InvalidRequest(
+                "SLLM generation cannot use GGUF NPU or speculative backends".into(),
+            ));
+        }
+        if tools.is_some_and(|tools| !tools.is_empty())
+            || messages.iter().any(|message| {
+                message
+                    .images
+                    .as_ref()
+                    .is_some_and(|images| !images.is_empty())
+                    || message.tool_calls.as_ref().is_some_and(|calls| {
+                        !calls.is_null() && calls.as_array().is_none_or(|calls| !calls.is_empty())
+                    })
+                    || message.tool_call_id.is_some()
+                    || message.name.is_some()
+                    || message.reasoning_content.is_some()
+                    || !matches!(
+                        message.role.as_str(),
+                        "system" | "developer" | "user" | "assistant"
+                    )
+            })
+        {
+            return Err(JoshuaError::InvalidRequest(
+                "SLLM supports text role/content messages; media and tool calls are unsupported"
+                    .into(),
+            ));
+        }
+        if messages.is_empty()
+            || messages
+                .iter()
+                .all(|message| message.content.trim().is_empty())
+        {
+            return Err(JoshuaError::InvalidRequest(
+                "a non-empty SLLM prompt is required".into(),
+            ));
+        }
+        if options.max_tokens < 2 || self.max_output_tokens < 2 {
+            return Err(JoshuaError::InvalidRequest(
+                "SLLM generation needs a budget of at least two tree nodes".into(),
+            ));
+        }
+        if !options.temperature.is_finite() || options.temperature < 0.0 {
+            return Err(JoshuaError::InvalidRequest(
+                "temperature must be finite and non-negative".into(),
+            ));
+        }
+        if options.top_p != 1.0
+            || options.top_k != 0
+            || options.min_p != 0.0
+            || options.repetition_penalty != 1.0
+            || options.presence_penalty != 0.0
+            || options.frequency_penalty != 0.0
+        {
+            return Err(JoshuaError::InvalidRequest(
+                "SLLM supports temperature sampling only: use top_p=1, top_k=0, min_p=0, \
+                 repetition_penalty=1 and zero presence/frequency penalties"
+                    .into(),
+            ));
+        }
+        if !options.stop_sequences.is_empty()
+            || options.constraint.is_some()
+            || options.context_window.is_some()
+            || options.chat_template.is_some()
+            || !options.chat_template_kwargs.is_empty()
+        {
+            return Err(JoshuaError::InvalidRequest(
+                "SLLM does not support stop sequences, token grammars, context-window overrides \
+                 or chat-template options"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn complete_sllm(
+        &self,
+        backend: &crate::sllm::SllmBackend,
+        messages: &[ChatMessage],
+        tools: Option<&[Tool]>,
+        options: &GenerationOptions,
+        cancel: Option<&AtomicBool>,
+        mut on_text: Option<&mut (dyn FnMut(&str) + '_)>,
+    ) -> Result<Completion> {
+        self.validate_generation_request(messages, tools, options)?;
+        let _permit = InFlightGuard::acquire_with(
+            &self.in_flight,
+            self.max_concurrency,
+            self.admission_queue_depth,
+            self.queue_timeout,
+            cancel,
+        )?;
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            return Err(JoshuaError::Cancelled);
+        }
+        let mut options = options.clone();
+        options.max_tokens = options
+            .max_tokens
+            .min(self.max_output_tokens)
+            .min(backend.metadata().max_nodes);
+        let generated = backend.generate(messages, tools, &options, cancel)?;
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            return Err(JoshuaError::Cancelled);
+        }
+        let total_tokens = generated
+            .prompt_tokens
+            .checked_add(generated.completion_tokens)
+            .ok_or_else(|| JoshuaError::Inference("SLLM usage overflow".into()))?;
+        if let Some(on_text) = on_text.as_deref_mut() {
+            on_text(&generated.text);
+        }
+        let stop_type = match generated.finish_reason {
+            crate::sllm::SllmFinishReason::Stop => StopType::Eos,
+            crate::sllm::SllmFinishReason::Length => StopType::Limit,
+        };
+        let mut completion = Completion::empty(stop_type);
+        completion.text = generated.text;
+        completion.usage = UsageInfo {
+            prompt_tokens: generated.prompt_tokens,
+            completion_tokens: generated.completion_tokens,
+            total_tokens,
+            ..UsageInfo::default()
+        };
+        completion.decode_tps =
+            generated.completion_tokens as f64 / generated.decode_seconds.max(f64::MIN_POSITIVE);
+        completion.timings = Timings::new(
+            0,
+            generated.prompt_tokens,
+            0.0,
+            generated.completion_tokens,
+            generated.decode_seconds * 1000.0,
+        );
+        Ok(completion)
+    }
+
     fn complete_chat_inner(
         &self,
         messages: &[ChatMessage],
@@ -4583,6 +4947,11 @@ impl Engine {
         cancel: Option<&AtomicBool>,
         sink: Option<TextSink<'_>>,
     ) -> Result<Completion> {
+        if let Some(backend) = &self.sllm {
+            return self.stream_to(sink, false, |on_text| {
+                self.complete_sllm(backend, messages, tools, options, cancel, on_text)
+            });
+        }
         let (messages, tools) = self.stable_chat(messages, tools, true);
         let (messages, tools) = (&*messages, tools.as_deref());
         // Multimodal branch: messages carrying images go through a
@@ -4726,6 +5095,16 @@ impl Engine {
         cancel: Option<&AtomicBool>,
         sink: Option<TextSink<'_>>,
     ) -> Result<Completion> {
+        if self.is_sllm() {
+            let [PromptPart::Text(text)] = prompt.parts.as_slice() else {
+                return Err(JoshuaError::InvalidRequest(
+                    "SLLM raw completion accepts one text prompt; token-id prompts are unsupported"
+                        .into(),
+                ));
+            };
+            let messages = [ChatMessage::text("user", text.clone())];
+            return self.complete_chat_inner(&messages, None, options, cancel, sink);
+        }
         // A single text part keeps the text path (identical to
         // `complete_raw`); anything with token ids is tokenized here.
         let source = match prompt.parts.as_slice() {
@@ -5109,7 +5488,7 @@ impl Engine {
                 root_chars,
             } => {
                 let encoding = self
-                    .tokenizer
+                    .tokenizer()?
                     .encode(text, add_special_tokens)
                     .map_err(|e| JoshuaError::Tokenization(e.to_string()))?;
                 let tokens = encoding.get_ids().to_vec();
@@ -5537,7 +5916,7 @@ impl Engine {
     ) -> Result<DecodeOutcome> {
         let n_ctx = self.effective_n_ctx(options);
         let window = penalty_window(options.repeat_last_n, n_ctx);
-        let mut text = DecodeText::new(penalty_seed, &self.tokenizer, window);
+        let mut text = DecodeText::new(penalty_seed, self.tokenizer()?, window);
         let mut stream = StreamGate::new(&options.stop_sequences, options.logprob_sink.clone());
         // A fixed seed makes every draw a pure function of (seed, position,
         // stream); without one, pick a request seed once and keep the stream
@@ -6050,7 +6429,12 @@ impl Engine {
         if options.dry.enabled() {
             let pieces = self.vocab_pieces.get_or_init(|| {
                 (0..vocab as u32)
-                    .map(|id| self.tokenizer.decode(&[id], false).unwrap_or_default())
+                    .map(|id| {
+                        self.tokenizer()
+                            .ok()
+                            .and_then(|tokenizer| tokenizer.decode(&[id], false).ok())
+                            .unwrap_or_default()
+                    })
                     .collect()
             });
             let tokenize = |s: &str| self.tokenize(s, false).unwrap_or_default();
@@ -6206,8 +6590,8 @@ impl Engine {
             let response = std::mem::take(&mut text.response);
             (text.response, text.stable) =
                 text.byte_window
-                    .push(&self.tokenizer, token, response, &text.decoded_ids)?;
-        } else if self.tokenizer.get_decoder().is_some() {
+                    .push(self.tokenizer()?, token, response, &text.decoded_ids)?;
+        } else if self.tokenizer()?.get_decoder().is_some() {
             // Explicit decoders may need multiple tokens to complete a UTF-8
             // character or determine spacing. Only emitted (accepted) tokens
             // reach this state, including during speculative verification.
@@ -6222,7 +6606,7 @@ impl Engine {
             // Decoder-less / word-level tokenizers: batch decoding would
             // join pieces with spaces, so decode each token and append.
             let piece = self
-                .tokenizer
+                .tokenizer()?
                 .decode(&[token], false)
                 .map_err(|e| JoshuaError::Inference(e.to_string()))?;
             text.response.push_str(&piece);
@@ -6304,6 +6688,11 @@ impl Engine {
         prompts: &[RawPrompt],
         cancel: Option<&AtomicBool>,
     ) -> Result<(Vec<Vec<f32>>, u32)> {
+        if self.is_sllm() {
+            return Err(JoshuaError::InvalidRequest(
+                "SLLM checkpoints do not expose text embeddings".into(),
+            ));
+        }
         if self.remote_only() {
             return Err(JoshuaError::InvalidRequest(
                 "embeddings are not available for a model served by remote workers".into(),
@@ -6360,7 +6749,7 @@ impl Engine {
         if let Some(model) = slot.as_ref() {
             return Ok(Arc::clone(model));
         }
-        let mut cursor = Cursor::new(&self.mmap[..]);
+        let mut cursor = Cursor::new(&self.mmap()?[..]);
         let gguf = gguf_file::Content::read(&mut cursor)
             .map_err(|e| JoshuaError::ModelLoad(format!("GGUF read failed: {e}")))?;
         let model = EmbeddingModel::from_gguf(gguf, &mut cursor, &self.device)
@@ -6952,7 +7341,8 @@ impl Engine {
         prompt_tokens: &[u32],
     ) -> Option<usize> {
         let head = self
-            .tokenizer
+            .tokenizer()
+            .ok()?
             .encode(prompt.get(..root_chars)?, add_special_tokens)
             .ok()?;
         let n = crate::prefix_cache::common_token_prefix(head.get_ids(), prompt_tokens);
@@ -7164,8 +7554,9 @@ impl Engine {
         if let Some(session) = template.as_ref().and_then(|t| t.new_session()) {
             return Ok(session);
         }
-        let mut cursor = Cursor::new(&self.mmap[..]);
-        let gguf = read_gguf_header(&self.mmap)
+        let mmap = self.mmap()?;
+        let mut cursor = Cursor::new(&mmap[..]);
+        let gguf = read_gguf_header(mmap)
             .map_err(|e| JoshuaError::ModelLoad(format!("GGUF read failed: {e}")))?;
         // Hand the loader the mapping so architectures Joshua implements
         // itself can borrow weights in place rather than copying them.
@@ -7175,7 +7566,7 @@ impl Engine {
                 &mut cursor,
                 &self.dense_device,
                 &self.expert_device,
-                Some(Arc::clone(&self.mmap)),
+                Some(Arc::clone(mmap)),
                 self.model_file.clone(),
                 self.n_ctx as usize,
                 self.device_expert_cache,
@@ -7283,7 +7674,7 @@ impl Engine {
             tracing::info!("expert cache auto: no mmap-backed experts — leaving the budget 0");
             return 0;
         }
-        let expert_bytes = (self.mmap.len() / capacity) as u64;
+        let expert_bytes = (self.mmap().map_or(0, |mmap| mmap.len()) / capacity) as u64;
         let budget = crate::placement::expert_budget_for_memory(
             free,
             expert_bytes,
@@ -8801,6 +9192,35 @@ pub fn find_gguf_in_dir(dir: &Path) -> Result<PathBuf> {
         "No .gguf file found in {:?}",
         dir
     )))
+}
+
+/// Whether `path` names an SLLM model descriptor.
+pub fn is_sllm_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".sllm.json"))
+}
+
+/// Resolve a model directory containing either one SLLM descriptor or GGUFs.
+pub fn find_model_in_dir(dir: &Path) -> Result<PathBuf> {
+    let mut descriptors = Vec::new();
+    let mut has_gguf = false;
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if is_sllm_path(&path) && path.is_file() {
+            descriptors.push(path);
+        } else if path.extension().and_then(|extension| extension.to_str()) == Some("gguf") {
+            has_gguf = true;
+        }
+    }
+    match descriptors.len() {
+        0 => find_gguf_in_dir(dir),
+        1 if !has_gguf => Ok(descriptors.remove(0)),
+        _ => Err(JoshuaError::ModelLoad(format!(
+            "ambiguous model directory {}; select a .gguf or .sllm.json file explicitly",
+            dir.display()
+        ))),
+    }
 }
 
 /// The bytes a vocabulary entry stands for: SentencePiece's `<0xNN>` byte

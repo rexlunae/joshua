@@ -751,7 +751,7 @@ pub(crate) async fn create(
     let chat = req.chat_request(messages).map_err(ApiError::bad_request)?;
 
     let selected = select_generation(&state, &req.model).await?;
-    let defaults = selected.engine.sampling_defaults(SamplingProfile::OpenAi);
+    let defaults = crate::server::sampling_defaults(&selected.engine, SamplingProfile::OpenAi);
     let mut options = chat
         .to_generation_options_with(&defaults)
         .map_err(ApiError::bad_request)?;
@@ -761,6 +761,10 @@ pub(crate) async fn create(
         engine,
         ..
     } = selected;
+    crate::server::prepare_generation_options(&engine, &mut options)?;
+    if engine.is_sllm() {
+        crate::server::validate_sllm_chat(&chat.messages, chat.tools.as_deref())?;
+    }
     engine.validate_options(&options).map_err(ApiError::from)?;
     options.cache_scope = Some(crate::affinity::cache_scope(
         &headers,

@@ -119,6 +119,12 @@ impl GgufFacts {
         const CACHE_FILES: usize = 1024;
 
         let stat = std::fs::metadata(path)?;
+        if !stat.is_file() {
+            return Err(crate::JoshuaError::ModelLoad(format!(
+                "GGUF model path is not a regular file: {}",
+                path.display()
+            )));
+        }
         let version = (stat.len(), stat.modified().ok());
         let cached = CACHE
             .lock()
@@ -337,6 +343,8 @@ pub struct ModelInfo {
     pub path: Option<PathBuf>,
     /// The base model of an adapter; `None` for a base model.
     pub parent: Option<String>,
+    /// Model format when it is not represented by a GGUF header.
+    pub format: Option<String>,
     /// What its GGUF header says.
     pub facts: Option<GgufFacts>,
     /// Its limits: as loaded, or, for a file that is not loaded, as a load
@@ -355,6 +363,7 @@ impl ModelInfo {
             loaded: true,
             path: None,
             parent: None,
+            format: None,
             facts: None,
             limits: None,
             placement: None,
@@ -363,26 +372,33 @@ impl ModelInfo {
 
     /// The model `engine` serves under `id`, loaded at `created`.
     pub fn of_engine(id: &str, created: u64, engine: &Engine) -> Self {
-        let mut facts = engine.gguf_facts().clone();
-        // A GGUF without an embedded vocabulary: the tokenizer joshua loads.
-        if facts.n_vocab.is_none() {
-            facts.n_vocab = u32::try_from(engine.vocab_size()).ok();
-        }
+        let facts = if engine.is_sllm() {
+            None
+        } else {
+            let mut facts = engine.gguf_facts().clone();
+            // A GGUF without an embedded vocabulary: the tokenizer joshua loads.
+            if facts.n_vocab.is_none() {
+                facts.n_vocab = u32::try_from(engine.vocab_size()).ok();
+            }
+            Some(facts)
+        };
         Self {
             path: Some(engine.model_path().to_path_buf()),
-            facts: Some(facts),
+            format: engine.is_sllm().then(|| "sllm".to_string()),
+            facts,
             limits: Some(engine.limits()),
             placement: Some(Placement::of_engine(engine)),
             ..Self::new(id, created)
         }
     }
 
-    /// The GGUF at `path` in `manager`'s directory, not loaded, listed as
-    /// `id` (see [`crate::server::ModelManager::unloaded`]).  Its limits are
-    /// the ones a load with the server's flags gives it.  Reads only the
-    /// file's header.
+    /// The model at `path` in `manager`'s directory, not loaded, listed as
+    /// `id` (see [`crate::server::ModelManager::unloaded`]). GGUFs are
+    /// described from their headers; SLLM descriptors do not have GGUF facts
+    /// or GGUF-derived limits.
     pub fn of_file(id: &str, path: &Path, manager: &crate::server::ModelManager) -> Self {
-        let facts = GgufFacts::read(path).ok();
+        let is_sllm = crate::server::is_sllm_manifest(path);
+        let facts = (!is_sllm).then(|| GgufFacts::read(path).ok()).flatten();
         let created = std::fs::metadata(path)
             .and_then(|m| m.modified())
             .ok()
@@ -391,7 +407,8 @@ impl ModelInfo {
         Self {
             loaded: false,
             path: Some(path.to_path_buf()),
-            limits: Some(manager.default_limits(path, facts.as_ref())),
+            format: is_sllm.then(|| "sllm".to_string()),
+            limits: (!is_sllm).then(|| manager.default_limits(path, facts.as_ref())),
             facts,
             ..Self::new(id, created)
         }
@@ -435,9 +452,16 @@ impl ModelInfo {
             }),
             joshua: Some(JoshuaModelExtras {
                 loaded: self.loaded,
-                architecture: facts.and_then(|f| f.architecture.clone()),
+                architecture: facts
+                    .and_then(|f| f.architecture.clone())
+                    .or_else(|| self.format.clone()),
                 quantization: facts.and_then(|f| f.quantization()).map(str::to_string),
-                file_size: facts.map(|f| f.file_size),
+                file_size: facts.map(|f| f.file_size).or_else(|| {
+                    self.path
+                        .as_deref()
+                        .and_then(|path| std::fs::metadata(path).ok())
+                        .map(|metadata| metadata.len())
+                }),
                 placement: self.placement.clone(),
             }),
         }
@@ -452,18 +476,53 @@ pub fn discover_gguf(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The first file under `dir` that the inventory lists as a model: a GGUF that
-/// is a model on its own, in [`discover_gguf`] order (two levels deep, by
-/// path).
+/// The first file under `dir` that the inventory lists as a model: a GGUF
+/// model or a valid SLLM descriptor, in path order (two levels deep).
 ///
 /// A model directory can hold more than models — adapters, projectors,
-/// importance matrices — and only [`GgufFacts::is_model`] tells them apart, so
-/// picking a model to start on reads the candidate headers instead of trusting
-/// the extension.  `None` means the directory holds no loadable model.
+/// importance matrices — and only [`GgufFacts::is_model`] tells GGUFs apart,
+/// so picking a GGUF to start on reads its header instead of trusting the
+/// extension. `None` means the directory holds no loadable model.
 pub fn first_model(dir: &Path) -> Option<PathBuf> {
-    discover_gguf(dir)
-        .into_iter()
-        .find(|file| GgufFacts::read(file).is_ok_and(|facts| facts.is_model()))
+    let root = dir.canonicalize().ok()?;
+    let mut files = discover_gguf(dir);
+    files.extend(discover_sllm(dir));
+    files.sort();
+    files.into_iter().find(|file| {
+        if crate::engine::is_sllm_path(file) {
+            crate::sllm::validate_model_files(&root, file).is_ok()
+        } else {
+            GgufFacts::read(file).is_ok_and(|facts| facts.is_model())
+        }
+    })
+}
+
+fn discover_sllm(dir: &Path) -> Vec<PathBuf> {
+    fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > 2 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() || entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if kind.is_dir() {
+                collect(&path, depth + 1, out);
+            } else if kind.is_file() && crate::engine::is_sllm_path(&path) {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    collect(dir, 0, &mut files);
+    files
 }
 
 fn collect_gguf(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {

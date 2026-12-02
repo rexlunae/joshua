@@ -265,7 +265,15 @@ impl ServerState {
                     .unloaded(&loaded)
                     .iter()
                     .map(|(id, file)| ModelInfo::of_file(id, file, manager))
-                    .filter(|model| model.facts.as_ref().is_none_or(GgufFacts::is_model)),
+                    .filter(|model| {
+                        model.path.as_deref().is_some_and(|path| {
+                            if is_sllm_manifest(path) {
+                                true
+                            } else {
+                                model.facts.as_ref().is_some_and(GgufFacts::is_model)
+                            }
+                        })
+                    }),
             );
         }
         // Each LoRA adapter is a model of its own name whose `parent` is its
@@ -342,6 +350,155 @@ impl ServerState {
             ..ModelInfo::new(whisper.model_name(), unix_time())
         })
     }
+}
+
+pub(crate) fn is_sllm_manifest(path: &Path) -> bool {
+    crate::engine::is_sllm_path(path)
+}
+
+fn validate_sllm_files(root: &Path, manifest: &Path) -> Result<(), String> {
+    crate::sllm::validate_model_files(root, manifest)
+}
+
+fn model_stem(file: &Path) -> String {
+    if crate::engine::is_sllm_path(file) {
+        return file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("model.sllm.json")
+            .strip_suffix(".sllm.json")
+            .unwrap_or("model")
+            .to_string();
+    }
+    file.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model")
+        .to_string()
+}
+
+pub(crate) fn sampling_defaults(
+    engine: &Engine,
+    profile: SamplingProfile,
+) -> crate::sampling::SamplingDefaults {
+    if engine.is_sllm() {
+        SamplingProfile::OpenAi.defaults()
+    } else {
+        engine.sampling_defaults(profile)
+    }
+}
+
+pub(crate) fn prepare_generation_options(
+    engine: &Engine,
+    options: &mut GenerationOptions,
+) -> Result<(), ApiError> {
+    if engine.is_sllm() {
+        let defaults = GenerationOptions::default();
+        if (options.top_p != 1.0 && options.top_p != defaults.top_p)
+            || (options.top_k != 0 && options.top_k != defaults.top_k)
+            || (options.min_p != 0.0 && options.min_p != defaults.min_p)
+            || (options.repetition_penalty != 1.0
+                && options.repetition_penalty != defaults.repetition_penalty)
+            || options.typical_p != defaults.typical_p
+            || options.repeat_last_n != defaults.repeat_last_n
+            || options.presence_penalty != 0.0
+            || options.frequency_penalty != 0.0
+            || options.mirostat != defaults.mirostat
+            || options.mirostat_tau != defaults.mirostat_tau
+            || options.mirostat_eta != defaults.mirostat_eta
+            || options.xtc_probability != defaults.xtc_probability
+            || options.xtc_threshold != defaults.xtc_threshold
+            || !options.stop_sequences.is_empty()
+            || options.constraint.is_some()
+            || options.logprobs.is_some()
+            || options.prompt_logprobs.is_some()
+            || options.logprob_sink.is_some()
+            || !options.logit_bias.is_empty()
+            || options.allowed_token_ids.is_some()
+            || !options.bad_words.is_empty()
+            || options.truncate_prompt_tokens.is_some()
+            || options.lora.is_some()
+            || options.adapters.is_some()
+            || options.chat_template.is_some()
+            || !options.chat_template_kwargs.is_empty()
+            || options.continue_final_message.is_some()
+            || !options.add_generation_prompt
+            || options.reasoning_budget.is_some()
+            || options.reasoning_budget_message.is_some()
+            || options
+                .context_window
+                .is_some_and(|window| window != engine.n_ctx())
+        {
+            return Err(ApiError::bad_request(
+                "SLLM does not support token-level sampling, prompt, context or template controls",
+            ));
+        }
+        options.max_tokens = options.max_tokens.min(engine.max_output_tokens());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_sllm_chat(
+    messages: &[ChatMessage],
+    tools: Option<&[Tool]>,
+) -> Result<(), ApiError> {
+    if tools.is_some_and(|tools| !tools.is_empty()) {
+        return Err(ApiError::bad_request(
+            "SLLM models do not support tools or tool calls",
+        ));
+    }
+    if messages.iter().any(|message| {
+        !matches!(
+            message.role.as_str(),
+            "system" | "developer" | "user" | "assistant"
+        ) || message
+            .images
+            .as_ref()
+            .is_some_and(|images| !images.is_empty())
+            || message.name.is_some()
+            || message.tool_calls.as_ref().is_some_and(|calls| {
+                !calls.is_null() && !calls.as_array().is_some_and(Vec::is_empty)
+            })
+            || message.tool_call_id.is_some()
+            || message.reasoning_content.is_some()
+    }) {
+        return Err(ApiError::bad_request(
+            "SLLM supports only system, developer, user and assistant text messages",
+        ));
+    }
+    Ok(())
+}
+
+fn discover_model_files(dir: &Path) -> Vec<PathBuf> {
+    fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > 2 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() || entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if kind.is_dir() {
+                collect(&path, depth + 1, out);
+            } else if (kind.is_file() && crate::engine::is_sllm_path(&path))
+                || path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+            {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    collect(dir, 0, &mut files);
+    files.sort();
+    files
 }
 
 /// [`ServerState::inventory`], built off the async runtime: a file in the
@@ -657,8 +814,8 @@ pub struct UnloadModelRequest {
 }
 
 impl ModelManager {
-    /// The directory's GGUFs (two levels deep) that no model in `loaded`
-    /// was loaded from, each under the id the inventory lists it by: its
+    /// The directory's GGUFs and SLLM descriptors (two levels deep) that no
+    /// model in `loaded` was loaded from, each under the id the inventory lists it by: its
     /// file stem or, when another file in the directory has the same stem
     /// (or a loaded model has it as its id), its path in the directory
     /// ([`Self::path_id`], `b/model.gguf`).  So loading one file does not
@@ -676,20 +833,16 @@ impl ModelManager {
             return Vec::new();
         };
         let mut targets = std::collections::HashSet::new();
-        let files: Vec<(PathBuf, PathBuf)> = crate::model_info::discover_gguf(&self.model_dir)
+        let files: Vec<(PathBuf, PathBuf)> = discover_model_files(&self.model_dir)
             .into_iter()
             .filter_map(|file| {
                 let target = file.canonicalize().ok()?;
-                (target.starts_with(&root) && targets.insert(target.clone()))
-                    .then_some((file, target))
+                let confined = target.starts_with(&root)
+                    && (!is_sllm_manifest(&file) || validate_sllm_files(&root, &file).is_ok());
+                (confined && targets.insert(target.clone())).then_some((file, target))
             })
             .collect();
-        let stem = |file: &Path| -> String {
-            file.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("model")
-                .to_string()
-        };
+        let stem = model_stem;
         let mut stems = std::collections::HashMap::<String, usize>::new();
         for (file, _) in &files {
             *stems.entry(stem(file)).or_default() += 1;
@@ -743,15 +896,19 @@ impl ModelManager {
         let Ok(root) = self.model_dir.canonicalize() else {
             return false;
         };
-        crate::model_info::discover_gguf(&self.model_dir)
+        discover_model_files(&self.model_dir)
             .iter()
             .filter(|file| self.path_id(file) == id)
             .any(|file| {
                 file.canonicalize()
                     .is_ok_and(|real| real.starts_with(&root) && Some(real.as_path()) != target)
-                    && GgufFacts::read(file)
-                        .ok()
-                        .is_none_or(|facts| facts.is_model())
+                    && if is_sllm_manifest(file) {
+                        validate_sllm_files(&root, file).is_ok()
+                    } else {
+                        GgufFacts::read(file)
+                            .ok()
+                            .is_none_or(|facts| facts.is_model())
+                    }
             })
     }
 
@@ -780,7 +937,13 @@ impl ModelManager {
             // The file picked inside a directory may itself be a symlink:
             // its target must stay inside the root, but the engine gets the
             // link so it finds the tokenizer beside it.
-            let file = crate::engine::find_gguf_in_dir(&path).map_err(|_| not_found())?;
+            let file = crate::engine::find_model_in_dir(&path).map_err(|error| {
+                if error.to_string().contains("ambiguous model directory") {
+                    ApiError::bad_request(error.to_string())
+                } else {
+                    not_found()
+                }
+            })?;
             inside(&file)?;
             Ok(file)
         } else {
@@ -797,6 +960,27 @@ impl ModelManager {
         id: String,
         #[cfg_attr(not(feature = "distributed"), allow(unused_variables))] registry: &ModelRegistry,
     ) -> crate::Result<LoadedModel> {
+        let is_sllm = is_sllm_manifest(path);
+        if is_sllm && self.on_workers(req) {
+            return Err(crate::JoshuaError::InvalidRequest(
+                "SLLM models cannot be placed on remote workers".into(),
+            ));
+        }
+        if is_sllm
+            && (req.workers.is_some()
+                || req.ends.is_some()
+                || req.sessions.is_some()
+                || req.chunk.is_some()
+                || req.n_ctx.is_some())
+        {
+            return Err(crate::JoshuaError::InvalidRequest(
+                "SLLM models support local loading without context or distributed overrides".into(),
+            ));
+        }
+        if is_sllm {
+            let root = self.model_dir.canonicalize()?;
+            validate_sllm_files(&root, path).map_err(crate::JoshuaError::InvalidRequest)?;
+        }
         let n_ctx = req
             .n_ctx
             .map(|n_ctx| {
@@ -816,7 +1000,9 @@ impl ModelManager {
         let mut options = (self.engine_options)(path);
         options.n_ctx = Self::load_context(&options, n_ctx, None, false);
         let mut engine = Engine::with_options(path, options)?;
-        if let Some(backend) = &self.npu_backend {
+        if is_sllm {
+            engine = engine.with_model_directory(&self.model_dir)?;
+        } else if let Some(backend) = &self.npu_backend {
             engine = engine.with_npu_backend(Arc::clone(backend));
         }
         let engine = self.finish_engine(engine);
@@ -1079,7 +1265,19 @@ pub(crate) async fn select_model(
     // leaves out the ones that are not models on their own (an adapter, a
     // projector, an importance matrix).  Loading one would answer a bad name
     // with an engine error, so those stay on the unknown-model path.
-    if !is_model_file(&path).await? {
+    let is_model = if is_sllm_manifest(&path) {
+        let root = manager(state)?
+            .model_dir
+            .canonicalize()
+            .map_err(|e| ApiError::internal(format!("model directory: {e}")))?;
+        let manifest = path.clone();
+        tokio::task::spawn_blocking(move || validate_sllm_files(&root, &manifest).is_ok())
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+    } else {
+        is_model_file(&path).await?
+    };
+    if !is_model {
         return Err(unselected);
     }
     let gate = state.models.load_gate(&id);
@@ -1764,9 +1962,10 @@ async fn props(State(state): State<AppState>) -> Result<Json<serde_json::Value>,
             "model_not_loaded",
         ));
     };
-    let defaults = GenerationOptions::with_defaults(
-        &first.engine.sampling_defaults(SamplingProfile::LlamaCpp),
-    );
+    let defaults = GenerationOptions::with_defaults(&sampling_defaults(
+        &first.engine,
+        SamplingProfile::LlamaCpp,
+    ));
     let params = crate::llama_server::generation_settings(&defaults);
     let total_slots: usize = models.iter().map(|m| m.engine.max_concurrency()).sum();
     let mut settings = json!({
@@ -2063,7 +2262,7 @@ async fn worker_info(State(state): State<AppState>) -> Result<Json<WorkerInfo>, 
             embeddings: engines().any(|e| e.supports_embeddings()),
             transcriptions: state.whisper.is_some(),
             streaming: first.is_some(),
-            tools: first.is_some(),
+            tools: first.is_some_and(|model| !model.engine.is_sllm()),
         },
     }))
 }
@@ -2175,12 +2374,16 @@ async fn chat_completions(
 ) -> Result<Response, ApiError> {
     let selected = select_generation(&state, &req.model).await?;
     let stream = req.stream.unwrap_or(false);
-    let defaults = selected.engine.sampling_defaults(SamplingProfile::OpenAi);
+    let defaults = sampling_defaults(&selected.engine, SamplingProfile::OpenAi);
     let mut options = req
         .to_generation_options_with(&defaults)
         .map_err(ApiError::bad_request)?;
     selected.apply(&mut options);
     let Selected { model, engine, .. } = selected;
+    prepare_generation_options(&engine, &mut options)?;
+    if engine.is_sllm() {
+        validate_sllm_chat(&req.messages, req.tools.as_deref())?;
+    }
     // Answer a request the model cannot serve before a stream starts.
     engine.validate_options(&options).map_err(ApiError::from)?;
     let reasoning_output = req
@@ -2202,6 +2405,34 @@ async fn chat_completions(
 
     let wants_logprobs = options.logprobs.is_some();
     if stream {
+        if engine.is_sllm() {
+            let completion = tokio::task::spawn_blocking({
+                let engine = Arc::clone(&engine);
+                let messages = messages.clone();
+                move || engine.complete_chat_detailed(&messages, None, &options)
+            })
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .map_err(ApiError::from)?;
+            state.metrics.record_generation(&completion.usage);
+            let id = format!("chatcmpl-{}", Uuid::new_v4().simple());
+            let created = unix_time();
+            let content = json!({
+                "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+                "choices": [{"index": 0, "delta": {"role":"assistant","content":completion.text}, "finish_reason": null}],
+            });
+            let finish = json!({
+                "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": completion.finish_reason()}],
+                "usage": completion.usage,
+            });
+            let body = format!("data: {content}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+            return Ok((
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                axum::body::Body::from(body),
+            )
+                .into_response());
+        }
         // ── Streaming path ────────────────────────────────────────────────────
         if wants_logprobs {
             options.logprob_sink = Some(Default::default());
@@ -2757,7 +2988,12 @@ async fn messages_count_tokens(
     Json(req): Json<MessagesRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (_, engine) = select_model(&state, &req.model).await?;
-    let defaults = engine.sampling_defaults(SamplingProfile::OpenAi);
+    if engine.is_sllm() {
+        return Err(ApiError::bad_request(
+            "SLLM checkpoints do not expose tokenization",
+        ));
+    }
+    let defaults = sampling_defaults(&engine, SamplingProfile::OpenAi);
     let (messages, tools, options) =
         anthropic::to_chat_request(&req, &defaults).map_err(ApiError::bad_request)?;
     let count = engine
@@ -2773,9 +3009,13 @@ async fn messages(
 ) -> Result<Response, ApiError> {
     let (resolved_model, engine) = select_model(&state, &req.model).await?;
     // Anthropic's defaults are the neutral OpenAI-family ones.
-    let defaults = engine.sampling_defaults(SamplingProfile::OpenAi);
+    let defaults = sampling_defaults(&engine, SamplingProfile::OpenAi);
     let (messages, tools, mut options) =
         anthropic::to_chat_request(&req, &defaults).map_err(ApiError::bad_request)?;
+    prepare_generation_options(&engine, &mut options)?;
+    if engine.is_sllm() {
+        validate_sllm_chat(&messages, tools.as_deref())?;
+    }
     options.cache_scope = Some(crate::affinity::cache_scope(
         &headers,
         options.context_window,
@@ -2797,6 +3037,46 @@ async fn messages(
 
     if req.stream.unwrap_or(false) {
         let id = format!("msg_{}", Uuid::new_v4().simple());
+        if engine.is_sllm() {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<AnthropicSse>();
+            let cancel = CancelOnDrop::new();
+            let flag = cancel.flag();
+            let metrics = Arc::clone(&state.metrics);
+            tokio::task::spawn_blocking({
+                let engine = Arc::clone(&engine);
+                let model = model.clone();
+                move || {
+                    let mut emitter = AnthropicStreamEmitter::new(id, model, tx);
+                    match engine.complete_chat_cancellable_detailed(
+                        &messages,
+                        None,
+                        &options,
+                        &flag,
+                    ) {
+                        Ok(completion) => {
+                            metrics.record_generation(&completion.usage);
+                            emitter.message_start(completion.usage.prompt_tokens);
+                            emitter.text(&completion.text);
+                            emitter.finish(false, &completion);
+                        }
+                        Err(error) => emitter.error(&error.to_string()),
+                    }
+                }
+            });
+            let events = stream::unfold((rx, cancel), |(mut rx, cancel)| async move {
+                rx.recv().await.map(|event| {
+                    (
+                        Ok::<Event, Infallible>(
+                            Event::default().event(event.event).data(event.data),
+                        ),
+                        (rx, cancel),
+                    )
+                })
+            });
+            return Ok(Sse::new(events)
+                .keep_alive(axum::response::sse::KeepAlive::default())
+                .into_response());
+        }
         let input_tokens = engine
             .count_chat_tokens(&messages, tools.as_deref(), &options)
             .unwrap_or(0);

@@ -279,7 +279,7 @@ impl SamplingArgs {
     }
 }
 
-/// Model-load flags shared by every subcommand that loads a GGUF model
+/// Model-load flags shared by every subcommand that loads a model
 /// (`serve`, `run`, `bench`, `ppl`): one definition, so a flag and its
 /// help text cannot drift between commands, and one translation into
 /// [`EngineOptions`].
@@ -581,7 +581,7 @@ enum Commands {
     },
     /// Start the OpenAI-compatible HTTP API server.
     Serve {
-        /// Path to the GGUF model file, or to a directory of models.  A
+        /// Path to a GGUF file or SLLM descriptor, or to a directory of models. A
         /// directory is served as --model-dir serves it — every model in it is
         /// listed and selectable by name — and the server starts on the model
         /// it finds there.  Optional with --model-dir, where every model is
@@ -1026,8 +1026,13 @@ async fn main() -> anyhow::Result<()> {
             let engine = match &model {
                 Some(model) => {
                     let mut engine = Engine::with_options(model, opts.clone())?;
-                    if let Some(backend) = &npu {
-                        engine = engine.with_npu_backend(Arc::clone(backend));
+                    if let Some(root) = &model_dir {
+                        engine = engine.with_model_directory(root)?;
+                    }
+                    if !engine.is_sllm() {
+                        if let Some(backend) = &npu {
+                            engine = engine.with_npu_backend(Arc::clone(backend));
+                        }
                     }
                     if let Some(max) = max_concurrency {
                         engine = engine.with_max_concurrency(max);
@@ -1522,11 +1527,13 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Load `model` with the shared model-load flags, NPU plugin included.
+/// Load `model` with the shared model-load flags, attaching NPU only to GGUFs.
 fn load_engine(model: &Path, load: &ModelLoadArgs) -> anyhow::Result<Engine> {
     let mut engine = Engine::with_options(model, load.engine_options(Some(model)))?;
-    if let Some(backend) = load.npu_backend()? {
-        engine = engine.with_npu_backend(backend);
+    if !engine.is_sllm() {
+        if let Some(backend) = load.npu_backend()? {
+            engine = engine.with_npu_backend(backend);
+        }
     }
     Ok(engine)
 }
@@ -1644,6 +1651,9 @@ fn total_ram_bytes() -> Option<u64> {
 /// Size in bytes of the model file (a directory argument is resolved to the
 /// `.gguf` inside it).
 fn model_file_size(model: &Path) -> Option<u64> {
+    if joshua::engine::is_sllm_path(model) {
+        return None;
+    }
     if model.is_file() {
         return model.metadata().ok().map(|m| m.len());
     }
@@ -1705,7 +1715,7 @@ fn serve_targets(
             }
             let startup = joshua::model_info::first_model(&path).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "--model {} is a directory with no GGUF model in it",
+                    "--model {} is a directory with no loadable GGUF or SLLM model in it",
                     path.display()
                 )
             })?;
@@ -1772,7 +1782,9 @@ mod tests {
 
     #[test]
     fn a_model_directory_is_the_model_directory() {
-        let dir = std::env::temp_dir().join(format!("joshua-serve-dir-{}", std::process::id()));
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!(".joshua-serve-dir-{}", uuid::Uuid::new_v4()));
         let other = dir.join("other");
         std::fs::create_dir_all(&other).unwrap();
         let file = dir.join("model.gguf");
@@ -1792,15 +1804,38 @@ mod tests {
         // this fixture cannot write, so it says so rather than booting empty.
         let err = serve_targets(Some(dir.clone()), None).unwrap_err();
         assert!(
-            err.to_string().contains("no GGUF model"),
+            err.to_string().contains("no loadable GGUF or SLLM model"),
             "{err}"
         );
         // Naming the same directory twice is unambiguous, and still needs a
         // model to start on; two different directories are refused outright.
         let err = serve_targets(Some(dir.clone()), Some(dir.clone())).unwrap_err();
-        assert!(err.to_string().contains("no GGUF model"), "{err}");
+        assert!(
+            err.to_string().contains("no loadable GGUF or SLLM model"),
+            "{err}"
+        );
         let err = serve_targets(Some(dir.clone()), Some(other.clone())).unwrap_err();
         assert!(err.to_string().contains("give it once"), "{err}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn serve_accepts_a_valid_sllm_descriptor_directory() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!(".joshua-sllm-cli-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.bin"), b"checkpoint").unwrap();
+        let descriptor = dir.join("tree.sllm.json");
+        std::fs::write(
+            &descriptor,
+            r#"{"format":"sllm","version":1,"kind":"neural","checkpoint":"model.bin"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            serve_targets(Some(dir.clone()), None).unwrap(),
+            (Some(descriptor), Some(dir.clone()))
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1814,7 +1849,9 @@ mod tests {
 
     #[test]
     fn chat_template_flag_reads_a_file_or_takes_jinja_text() {
-        let dir = std::env::temp_dir().join(format!("joshua-template-{}", std::process::id()));
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!(".joshua-template-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("tpl.jinja");
         std::fs::write(&file, "{{ messages }}").unwrap();

@@ -1346,6 +1346,31 @@ impl ChatCompletionRequest {
         self.to_generation_options_with(&crate::sampling::SamplingProfile::OpenAi.defaults())
     }
 
+    /// Derive generation options from the request, using another options
+    /// value as the source for omitted sampler fields.
+    pub fn to_generation_options_with_defaults(
+        &self,
+        defaults: &GenerationOptions,
+    ) -> Result<GenerationOptions, String> {
+        let defaults = crate::sampling::SamplingDefaults {
+            temperature: defaults.temperature,
+            top_k: defaults.top_k,
+            top_p: defaults.top_p,
+            min_p: defaults.min_p,
+            typical_p: defaults.typical_p,
+            repetition_penalty: defaults.repetition_penalty,
+            repeat_last_n: defaults.repeat_last_n,
+            presence_penalty: defaults.presence_penalty,
+            frequency_penalty: defaults.frequency_penalty,
+            xtc_probability: defaults.xtc_probability,
+            xtc_threshold: defaults.xtc_threshold,
+            mirostat: defaults.mirostat,
+            mirostat_tau: defaults.mirostat_tau,
+            mirostat_eta: defaults.mirostat_eta,
+        };
+        self.to_generation_options_with(&defaults)
+    }
+
     /// Derive [`GenerationOptions`] from the request, taking every sampler
     /// setting it leaves unset from `defaults` (see
     /// [`crate::Engine::sampling_defaults`]).
