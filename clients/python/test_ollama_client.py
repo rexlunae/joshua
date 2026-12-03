@@ -53,7 +53,7 @@ def test_chat_format_json(client, model):
         model=model,
         messages=[{"role": "user", "content": "a json object please"}],
         format="json",
-        options={"num_predict": 32},
+        options={"num_predict": 32, "temperature": 0},
     )
     text = r.message.content
     # The constraint allows only JSON: a finished answer parses, and one cut

@@ -36,7 +36,11 @@ def test_chat(client, model):
 def test_chat_without_max_tokens_runs_to_a_stop(client, model):
     # No max_tokens: generation ends at end of sequence or of the context,
     # never at a hidden default cap.
-    r = client.chat.completions.create(model=model, messages=[{"role": "user", "content": "hi"}])
+    r = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        temperature=0,
+    )
     assert r.choices[0].finish_reason in ("stop", "length")
     assert r.usage.completion_tokens > 0
 

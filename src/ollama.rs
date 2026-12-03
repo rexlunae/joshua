@@ -238,7 +238,16 @@ fn digest(info: &ModelInfo) -> String {
         hash.update(path.to_string_lossy().as_bytes());
         hash.update(modified_at(Some(path)).as_bytes());
     }
-    hash.update(info.facts.as_ref().map_or(0, |f| f.file_size).to_le_bytes());
+    let size = info.facts.as_ref().map_or_else(
+        || {
+            info.path
+                .as_deref()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .map_or(0, |metadata| metadata.len())
+        },
+        |facts| facts.file_size,
+    );
+    hash.update(size.to_le_bytes());
     format!("{:x}", hash.finalize())
 }
 
@@ -257,12 +266,25 @@ pub struct TagModel {
 impl TagModel {
     fn of(info: &ModelInfo) -> Self {
         let mut details = details_for(info.facts.as_ref());
+        if let Some(format) = &info.format {
+            details.format = format.clone();
+            details.family = format.clone();
+            details.families = vec![format.clone()];
+        }
         details.parent_model = info.parent.clone().unwrap_or_default();
         Self {
             name: normalise_name(&info.id),
             model: normalise_name(&info.id),
             modified_at: modified_at(info.path.as_deref()),
-            size: info.facts.as_ref().map_or(0, |f| f.file_size),
+            size: info.facts.as_ref().map_or_else(
+                || {
+                    info.path
+                        .as_deref()
+                        .and_then(|path| std::fs::metadata(path).ok())
+                        .map_or(0, |metadata| metadata.len())
+                },
+                |f| f.file_size,
+            ),
             digest: digest(info),
             details,
         }
@@ -483,6 +505,9 @@ fn parameters(d: &SamplingDefaults) -> String {
 /// What a loaded model can do, in Ollama's capability names.
 fn capabilities(engine: &Engine) -> Vec<String> {
     let mut caps = vec!["completion"];
+    if engine.is_sllm() {
+        return caps.into_iter().map(str::to_string).collect();
+    }
     // A template that renders tools reads its `tools` variable (Ollama's
     // own test); without a template, the ChatML fallback teaches them.
     if engine
@@ -978,7 +1003,7 @@ impl Plan {
         let (ready, prompt_tokens) = match source {
             Source::Chat(messages) => {
                 let images = messages.iter().any(|m| m.images.as_ref().is_some_and(|i| !i.is_empty()));
-                let tokens = if context && !images {
+                let tokens = if context && !images && !engine.is_sllm() {
                     Some(engine.tokenize_chat(&messages, tools.as_deref(), &options)?)
                 } else {
                     None
@@ -1113,13 +1138,60 @@ async fn generate_turn(
     let id = selected.model.clone();
     let engine = Arc::clone(&selected.engine);
     let prepared = (|| {
+        let defaults = engine.sampling_defaults(SamplingProfile::Ollama);
         let mut options = turn
             .options
-            .to_generation_options(&engine.sampling_defaults(SamplingProfile::Ollama), engine.n_ctx())
+            .to_generation_options(&defaults, engine.n_ctx())
             .map_err(ApiError::bad_request)?;
+        crate::server::prepare_generation_options(&engine, &mut options)?;
         // An adapter model runs its adapter (Ollama has no per-request list).
         selected.apply(&mut options);
         options.constraint = constraint(turn.format.as_ref()).map_err(ApiError::bad_request)?;
+        if engine.is_sllm() {
+            if turn.options.num_ctx.is_some_and(|n| n > 0)
+                || turn.format.as_ref().is_some_and(|format| !format.is_null())
+            {
+                return Err(ApiError::bad_request(
+                    "SLLM does not support Ollama context or format overrides",
+                ));
+            }
+            if turn.options.num_predict.is_some_and(|n| n <= 0) {
+                return Err(ApiError::bad_request(
+                    "SLLM requires a positive Ollama num_predict limit",
+                ));
+            }
+            if turn.options.top_p.is_some_and(|value| value != 1.0)
+                || turn.options.top_k.is_some_and(|value| value != 0)
+                || turn.options.min_p.is_some_and(|value| value != 0.0)
+                || turn
+                    .options
+                    .repeat_penalty
+                    .is_some_and(|value| value != 1.0)
+                || turn.options.typical_p.is_some()
+                || turn.options.repeat_last_n.is_some()
+                || turn.options.presence_penalty.is_some_and(|value| value != 0.0)
+                || turn.options.frequency_penalty.is_some_and(|value| value != 0.0)
+                || turn.options.mirostat.is_some()
+                || turn.options.mirostat_tau.is_some()
+                || turn.options.mirostat_eta.is_some()
+            {
+                return Err(ApiError::bad_request(
+                    "SLLM supports temperature sampling only",
+                ));
+            }
+            if turn.think.is_some_and(|think| think.on) {
+                return Err(ApiError::bad_request(
+                    "SLLM does not support Ollama thinking controls",
+                ));
+            }
+            if let Some(Source::Chat(messages)) = &turn.source {
+                crate::server::validate_sllm_chat(messages, turn.tools.as_deref())?;
+            } else if turn.source.is_some() {
+                return Err(ApiError::bad_request(
+                    "SLLM supports text chat messages only",
+                ));
+            }
+        }
         if let Some(think) = turn.think {
             // Ollama's answer to a model that cannot think being asked to.
             if think.on && *engine.reasoning_format() == crate::reasoning::ReasoningFormat::None {
@@ -1335,8 +1407,25 @@ pub struct ChatRequest {
 
 pub async fn chat(
     State(state): State<AppState>,
-    Json(req): Json<ChatRequest>,
+    Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
+    let req: ChatRequest =
+        serde_json::from_value(body.clone()).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    if (body.get("system").is_some()
+        || body
+            .get("images")
+            .and_then(Value::as_array)
+            .is_some_and(|images| !images.is_empty())
+        || body
+            .get("context")
+            .and_then(Value::as_array)
+            .is_some_and(|context| !context.is_empty()))
+        && select(&state, &req.model).await?.0.engine.is_sllm()
+    {
+        return Err(ApiError::bad_request(
+            "SLLM Ollama chat supports only text messages and system messages in the messages list",
+        ));
+    }
     let messages = req
         .messages
         .into_iter()
@@ -1801,6 +1890,11 @@ async fn create_adapter_model(
             StatusCode::NOT_FOUND,
             format!("base model `{from}` not found"),
             "model_not_found",
+        ));
+    }
+    if crate::server::is_sllm_model(state, &base) {
+        return Err(ApiError::bad_request(
+            "SLLM models cannot be used as Ollama adapter bases",
         ));
     }
     let stem = bare_model_stem(name).unwrap_or_default().to_string();

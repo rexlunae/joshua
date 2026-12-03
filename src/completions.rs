@@ -313,7 +313,8 @@ pub(crate) fn options(
 ) -> Result<GenerationOptions, ApiError> {
     let sampling: SamplingParams =
         serde_json::from_value(body.clone()).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let mut options = GenerationOptions::with_defaults(&engine.sampling_defaults(profile));
+    let mut options =
+        GenerationOptions::with_defaults(&crate::server::sampling_defaults(engine, profile));
     sampling
         .apply(&mut options)
         .map_err(ApiError::bad_request)?;
@@ -321,6 +322,7 @@ pub(crate) fn options(
     if let Some(selected) = adapter {
         selected.apply(&mut options);
     }
+    crate::server::prepare_generation_options(engine, &mut options)?;
     let key = body.get("prompt_cache_key").and_then(Value::as_str);
     options.cache_scope = Some(crate::affinity::cache_scope(headers, None, key));
     engine.validate_options(&options).map_err(ApiError::from)?;
@@ -539,6 +541,104 @@ pub(crate) async fn completions(
     let Selected { model, engine, .. } = selected;
     options.logprobs = logprobs;
     let echo = req.echo == Some(true);
+    if engine.is_sllm() {
+        let [Prompt::Text(prompt)] = prompts.as_slice() else {
+            return Err(ApiError::bad_request(
+                "SLLM text completions require one string prompt",
+            ));
+        };
+        if req.suffix.is_some()
+            || req.response_format.is_some()
+            || logprobs.is_some()
+            || prompt_logprobs.is_some()
+        {
+            return Err(ApiError::bad_request(
+                "SLLM text completions do not support suffix, constraints or logprobs",
+            ));
+        }
+        let message = serde_json::from_value(json!({"role":"user","content":prompt}))
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        engine
+            .validate_generation_request(std::slice::from_ref(&message), None, &options)
+            .map_err(ApiError::from)?;
+        let id = format!("cmpl-{}", Uuid::new_v4().simple());
+        let created = unix_time();
+        if req.stream == Some(true) {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let cancel = CancelOnDrop::new();
+            let flag = cancel.flag();
+            let metrics = Arc::clone(&state.metrics);
+            state.metrics.record_stream();
+            let model = model.clone();
+            let prompt = prompt.to_owned();
+            tokio::task::spawn_blocking({
+                let engine = Arc::clone(&engine);
+                let options = options.clone();
+                move || match engine.complete_chat_cancellable_detailed(
+                    &[message],
+                    None,
+                    &options,
+                    &flag,
+                ) {
+                    Ok(completion) => {
+                        metrics.record_generation(&completion.usage);
+                        let text = if echo {
+                            format!("{prompt}{}", completion.text)
+                        } else {
+                            completion.text.clone()
+                        };
+                        let choice = json!({
+                            "index": 0,
+                            "text": text,
+                            "logprobs": null,
+                            "finish_reason": completion.finish_reason(),
+                        });
+                        let first = json!({
+                            "id": id, "object": "text_completion", "created": created, "model": model,
+                            "choices": [choice],
+                            "usage": completion.usage,
+                        });
+                        let _ = tx.send(first.to_string());
+                        let _ = tx.send("[DONE]".into());
+                    }
+                    Err(error) => {
+                        let _ = tx.send(
+                            json!({"error":{"message":error.to_string(),"type":"server_error"}})
+                                .to_string(),
+                        );
+                        let _ = tx.send("[DONE]".into());
+                    }
+                }
+            });
+            return Ok(sse_response(rx, cancel));
+        }
+        let cancel = CancelOnDrop::new();
+        let flag = cancel.flag();
+        let completion = tokio::task::spawn_blocking({
+            let engine = Arc::clone(&engine);
+            move || engine.complete_chat_cancellable_detailed(&[message], None, &options, &flag)
+        })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(ApiError::from)?;
+        state.metrics.record_generation(&completion.usage);
+        let text = if echo {
+            format!("{prompt}{}", completion.text)
+        } else {
+            completion.text.clone()
+        };
+        let choice = json!({
+            "index": 0,
+            "text": text,
+            "logprobs": null,
+            "finish_reason": completion.finish_reason(),
+        });
+        return Ok(Json(json!({
+            "id": id, "object": "text_completion", "created": created, "model": model,
+            "choices": [choice], "usage": completion.usage, "timings": completion.timings,
+        }))
+        .into_response());
+    }
     // The prompts' own log-probabilities, scored as each is completed:
     // `echo` repeats them with `logprobs` alternatives, vLLM's
     // `prompt_logprobs` with its own count.
