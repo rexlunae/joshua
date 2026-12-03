@@ -953,7 +953,7 @@ impl ModelManager {
         let is_sllm = is_sllm_manifest(path);
         if is_sllm && self.on_workers(req) {
             return Err(crate::JoshuaError::InvalidRequest(
-                "SLLM models cannot be placed on remote workers".into(),
+                "SLLM models cannot be placed on remote workers; set local: true".into(),
             ));
         }
         if is_sllm
