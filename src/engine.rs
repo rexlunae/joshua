@@ -4862,7 +4862,28 @@ impl Engine {
             .min(backend.metadata().max_nodes);
         let mut effective_options = options.clone();
         effective_options.max_tokens = effective_budget;
-        backend.validate_generation_options(&effective_options)
+        backend.validate_generation_options(&effective_options)?;
+        if effective_options.top_p != 1.0
+            || effective_options.top_k != 0
+            || effective_options.min_p != 0.0
+            || effective_options.repetition_penalty != 1.0
+            || effective_options.presence_penalty != 0.0
+            || effective_options.frequency_penalty != 0.0
+        {
+            return Err(JoshuaError::InvalidRequest(
+                "SLLM supports temperature sampling only: use top_p=1, top_k=0, min_p=0, \
+                 repetition_penalty=1 and zero presence/frequency penalties"
+                    .into(),
+            ));
+        }
+        if effective_options.context_window.is_some() {
+            return Err(JoshuaError::InvalidRequest(
+                "SLLM does not support stop sequences, token grammars, context-window overrides \
+                 or chat-template options"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     fn complete_sllm(

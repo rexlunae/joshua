@@ -313,16 +313,18 @@ impl SllmBackend {
         {
             return Err(invalid("token-level generation options are unsupported"));
         }
-        if options.top_p != 1.0 {
+        if options.top_p != 1.0 && options.top_p != defaults.top_p {
             return Err(invalid("top_p sampling is unsupported; use 1"));
         }
-        if options.top_k != 0 {
+        if options.top_k != 0 && options.top_k != defaults.top_k {
             return Err(invalid("top_k sampling is unsupported; use 0"));
         }
-        if options.min_p != 0.0 {
+        if options.min_p != 0.0 && options.min_p != defaults.min_p {
             return Err(invalid("min_p sampling is unsupported; use 0"));
         }
-        if options.repetition_penalty != 1.0 {
+        if options.repetition_penalty != 1.0
+            && options.repetition_penalty != defaults.repetition_penalty
+        {
             return Err(invalid("repetition penalties are unsupported; use 1"));
         }
         if options.presence_penalty != 0.0 || options.frequency_penalty != 0.0 {
@@ -343,7 +345,10 @@ impl SllmBackend {
                 "chat template and reasoning overrides are unsupported",
             ));
         }
-        if options.context_window.is_some() {
+        if options
+            .context_window
+            .is_some_and(|window| window != self.context_window())
+        {
             return Err(invalid(
                 "per-request context window overrides are unsupported",
             ));
