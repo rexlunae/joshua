@@ -1402,6 +1402,23 @@ pub(crate) async fn names_a_model(state: &AppState, name: &str) -> Result<bool, 
     }
 }
 
+/// Whether `name` identifies an SLLM model, loaded or discovered in the
+/// managed model directory. Unlike `names_a_model`, this does not inspect GGUF
+/// headers or load an unloaded model.
+pub(crate) fn is_sllm_model(state: &AppState, name: &str) -> bool {
+    if state
+        .models
+        .loaded(name)
+        .is_some_and(|(_, engine)| engine.is_sllm())
+    {
+        return true;
+    }
+    state
+        .unloaded()
+        .into_iter()
+        .any(|(id, path)| id == name && is_sllm_manifest(&path))
+}
+
 /// Whether `path` is a GGUF model on its own (not an adapter, projector or
 /// importance matrix), read from its header — I/O, so off the async runtime.
 async fn is_model_file(path: &Path) -> Result<bool, ApiError> {

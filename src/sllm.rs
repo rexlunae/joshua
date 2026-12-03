@@ -265,6 +265,10 @@ impl SllmBackend {
         if tools.is_some_and(|tools| !tools.is_empty()) {
             return Err(invalid("tool definitions and tool calls are unsupported"));
         }
+        self.validate_generation_options(options)
+    }
+
+    pub(crate) fn validate_generation_options(&self, options: &GenerationOptions) -> Result<()> {
         if options.max_tokens == 0
             || options.max_tokens > self.metadata.max_nodes
             || (self.metadata.kind == "neural" && options.max_tokens < 2)
@@ -309,18 +313,16 @@ impl SllmBackend {
         {
             return Err(invalid("token-level generation options are unsupported"));
         }
-        if options.top_p != 1.0 && options.top_p != defaults.top_p {
+        if options.top_p != 1.0 {
             return Err(invalid("top_p sampling is unsupported; use 1"));
         }
-        if options.top_k != 0 && options.top_k != defaults.top_k {
+        if options.top_k != 0 {
             return Err(invalid("top_k sampling is unsupported; use 0"));
         }
-        if options.min_p != 0.0 && options.min_p != defaults.min_p {
+        if options.min_p != 0.0 {
             return Err(invalid("min_p sampling is unsupported; use 0"));
         }
-        if options.repetition_penalty != 1.0
-            && options.repetition_penalty != defaults.repetition_penalty
-        {
+        if options.repetition_penalty != 1.0 {
             return Err(invalid("repetition penalties are unsupported; use 1"));
         }
         if options.presence_penalty != 0.0 || options.frequency_penalty != 0.0 {
@@ -341,10 +343,7 @@ impl SllmBackend {
                 "chat template and reasoning overrides are unsupported",
             ));
         }
-        if options
-            .context_window
-            .is_some_and(|window| window != self.context_window())
-        {
+        if options.context_window.is_some() {
             return Err(invalid(
                 "per-request context window overrides are unsupported",
             ));

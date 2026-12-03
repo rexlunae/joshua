@@ -402,6 +402,14 @@ async fn unsupported_requests_fail_before_streaming_or_worker_generation() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
         assert!(!sse, "validation sent SSE headers: {response}");
     }
+    for path in ["/v1/chat/completions", "/v1/completions"] {
+        let mut body = request(path, true, "write a function");
+        body["stream"] = json!(true);
+        body["stop_token_ids"] = json!([7]);
+        let (status, sse, response) = post(&fixture.app, path, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {response}");
+        assert!(!sse, "{path} validation sent SSE headers: {response}");
+    }
     for path in ["/api/chat", "/api/generate"] {
         for extra in [
             json!({"options":{"top_p":0.9}}),
@@ -431,6 +439,38 @@ async fn unsupported_requests_fail_before_streaming_or_worker_generation() {
         fixture.requests().is_empty(),
         "rejected request reached worker"
     );
+}
+
+#[tokio::test]
+async fn ollama_rejects_loaded_and_unloaded_sllm_adapter_bases_without_replacing_adapter() {
+    let fixture = Fixture::new();
+    manifest(&fixture.dir.0, "cold.sllm.json", "model.bin");
+    let app = create_router(Arc::new(ServerState {
+        manager: Some(managed_manager(&fixture.dir.0)),
+        ..ServerState::new(Arc::clone(&fixture.engine))
+    }));
+    let adapter_dir = fixture.dir.0.join(".adapters/custom-code");
+    std::fs::create_dir_all(&adapter_dir).unwrap();
+    let manifest_path = adapter_dir.join("joshua-adapter.json");
+    let original = br#"{"from":"previous-base","adapter":"."}"#;
+    std::fs::write(&manifest_path, original).unwrap();
+
+    for base in ["tree", "cold"] {
+        let (status, _, response) = post(
+            &app,
+            "/api/create",
+            json!({
+                "model":"custom-code",
+                "from":base,
+                "adapters":{"adapter_model.safetensors":"sha256:0000000000000000000000000000000000000000000000000000000000000000"},
+                "stream":false
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{base}: {response}");
+        assert!(response.contains("cannot be used as Ollama adapter bases"));
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), original);
+    }
 }
 
 #[tokio::test]

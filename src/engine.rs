@@ -4856,51 +4856,13 @@ impl Engine {
         let Some(backend) = &self.sllm else {
             unreachable!("SLLM validation only runs for SLLM engines");
         };
-        let minimum = if backend.metadata().kind == "neural" {
-            2
-        } else {
-            1
-        };
         let effective_budget = options
             .max_tokens
             .min(self.max_output_tokens)
             .min(backend.metadata().max_nodes);
-        if effective_budget < minimum {
-            return Err(JoshuaError::InvalidRequest(
-                format!("SLLM generation needs a budget of at least {minimum} tree node(s)"),
-            ));
-        }
-        if !options.temperature.is_finite() || options.temperature < 0.0 {
-            return Err(JoshuaError::InvalidRequest(
-                "temperature must be finite and non-negative".into(),
-            ));
-        }
-        if options.top_p != 1.0
-            || options.top_k != 0
-            || options.min_p != 0.0
-            || options.repetition_penalty != 1.0
-            || options.presence_penalty != 0.0
-            || options.frequency_penalty != 0.0
-        {
-            return Err(JoshuaError::InvalidRequest(
-                "SLLM supports temperature sampling only: use top_p=1, top_k=0, min_p=0, \
-                 repetition_penalty=1 and zero presence/frequency penalties"
-                    .into(),
-            ));
-        }
-        if !options.stop_sequences.is_empty()
-            || options.constraint.is_some()
-            || options.context_window.is_some()
-            || options.chat_template.is_some()
-            || !options.chat_template_kwargs.is_empty()
-        {
-            return Err(JoshuaError::InvalidRequest(
-                "SLLM does not support stop sequences, token grammars, context-window overrides \
-                 or chat-template options"
-                    .into(),
-            ));
-        }
-        Ok(())
+        let mut effective_options = options.clone();
+        effective_options.max_tokens = effective_budget;
+        backend.validate_generation_options(&effective_options)
     }
 
     fn complete_sllm(

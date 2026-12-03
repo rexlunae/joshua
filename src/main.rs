@@ -1027,7 +1027,7 @@ async fn main() -> anyhow::Result<()> {
                 Some(model) => {
                     let mut engine = Engine::with_options(model, opts.clone())?;
                     if let Some(root) = &model_dir {
-                        if startup_model_is_managed(model, root)? {
+                        if startup_model_is_managed(engine.is_sllm(), model, root)? {
                             engine = engine.with_model_directory(root)?;
                         }
                     }
@@ -1727,7 +1727,10 @@ fn serve_targets(
     }
 }
 
-fn startup_model_is_managed(model: &Path, root: &Path) -> anyhow::Result<bool> {
+fn startup_model_is_managed(sllm: bool, model: &Path, root: &Path) -> anyhow::Result<bool> {
+    if !sllm {
+        return Ok(false);
+    }
     let root = root.canonicalize()?;
     let model = model.canonicalize()?;
     Ok(model.starts_with(root))
@@ -1839,8 +1842,14 @@ mod tests {
         std::fs::write(&managed, "{}").unwrap();
         std::fs::write(&external, "{}").unwrap();
 
-        assert!(startup_model_is_managed(&managed, &root).unwrap());
-        assert!(!startup_model_is_managed(&external, &root).unwrap());
+        assert!(startup_model_is_managed(true, &managed, &root).unwrap());
+        assert!(!startup_model_is_managed(true, &external, &root).unwrap());
+        assert!(!startup_model_is_managed(
+            false,
+            &external,
+            &dir.join("missing-model-dir")
+        )
+        .unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

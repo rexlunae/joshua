@@ -1892,6 +1892,11 @@ async fn create_adapter_model(
             "model_not_found",
         ));
     }
+    if crate::server::is_sllm_model(state, &base) {
+        return Err(ApiError::bad_request(
+            "SLLM models cannot be used as Ollama adapter bases",
+        ));
+    }
     let stem = bare_model_stem(name).unwrap_or_default().to_string();
     if to.exists() || crate::server::names_a_model(state, &stem).await? {
         return Err(ApiError::bad_request(format!(
