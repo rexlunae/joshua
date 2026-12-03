@@ -1138,11 +1138,7 @@ async fn generate_turn(
     let id = selected.model.clone();
     let engine = Arc::clone(&selected.engine);
     let prepared = (|| {
-        let defaults = if engine.is_sllm() {
-            SamplingProfile::OpenAi.defaults()
-        } else {
-            engine.sampling_defaults(SamplingProfile::Ollama)
-        };
+        let defaults = engine.sampling_defaults(SamplingProfile::Ollama);
         let mut options = turn
             .options
             .to_generation_options(&defaults, engine.n_ctx())
@@ -1159,7 +1155,7 @@ async fn generate_turn(
                     "SLLM does not support Ollama context or format overrides",
                 ));
             }
-            if turn.options.num_predict.is_some_and(|n| n < 0) {
+            if turn.options.num_predict.is_some_and(|n| n <= 0) {
                 return Err(ApiError::bad_request(
                     "SLLM requires a positive Ollama num_predict limit",
                 ));

@@ -3390,7 +3390,19 @@ impl Engine {
         profile: crate::sampling::SamplingProfile,
     ) -> crate::sampling::SamplingDefaults {
         let mut defaults = profile.defaults();
-        self.gguf_sampling.apply(&mut defaults);
+        if self.is_sllm() {
+            defaults.top_k = 0;
+            defaults.top_p = 1.0;
+            defaults.min_p = 0.0;
+            defaults.typical_p = 1.0;
+            defaults.repetition_penalty = 1.0;
+            defaults.presence_penalty = 0.0;
+            defaults.frequency_penalty = 0.0;
+            defaults.xtc_probability = 0.0;
+            defaults.mirostat = 0;
+        } else {
+            self.gguf_sampling.apply(&mut defaults);
+        }
         self.cli_sampling.apply(&mut defaults);
         defaults
     }
@@ -4841,9 +4853,21 @@ impl Engine {
                 "a non-empty SLLM prompt is required".into(),
             ));
         }
-        if options.max_tokens < 2 || self.max_output_tokens < 2 {
+        let Some(backend) = &self.sllm else {
+            unreachable!("SLLM validation only runs for SLLM engines");
+        };
+        let minimum = if backend.metadata().kind == "neural" {
+            2
+        } else {
+            1
+        };
+        let effective_budget = options
+            .max_tokens
+            .min(self.max_output_tokens)
+            .min(backend.metadata().max_nodes);
+        if effective_budget < minimum {
             return Err(JoshuaError::InvalidRequest(
-                "SLLM generation needs a budget of at least two tree nodes".into(),
+                format!("SLLM generation needs a budget of at least {minimum} tree node(s)"),
             ));
         }
         if !options.temperature.is_finite() || options.temperature < 0.0 {

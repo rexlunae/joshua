@@ -380,11 +380,7 @@ pub(crate) fn sampling_defaults(
     engine: &Engine,
     profile: SamplingProfile,
 ) -> crate::sampling::SamplingDefaults {
-    if engine.is_sllm() {
-        SamplingProfile::OpenAi.defaults()
-    } else {
-        engine.sampling_defaults(profile)
-    }
+    engine.sampling_defaults(profile)
 }
 
 pub(crate) fn prepare_generation_options(
@@ -392,21 +388,19 @@ pub(crate) fn prepare_generation_options(
     options: &mut GenerationOptions,
 ) -> Result<(), ApiError> {
     if engine.is_sllm() {
-        let defaults = GenerationOptions::default();
-        if (options.top_p != 1.0 && options.top_p != defaults.top_p)
-            || (options.top_k != 0 && options.top_k != defaults.top_k)
-            || (options.min_p != 0.0 && options.min_p != defaults.min_p)
-            || (options.repetition_penalty != 1.0
-                && options.repetition_penalty != defaults.repetition_penalty)
-            || options.typical_p != defaults.typical_p
-            || options.repeat_last_n != defaults.repeat_last_n
+        if options.top_p != 1.0
+            || options.top_k != 0
+            || options.min_p != 0.0
+            || options.repetition_penalty != 1.0
+            || options.typical_p != 1.0
+            || options.repeat_last_n != 64
             || options.presence_penalty != 0.0
             || options.frequency_penalty != 0.0
-            || options.mirostat != defaults.mirostat
-            || options.mirostat_tau != defaults.mirostat_tau
-            || options.mirostat_eta != defaults.mirostat_eta
-            || options.xtc_probability != defaults.xtc_probability
-            || options.xtc_threshold != defaults.xtc_threshold
+            || options.mirostat != 0
+            || options.mirostat_tau != 5.0
+            || options.mirostat_eta != 0.1
+            || options.xtc_probability != 0.0
+            || options.xtc_threshold != 0.1
             || !options.stop_sequences.is_empty()
             || options.constraint.is_some()
             || options.logprobs.is_some()
@@ -469,7 +463,7 @@ pub(crate) fn validate_sllm_chat(
 }
 
 fn discover_model_files(dir: &Path) -> Vec<PathBuf> {
-    fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    fn collect_sllm(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         if depth > 2 {
             return;
         }
@@ -485,18 +479,14 @@ fn discover_model_files(dir: &Path) -> Vec<PathBuf> {
             }
             let path = entry.path();
             if kind.is_dir() {
-                collect(&path, depth + 1, out);
-            } else if (kind.is_file() && crate::engine::is_sllm_path(&path))
-                || path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-            {
+                collect_sllm(&path, depth + 1, out);
+            } else if kind.is_file() && crate::engine::is_sllm_path(&path) {
                 out.push(path);
             }
         }
     }
-    let mut files = Vec::new();
-    collect(dir, 0, &mut files);
+    let mut files = crate::model_info::discover_gguf(dir);
+    collect_sllm(dir, 0, &mut files);
     files.sort();
     files
 }
@@ -1406,6 +1396,7 @@ pub(crate) async fn names_a_model(state: &AppState, name: &str) -> Result<bool, 
         return Ok(true);
     }
     match state.unloaded().into_iter().find(|(id, _)| id == name) {
+        Some((_, path)) if is_sllm_manifest(&path) => Ok(true),
         Some((_, path)) => is_model_file(&path).await,
         None => Ok(false),
     }
@@ -2383,6 +2374,9 @@ async fn chat_completions(
     prepare_generation_options(&engine, &mut options)?;
     if engine.is_sllm() {
         validate_sllm_chat(&req.messages, req.tools.as_deref())?;
+        engine
+            .validate_generation_request(&req.messages, req.tools.as_deref(), &options)
+            .map_err(ApiError::from)?;
     }
     // Answer a request the model cannot serve before a stream starts.
     engine.validate_options(&options).map_err(ApiError::from)?;
@@ -2405,34 +2399,6 @@ async fn chat_completions(
 
     let wants_logprobs = options.logprobs.is_some();
     if stream {
-        if engine.is_sllm() {
-            let completion = tokio::task::spawn_blocking({
-                let engine = Arc::clone(&engine);
-                let messages = messages.clone();
-                move || engine.complete_chat_detailed(&messages, None, &options)
-            })
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?
-            .map_err(ApiError::from)?;
-            state.metrics.record_generation(&completion.usage);
-            let id = format!("chatcmpl-{}", Uuid::new_v4().simple());
-            let created = unix_time();
-            let content = json!({
-                "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-                "choices": [{"index": 0, "delta": {"role":"assistant","content":completion.text}, "finish_reason": null}],
-            });
-            let finish = json!({
-                "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": completion.finish_reason()}],
-                "usage": completion.usage,
-            });
-            let body = format!("data: {content}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
-            return Ok((
-                [(header::CONTENT_TYPE, "text/event-stream")],
-                axum::body::Body::from(body),
-            )
-                .into_response());
-        }
         // ── Streaming path ────────────────────────────────────────────────────
         if wants_logprobs {
             options.logprob_sink = Some(Default::default());
@@ -3015,6 +2981,9 @@ async fn messages(
     prepare_generation_options(&engine, &mut options)?;
     if engine.is_sllm() {
         validate_sllm_chat(&messages, tools.as_deref())?;
+        engine
+            .validate_generation_request(&messages, tools.as_deref(), &options)
+            .map_err(ApiError::from)?;
     }
     options.cache_scope = Some(crate::affinity::cache_scope(
         &headers,
@@ -3997,7 +3966,11 @@ impl IntoResponse for ApiError {
 
 #[cfg(test)]
 mod tests {
-    use super::api_keys_match;
+    use super::{
+        api_keys_match, names_a_model, ModelManager, ModelRegistry, ServerMetrics, ServerState,
+    };
+    use crate::EngineOptions;
+    use std::sync::Arc;
 
     #[test]
     fn api_keys_match_accepts_only_the_exact_key() {
@@ -4012,6 +3985,45 @@ mod tests {
     fn api_keys_match_handles_an_empty_expected_key() {
         assert!(api_keys_match(b"", b""));
         assert!(!api_keys_match(b"a", b""));
+    }
+
+    #[tokio::test]
+    async fn an_unloaded_sllm_descriptor_reserves_its_model_name() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!(".joshua-sllm-name-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.bin"), b"checkpoint").unwrap();
+        std::fs::write(
+            dir.join("tree.sllm.json"),
+            r#"{"format":"sllm","version":1,"kind":"neural","checkpoint":"model.bin"}"#,
+        )
+        .unwrap();
+        let state = Arc::new(ServerState {
+            models: ModelRegistry::default(),
+            manager: Some(ModelManager {
+                model_dir: dir.clone(),
+                engine_options: Arc::new(|_| EngineOptions::default()),
+                npu_backend: None,
+                max_concurrency: None,
+                max_output_tokens: None,
+                allow_private_pull: false,
+                #[cfg(feature = "distributed")]
+                workers: Vec::new(),
+                #[cfg(feature = "distributed")]
+                cluster_key: None,
+            }),
+            whisper: None,
+            api_key: None,
+            cors_origins: Vec::new(),
+            metrics: Arc::new(ServerMetrics::default()),
+            reasoning_format: Default::default(),
+            responses: Default::default(),
+            allow_runtime_lora: false,
+        });
+
+        assert!(matches!(names_a_model(&state, "tree").await, Ok(true)));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

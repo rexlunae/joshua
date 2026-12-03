@@ -1027,7 +1027,9 @@ async fn main() -> anyhow::Result<()> {
                 Some(model) => {
                     let mut engine = Engine::with_options(model, opts.clone())?;
                     if let Some(root) = &model_dir {
-                        engine = engine.with_model_directory(root)?;
+                        if startup_model_is_managed(model, root)? {
+                            engine = engine.with_model_directory(root)?;
+                        }
                     }
                     if !engine.is_sllm() {
                         if let Some(backend) = &npu {
@@ -1479,7 +1481,7 @@ async fn main() -> anyhow::Result<()> {
                 temperature,
                 seed,
                 chat_template_kwargs,
-                ..GenerationOptions::default()
+                ..engine.default_generation_options()
             };
             let (text, usage, prefill_tps, decode_tps) = engine.complete(&messages, &options)?;
             println!("{text}");
@@ -1725,6 +1727,12 @@ fn serve_targets(
     }
 }
 
+fn startup_model_is_managed(model: &Path, root: &Path) -> anyhow::Result<bool> {
+    let root = root.canonicalize()?;
+    let model = model.canonicalize()?;
+    Ok(model.starts_with(root))
+}
+
 /// Auto decisions for the page-cache options, from the model size vs RAM:
 /// `(pin_hot_weights, prefetch_whole_model)`.  Logged so operators see which
 /// way the auto-resolution went and why.
@@ -1816,6 +1824,23 @@ mod tests {
         );
         let err = serve_targets(Some(dir.clone()), Some(other.clone())).unwrap_err();
         assert!(err.to_string().contains("give it once"), "{err}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_managed_startup_models_receive_model_directory_confinement() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!(".joshua-startup-root-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("managed");
+        let external = dir.join("external.sllm.json");
+        std::fs::create_dir_all(&root).unwrap();
+        let managed = root.join("managed.sllm.json");
+        std::fs::write(&managed, "{}").unwrap();
+        std::fs::write(&external, "{}").unwrap();
+
+        assert!(startup_model_is_managed(&managed, &root).unwrap());
+        assert!(!startup_model_is_managed(&external, &root).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

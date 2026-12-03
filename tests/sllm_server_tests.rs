@@ -408,6 +408,7 @@ async fn unsupported_requests_fail_before_streaming_or_worker_generation() {
             json!({"options":{"num_ctx":1024}}),
             json!({"options":{"repeat_penalty":1.1}}),
             json!({"options":{"num_predict":-1}}),
+            json!({"options":{"num_predict":0}}),
             json!({"format":"json"}),
             json!({"images":["AAAA"]}),
             json!({"context":[1,2,3]}),
@@ -430,6 +431,68 @@ async fn unsupported_requests_fail_before_streaming_or_worker_generation() {
         fixture.requests().is_empty(),
         "rejected request reached worker"
     );
+}
+
+#[tokio::test]
+async fn dropping_openai_sllm_streams_cancels_worker_generation() {
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            json!({
+                "model":"tree", "messages":[{"role":"user","content":"block-generation"}],
+                "max_tokens":4, "stream":true
+            }),
+        ),
+        (
+            "/v1/completions",
+            json!({
+                "model":"tree", "prompt":"block-generation", "max_tokens":4, "stream":true
+            }),
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        for _ in 0..100 {
+            if fixture.requests().contains("\"op\":\"generate\"") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            fixture.requests().contains("\"op\":\"generate\""),
+            "worker did not begin generation"
+        );
+        drop(response.into_body());
+
+        let next = if path == "/v1/chat/completions" {
+            request(path, false, "write a function")
+        } else {
+            json!({"model":"tree","prompt":"write a function","max_tokens":4,"stream":false})
+        };
+        let next_request = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let result = post(&fixture.app, path, next.clone()).await;
+                if result.0 != StatusCode::SERVICE_UNAVAILABLE {
+                    break result;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("cancelled worker kept the next generation blocked");
+        assert_eq!(next_request.0, StatusCode::OK, "{}", next_request.2);
+    }
 }
 
 fn managed_manager(root: &Path) -> ModelManager {
@@ -472,6 +535,18 @@ fn model_manager_discovers_sllm_without_a_worker_or_weight_load() {
     let models = manager.unloaded(&[]);
     assert_eq!(models.len(), 1);
     assert_eq!(models[0].0, "tree");
+}
+
+#[test]
+fn model_manager_discovers_in_root_gguf_symlinks() {
+    let dir = TempDir::new();
+    let target = dir.0.join(".weights");
+    std::fs::write(&target, b"GGUF placeholder").unwrap();
+    let link = dir.0.join("model.gguf");
+    symlink(target, &link).unwrap();
+
+    let models = managed_manager(&dir.0).unloaded(&[]);
+    assert_eq!(models, vec![("model".into(), link)]);
 }
 
 #[tokio::test]
