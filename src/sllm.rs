@@ -661,14 +661,14 @@ impl Worker {
         budget: &Budget,
         cancel: Option<&AtomicBool>,
     ) -> Result<(Self, SllmMetadata)> {
-        budget.check(cancel)?;
         // A runner written moments ago can still be open for writing in a
         // child another thread forked before its exec (every process that
         // writes then runs a file races this way), and exec then fails with
         // ETXTBSY until that child execs and drops the descriptor: retry
-        // briefly, as Go's os/exec and cargo do.
+        // briefly within the load budget, as Go's os/exec and cargo do.
         let mut busy_retries = 0;
         let mut child = loop {
+            budget.check(cancel)?;
             let spawned = Command::new(runner)
                 .arg("--model")
                 .arg(path)
@@ -681,7 +681,7 @@ impl Worker {
                     if error.kind() == io::ErrorKind::ExecutableFileBusy && busy_retries < 50 =>
                 {
                     busy_retries += 1;
-                    thread::sleep(std::time::Duration::from_millis(10));
+                    thread::sleep(budget.slice());
                 }
                 other => {
                     break other.map_err(|error| {
