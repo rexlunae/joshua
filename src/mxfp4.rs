@@ -289,6 +289,53 @@ static UE4M3: [f32; 256] = {
     t
 };
 
+/// One GGUF `F8_E4M3` value (OCP FP8 E4M3FN, ggml type 43): the format
+/// llama.cpp's converter keeps an FP8 checkpoint tensor in, such as Qwen4's
+/// PLE n-gram table, with a separate per-tensor f32 scale.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct BlockF8E4M3 {
+    pub bits: u8,
+}
+
+/// Decode an `F8_E4M3` byte as llama.cpp's `ggml_f8_e4m3_to_fp32` does:
+/// signed, bias 7, subnormals `M · 2^-9`, NaN for `0x7F` / `0xFF`.
+pub fn f8_e4m3_to_f32(x: u8) -> f32 {
+    F8_E4M3[x as usize]
+}
+
+static F8_E4M3: [f32; 256] = {
+    let mut t = [0f32; 256];
+    let mut x = 0;
+    while x < 256 {
+        let ax = x & 0x7F;
+        let magnitude = if ax == 0x7F {
+            f32::NAN
+        } else {
+            let (exp, man) = ((ax >> 3) as u32, (ax & 0x7) as u32);
+            if exp == 0 {
+                man as f32 / 512.0
+            } else {
+                f32::from_bits(((exp + 120) << 23) | (man << 20))
+            }
+        };
+        t[x] = if x & 0x80 != 0 { -magnitude } else { magnitude };
+        x += 1;
+    }
+    t
+};
+
+impl crate::raw_block::RawBlock for BlockF8E4M3 {
+    const GGML_TYPE: u32 = 43;
+    const QK: usize = 1;
+    const NAME: &'static str = "f8_e4m3";
+    const CANDLE_DTYPE: candle_core::quantized::GgmlDType = candle_core::quantized::GgmlDType::Q2K;
+
+    fn dequantize_block(&self, out: &mut [f32]) {
+        out[0] = f8_e4m3_to_f32(self.bits);
+    }
+}
+
 impl crate::raw_block::RawBlock for BlockNvfp4 {
     const GGML_TYPE: u32 = 40;
     const QK: usize = QK_NVFP4;
@@ -542,6 +589,24 @@ mod tests {
         <BlockMxfp4 as crate::raw_block::RawBlock>::matmul_t((3, 0, 2), &[], &[], &mut dst)
             .unwrap();
         assert_eq!(dst, [0.0; 6]);
+    }
+
+    /// `F8_E4M3` decodes like llama.cpp's `ggml_f8_e4m3_to_fp32`.
+    #[test]
+    fn f8_e4m3_decodes_like_ggml() {
+        assert_eq!(f8_e4m3_to_f32(0x00), 0.0);
+        assert_eq!(f8_e4m3_to_f32(0x38), 1.0);
+        assert_eq!(f8_e4m3_to_f32(0xB8), -1.0);
+        assert_eq!(f8_e4m3_to_f32(0x7E), 448.0);
+        assert_eq!(f8_e4m3_to_f32(0x01), 1.0 / 512.0);
+        assert_eq!(f8_e4m3_to_f32(0x08), 1.0 / 64.0); // smallest normal
+        assert_eq!(f8_e4m3_to_f32(0x3C), 1.5);
+        assert!(f8_e4m3_to_f32(0x7F).is_nan() && f8_e4m3_to_f32(0xFF).is_nan());
+        assert!(f8_e4m3_to_f32(0x80) == 0.0 && f8_e4m3_to_f32(0x80).is_sign_negative());
+        let blocks: Vec<BlockF8E4M3> = [0x38u8, 0x3C, 0xB8].map(|bits| BlockF8E4M3 { bits }).to_vec();
+        let mut out = [0f32; 3];
+        crate::raw_block::dequantize(&blocks, &mut out).unwrap();
+        assert_eq!(out, [1.0, 1.5, -1.0]);
     }
 
     #[test]

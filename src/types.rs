@@ -711,7 +711,41 @@ impl ReasoningEffort {
             Self::High | Self::Xhigh | Self::Max => "high",
         }
     }
+
+    /// The level's wire name (`"none"` … `"max"`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    /// Parse a wire name (see [`Self::name`]).
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            Self::None,
+            Self::Minimal,
+            Self::Low,
+            Self::Medium,
+            Self::High,
+            Self::Xhigh,
+            Self::Max,
+        ]
+        .into_iter()
+        .find(|e| e.name() == name)
+    }
 }
+
+/// The template variable carrying the request's own effort level, before
+/// [`ReasoningEffort::template_level`] folds it to three levels: a template
+/// that declares its own levels (Qwen4's `xhigh`) is fitted from it at
+/// render time, and the renderer drops it before the template runs.
+pub const REQUESTED_EFFORT_VAR: &str = "__joshua_requested_reasoning_effort";
 
 /// The `reasoning` request object (OpenAI Responses / OpenRouter style).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -762,6 +796,9 @@ pub fn reasoning_template_kwargs(
     };
     if let Some(level) = level {
         kwargs.insert("reasoning_effort".into(), Value::from(level));
+    }
+    if let Some(e) = effort {
+        kwargs.insert(REQUESTED_EFFORT_VAR.into(), Value::from(e.name()));
     }
     if let Some(budget) = budget {
         kwargs.insert("thinking_budget".into(), Value::from(budget));
@@ -2635,6 +2672,12 @@ mod tests {
         assert_eq!(o.chat_template_kwargs["enable_thinking"], json!(true));
         assert_eq!(o.chat_template_kwargs["thinking"], json!(true));
         assert_eq!(o.chat_template_kwargs["reasoning_effort"], json!("high"));
+
+        // The request's own level rides along for templates with their own
+        // levels (Qwen4's `xhigh`); gpt-oss's three-level value is unchanged.
+        let o = options(json!({"reasoning_effort": "xhigh"}));
+        assert_eq!(o.chat_template_kwargs["reasoning_effort"], json!("high"));
+        assert_eq!(o.chat_template_kwargs[REQUESTED_EFFORT_VAR], json!("xhigh"));
 
         let o = options(json!({"reasoning_effort": "none"}));
         assert_eq!(o.chat_template_kwargs["enable_thinking"], json!(false));

@@ -398,6 +398,71 @@ fn write_qwen4_converter_layout(src: &std::path::Path, dst: &std::path::Path) {
     gguf_file::write(&mut std::fs::File::create(dst).unwrap(), &metadata, &refs).unwrap();
 }
 
+/// Rewrite `src` (the [`write_qwen4_converter_layout`] file) twice: `fp8`
+/// with the PLE table re-encoded as `F8_E4M3` bytes (nearest value, its
+/// existing scale kept), and `decoded` with an f32 table holding exactly
+/// what those bytes decode to, times the scale, and no scale tensor.
+fn write_fp8_ple_table(src: &std::path::Path, fp8: &std::path::Path, decoded: &std::path::Path) {
+    use candle_core::quantized::gguf_file;
+    use common::RawTensor;
+    use joshua::mxfp4::f8_e4m3_to_f32;
+
+    let mut file = std::fs::File::open(src).unwrap();
+    let content = gguf_file::Content::read(&mut file).unwrap();
+    let metadata: Vec<(String, gguf_file::Value)> = content
+        .metadata
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut plain = Vec::new();
+    let (mut table, mut dims, mut scale) = (Vec::new(), Vec::new(), 0f32);
+    for name in content.tensor_infos.keys() {
+        let t = content
+            .tensor(&mut file, name, &Device::Cpu)
+            .unwrap()
+            .dequantize(&Device::Cpu)
+            .unwrap();
+        let values: Vec<f32> = t.flatten_all().unwrap().to_vec1().unwrap();
+        match name.as_str() {
+            "per_layer_token_embd.weight" => {
+                dims = t.dims().to_vec();
+                table = values;
+            }
+            "per_layer_token_embd.scale" => scale = values[0],
+            _ => plain.push(RawTensor::f32(name, values, t.dims())),
+        }
+    }
+    assert!(scale > 1.0 && !table.is_empty(), "fixture has a scaled PLE table");
+    let nearest = |v: f32| -> u8 {
+        (0..=255u8)
+            .filter(|&b| !f8_e4m3_to_f32(b).is_nan())
+            .min_by(|&x, &y| {
+                (f8_e4m3_to_f32(x) - v)
+                    .abs()
+                    .total_cmp(&(f8_e4m3_to_f32(y) - v).abs())
+            })
+            .unwrap()
+    };
+    let bytes: Vec<u8> = table.iter().map(|&v| nearest(v)).collect();
+    assert!(
+        bytes.iter().any(|&b| f8_e4m3_to_f32(b) != table[0]),
+        "table values are not all equal"
+    );
+
+    let mut with_fp8: Vec<RawTensor> = plain
+        .iter()
+        .map(|t| RawTensor { name: t.name.clone(), dtype: t.dtype, dims: t.dims.clone(), data: t.data.clone() })
+        .collect();
+    with_fp8.push(RawTensor { name: "per_layer_token_embd.weight".into(), dtype: 43, dims: dims.clone(), data: bytes.clone() });
+    with_fp8.push(RawTensor::f32("per_layer_token_embd.scale", vec![scale], &[1]));
+    common::write_raw_gguf(fp8, &metadata, &with_fp8);
+
+    let mut with_f32 = plain;
+    let values = bytes.iter().map(|&b| f8_e4m3_to_f32(b) * scale).collect();
+    with_f32.push(RawTensor::f32("per_layer_token_embd.weight", values, &dims));
+    common::write_raw_gguf(decoded, &metadata, &with_f32);
+}
+
 /// Qwen4 GGUFs from llama.cpp's converter (`qwen4exp`, with the merged
 /// projections and a scaled PLE table) give the same logits at every
 /// position as the split layout, so they also match the llama.cpp reference.
@@ -429,6 +494,18 @@ fn qwen4_converter_layout_matches_llama_cpp_reference() {
     for (pos, (g, w)) in got.iter().zip(&want).enumerate() {
         assert_close(g, w, 1e-5, &format!("Qwen4 layout position {pos} vs llama.cpp reference"));
     }
+
+    // The same table kept as llama.cpp's FP8 export keeps it: `F8_E4M3`
+    // bytes (ggml type 43) plus the scale.  It must give the logits of an
+    // f32 table holding exactly those decoded values times the scale.
+    let fp8 = dir.join("fp8.gguf");
+    let decoded = dir.join("fp8-decoded.gguf");
+    write_fp8_ple_table(&merged, &fp8, &decoded);
+    let mut a = load(&fp8);
+    let mut b = load(&decoded);
+    let fa = logits(&mut a, &tokens, 0);
+    let fb = logits(&mut b, &tokens, 0);
+    assert_close(&fa, &fb, 1e-5, "FP8 PLE table vs its f32 decode");
 
     // Prefill then decode through the merged layout agrees with one pass.
     let mut fresh = load(&merged);

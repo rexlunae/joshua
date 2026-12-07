@@ -106,8 +106,8 @@ fn effort_rank(level: &str) -> Option<u8> {
 /// Fit the request's `reasoning_effort` to the levels the template accepts.
 ///
 /// [`crate::types::reasoning_template_kwargs`] writes gpt-oss's three levels
-/// (`low`, `medium`, `high`) and turns thinking off as `enable_thinking =
-/// false` plus `low`.  A template with its own set (Qwen4: `xhigh`, `high`,
+/// (`low`, `medium`, `high`), keeping the request's own level beside them,
+/// and turns thinking off as `enable_thinking = false` plus `low`.  A template with its own set (Qwen4: `xhigh`, `high`,
 /// `low`, `off`) rejects `medium` and rejects `low` with thinking off, so
 /// with thinking off this picks the template's off level, and otherwise the
 /// nearest accepted level that still thinks (the higher one on a tie).  A
@@ -117,27 +117,43 @@ fn fit_reasoning_effort(
     levels: &[String],
     vars: &serde_json::Map<String, serde_json::Value>,
 ) {
+    use crate::types::{ReasoningEffort, REQUESTED_EFFORT_VAR};
     let thinking_off = vars.get("enable_thinking") == Some(&serde_json::Value::Bool(false));
-    let requested = vars.get("reasoning_effort").and_then(|v| v.as_str());
+    // The request's own level (`xhigh`, `max`, …) unless `reasoning_effort`
+    // was set to something else explicitly (`chat_template_kwargs`), which
+    // wins.
+    let derived = vars.get("reasoning_effort").and_then(|v| v.as_str());
+    let raw = vars.get(REQUESTED_EFFORT_VAR).and_then(|v| v.as_str());
+    let requested = match (raw, derived) {
+        (Some(raw), Some(derived))
+            if ReasoningEffort::from_name(raw).map(ReasoningEffort::template_level)
+                == Some(derived) =>
+        {
+            Some(raw)
+        }
+        (Some(raw), None) => Some(raw),
+        (_, derived) => derived,
+    };
     if requested.is_none() && !thinking_off {
         return;
     }
-    let accepted = |level: &str| levels.iter().any(|l| l == level);
     let fitted = if thinking_off {
         levels.iter().find(|l| effort_rank(l) == Some(0))
     } else {
         let requested = requested.expect("checked above");
-        if accepted(requested) {
-            return;
+        match levels.iter().find(|l| *l == requested) {
+            Some(level) => Some(level),
+            None => {
+                let Some(want) = effort_rank(requested) else {
+                    return;
+                };
+                levels
+                    .iter()
+                    .filter_map(|l| effort_rank(l).filter(|&r| r > 0).map(|r| (l, r)))
+                    .min_by_key(|&(_, r)| (r.abs_diff(want), std::cmp::Reverse(r)))
+                    .map(|(l, _)| l)
+            }
         }
-        let Some(want) = effort_rank(requested) else {
-            return;
-        };
-        levels
-            .iter()
-            .filter_map(|l| effort_rank(l).filter(|&r| r > 0).map(|r| (l, r)))
-            .min_by_key(|&(_, r)| (r.abs_diff(want), std::cmp::Reverse(r)))
-            .map(|(l, _)| l)
     };
     if let Some(level) = fitted {
         ctx.insert("reasoning_effort".into(), Value::from(level.as_str()));
@@ -452,6 +468,7 @@ impl ChatTemplate {
         if let Some(levels) = &self.effort_levels {
             fit_reasoning_effort(&mut ctx, levels, vars);
         }
+        ctx.remove(crate::types::REQUESTED_EFFORT_VAR);
         // Only define `tools` when the request supplied some: templates
         // distinguish "no tools" via both `is defined` and truthiness checks.
         match tools {
@@ -1750,12 +1767,30 @@ mod tests {
         assert_eq!(render(Some(ReasoningEffort::Low), None), head("low"));
         // `medium` is not a Qwen4 level: the nearer of low/high, upward.
         assert_eq!(render(Some(ReasoningEffort::Medium), None), head("high"));
-        assert_eq!(render(Some(ReasoningEffort::Xhigh), None), head("high"));
+        assert_eq!(render(Some(ReasoningEffort::Xhigh), None), head("xhigh"));
+        assert_eq!(render(Some(ReasoningEffort::Max), None), head("xhigh"));
+        assert_eq!(render(Some(ReasoningEffort::High), None), head("high"));
         assert_eq!(render(None, Some(true)), head("high"));
-        // A level the template accepts passes through chat_template_kwargs.
+        // A level the template accepts passes through chat_template_kwargs,
+        // and wins over the request's effort.
         let mut vars = kwargs(None, Some(true));
         vars.insert("reasoning_effort".into(), serde_json::json!("xhigh"));
         assert_eq!(t.render_with_vars(&m, None, &vars).unwrap(), head("xhigh"));
+        let mut vars = kwargs(Some(ReasoningEffort::Xhigh), None);
+        vars.insert("reasoning_effort".into(), serde_json::json!("low"));
+        assert_eq!(t.render_with_vars(&m, None, &vars).unwrap(), head("low"));
+        // Templates without declared levels never see the request's raw
+        // level: gpt-oss still gets its three.
+        let gpt = ChatTemplate::new(
+            "{{ reasoning_effort }}|{{ __joshua_requested_reasoning_effort is defined }}",
+            "",
+            "",
+        );
+        assert_eq!(
+            gpt.render_with_vars(&m, None, &kwargs(Some(ReasoningEffort::Xhigh), None))
+                .unwrap(),
+            "high|False"
+        );
     }
 
     #[test]
