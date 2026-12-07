@@ -88,8 +88,9 @@ pub enum Architecture {
     Qwen35,
     /// `qwen35moe` — Qwen3.5-MoE (Gated DeltaNet hybrid).
     Qwen35Moe,
-    /// `qwen4exp` — Qwen3.8-Flash-Next (Qwen3.5-MoE plus hyper-connections,
-    /// QSA block-sparse attention and PLE n-gram hash embeddings).
+    /// `qwen4exp` — Qwen4 (Qwen4-35B-A3B) and its preview Qwen3.8-Flash-Next
+    /// (Qwen3.5-MoE plus hyper-connections, QSA block-sparse attention and
+    /// PLE n-gram hash embeddings).
     Qwen4Exp,
     /// `nemotron_h` / `nemotron_h_moe` — NVIDIA Nemotron 3.5 (Lightning
     /// 30B-A3B, Super 120B-A12B): a hybrid **Mamba-2 + Transformer MoE**
@@ -453,7 +454,7 @@ Self::Qwen
             Self::Qwen3Next => "Qwen3-Next",
             Self::Qwen35 => "Qwen3.5",
             Self::Qwen35Moe => "Qwen3.5-MoE",
-            Self::Qwen4Exp => "Qwen3.8-Flash-Next (qwen4exp)",
+            Self::Qwen4Exp => "Qwen4 / Qwen3.8-Flash-Next (qwen4exp)",
             Self::DeepSeek => "DeepSeek-MoE",
             Self::DeepSeek2 => "DeepSeek-V2 / DeepSeek-V3 / DeepSeek-R1 / Kimi-K2 / GLM-4.7-Flash",
             Self::GlmDsa => "GLM-5 / GLM-5.1 / GLM-5.2",

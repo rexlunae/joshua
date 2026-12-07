@@ -48,6 +48,152 @@ pub struct ChatTemplate {
     fuel: Option<u64>,
     /// The tool-call format the template teaches, if it is a known one.
     tool_call_format: Option<ToolCallFormat>,
+    /// The `reasoning_effort` values the template accepts, when it lists
+    /// them (see [`declared_effort_levels`]).
+    effort_levels: Option<Vec<String>>,
+}
+
+/// The `reasoning_effort` values a template accepts, read from the check
+/// it makes on them: Qwen4's raises unless
+/// `reasoning_effort in ('xhigh', 'high', 'low', 'off')`.  `None` when the
+/// template names no such set (gpt-oss interpolates whatever it gets).
+fn declared_effort_levels(source: &str) -> Option<Vec<String>> {
+    let mut rest = source;
+    while let Some(at) = rest.find("reasoning_effort") {
+        rest = &rest[at + "reasoning_effort".len()..];
+        let tail = rest.trim_start();
+        let tail = tail.strip_prefix("not").map_or(tail, str::trim_start);
+        let Some(list) = tail.strip_prefix("in").map(str::trim_start) else {
+            continue;
+        };
+        let Some(list) = list.strip_prefix('(').or_else(|| list.strip_prefix('[')) else {
+            continue;
+        };
+        let Some(end) = list.find([')', ']']) else {
+            continue;
+        };
+        let levels: Vec<String> = list[..end]
+            .split(',')
+            .map(|item| {
+                item.trim()
+                    .trim_matches(|c| c == '\'' || c == '"')
+                    .to_string()
+            })
+            .filter(|item| !item.is_empty())
+            .collect();
+        if !levels.is_empty() {
+            return Some(levels);
+        }
+    }
+    None
+}
+
+/// Rank of an effort level from none to most, for picking the nearest level
+/// a template accepts.
+fn effort_rank(level: &str) -> Option<u8> {
+    Some(match level {
+        "off" | "none" => 0,
+        "minimal" => 1,
+        "low" => 2,
+        "medium" => 3,
+        "high" => 4,
+        "xhigh" => 5,
+        "max" => 6,
+        _ => return None,
+    })
+}
+
+/// Fit the request's `reasoning_effort` to the levels the template accepts.
+///
+/// [`crate::types::reasoning_template_kwargs`] writes gpt-oss's three levels
+/// (`low`, `medium`, `high`) and turns thinking off as `enable_thinking =
+/// false` plus `low`.  A template with its own set (Qwen4: `xhigh`, `high`,
+/// `low`, `off`) rejects `medium` and rejects `low` with thinking off, so
+/// with thinking off this picks the template's off level, and otherwise the
+/// nearest accepted level that still thinks (the higher one on a tie).  A
+/// value the template accepts is left alone.
+fn fit_reasoning_effort(
+    ctx: &mut BTreeMap<String, Value>,
+    levels: &[String],
+    vars: &serde_json::Map<String, serde_json::Value>,
+) {
+    let thinking_off = vars.get("enable_thinking") == Some(&serde_json::Value::Bool(false));
+    let requested = vars.get("reasoning_effort").and_then(|v| v.as_str());
+    if requested.is_none() && !thinking_off {
+        return;
+    }
+    let accepted = |level: &str| levels.iter().any(|l| l == level);
+    let fitted = if thinking_off {
+        levels.iter().find(|l| effort_rank(l) == Some(0))
+    } else {
+        let requested = requested.expect("checked above");
+        if accepted(requested) {
+            return;
+        }
+        let Some(want) = effort_rank(requested) else {
+            return;
+        };
+        levels
+            .iter()
+            .filter_map(|l| effort_rank(l).filter(|&r| r > 0).map(|r| (l, r)))
+            .min_by_key(|&(_, r)| (r.abs_diff(want), std::cmp::Reverse(r)))
+            .map(|(l, _)| l)
+    };
+    if let Some(level) = fitted {
+        ctx.insert("reasoning_effort".into(), Value::from(level.as_str()));
+    }
+}
+
+/// Replace transformers' `{% generation %}` / `{% endgeneration %}` tags
+/// with an always-true `if` block, keeping their whitespace control.
+///
+/// Templates that support `return_assistant_tokens_mask` (Qwen4's) wrap
+/// each assistant body in these tags; transformers registers them as a
+/// Jinja extension that renders the body unchanged, but minijinja has no
+/// such statement and rejects the whole template.
+fn rewrite_generation_tags(source: &str) -> Cow<'_, str> {
+    if !source.contains("generation") {
+        return Cow::Borrowed(source);
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    let mut changed = false;
+    while let Some(at) = rest.find("{%") {
+        out.push_str(&rest[..at]);
+        let tag = &rest[at..];
+        let Some(close) = tag.find("%}") else {
+            rest = tag;
+            break;
+        };
+        let inner = &tag[2..close];
+        let (open_dash, body) = match inner.strip_prefix('-') {
+            Some(b) => ("-", b),
+            None => ("", inner),
+        };
+        let (body, close_dash) = match body.strip_suffix('-') {
+            Some(b) => (b, "-"),
+            None => (body, ""),
+        };
+        let replacement = match body.trim() {
+            "generation" => Some("if true"),
+            "endgeneration" => Some("endif"),
+            _ => None,
+        };
+        match replacement {
+            Some(stmt) => {
+                out.push_str(&format!("{{%{open_dash} {stmt} {close_dash}%}}"));
+                changed = true;
+            }
+            None => out.push_str(&tag[..close + 2]),
+        }
+        rest = &tag[close + 2..];
+    }
+    out.push_str(rest);
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(source)
+    }
 }
 
 /// The [`ChatTemplate::with_fuel`] limit for a template a request supplies:
@@ -75,6 +221,7 @@ impl ChatTemplate {
         let source = source.into();
         Self {
             tool_call_format: ToolCallFormat::from_template(&source),
+            effort_levels: declared_effort_levels(&source),
             source,
             bos_token: bos_token.into(),
             eos_token: eos_token.into(),
@@ -288,7 +435,8 @@ impl ChatTemplate {
             Err(Error::new(ErrorKind::InvalidOperation, msg))
         });
         env.add_filter("tojson", tojson);
-        env.add_template("chat", &self.source)
+        let source = rewrite_generation_tags(&self.source);
+        env.add_template("chat", &source)
             .map_err(|e| format!("chat template failed to parse: {e}"))?;
 
         let mut ctx: BTreeMap<String, Value> = vars
@@ -301,6 +449,9 @@ impl ChatTemplate {
         );
         ctx.insert("bos_token".into(), Value::from(self.bos_token.as_str()));
         ctx.insert("eos_token".into(), Value::from(self.eos_token.as_str()));
+        if let Some(levels) = &self.effort_levels {
+            fit_reasoning_effort(&mut ctx, levels, vars);
+        }
         // Only define `tools` when the request supplied some: templates
         // distinguish "no tools" via both `is defined` and truthiness checks.
         match tools {
@@ -1534,5 +1685,105 @@ mod tests {
             t.render(&[msg("user", "hi"), assistant], None).unwrap(),
             "hi|<think>greet</think>Hello|"
         );
+    }
+
+    /// Qwen4's chat template (`tests/data/qwen4_chat_template.jinja`, as
+    /// llama.cpp ships it): wraps assistant bodies in `{% generation %}`
+    /// blocks and accepts only its own effort levels.
+    const QWEN4: &str = include_str!("../tests/data/qwen4_chat_template.jinja");
+
+    #[test]
+    fn generation_tags_become_plain_blocks() {
+        assert_eq!(
+            rewrite_generation_tags("a {%- generation -%} b {% endgeneration %}c"),
+            "a {%- if true -%} b {% endif %}c"
+        );
+        assert_eq!(
+            rewrite_generation_tags("{%generation%}x{%- endgeneration%}"),
+            "{% if true %}x{%- endif %}"
+        );
+        // Other statements and an unterminated tag pass through untouched.
+        let plain = "{% if generation %}g{% endif %}{% set x = 1 %} {%";
+        assert!(matches!(rewrite_generation_tags(plain), Cow::Borrowed(_)));
+        assert_eq!(rewrite_generation_tags(plain), plain);
+    }
+
+    #[test]
+    fn effort_levels_are_read_from_the_template_check() {
+        assert_eq!(
+            declared_effort_levels(QWEN4),
+            Some(vec![
+                "xhigh".into(),
+                "high".into(),
+                "low".into(),
+                "off".into()
+            ])
+        );
+        assert_eq!(declared_effort_levels(GPT_OSS_HEAD), None);
+        assert_eq!(declared_effort_levels(QWEN3_TAIL), None);
+    }
+
+    #[test]
+    fn qwen4_template_renders_thinking_levels() {
+        let t = ChatTemplate::new(QWEN4, "", "<|im_end|>");
+        let m = [msg("user", "hi")];
+        let head = |effort: &str| {
+            format!(
+                "<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n\
+                 <|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+            )
+        };
+        assert_eq!(
+            t.render(&m, None).unwrap(),
+            head("high"),
+            "high is the default"
+        );
+        let render = |effort: Option<ReasoningEffort>, enabled: Option<bool>| {
+            t.render_with_vars(&m, None, &kwargs(effort, enabled))
+                .unwrap()
+        };
+        // Thinking off: the template's own `off`, a closed think block.
+        let off = format!("{}</think>", head("off"));
+        assert_eq!(render(Some(ReasoningEffort::None), None), off);
+        assert_eq!(render(None, Some(false)), off);
+        assert_eq!(render(Some(ReasoningEffort::Minimal), None), head("low"));
+        assert_eq!(render(Some(ReasoningEffort::Low), None), head("low"));
+        // `medium` is not a Qwen4 level: the nearer of low/high, upward.
+        assert_eq!(render(Some(ReasoningEffort::Medium), None), head("high"));
+        assert_eq!(render(Some(ReasoningEffort::Xhigh), None), head("high"));
+        assert_eq!(render(None, Some(true)), head("high"));
+        // A level the template accepts passes through chat_template_kwargs.
+        let mut vars = kwargs(None, Some(true));
+        vars.insert("reasoning_effort".into(), serde_json::json!("xhigh"));
+        assert_eq!(t.render_with_vars(&m, None, &vars).unwrap(), head("xhigh"));
+    }
+
+    #[test]
+    fn qwen4_template_renders_history_and_tool_calls() {
+        let t = ChatTemplate::new(QWEN4, "", "<|im_end|>");
+        let mut assistant = msg("assistant", "Checking.");
+        assistant.reasoning_content = Some("need weather".into());
+        assistant.tool_calls = Some(serde_json::json!([{
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}
+        }]));
+        let mut tool = msg("tool", "sunny");
+        tool.tool_call_id = Some("call_1".into());
+        let m = [msg("user", "weather?"), assistant, tool];
+        let out = t.render(&m, None).unwrap();
+        assert!(
+            out.contains(
+                "<|im_start|>assistant\n<think>need weather</think>Checking.<tool_call>\n\
+                 <function=get_weather>\n<parameter=city>\nParis\n</parameter>\n\
+                 </function>\n</tool_call><|im_end|>\n<|im_start|>tool\nsunny\n<|im_end|>\n"
+            ),
+            "got: {out}"
+        );
+        assert!(
+            out.ends_with("<|im_start|>assistant\n<think>"),
+            "got: {out}"
+        );
+        assert_eq!(t.tool_call_format(), Some(ToolCallFormat::Generic));
     }
 }

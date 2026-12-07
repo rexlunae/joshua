@@ -14,7 +14,7 @@
 //! | `qwen3next`  | Qwen3-Next-80B-A3B                | gated / Gated DeltaNet    | MoE + gated shared expert |
 //! | `qwen35`     | Qwen3.5 dense                     | gated / Gated DeltaNet, IM-RoPE | dense |
 //! | `qwen35moe`  | Qwen3.5-MoE                       | gated / Gated DeltaNet, IM-RoPE | MoE + gated shared expert |
-//! | `qwen4exp`   | Qwen3.8-Flash-Next                | as `qwen35moe` + QSA block-sparse attention | MoE + gated shared expert |
+//! | `qwen4exp`   | Qwen4, Qwen3.8-Flash-Next         | as `qwen35moe` + QSA block-sparse attention | MoE (or dense) + gated shared expert |
 //!
 //! (`qwen2` dense runs through candle's stock loader.)  Tensors in formats
 //! candle cannot name — the 1-bit Q1_0 and 2-bit Q2_0 that Bonsai models ship
@@ -823,6 +823,9 @@ impl Attention {
 enum DeltaInput {
     /// `attn_qkv` (`[q ‖ k ‖ v]`) plus `attn_gate` (`z`).
     Split { qkv: Weight, z: Weight },
+    /// `attn_qkv_gate`: the two above stacked as one `[q ‖ k ‖ v ‖ z]`
+    /// weight (llama.cpp's Qwen4 export), so one matmul reads the input.
+    Merged(Weight),
     /// Legacy `ssm_in`: per key head `[q, k, v, z]`, regrouped at run time.
     Legacy(Weight),
 }
@@ -833,6 +836,9 @@ enum BetaAlpha {
     Fused(Weight),
     /// Qwen3.5 `ssm_beta` / `ssm_alpha`.
     Split { beta: Weight, alpha: Weight },
+    /// `ssm_beta_alpha`: `[β ‖ α]` stacked whole (llama.cpp's Qwen4
+    /// export), unlike Qwen3-Next's per-key-head interleave.
+    Stacked(Weight),
 }
 
 /// One layer's recurrent state: the causal-conv tail and the delta-rule
@@ -987,7 +993,9 @@ struct GatedDeltaNet {
 impl GatedDeltaNet {
     fn load<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result<Self> {
         let ssm = cfg.ssm.clone().expect("recurrent layer without ssm config");
-        let input = if rd.has(&format!("{p}.attn_qkv.weight")) {
+        let input = if rd.has(&format!("{p}.attn_qkv_gate.weight")) {
+            DeltaInput::Merged(rd.qmatmul(&format!("{p}.attn_qkv_gate.weight"))?)
+        } else if rd.has(&format!("{p}.attn_qkv.weight")) {
             DeltaInput::Split {
                 qkv: rd.qmatmul(&format!("{p}.attn_qkv.weight"))?,
                 z: rd.qmatmul(&format!("{p}.attn_gate.weight"))?,
@@ -995,7 +1003,9 @@ impl GatedDeltaNet {
         } else {
             DeltaInput::Legacy(rd.qmatmul(&format!("{p}.ssm_in.weight"))?)
         };
-        let ba = if rd.has(&format!("{p}.ssm_ba.weight")) {
+        let ba = if rd.has(&format!("{p}.ssm_beta_alpha.weight")) {
+            BetaAlpha::Stacked(rd.qmatmul(&format!("{p}.ssm_beta_alpha.weight"))?)
+        } else if rd.has(&format!("{p}.ssm_ba.weight")) {
             BetaAlpha::Fused(rd.qmatmul(&format!("{p}.ssm_ba.weight"))?)
         } else {
             BetaAlpha::Split {
@@ -1025,6 +1035,15 @@ impl GatedDeltaNet {
         let c = &self.ssm;
         match &self.input {
             DeltaInput::Split { qkv, z } => Ok((qkv.forward(xs)?, z.forward(xs)?)),
+            DeltaInput::Merged(w) => {
+                let y = w.forward(xs)?;
+                let conv_dim = c.conv_dim();
+                let z_dim = c.n_v_heads * c.head_v_dim;
+                Ok((
+                    y.narrow(1, 0, conv_dim)?.contiguous()?,
+                    y.narrow(1, conv_dim, z_dim)?.contiguous()?,
+                ))
+            }
             DeltaInput::Legacy(w) => {
                 let t = xs.dim(0)?;
                 let r = c.n_v_heads / c.n_k_heads;
@@ -1054,6 +1073,13 @@ impl GatedDeltaNet {
                 )
             }
             BetaAlpha::Split { beta, alpha } => (beta.forward(xs)?, alpha.forward(xs)?),
+            BetaAlpha::Stacked(w) => {
+                let y = w.forward(xs)?;
+                (
+                    y.narrow(1, 0, c.n_v_heads)?.contiguous()?,
+                    y.narrow(1, c.n_v_heads, c.n_v_heads)?.contiguous()?,
+                )
+            }
         };
         let g = crate::moe::softplus(&alpha.broadcast_add(&self.dt_bias)?)?.broadcast_mul(&self.a)?;
         Ok((sigmoid(&b)?, g))

@@ -1,5 +1,6 @@
-//! The three pieces `qwen4exp` (Qwen3.8-Flash-Next) adds on top of the
-//! Qwen3.5-MoE decoder, following llama.cpp's `src/models/qwen4exp.cpp`:
+//! The three pieces `qwen4exp` (Qwen4, e.g. Qwen4-35B-A3B, and its preview
+//! Qwen3.8-Flash-Next) adds on top of the Qwen3.5-MoE decoder, following
+//! llama.cpp's `src/models/qwen4exp.cpp`:
 //!
 //! * [`HyperMix`] — **Hyper-Connections** replace every layer norm: the
 //!   residual is `hc` parallel streams; before each block a mixer
@@ -43,12 +44,25 @@ fn stream_gamma<R: Read + Seek>(
 /// One hyper-connection mixer (`hc_attn_*`, `hc_ffn_*` or `output_hc_*`).
 pub(super) struct HyperMix {
     norm: Tensor, // [hc, n_embd]
-    down: Weight, // hc·n_embd → low_rank
-    up: Weight,   // low_rank → hc·n_embd
-    /// The per-stream scatter weights; absent on the output mixer.
-    inject: Option<Weight>, // hc·n_embd → hc
+    proj: DownInject,
+    up: Weight, // low_rank → hc·n_embd
     hc: usize,
     eps: f64,
+}
+
+/// The two projections of the normed streams: the low-rank `down` and the
+/// per-stream scatter logits `inject`.
+enum DownInject {
+    /// `*_down` (hc·n_embd → low_rank) and, except on the output mixer,
+    /// `*_inject` (hc·n_embd → hc).
+    Split {
+        down: Weight,
+        inject: Option<Weight>,
+    },
+    /// `*_down_inject`: both read the same input, so newer converters
+    /// (llama.cpp's Qwen4 export) write one `[down ‖ inject]` weight and the
+    /// mixer runs a single matmul; the first `rank` outputs are `down`.
+    Merged { w: Weight, rank: usize },
 }
 
 impl HyperMix {
@@ -59,16 +73,31 @@ impl HyperMix {
         n_embd: usize,
         eps: f64,
     ) -> Result<Self> {
+        let merged = format!("{prefix}_down_inject.weight");
         let inject = format!("{prefix}_inject.weight");
+        let proj = if rd.has(&merged) {
+            let w = rd.qmatmul(&merged)?;
+            let rows = w.dims().map_or(0, |(rows, _)| rows);
+            let Some(rank) = rows.checked_sub(hc).filter(|&r| r > 0) else {
+                candle_core::bail!(
+                    "{merged}: {rows} rows cannot hold a low-rank part plus {hc} inject rows"
+                );
+            };
+            DownInject::Merged { w, rank }
+        } else {
+            DownInject::Split {
+                down: rd.qmatmul(&format!("{prefix}_down.weight"))?,
+                inject: if rd.has(&inject) {
+                    Some(rd.qmatmul(&inject)?)
+                } else {
+                    None
+                },
+            }
+        };
         Ok(Self {
             norm: stream_gamma(rd, &format!("{prefix}_norm.weight"), hc, n_embd)?,
-            down: rd.qmatmul(&format!("{prefix}_down.weight"))?,
+            proj,
             up: rd.qmatmul(&format!("{prefix}_up.weight"))?,
-            inject: if rd.has(&inject) {
-                Some(rd.qmatmul(&inject)?)
-            } else {
-                None
-            },
             hc,
             eps,
         })
@@ -81,12 +110,21 @@ impl HyperMix {
         let n = wide / self.hc;
         let xn = grouped_rms(&res.reshape((b, t, self.hc, n))?, &self.norm, self.eps)?
             .reshape((b, t, wide))?;
-        let lo = silu(&(self.down.forward(&xn)? / self.hc as f64)?)?;
+        let (down, inject) = match &self.proj {
+            DownInject::Split { down, inject } => (
+                down.forward(&xn)?,
+                inject.as_ref().map(|w| w.forward(&xn)).transpose()?,
+            ),
+            DownInject::Merged { w, rank } => {
+                let y = w.forward(&xn)?;
+                (y.narrow(2, 0, *rank)?, Some(y.narrow(2, *rank, self.hc)?))
+            }
+        };
+        let lo = silu(&(down / self.hc as f64)?)?;
         let gate = self.up.forward(&lo)?;
-        let mixed = (xn.clone() * sigmoid(&gate)?)?
+        let mixed = (xn * sigmoid(&gate)?)?
             .reshape((b, t, self.hc, n))?
             .mean(2)?;
-        let inject = self.inject.as_ref().map(|w| w.forward(&xn)).transpose()?;
         Ok((mixed, inject))
     }
 
@@ -214,6 +252,9 @@ impl PleConfig {
 pub(super) struct Ple {
     hash: PleHash,
     table: TokenEmbedding,
+    /// `per_layer_token_embd.scale`: a per-tensor scale applied after the
+    /// gather, for a table the converter kept in its FP8 checkpoint bytes.
+    table_scale: Option<f64>,
     key: Weight,   // n_embd → hc·n_embd
     value: Weight, // n_embd → n_embd
     norm_key: Tensor,
@@ -239,6 +280,21 @@ impl Ple {
         Ok(Self {
             hash: cfg.hash.clone(),
             table: TokenEmbedding::load(rd.qtensor("per_layer_token_embd.weight")?, &device)?,
+            table_scale: if rd.has("per_layer_token_embd.scale") {
+                let s = rd
+                    .f32_tensor("per_layer_token_embd.scale")?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                match s.as_slice() {
+                    [s] => Some(*s as f64),
+                    other => candle_core::bail!(
+                        "per_layer_token_embd.scale must be a scalar, got {} values",
+                        other.len()
+                    ),
+                }
+            } else {
+                None
+            },
             key: rd.qmatmul(&format!("{p}.ple_key.weight"))?,
             value: rd.qmatmul(&format!("{p}.ple_value.weight"))?,
             norm_key: stream_gamma(rd, &format!("{p}.ple_norm_key.weight"), hc, n_embd)?,
@@ -275,7 +331,10 @@ impl Ple {
         }
         // Gather the hashed rows and lay each token's heads side by side.
         let rows = Tensor::new(self.hash.rows(history, t), dev)?;
-        let emb = self.table.forward(&rows)?.reshape((b, t, ()))?;
+        let mut emb = self.table.forward(&rows)?.reshape((b, t, ()))?;
+        if let Some(s) = self.table_scale {
+            emb = (emb * s)?;
+        }
 
         // Per-stream gate from a key/query dot product with a signed sqrt.
         let key = grouped_rms(

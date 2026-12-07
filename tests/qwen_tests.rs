@@ -336,6 +336,111 @@ fn qwen4exp_matches_llama_cpp_reference_at_every_position() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Rewrite the tiny `qwen4exp` fixture the way llama.cpp's Qwen4 converter
+/// lays out the same weights: matmuls that read one input stacked into a
+/// single tensor (`hc_*_down_inject` on every mixer, `attn_qkv_gate` and
+/// `ssm_beta_alpha` on the DeltaNet layer), and the PLE table stored scaled
+/// down with a `per_layer_token_embd.scale` that restores it.
+fn write_qwen4_converter_layout(src: &std::path::Path, dst: &std::path::Path) {
+    use candle_core::quantized::{gguf_file, GgmlDType, QTensor};
+    use std::collections::BTreeMap;
+
+    const PLE_SCALE: f32 = 4.0;
+    let mut file = std::fs::File::open(src).unwrap();
+    let content = gguf_file::Content::read(&mut file).unwrap();
+    let mut tensors: BTreeMap<String, Tensor> = BTreeMap::new();
+    for name in content.tensor_infos.keys() {
+        let qt = content.tensor(&mut file, name, &Device::Cpu).unwrap();
+        tensors.insert(name.clone(), qt.dequantize(&Device::Cpu).unwrap());
+    }
+    let mut merge = |merged: String, parts: [String; 2]| {
+        let a = tensors.remove(&parts[0]).unwrap_or_else(|| panic!("{} missing", parts[0]));
+        let b = tensors.remove(&parts[1]).unwrap_or_else(|| panic!("{} missing", parts[1]));
+        tensors.insert(merged, Tensor::cat(&[&a, &b], 0).unwrap());
+    };
+    for layer in 0..2 {
+        let p = format!("blk.{layer}");
+        for m in ["hc_attn", "hc_ffn"] {
+            merge(
+                format!("{p}.{m}_down_inject.weight"),
+                [format!("{p}.{m}_down.weight"), format!("{p}.{m}_inject.weight")],
+            );
+        }
+    }
+    merge(
+        "blk.0.attn_qkv_gate.weight".into(),
+        ["blk.0.attn_qkv.weight".into(), "blk.0.attn_gate.weight".into()],
+    );
+    merge(
+        "blk.0.ssm_beta_alpha.weight".into(),
+        ["blk.0.ssm_beta.weight".into(), "blk.0.ssm_alpha.weight".into()],
+    );
+    let table = tensors.remove("per_layer_token_embd.weight").unwrap();
+    tensors.insert(
+        "per_layer_token_embd.weight".into(),
+        (table / PLE_SCALE as f64).unwrap(),
+    );
+    tensors.insert(
+        "per_layer_token_embd.scale".into(),
+        Tensor::new(&[PLE_SCALE], &Device::Cpu).unwrap(),
+    );
+
+    let qtensors: Vec<(String, QTensor)> = tensors
+        .into_iter()
+        .map(|(name, t)| (name, QTensor::quantize(&t, GgmlDType::F32).unwrap()))
+        .collect();
+    let refs: Vec<(&str, &QTensor)> = qtensors.iter().map(|(n, q)| (n.as_str(), q)).collect();
+    let metadata: Vec<(&str, &gguf_file::Value)> = content
+        .metadata
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    gguf_file::write(&mut std::fs::File::create(dst).unwrap(), &metadata, &refs).unwrap();
+}
+
+/// Qwen4 GGUFs from llama.cpp's converter (`qwen4exp`, with the merged
+/// projections and a scaled PLE table) give the same logits at every
+/// position as the split layout, so they also match the llama.cpp reference.
+#[test]
+fn qwen4_converter_layout_matches_llama_cpp_reference() {
+    let tokens = [1u32, 4, 2, 7, 5, 9, 3, 6, 8, 4, 1];
+    let golden = include_str!("data/qwen4exp_reference_logits.txt");
+    let want: Vec<Vec<f32>> = golden
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .map(|l| l.split_whitespace().map(|x| x.parse().unwrap()).collect())
+        .collect();
+
+    let dir = common::model_dir("qwen4-converter-layout");
+    let split = dir.join("split.gguf");
+    let merged = dir.join("model.gguf");
+    common::write_tiny_qwen_gguf(&split, "qwen4exp");
+    write_qwen4_converter_layout(&split, &merged);
+    let mut m = load(&merged);
+    let input = Tensor::new(&tokens[..], &Device::Cpu).unwrap().unsqueeze(0).unwrap();
+    let got: Vec<Vec<f32>> = m
+        .forward_all_logits(&input, 0)
+        .unwrap()
+        .squeeze(0)
+        .unwrap()
+        .to_vec2()
+        .unwrap();
+    assert_eq!(got.len(), want.len());
+    for (pos, (g, w)) in got.iter().zip(&want).enumerate() {
+        assert_close(g, w, 1e-5, &format!("Qwen4 layout position {pos} vs llama.cpp reference"));
+    }
+
+    // Prefill then decode through the merged layout agrees with one pass.
+    let mut fresh = load(&merged);
+    let prefix = logits(&mut fresh, &tokens[..6], 0);
+    assert_close(&prefix, &got[5], 1e-5, "Qwen4 layout prefill");
+    for (i, &t) in tokens[6..].iter().enumerate() {
+        let step = logits(&mut fresh, &[t], 6 + i);
+        assert_close(&step, &got[6 + i], 1e-4, &format!("Qwen4 layout decode {}", 6 + i));
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The layer-streaming prefill (layer-outer, chunk-inner) reproduces a
 /// single forward for every architecture — including the ones whose layers
 /// carry recurrent state and read the token history (qwen4exp's PLE), which
