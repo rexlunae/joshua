@@ -1804,7 +1804,7 @@ impl Mtp {
         let head_norm = match cfg.hyper {
             Some(hc) => {
                 let hc_head = if rd.has(&format!("{p}.nextn.hc_head_norm.weight")) {
-                    Some(HyperMix::load(rd, &format!("{p}.nextn.hc_head"), hc, n_embd, cfg.rms_eps)?)
+                    Some(HyperMix::load(rd, &format!("{p}.nextn.hc_head"), hc, n_embd, cfg.rms_eps, false)?)
                 } else {
                     None
                 };
@@ -2760,25 +2760,47 @@ fn load_parts<R: Read + Seek>(
         // uploaded. Decoupled from `expert_device` so unified-memory Macs keep
         // zero-copy Metal for dense weights even when raw-dtype routed experts
         // stay on the CPU (`split_experts` gates its ZcWeight branch on
-        // `!host_experts`).
+        // `!host_experts`). Filter out `per_layer_token_embd*` so even a
+        // single-file or mixed shard never wraps the CPU-only PLE table into
+        // Metal GPU buffers.
+        let non_ple_infos = |infos: &std::collections::HashMap<String, gguf_file::TensorInfo>| {
+            infos
+                .iter()
+                .filter(|(k, _)| !crate::gguf_ext::is_ple_tensor(k))
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        gguf_file::TensorInfo {
+                            ggml_dtype: v.ggml_dtype,
+                            shape: v.shape.clone(),
+                            offset: v.offset,
+                        },
+                    )
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        };
         let zc = match (&device, &mmap) {
             (Device::Metal(md), Some(mmap)) => {
-                match ZcContext::new_for_tensors(md, mmap.clone(), &ct.tensor_infos, ct.tensor_data_offset)
-                {
-                    Ok(zc) => {
-                        tracing::info!(
-                            "zero-copy Metal: binding {} bytes of weights into {} no-copy GPU buffers",
-                            zc.len(),
-                            zc.num_chunks()
-                        );
-                        Some(Arc::new(zc))
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "zero-copy Metal unavailable ({}); copying weights onto the GPU",
-                            e
-                        );
-                        None
+                let infos = non_ple_infos(&ct.tensor_infos);
+                if infos.is_empty() {
+                    None
+                } else {
+                    match ZcContext::new_for_tensors(md, mmap.clone(), &infos, ct.tensor_data_offset) {
+                        Ok(zc) => {
+                            tracing::info!(
+                                "zero-copy Metal: binding {} bytes of weights into {} no-copy GPU buffers",
+                                zc.len(),
+                                zc.num_chunks()
+                            );
+                            Some(Arc::new(zc))
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "zero-copy Metal unavailable ({}); copying weights onto the GPU",
+                                e
+                            );
+                            None
+                        }
                     }
                 }
             }
@@ -2787,29 +2809,20 @@ fn load_parts<R: Read + Seek>(
         let zc_extra: Vec<Option<Arc<ZcContext>>> = extra_shards
             .iter()
             .map(|shard| {
-                // Skip override / PLE-only shards: `per_layer_token_embd` stays
-                // CPU-mmap'd and must never be wrapped into Metal GPU buffers.
-                let ple_only = shard.overrides
-                    || (!shard.ct.tensor_infos.is_empty()
-                        && shard
-                            .ct
-                            .tensor_infos
-                            .keys()
-                            .all(|k| k.starts_with("per_layer_token_embd")))
-                    || (shard.ct.tensor_infos.is_empty()
-                        && shard.raw.as_ref().is_some_and(|r| {
-                            r.tensors
-                                .keys()
-                                .all(|k| k.starts_with("per_layer_token_embd"))
-                        }));
-                if ple_only || shard.ct.tensor_infos.is_empty() {
+                // Skip override shards and filter out PLE tensors from mixed
+                // shards so `per_layer_token_embd` stays CPU-mmap'd.
+                if shard.overrides {
+                    return None;
+                }
+                let infos = non_ple_infos(&shard.ct.tensor_infos);
+                if infos.is_empty() {
                     return None;
                 }
                 match device {
                     Device::Metal(md) => ZcContext::new_for_tensors(
                         md,
                         shard.mmap.clone(),
-                        &shard.ct.tensor_infos,
+                        &infos,
                         shard.ct.tensor_data_offset,
                     )
                     .ok()
@@ -2882,7 +2895,7 @@ fn load_parts<R: Read + Seek>(
         };
         let norm = if owned.end == cfg.n_layer {
             Some(match cfg.hyper {
-                Some(hc) => HeadNorm::Hyper(HyperMix::load(&mut rd, "output_hc", hc, n_embd, cfg.rms_eps)?),
+                Some(hc) => HeadNorm::Hyper(HyperMix::load(&mut rd, "output_hc", hc, n_embd, cfg.rms_eps, false)?),
                 None => HeadNorm::Rms(rd.rms_norm("output_norm.weight", cfg.rms_eps)?),
             })
         } else { None };
@@ -2955,8 +2968,8 @@ fn load_layer<R: Read + Seek>(
     let p = format!("blk.{layer_idx}");
     let residual = match cfg.hyper {
         Some(hc) => Residual::Hyper {
-            attn: HyperMix::load(rd, &format!("{p}.hc_attn"), hc, n_embd, cfg.rms_eps)?,
-            ffn: HyperMix::load(rd, &format!("{p}.hc_ffn"), hc, n_embd, cfg.rms_eps)?,
+            attn: HyperMix::load(rd, &format!("{p}.hc_attn"), hc, n_embd, cfg.rms_eps, true)?,
+            ffn: HyperMix::load(rd, &format!("{p}.hc_ffn"), hc, n_embd, cfg.rms_eps, true)?,
             ple: match &cfg.ple {
                 Some(pc) if pc.layer == layer_idx => Some(Ple::load(
                     rd,

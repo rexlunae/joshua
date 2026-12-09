@@ -1384,7 +1384,8 @@ impl GenSession {
     fn forward_tokens(&mut self, tokens: &[u32], pos: usize, device: &Device) -> Result<Vec<f32>> {
         match self {
             Self::Candle(model) => {
-                let input = Tensor::new(tokens, device)
+                let input_dev = model.input_device(device);
+                let input = Tensor::new(tokens, &input_dev)
                     .and_then(|t| t.unsqueeze(0))
                     .map_err(|e| JoshuaError::Inference(e.to_string()))?;
                 let logits = model
@@ -1407,7 +1408,8 @@ impl GenSession {
     ) -> Result<Vec<Vec<f32>>> {
         match self {
             Self::Candle(model) => {
-                let input = Tensor::new(tokens, device)
+                let input_dev = model.input_device(device);
+                let input = Tensor::new(tokens, &input_dev)
                     .and_then(|t| t.unsqueeze(0))
                     .map_err(|e| JoshuaError::Inference(e.to_string()))?;
                 model
@@ -2301,7 +2303,7 @@ impl Engine {
     /// Load a GGUF model or SLLM descriptor with full [`EngineOptions`].
     pub fn with_options(model_path: impl AsRef<Path>, options: EngineOptions) -> Result<Self> {
         let raw_path = if model_path.as_ref().is_dir() {
-            find_model_in_dir(model_path.as_ref())?
+            find_model_in_dir_excluding(model_path.as_ref(), options.ple_path.as_deref())?
         } else {
             model_path.as_ref().to_path_buf()
         };
@@ -2407,6 +2409,7 @@ impl Engine {
         // explicit `--ple` engram sidecar.
         let mut total_file_len = file_len;
         let mut extra_shards: Vec<(Arc<Mmap>, crate::gguf_ext::GgufHeader, bool)> = Vec::new();
+        let mut missing_shard2_for_ple = false;
         let split_info = primary_raw.split_info();
         if let Some(split) = split_info {
             if split.no != 0 {
@@ -2426,14 +2429,14 @@ impl Engine {
                 if !sibling_path.exists() {
                     // Unsloth's Qwen4-35B-A3B layout puts `per_layer_token_embd`
                     // alone in shard 2 of 2 so users can download shard 1 + a
-                    // chosen `--ple` sidecar without shard 2.  If `--ple` was
-                    // supplied, defer to the merged tensor-count check below.
+                    // chosen `--ple` sidecar without shard 2.
                     if split.count == 2 && part_no == 1 && options.ple_path.is_some() {
                         tracing::info!(
                             "split shard 2 ({:?}) absent on disk; satisfying PLE from --ple {:?}",
                             sibling_path,
                             options.ple_path.as_ref().unwrap()
                         );
+                        missing_shard2_for_ple = true;
                         continue;
                     }
                     return Err(JoshuaError::ModelLoad(format!(
@@ -2458,7 +2461,43 @@ impl Engine {
                 extra_shards.push((s_mmap, s_raw, false));
             }
         }
-        if let Some(ple_path) = &options.ple_path {
+        // Validate the original split shard set's tensor count BEFORE applying
+        // `--ple` overrides so a sidecar that adds or removes the optional
+        // `per_layer_token_embd.scale` scalar is never rejected against the
+        // original split's `split.tensors.count`.
+        let base_merged = if extra_shards.is_empty() {
+            primary_raw.clone()
+        } else {
+            let split_refs: Vec<(&crate::gguf_ext::GgufHeader, bool)> = extra_shards
+                .iter()
+                .map(|(_, h, ov)| (h, *ov))
+                .collect();
+            crate::gguf_ext::merge_shard_headers(&primary_raw, &split_refs)
+                .map_err(|e| JoshuaError::ModelLoad(format!("GGUF shard merge failed: {e}")))?
+        };
+        if let Some(expected) = split_info.and_then(|s| s.tensors_count) {
+            let got = base_merged.tensors.len() as u64;
+            if missing_shard2_for_ple {
+                // Shard 2 of a 2-part split holds the PLE table (1 tensor, or 2
+                // with `per_layer_token_embd.scale`) that `--ple` replaces.
+                let missing = expected.saturating_sub(got);
+                let ok = !base_merged.tensors.contains_key("per_layer_token_embd.weight")
+                    && (missing == 1 || missing == 2);
+                if !ok {
+                    return Err(JoshuaError::ModelLoad(format!(
+                        "split GGUF tensor count mismatch: part 1 has {got} tensors and \
+                         split.tensors.count={expected}, so missing part 2 cannot be \
+                         satisfied by --ple alone"
+                    )));
+                }
+            } else if got != expected {
+                return Err(JoshuaError::ModelLoad(format!(
+                    "split GGUF tensor count mismatch: loaded {got} tensors across shards, \
+                     expected split.tensors.count={expected}"
+                )));
+            }
+        }
+        let raw = if let Some(ple_path) = &options.ple_path {
             let (p_mmap, p_raw, p_len) = map_and_validate_extra_shard(ple_path)?;
             if !p_raw.tensors.contains_key("per_layer_token_embd.weight") {
                 return Err(JoshuaError::ModelLoad(format!(
@@ -2466,29 +2505,25 @@ impl Engine {
                     ple_path
                 )));
             }
+            if let Some(non_ple) = p_raw
+                .tensors
+                .keys()
+                .find(|k| !crate::gguf_ext::is_ple_tensor(k))
+            {
+                tracing::warn!(
+                    "--ple sidecar {:?} contains non-PLE tensor `{non_ple}`; ignoring all non-PLE entries",
+                    ple_path
+                );
+            }
             tracing::info!("Attaching --ple engram sidecar from {:?}", ple_path);
             total_file_len = total_file_len.saturating_add(p_len);
+            let merged =
+                crate::gguf_ext::merge_shard_headers(&base_merged, &[(&p_raw, true)])
+                    .map_err(|e| JoshuaError::ModelLoad(format!("GGUF shard merge failed: {e}")))?;
             extra_shards.push((p_mmap, p_raw, true));
-        }
-        let raw = if extra_shards.is_empty() {
-            primary_raw.clone()
-        } else {
-            let refs: Vec<(&crate::gguf_ext::GgufHeader, bool)> = extra_shards
-                .iter()
-                .map(|(_, h, ov)| (h, *ov))
-                .collect();
-            let merged = crate::gguf_ext::merge_shard_headers(&primary_raw, &refs)
-                .map_err(|e| JoshuaError::ModelLoad(format!("GGUF shard merge failed: {e}")))?;
-            if let Some(expected) = split_info.and_then(|s| s.tensors_count) {
-                let got = merged.tensors.len() as u64;
-                if got != expected {
-                    return Err(JoshuaError::ModelLoad(format!(
-                        "split GGUF tensor count mismatch: loaded {got} tensors across shards, \
-                         expected split.tensors.count={expected}"
-                    )));
-                }
-            }
             merged
+        } else {
+            base_merged
         };
         let gguf_facts = crate::model_info::GgufFacts::from_header(&raw, total_file_len);
 
@@ -2502,32 +2537,27 @@ impl Engine {
                      resident. Use --huge-pages transparent (or none) for either to matter."
                 );
             } else {
-                // A whole-file prefetch already covers the dense ranges, so the
-                // dense WILLNEED is skipped; the expert RANDOM advice (and any
-                // mlock) still apply.
-                apply_hot_weight_pinning(
-                    &mmap,
-                    &primary_raw,
-                    options.pin_hot_weights && !options.prefetch_whole_model,
-                    options.mlock_hot_weights,
-                    options.mlock_weight_budget_bytes,
-                )?;
+                // Collect all non-PLE shards so `--mlock-weight-budget` and
+                // `RLIMIT_MEMLOCK` are enforced across the whole model rather
+                // than per shard.
+                let mut pin_targets: Vec<(&Mmap, &crate::gguf_ext::GgufHeader)> =
+                    vec![(&mmap, &primary_raw)];
                 for (s_mmap, s_raw, is_ple_override) in &extra_shards {
                     let ple_only = *is_ple_override
                         || s_raw
                             .tensors
                             .keys()
-                            .all(|k| k.starts_with("per_layer_token_embd"));
+                            .all(|k| crate::gguf_ext::is_ple_tensor(k));
                     if !ple_only {
-                        apply_hot_weight_pinning(
-                            s_mmap,
-                            s_raw,
-                            options.pin_hot_weights && !options.prefetch_whole_model,
-                            options.mlock_hot_weights,
-                            options.mlock_weight_budget_bytes,
-                        )?;
+                        pin_targets.push((s_mmap, s_raw));
                     }
                 }
+                apply_hot_weight_pinning_shards(
+                    &pin_targets,
+                    options.pin_hot_weights && !options.prefetch_whole_model,
+                    options.mlock_hot_weights,
+                    options.mlock_weight_budget_bytes,
+                )?;
             }
         }
         let extra_mmaps: Vec<(Arc<Mmap>, bool)> = extra_shards
@@ -4757,10 +4787,14 @@ impl Engine {
     ) -> Result<RenderedChat> {
         self.check_request_template(options)?;
         let continues = Self::continues_final_message(messages, options);
-        let reasoning = if options.reasoning_effort.is_some() || options.enable_thinking.is_some() {
+        let reasoning = if options.reasoning_effort.is_some()
+            || options.enable_thinking.is_some()
+            || options.reasoning_effort_explicit
+        {
             Some(crate::template::RenderReasoning {
                 effort: options.reasoning_effort,
                 enabled: options.enable_thinking,
+                explicit_effort: options.reasoning_effort_explicit,
             })
         } else {
             None
@@ -8349,6 +8383,28 @@ enum Residency {
 ///   [`F32_STEMS`] are f32.
 /// * Anything else — or anything at all for a model candle cannot load —
 ///   is [`Residency::Unknown`].
+/// Architectures served by `quantized_qwen` (the loader that keeps raw-dtype
+/// `token_embd.weight` host-resident via `TokenEmbedding::load_host`).
+fn uses_qwen_loader(arch: Architecture) -> bool {
+    matches!(
+        arch,
+        Architecture::Qwen
+            | Architecture::Qwen2Moe
+            | Architecture::Qwen2Vl
+            | Architecture::Qwen3
+            | Architecture::Qwen3Moe
+            | Architecture::Qwen3Vl
+            | Architecture::Qwen3VlMoe
+            | Architecture::Qwen3Next
+            | Architecture::Qwen35
+            | Architecture::Qwen35Moe
+            | Architecture::Qwen4Exp
+            | Architecture::ChatGlm
+            | Architecture::Glm4
+            | Architecture::Glm4Moe
+    )
+}
+
 fn residency(
     arch: Option<Architecture>,
     name: &str,
@@ -8378,9 +8434,15 @@ fn residency(
     }
     if probed_embedding_names(Some(arch)).contains(&name) {
         // Non-candle raw dtypes (e.g. Unsloth IQ4_NL `token_embd.weight`) stay
-        // CPU-mmap'd via `TokenEmbedding::load_host`, costing 0 GPU VRAM.
-        if arch.is_native() && !crate::gguf_ext::is_candle_supported(info.dtype) {
-            return Residency::Host;
+        // CPU-mmap'd via `TokenEmbedding::load_host` in `quantized_qwen`,
+        // costing 0 GPU VRAM for the input embedding table.  Other loaders
+        // decode raw embeddings to device F32.
+        if !crate::gguf_ext::is_candle_supported(info.dtype) {
+            return if uses_qwen_loader(arch) {
+                Residency::Host
+            } else {
+                Residency::F32
+            };
         }
         // GGUF dtype ids: 0 = F32, 1 = F16, 30 = BF16.
         let float_dtype = matches!(info.dtype, 0 | 1 | 30);
@@ -8569,7 +8631,7 @@ fn tensor_bytes(header: &crate::gguf_ext::GgufHeader, name: &str) -> u64 {
 fn scanned_head_bytes(header: &crate::gguf_ext::GgufHeader) -> u64 {
     OUTPUT_HEAD_NAMES
         .iter()
-        .fold(0u64, |acc, n| acc.saturating_add(tensor_bytes(header, n)))
+        .fold(0u64, |acc, n| acc.saturating_add(head_tensor_bytes(header, n)))
 }
 
 /// Bytes of the output head the loader ends up with on the device, sized
@@ -8584,13 +8646,40 @@ fn scanned_head_bytes(header: &crate::gguf_ext::GgufHeader) -> u64 {
 /// by the size difference between a head and the embedding (same shape,
 /// possibly a different dtype).  Head tensors the loader never probes are
 /// not candidates.
+/// Bytes of a head tensor on device: raw non-candle dtypes decode to F32 when
+/// loaded onto an accelerator via `qmatmul`, while candle-supported dtypes stay
+/// quantized.
+fn head_tensor_bytes(header: &crate::gguf_ext::GgufHeader, name: &str) -> u64 {
+    let Some(info) = header.tensors.get(name) else {
+        return 0;
+    };
+    if !crate::gguf_ext::is_candle_supported(info.dtype) {
+        return (info.elem_count() as u64).saturating_mul(4);
+    }
+    tensor_bytes(header, name)
+}
+
 fn resident_head_bytes(header: &crate::gguf_ext::GgufHeader, arch: Option<Architecture>) -> u64 {
-    probed_head_names(arch)
+    let has_explicit_head = probed_head_names(arch)
         .iter()
-        .chain(probed_embedding_names(arch).iter())
-        .map(|n| tensor_bytes(header, n))
+        .any(|n| header.tensors.contains_key(*n));
+    let head_max = probed_head_names(arch)
+        .iter()
+        .map(|n| head_tensor_bytes(header, n))
         .max()
-        .unwrap_or(0)
+        .unwrap_or(0);
+    let emb_max = probed_embedding_names(arch)
+        .iter()
+        .map(|n| {
+            if has_explicit_head {
+                tensor_bytes(header, n)
+            } else {
+                head_tensor_bytes(header, n)
+            }
+        })
+        .max()
+        .unwrap_or(0);
+    head_max.max(emb_max)
 }
 
 /// Byte ranges of the model file holding dense vs routed-expert weights.
@@ -8735,7 +8824,8 @@ fn bounded_weight_lock_ranges(
 /// `mlock` call: [`MlockMode::On`] warns once and degrades to advisory when
 /// the limit is too low, [`MlockMode::Required`] fails the load.  Never
 /// affects correctness.
-#[cfg(unix)]
+/// Single-shard wrapper around [`apply_hot_weight_pinning_shards`].
+#[cfg(test)]
 fn apply_hot_weight_pinning(
     mmap: &Mmap,
     header: &crate::gguf_ext::GgufHeader,
@@ -8743,70 +8833,112 @@ fn apply_hot_weight_pinning(
     mlock: MlockMode,
     lock_budget: Option<u64>,
 ) -> Result<()> {
-    let (dense, experts) = weight_ranges(header, mmap.len() as u64);
+    apply_hot_weight_pinning_shards(&[(mmap, header)], prefetch, mlock, lock_budget)
+}
+
+/// Apply hot-weight pinning across one or more non-PLE shard mappings,
+/// enforcing `--mlock-weight-budget` and `RLIMIT_MEMLOCK` against the model-wide
+/// aggregate rather than per shard.
+#[cfg(unix)]
+fn apply_hot_weight_pinning_shards(
+    shards: &[(&Mmap, &crate::gguf_ext::GgufHeader)],
+    prefetch: bool,
+    mlock: MlockMode,
+    lock_budget: Option<u64>,
+) -> Result<()> {
+    let page = base_page_size();
+    let mut remaining_budget = (mlock != MlockMode::Off)
+        .then_some(lock_budget)
+        .flatten()
+        .map(|budget| {
+            let effective = crate::placement::available_ram_bytes()
+                .map_or(budget, |free| budget.min(free.saturating_sub(LOW_MEM_FLOOR * 2)));
+            if effective < budget {
+                tracing::warn!(
+                    "weight lock budget reduced from {} to {} MiB to reserve 3 GiB of available RAM",
+                    budget / (1 << 20),
+                    effective / (1 << 20)
+                );
+            }
+            effective
+        });
+
     let gib =
         |r: &[ByteRange]| r.iter().map(|(_, l)| *l as u64).sum::<u64>() as f64 / 2f64.powi(30);
-    tracing::info!(
-        "hot-weight pinning: {} dense range(s) ({:.2} GiB, WILLNEED {}) and {} expert range(s) ({:.2} GiB, RANDOM)",
-        dense.len(),
-        gib(&dense),
-        if prefetch { "on" } else { "off" },
-        experts.len(),
-        gib(&experts),
-    );
+    let mut per_shard_resident: Vec<(&Mmap, Vec<ByteRange>)> = Vec::with_capacity(shards.len());
+    let mut total_required = 0u64;
 
-    let page = base_page_size();
-    let locked_ranges = (mlock != MlockMode::Off).then_some(lock_budget).flatten().map(|budget| {
-        let effective = crate::placement::available_ram_bytes()
-            .map_or(budget, |free| budget.min(free.saturating_sub(LOW_MEM_FLOOR * 2)));
-        if effective < budget {
-            tracing::warn!("weight lock budget reduced from {} to {} MiB to reserve 3 GiB of available RAM", budget / (1 << 20), effective / (1 << 20));
-        }
-        bounded_weight_lock_ranges(header, mmap.len(), page, effective)
-    });
-    // A lock budget also bounds the load-time prefetch to the selected pages.
-    let resident = locked_ranges.as_deref().unwrap_or(&dense);
+    for &(mmap, header) in shards {
+        let (dense, experts) = weight_ranges(header, mmap.len() as u64);
+        tracing::info!(
+            "hot-weight pinning: {} dense range(s) ({:.2} GiB, WILLNEED {}) and {} expert range(s) ({:.2} GiB, RANDOM)",
+            dense.len(),
+            gib(&dense),
+            if prefetch { "on" } else { "off" },
+            experts.len(),
+            gib(&experts),
+        );
 
-    if prefetch {
-        let mut failed = 0usize;
-        for &(off, len) in resident {
-            if mmap
-                .advise_range(memmap2::Advice::WillNeed, off, len)
-                .is_err()
-            {
-                failed += 1;
+        let resident = match remaining_budget.as_mut() {
+            Some(rem) => {
+                let selected = if *rem == 0 {
+                    Vec::new()
+                } else {
+                    bounded_weight_lock_ranges(header, mmap.len(), page, *rem)
+                };
+                let used = aligned_range_bytes(&selected, page, mmap.len());
+                *rem = rem.saturating_sub(used);
+                selected
+            }
+            None => dense,
+        };
+
+        if prefetch {
+            let mut failed = 0usize;
+            for &(off, len) in &resident {
+                if mmap
+                    .advise_range(memmap2::Advice::WillNeed, off, len)
+                    .is_err()
+                {
+                    failed += 1;
+                }
+            }
+            if failed > 0 {
+                tracing::warn!(
+                    "{failed}/{} dense ranges ignored the WILLNEED prefetch hint",
+                    resident.len()
+                );
             }
         }
-        if failed > 0 {
-            tracing::warn!(
-                "{failed}/{} dense ranges ignored the WILLNEED prefetch hint",
-                resident.len()
-            );
-        }
-    }
 
-    {
-        let mut failed = 0usize;
-        for &(off, len) in &experts {
-            if mmap
-                .advise_range(memmap2::Advice::Random, off, len)
-                .is_err()
-            {
-                failed += 1;
+        {
+            let mut failed = 0usize;
+            for &(off, len) in &experts {
+                if mmap
+                    .advise_range(memmap2::Advice::Random, off, len)
+                    .is_err()
+                {
+                    failed += 1;
+                }
+            }
+            if failed > 0 {
+                tracing::warn!(
+                    "{failed}/{} expert ranges ignored the RANDOM access hint",
+                    experts.len()
+                );
             }
         }
-        if failed > 0 {
-            tracing::warn!(
-                "{failed}/{} expert ranges ignored the RANDOM access hint",
-                experts.len()
-            );
+
+        if mlock != MlockMode::Off {
+            total_required =
+                total_required.saturating_add(aligned_range_bytes(&resident, page, mmap.len()));
+            per_shard_resident.push((mmap, resident));
         }
     }
 
     if mlock != MlockMode::Off {
-        let dense = resident;
-        let required = aligned_range_bytes(dense, page, mmap.len());
-        if required == 0 && lock_budget.is_some_and(|budget| budget > 0)
+        if total_required == 0
+            && lock_budget.is_some_and(|budget| budget > 0)
             && mlock == MlockMode::Required
         {
             return Err(JoshuaError::ModelLoad(
@@ -8814,17 +8946,25 @@ fn apply_hot_weight_pinning(
             ));
         }
         if let Some(budget) = lock_budget {
-            tracing::info!("bounded weight residency: {:.2} GiB selected within {:.2} GiB budget", required as f64 / 2f64.powi(30), budget as f64 / 2f64.powi(30));
+            tracing::info!(
+                "bounded weight residency: {:.2} GiB selected within {:.2} GiB budget",
+                total_required as f64 / 2f64.powi(30),
+                budget as f64 / 2f64.powi(30)
+            );
         }
         let limit = memlock_limit_bytes();
-        match mlock_decision(mlock, limit, required) {
+        match mlock_decision(mlock, limit, total_required) {
             MlockDecision::Proceed => {
-                let failed = mlock_ranges(mmap, dense, page);
-                if failed > 0 && mlock == MlockMode::Required {
+                let mut total_failed = 0usize;
+                let mut total_ranges = 0usize;
+                for (mmap, resident) in &per_shard_resident {
+                    total_ranges += resident.len();
+                    total_failed += mlock_ranges(mmap, resident, page);
+                }
+                if total_failed > 0 && mlock == MlockMode::Required {
                     return Err(JoshuaError::ModelLoad(format!(
-                        "mlock of the hot weight set failed ({failed}/{} ranges) despite \
-                         RLIMIT_MEMLOCK appearing sufficient — see the warnings above",
-                        dense.len()
+                        "mlock of the hot weight set failed ({total_failed}/{total_ranges} ranges) \
+                         despite RLIMIT_MEMLOCK appearing sufficient — see the warnings above"
                     )));
                 }
             }
@@ -8834,7 +8974,7 @@ fn apply_hot_weight_pinning(
                  (`{user} - memlock unlimited`), `LimitMEMLOCK=infinity` (systemd), or \
                  `ulimit -l unlimited`; for a live systemd user session apply it without \
                  re-login: `sudo prlimit --pid <user manager pid> --memlock=-1:-1`.",
-                required as f64 / 2f64.powi(30),
+                total_required as f64 / 2f64.powi(30),
                 limit = display_memlock_limit(limit),
                 user = whoami(),
             ),
@@ -8846,7 +8986,7 @@ fn apply_hot_weight_pinning(
                      `LimitMEMLOCK=infinity` (systemd), or `ulimit -l unlimited`; for a \
                      live systemd user session: `sudo prlimit --pid <user manager pid> \
                      --memlock=-1:-1`.",
-                    required as f64 / 2f64.powi(30),
+                    total_required as f64 / 2f64.powi(30),
                     limit = display_memlock_limit(limit),
                     user = whoami(),
                 )))
@@ -8857,9 +8997,8 @@ fn apply_hot_weight_pinning(
 }
 
 #[cfg(not(unix))]
-fn apply_hot_weight_pinning(
-    _mmap: &Mmap,
-    _header: &crate::gguf_ext::GgufHeader,
+fn apply_hot_weight_pinning_shards(
+    _shards: &[(&Mmap, &crate::gguf_ext::GgufHeader)],
     _prefetch: bool,
     _mlock: MlockMode,
     _lock_budget: Option<u64>,
@@ -9392,11 +9531,10 @@ fn map_and_validate_extra_shard(
         .metadata()
         .map_err(|e| JoshuaError::ModelLoad(format!("stat of GGUF shard {:?} failed: {e}", path)))?
         .len();
-    let mmap = Arc::new(
-        unsafe { Mmap::map(&file) }.map_err(|e| {
-            JoshuaError::ModelLoad(format!("mmap of GGUF shard {:?} failed: {e}", path))
-        })?,
-    );
+    // Pad the mapping length to a whole page (matching `map_model_file_padded`)
+    // so non-PLE split shards stay eligible for Metal zero-copy buffers, while
+    // validating tensor bounds against the true on-disk file length `len`.
+    let mmap = Arc::new(map_model_file_padded(&file)?);
     let raw = crate::gguf_ext::read_header(&mut Cursor::new(&mmap[..])).map_err(|e| {
         JoshuaError::ModelLoad(format!("GGUF header read failed for {:?}: {e}", path))
     })?;
@@ -9413,10 +9551,30 @@ fn map_and_validate_extra_shard(
 /// files exist, sorts deterministically, and prefers part 1
 /// (`*-00001-of-NNNNN.gguf`) of a split GGUF over later parts.
 pub fn find_gguf_in_dir(dir: &Path) -> Result<PathBuf> {
+    find_gguf_in_dir_excluding(dir, None)
+}
+
+fn find_gguf_in_dir_excluding(dir: &Path, exclude: Option<&Path>) -> Result<PathBuf> {
+    let excluded_canon = exclude.and_then(|p| std::fs::canonicalize(p).ok());
+    let is_excluded = |path: &Path| -> bool {
+        let Some(ex) = exclude else {
+            return false;
+        };
+        if path == ex {
+            return true;
+        }
+        match (&excluded_canon, std::fs::canonicalize(path).ok()) {
+            (Some(a), Some(b)) => a == &b,
+            _ => false,
+        }
+    };
     let mut files: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("gguf") {
+        if path.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("gguf")
+            && !is_excluded(&path)
+        {
             files.push(path);
         }
     }
@@ -9458,6 +9616,10 @@ pub fn is_sllm_path(path: &Path) -> bool {
 
 /// Resolve a model directory containing either one SLLM descriptor or GGUFs.
 pub fn find_model_in_dir(dir: &Path) -> Result<PathBuf> {
+    find_model_in_dir_excluding(dir, None)
+}
+
+fn find_model_in_dir_excluding(dir: &Path, exclude_gguf: Option<&Path>) -> Result<PathBuf> {
     let mut descriptors = Vec::new();
     let mut has_gguf = false;
     for entry in std::fs::read_dir(dir)? {
@@ -9469,7 +9631,7 @@ pub fn find_model_in_dir(dir: &Path) -> Result<PathBuf> {
         }
     }
     match descriptors.len() {
-        0 => find_gguf_in_dir(dir),
+        0 => find_gguf_in_dir_excluding(dir, exclude_gguf),
         1 if !has_gguf => Ok(descriptors.remove(0)),
         _ => Err(JoshuaError::ModelLoad(format!(
             "ambiguous model directory {}; select a .gguf or .sllm.json file explicitly",

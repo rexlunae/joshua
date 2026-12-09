@@ -458,6 +458,11 @@ pub struct GenerationOptions {
     /// overridden via `chat_template_kwargs["enable_thinking"]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_thinking: Option<bool>,
+    /// Whether the caller explicitly set `chat_template_kwargs["reasoning_effort"]`
+    /// (preserves caller precedence over `enable_thinking: false` during Qwen4
+    /// effort adaptation).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reasoning_effort_explicit: bool,
     /// A structured-output constraint applied while sampling.
     ///
     /// Parsed from the request's `response_format`; `None` leaves decoding
@@ -665,6 +670,7 @@ impl Default for GenerationOptions {
             reasoning_budget_message: None,
             reasoning_effort: None,
             enable_thinking: None,
+            reasoning_effort_explicit: false,
             constraint: None,
             logprobs: None,
             prompt_logprobs: None,
@@ -1447,6 +1453,7 @@ impl ChatCompletionRequest {
             reasoning_template_kwargs(effort, enabled.map(|(_, on)| on), reasoning.max_tokens);
         let mut raw_effort = effort;
         let mut raw_enabled = enabled.map(|(_, on)| on);
+        let mut explicit_effort = false;
         if let Some(documents) = &self.documents {
             chat_template_kwargs.insert(
                 "documents".to_string(),
@@ -1462,6 +1469,7 @@ impl ChatCompletionRequest {
             }
             if extra.contains_key("reasoning_effort") {
                 raw_effort = None;
+                explicit_effort = true;
             }
             if extra.contains_key("enable_thinking") {
                 raw_enabled = None;
@@ -1508,6 +1516,7 @@ impl ChatCompletionRequest {
         options.reasoning_budget_message = self.reasoning_budget_message.clone();
         options.reasoning_effort = raw_effort;
         options.enable_thinking = raw_enabled;
+        options.reasoning_effort_explicit = explicit_effort;
         options.constraint = constraint;
         options.logprobs = logprobs;
         Ok(options)

@@ -657,6 +657,13 @@ impl<W: LayerStack> Session<W> {
         Arc::strong_count(&self.weights)
     }
 
+    /// The device token-ID tensors should be created on before passing to
+    /// [`Self::forward`] (avoids an accelerator round-trip when token
+    /// embeddings are host-resident).
+    pub fn input_device(&self) -> Device {
+        self.weights.tok_embeddings().lookup_device()
+    }
+
     /// Whether the token-embedding table is held quantized (diagnostics).
     pub fn embeddings_quantized(&self) -> bool {
         self.weights.tok_embeddings().is_quantized()
@@ -1299,9 +1306,10 @@ impl<W: LayerStack> crate::stream_prefill::StreamPrefill for Session<W> {
         self.state.len()
     }
 
-    fn embed_chunk(&self, tokens: &[u32], device: &Device) -> Result<Tensor> {
+    fn embed_chunk(&self, tokens: &[u32], _device: &Device) -> Result<Tensor> {
+        let lookup_dev = self.input_device();
         self.embed(
-            &Tensor::new(tokens, device)?.unsqueeze(0)?,
+            &Tensor::new(tokens, &lookup_dev)?.unsqueeze(0)?,
             tokens.len(),
         )
     }
@@ -1360,9 +1368,10 @@ impl<W: LayerStack> crate::stream_prefill::StreamPrefill for Session<W> {
             return Ok(());
         }
         let w = Arc::clone(&self.weights);
+        let lookup_dev = self.input_device();
         for (chunk, act) in chunks.iter().zip(acts) {
             let n = chunk.tokens.len();
-            let emb = self.embed_raw(&Tensor::new(chunk.tokens, w.device())?.unsqueeze(0)?, n)?;
+            let emb = self.embed_raw(&Tensor::new(chunk.tokens, &lookup_dev)?.unsqueeze(0)?, n)?;
             let seeds = if w.mtp_uses_raw_seed() {
                 act.clone()
             } else {

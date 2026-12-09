@@ -357,6 +357,9 @@ pub struct RenderReasoning {
     pub effort: Option<ReasoningEffort>,
     /// Requested thinking switch (`None` when unset or explicitly overridden).
     pub enabled: Option<bool>,
+    /// `true` when `chat_template_kwargs["reasoning_effort"]` was explicitly
+    /// provided by the caller and must retain precedence over `enabled`.
+    pub explicit_effort: bool,
 }
 
 /// How a conversation ends in the rendered prompt.
@@ -402,6 +405,9 @@ fn apply_qwen4_reasoning_effort(
         return;
     }
     if let Some(r) = reasoning {
+        if r.explicit_effort {
+            return;
+        }
         let level = match (r.effort, r.enabled) {
             (Some(ReasoningEffort::None), _) | (None, Some(false)) => Some("off"),
             (Some(ReasoningEffort::Minimal | ReasoningEffort::Low), _) => Some("low"),
@@ -447,9 +453,36 @@ fn rewrite_generation_tags(source: &str) -> Cow<'_, str> {
     let mut out: Option<String> = None;
     let mut copied = 0usize;
     let mut i = 0usize;
+    let mut in_raw = false;
 
     while i + 1 < len {
         if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        if in_raw {
+            if bytes[i + 1] == b'%' {
+                let tag_start = i;
+                let tag_end = skip_jinja_block(bytes, i + 2, b'%');
+                if tag_end >= tag_start + 4
+                    && bytes[tag_end - 2] == b'%'
+                    && bytes[tag_end - 1] == b'}'
+                {
+                    let mut body_start = tag_start + 2;
+                    let mut body_end = tag_end - 2;
+                    if body_start < body_end && matches!(bytes[body_start], b'-' | b'+') {
+                        body_start += 1;
+                    }
+                    if body_end > body_start && matches!(bytes[body_end - 1], b'-' | b'+') {
+                        body_end -= 1;
+                    }
+                    if source[body_start..body_end].trim() == "endraw" {
+                        in_raw = false;
+                        i = tag_end;
+                        continue;
+                    }
+                }
+            }
             i += 1;
             continue;
         }
@@ -463,7 +496,7 @@ fn rewrite_generation_tags(source: &str) -> Cow<'_, str> {
                 i = (i + 2).min(len);
             }
             b'{' => {
-                // Jinja expression `{{ ... }}` (skip strings inside)
+                // Jinja expression `{{ ... }}` (skip strings and nested `{...}` inside)
                 i = skip_jinja_block(bytes, i + 2, b'}');
             }
             b'%' => {
@@ -486,6 +519,11 @@ fn rewrite_generation_tags(source: &str) -> Cow<'_, str> {
                         body_end -= 1;
                     }
                     let body = source[body_start..body_end].trim();
+                    if body == "raw" {
+                        in_raw = true;
+                        i = tag_end;
+                        continue;
+                    }
                     let replacement = match body {
                         "generation" => Some("if true"),
                         "endgeneration" => Some("endif"),
@@ -520,10 +558,12 @@ fn rewrite_generation_tags(source: &str) -> Cow<'_, str> {
 
 /// Advance past a Jinja `{{ ... }}` (`close = b'}'`) or `{% ... %}`
 /// (`close = b'%'`) block starting right after the opening 2-byte delimiter,
-/// skipping single- and double-quoted string literals.
+/// skipping single- and double-quoted string literals and nested `{...}`
+/// mapping literals inside expressions.
 fn skip_jinja_block(bytes: &[u8], mut i: usize, close: u8) -> usize {
     let len = bytes.len();
     let mut quote: Option<u8> = None;
+    let mut brace_depth = 0usize;
     while i < len {
         let b = bytes[i];
         if let Some(q) = quote {
@@ -542,7 +582,23 @@ fn skip_jinja_block(bytes: &[u8], mut i: usize, close: u8) -> usize {
             i += 1;
             continue;
         }
-        if b == close && i + 1 < len && bytes[i + 1] == b'}' {
+        if close == b'}' {
+            if b == b'{' {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            if b == b'}' {
+                if brace_depth > 0 {
+                    brace_depth -= 1;
+                    i += 1;
+                    continue;
+                }
+                if i + 1 < len && bytes[i + 1] == b'}' {
+                    return i + 2;
+                }
+            }
+        } else if b == close && i + 1 < len && bytes[i + 1] == b'}' {
             return i + 2;
         }
         i += 1;
@@ -1764,7 +1820,11 @@ mod tests {
         let render_effort = |effort: Option<ReasoningEffort>, enabled: Option<bool>| {
             let vars = reasoning_template_kwargs(effort, enabled, None);
             let opts = RenderOptions {
-                reasoning: Some(RenderReasoning { effort, enabled }),
+                reasoning: Some(RenderReasoning {
+                    effort,
+                    enabled,
+                    explicit_effort: false,
+                }),
                 ..RenderOptions::default()
             };
             t.render_with_options(&[msg("user", "hi")], None, &vars, opts)
@@ -1811,13 +1871,44 @@ mod tests {
             .unwrap();
         assert_eq!(direct_medium, medium);
 
-        // Explicit `chat_template_kwargs` override still passes through verbatim.
+        // Explicit `chat_template_kwargs` override still passes through verbatim,
+        // even when `enable_thinking: false` is also present in the request.
         let mut explicit = serde_json::Map::new();
         explicit.insert("reasoning_effort".into(), serde_json::Value::from("low"));
         let out = t
             .render_with_vars(&[msg("user", "hi")], None, &explicit)
             .unwrap();
         assert!(out.contains("Reasoning effort is set to low."));
+
+        let mut conflict = serde_json::Map::new();
+        conflict.insert("enable_thinking".into(), serde_json::Value::from(false));
+        conflict.insert("reasoning_effort".into(), serde_json::Value::from("high"));
+        let err = t
+            .render_with_options(
+                &[msg("user", "hi")],
+                None,
+                &conflict,
+                RenderOptions {
+                    reasoning: Some(RenderReasoning {
+                        effort: None,
+                        enabled: Some(false),
+                        explicit_effort: true,
+                    }),
+                    ..RenderOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("enable_thinking=false"),
+            "explicit effort must retain precedence and reach Qwen4 conflict check: {err}"
+        );
+
+        // `rewrite_generation_tags` must leave raw blocks and nested dict
+        // expressions untouched.
+        let raw_src = "{% raw %}{% generation %}literal{% endgeneration %}{% endraw %}";
+        assert_eq!(rewrite_generation_tags(raw_src), raw_src);
+        let expr_src = "{{ {'a': {}} ~ '{% generation %}literal{% endgeneration %}' }}";
+        assert_eq!(rewrite_generation_tags(expr_src), expr_src);
     }
 
     #[test]

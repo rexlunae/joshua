@@ -102,6 +102,19 @@ impl TokenEmbedding {
         }
     }
 
+    /// The device token-ID tensors should live on before calling [`Self::forward`].
+    ///
+    /// For [`Self::HostQuantized`] this is `Device::Cpu`, so host-origin token
+    /// slices are gathered directly on the host without uploading IDs to an
+    /// accelerator only to read them back.
+    pub fn lookup_device(&self) -> Device {
+        match self {
+            Self::HostQuantized { .. } => Device::Cpu,
+            Self::Quantized(q) => q.device(),
+            Self::Dense(t) => t.device().clone(),
+        }
+    }
+
     /// The device the table's gathered outputs live on.
     pub fn device(&self) -> Device {
         match self {

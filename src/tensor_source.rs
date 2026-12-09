@@ -129,13 +129,26 @@ pub struct TensorSource<R: Read + Seek> {
 }
 
 impl<R: Read + Seek> TensorSource<R> {
+    /// Index of the active `--ple` override shard (if any) supplying
+    /// `per_layer_token_embd.weight`.
+    fn ple_override_shard(&self) -> Option<usize> {
+        self.extra
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, shard)| shard.overrides && shard.has("per_layer_token_embd.weight"))
+            .map(|(i, _)| i)
+    }
+
     /// Index in `self.extra` that owns `name`, or `None` when the primary
-    /// shard owns it (or it is absent).  Override shards (`--ple`) win over
-    /// earlier shards in reverse order.
+    /// shard owns it (or it is absent).  Override shards (`--ple`) are
+    /// restricted strictly to PLE tensors (`per_layer_token_embd.{weight,scale}`),
+    /// and when an override provides the PLE table its scale comes only from
+    /// that override (never inheriting a stale scale from the base model).
     pub fn extra_shard_index(&self, name: &str) -> Option<usize> {
-        for (i, shard) in self.extra.iter().enumerate().rev() {
-            if shard.overrides && shard.has(name) {
-                return Some(i);
+        if crate::gguf_ext::is_ple_tensor(name) {
+            if let Some(i) = self.ple_override_shard() {
+                return self.extra[i].has(name).then_some(i);
             }
         }
         if self.ct.tensor_infos.contains_key(name)
@@ -236,6 +249,11 @@ impl<R: Read + Seek> TensorSource<R> {
     }
 
     pub fn has(&self, name: &str) -> bool {
+        if name == "per_layer_token_embd.scale" {
+            if let Some(i) = self.ple_override_shard() {
+                return self.extra[i].has(name);
+            }
+        }
         if self.extra_shard_index(name).is_some() {
             return true;
         }
@@ -249,11 +267,42 @@ impl<R: Read + Seek> TensorSource<R> {
 
     /// The raw header info of a tensor only the raw header carries.
     pub fn raw_info(&self, name: &str) -> Option<&RawTensorInfo> {
+        if name == "per_layer_token_embd.scale" {
+            if let Some(i) = self.ple_override_shard() {
+                return self.extra[i].raw_info(name);
+            }
+        }
         if let Some(idx) = self.extra_shard_index(name) {
             return self.extra[idx].raw_info(name);
         }
         let info = self.raw.as_ref()?.tensors.get(name)?;
         (!crate::gguf_ext::is_candle_supported(info.dtype)).then_some(info)
+    }
+
+    /// Read the raw on-disk block bytes of `name` from its owning shard (used
+    /// for packed non-candle formats such as Nemotron NVFP4 across split shards).
+    pub fn read_raw_bytes(&mut self, name: &str) -> Result<Option<Vec<u8>>> {
+        if let Some(idx) = self.extra_shard_index(name) {
+            let shard = &self.extra[idx];
+            let Some(raw) = shard.raw.as_ref() else {
+                return Ok(None);
+            };
+            if !raw.tensors.contains_key(name) {
+                return Ok(None);
+            }
+            let mut cursor = Cursor::new(&shard.mmap[..]);
+            return Ok(Some(raw.read_tensor_bytes(&mut cursor, name)?));
+        }
+        if name == "per_layer_token_embd.scale" && self.ple_override_shard().is_some() {
+            return Ok(None);
+        }
+        let Some(raw) = self.raw.as_ref() else {
+            return Ok(None);
+        };
+        if !raw.tensors.contains_key(name) {
+            return Ok(None);
+        }
+        Ok(Some(raw.read_tensor_bytes(&mut self.reader, name)?))
     }
 
     /// Split a raw-dtype routed-expert tensor across its owning shard.

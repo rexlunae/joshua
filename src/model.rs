@@ -1340,6 +1340,12 @@ impl QuantizedModel {
         }
     }
 
+    /// Device token-ID input tensors should be created on (differs from the
+    /// compute device when `token_embd.weight` is host-backed on an accelerator).
+    pub fn input_device(&self, fallback: &Device) -> Device {
+        session!(self, m => m.input_device(), _ => fallback.clone())
+    }
+
     /// Unified forward pass.
     ///
     /// `input` has shape `[1, seq_len]` for the initial prefill, or `[1, 1]`

@@ -69,6 +69,7 @@ impl HyperMix {
         hc: usize,
         n_embd: usize,
         eps: f64,
+        require_inject: bool,
     ) -> Result<Self> {
         let merged = format!("{prefix}_down_inject.weight");
         let down = if rd.has(&merged) {
@@ -88,14 +89,19 @@ impl HyperMix {
                 low_rank: out_dim - hc,
             }
         } else {
-            let inject = format!("{prefix}_inject.weight");
+            let inject_name = format!("{prefix}_inject.weight");
+            let inject = if rd.has(&inject_name) {
+                Some(rd.qmatmul(&inject_name)?)
+            } else if require_inject {
+                candle_core::bail!(
+                    "qwen4exp: missing `{inject_name}` (and merged `{merged}`)"
+                );
+            } else {
+                None
+            };
             HyperDown::Split {
                 down: rd.qmatmul(&format!("{prefix}_down.weight"))?,
-                inject: if rd.has(&inject) {
-                    Some(rd.qmatmul(&inject)?)
-                } else {
-                    None
-                },
+                inject,
             }
         };
         Ok(Self {

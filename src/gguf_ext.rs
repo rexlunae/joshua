@@ -293,25 +293,44 @@ pub fn sibling_split_paths(first: &Path, count: u32) -> Result<Vec<PathBuf>> {
         .collect())
 }
 
+/// Whether `name` belongs to the PLE / engram table that a `--ple` sidecar may
+/// override (`per_layer_token_embd.weight` and optional `.scale`).
+pub fn is_ple_tensor(name: &str) -> bool {
+    name == "per_layer_token_embd.weight" || name == "per_layer_token_embd.scale"
+}
+
 /// Merge tensor metadata from `primary` and `extra` shards into a single
 /// logical header for memory-accounting and residency inspection.
 ///
-/// When `overrides` is `true` (an explicit `--ple` sidecar), its tensors
-/// replace any same-named entries from earlier shards.  Normal split shards
-/// (`overrides == false`) reject duplicate tensor names.
+/// When `overrides` is `true` (an explicit `--ple` sidecar), only PLE tensors
+/// (`is_ple_tensor`) are taken from the sidecar; replacing the PLE weight also
+/// clears any stale `per_layer_token_embd.scale` from earlier shards unless
+/// the sidecar supplies its own scale.  Normal split shards (`overrides ==
+/// false`) reject duplicate tensor names.
 pub fn merge_shard_headers(
     primary: &GgufHeader,
     extra: &[(&GgufHeader, bool)],
 ) -> Result<GgufHeader> {
     let mut tensors = primary.tensors.clone();
     for &(shard, overrides) in extra {
-        for (name, info) in &shard.tensors {
-            if !overrides && tensors.contains_key(name) {
-                return Err(bad(format!(
-                    "duplicate tensor `{name}` across split GGUF shards"
-                )));
+        if overrides {
+            if shard.tensors.contains_key("per_layer_token_embd.weight") {
+                tensors.remove("per_layer_token_embd.scale");
             }
-            tensors.insert(name.clone(), info.clone());
+            for (name, info) in &shard.tensors {
+                if is_ple_tensor(name) {
+                    tensors.insert(name.clone(), info.clone());
+                }
+            }
+        } else {
+            for (name, info) in &shard.tensors {
+                if tensors.contains_key(name) {
+                    return Err(bad(format!(
+                        "duplicate tensor `{name}` across split GGUF shards"
+                    )));
+                }
+                tensors.insert(name.clone(), info.clone());
+            }
         }
     }
     Ok(GgufHeader {

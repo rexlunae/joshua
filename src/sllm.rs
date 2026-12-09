@@ -661,20 +661,38 @@ impl Worker {
         budget: &Budget,
         cancel: Option<&AtomicBool>,
     ) -> Result<(Self, SllmMetadata)> {
-        budget.check(cancel)?;
-        let mut child = Command::new(runner)
-            .arg("--model")
-            .arg(path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| {
-                JoshuaError::ModelLoad(format!(
-                    "cannot start SLLM runner {}: {error}",
-                    runner.display()
-                ))
-            })?;
+        // A runner written moments ago can still be open for writing in a
+        // child another thread forked before its exec (every process that
+        // writes then runs a file races this way), and exec then fails with
+        // ETXTBSY until that child execs and drops the descriptor: retry
+        // briefly within the load budget, as Go's os/exec and cargo do.
+        let mut busy_retries = 0;
+        let mut child = loop {
+            budget.check(cancel)?;
+            let spawned = Command::new(runner)
+                .arg("--model")
+                .arg(path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn();
+            match spawned {
+                Err(error)
+                    if error.kind() == io::ErrorKind::ExecutableFileBusy && busy_retries < 50 =>
+                {
+                    busy_retries += 1;
+                    thread::sleep(budget.slice());
+                }
+                other => {
+                    break other.map_err(|error| {
+                        JoshuaError::ModelLoad(format!(
+                            "cannot start SLLM runner {}: {error}",
+                            runner.display()
+                        ))
+                    })?
+                }
+            }
+        };
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let (request_tx, request_rx) = mpsc::sync_channel::<Vec<u8>>(1);

@@ -340,7 +340,7 @@ impl Weight {
         name: &str,
         device: &Device,
     ) -> Result<Option<Self>> {
-        let Some(info) = src.raw.as_ref().and_then(|r| r.tensors.get(name)) else {
+        let Some(info) = src.raw_info(name).cloned() else {
             return Ok(None);
         };
         if info.dtype != <crate::mxfp4::BlockNvfp4 as crate::raw_block::RawBlock>::GGML_TYPE {
@@ -358,7 +358,9 @@ impl Weight {
             ),
         };
         let row_bytes = crate::nvfp4_gemv::row_bytes(in_dim)?;
-        let bytes = src.raw.as_ref().unwrap().read_tensor_bytes(&mut src.reader, name)?;
+        let Some(bytes) = src.read_raw_bytes(name)? else {
+            return Ok(None);
+        };
         let blocks = Tensor::from_vec(bytes, (out_dim, row_bytes), device)?;
         Ok(Some(Self::Nvfp4 { blocks, out_dim, in_dim }))
     }

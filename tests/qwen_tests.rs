@@ -363,6 +363,11 @@ fn qwen4exp_merged_tensors_match_reference_at_every_position() {
             .unwrap()
             .to_vec2()
             .unwrap();
+        assert_eq!(
+            got.len(),
+            want.len(),
+            "qwen4exp merged(fused_qkv={fused_full_qkv}) row count"
+        );
         for (pos, (g, w)) in got.iter().zip(&want).enumerate() {
             assert_close(
                 g,
@@ -452,7 +457,9 @@ fn qwen4exp_split_gguf_matches_single_file_reference() {
 
     let dir = common::model_dir("qwen4exp-split");
     let (shard1, shard2, _) = common::write_tiny_qwen4exp_split_gguf(&dir);
-    // Place tokenizer.json under tokenizer-compat/ to exercise Qwen4's HF layout end-to-end.
+    // Remove the root tokenizer.json written by `common::model_dir` so this
+    // test proves `tokenizer-compat/tokenizer.json` fallback is actually used.
+    std::fs::remove_file(dir.join("tokenizer.json")).unwrap();
     std::fs::create_dir_all(dir.join("tokenizer-compat")).unwrap();
     std::fs::write(
         dir.join("tokenizer-compat").join("tokenizer.json"),
@@ -490,6 +497,7 @@ fn qwen4exp_split_gguf_matches_single_file_reference() {
         .unwrap()
         .to_vec2()
         .unwrap();
+    assert_eq!(got.len(), want.len(), "split qwen4exp row count");
     for (pos, (g, w)) in got.iter().zip(&want).enumerate() {
         assert_close(g, w, 1e-6, &format!("split qwen4exp pos {pos}"));
     }
@@ -537,7 +545,9 @@ fn qwen4exp_ple_sidecar_overrides_and_works_without_shard_2() {
 
     let dir = common::model_dir("qwen4exp-ple-sidecar");
     let (shard1, shard2, _) = common::write_tiny_qwen4exp_split_gguf(&dir);
-    // Place tokenizer.json under tokenizer-compat/ to exercise Qwen4's HF layout end-to-end.
+    // Remove the root tokenizer.json written by `common::model_dir` so this
+    // test proves `tokenizer-compat/tokenizer.json` fallback is actually used.
+    std::fs::remove_file(dir.join("tokenizer.json")).unwrap();
     std::fs::create_dir_all(dir.join("tokenizer-compat")).unwrap();
     std::fs::write(
         dir.join("tokenizer-compat").join("tokenizer.json"),
@@ -573,12 +583,98 @@ fn qwen4exp_ple_sidecar_overrides_and_works_without_shard_2() {
     // With --ple, shard 1 alone succeeds and produces identical output.
     let without_shard2 = Engine::with_options(
         &shard1,
-        EngineOptions::default().ple_path(Some(sidecar)),
+        EngineOptions::default().ple_path(Some(sidecar.clone())),
     )
     .unwrap();
     let out_no_shard2 = without_shard2.complete_raw("a b c", &opts).unwrap().0;
     assert_eq!(out_override, out_no_shard2);
 
+    // A `--ple` sidecar that carries an explicit `per_layer_token_embd.scale`
+    // alongside the table must load cleanly on an unscaled split model (not
+    // rejected by `split.tensors.count`) and apply the scale.
+    let scaled_sidecar = dir.join("a_scaled_engram.gguf");
+    {
+        use candle_core::quantized::{gguf_file, GgmlDType, QTensor};
+        let mut f = std::fs::File::open(&sidecar).unwrap();
+        let ct = gguf_file::Content::read(&mut f).unwrap();
+        let w = ct.tensor(&mut f, "per_layer_token_embd.weight", &Device::Cpu).unwrap();
+        let scale_t = Tensor::from_vec(vec![0.5f32], &[1], &Device::Cpu).unwrap();
+        let scale_qt = QTensor::quantize(&scale_t, GgmlDType::F32).unwrap();
+        let md: Vec<(&str, &gguf_file::Value)> =
+            ct.metadata.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        gguf_file::write(
+            &mut std::fs::File::create(&scaled_sidecar).unwrap(),
+            &md,
+            &[
+                ("per_layer_token_embd.weight", &w),
+                ("per_layer_token_embd.scale", &scale_qt),
+            ],
+        )
+        .unwrap();
+    }
+    let scaled_eng = Engine::with_options(
+        &shard1,
+        EngineOptions::default().ple_path(Some(scaled_sidecar.clone())),
+    )
+    .unwrap();
+    let _ = scaled_eng.complete_raw("a b c", &opts).unwrap();
+
+    // Directory discovery with `--ple` pointing to a `.gguf` sidecar that sorts
+    // alphabetically before a single-file model must skip the sidecar and select
+    // the model, AND an unscaled sidecar replacing a scaled base table must not
+    // inherit the base table's stale scale.
+    let dir_single = common::model_dir("qwen4exp-dir-ple-exclude");
+    let base_scaled = dir_single.join("z_model.gguf");
+    common::write_tiny_qwen4exp_raw_gguf(&base_scaled, Some(4.0));
+    let unscaled_sidecar = dir_single.join("a_engram.gguf");
+    {
+        use candle_core::quantized::{gguf_file, GgmlDType, QTensor};
+        let t = Tensor::zeros((16, 32), candle_core::DType::F32, &Device::Cpu).unwrap();
+        let qt = QTensor::quantize(&t, GgmlDType::F32).unwrap();
+        gguf_file::write(
+            &mut std::fs::File::create(&unscaled_sidecar).unwrap(),
+            &[],
+            &[("per_layer_token_embd.weight", &qt)],
+        )
+        .unwrap();
+    }
+    let dir_eng = Engine::with_options(
+        &dir_single,
+        EngineOptions::default().ple_path(Some(unscaled_sidecar.clone())),
+    )
+    .unwrap();
+    let _ = dir_eng.complete_raw("a b c", &opts).unwrap();
+
+    // Verify stale scale clearing via `TensorSource::has`: when an unscaled
+    // `--ple` sidecar overrides a scaled base, `per_layer_token_embd.scale` is
+    // reported absent rather than falling back to the base's scale.
+    {
+        let bf = std::fs::File::open(&base_scaled).unwrap();
+        let bm = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&bf).unwrap() });
+        let sf = std::fs::File::open(&unscaled_sidecar).unwrap();
+        let sm = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&sf).unwrap() });
+        let mut cur = std::io::Cursor::new(&bm[..]);
+        let raw_base = joshua::gguf_ext::read_header(&mut cur).unwrap();
+        assert!(raw_base.tensors.contains_key("per_layer_token_embd.scale"));
+        let ct = raw_base.to_candle_content().unwrap();
+        let extra = vec![joshua::tensor_source::ExtraShard::from_mmap(sm, true).unwrap()];
+        let src = joshua::tensor_source::TensorSource {
+            ct,
+            raw: Some(raw_base),
+            reader: bf,
+            device: Device::Cpu,
+            mmap: Some(std::sync::Arc::clone(&bm)),
+            arch: "qwen4exp",
+            extra,
+        };
+        assert!(src.has("per_layer_token_embd.weight"));
+        assert!(
+            !src.has("per_layer_token_embd.scale"),
+            "unscaled --ple override must not inherit base per_layer_token_embd.scale"
+        );
+    }
+
+    std::fs::remove_dir_all(&dir_single).ok();
     std::fs::remove_dir_all(&dir).ok();
 }
 
