@@ -32,7 +32,7 @@ use serde::Serialize;
 use tokenizers::Tokenizer;
 
 use crate::tools::ToolCallFormat;
-use crate::types::{ChatMessage, Tool};
+use crate::types::{ChatMessage, ReasoningEffort, Tool};
 
 /// A chat template extracted from GGUF metadata, plus the special-token
 /// strings templates interpolate.
@@ -176,9 +176,15 @@ impl ChatTemplate {
         let mapped = map_developer_role(messages, Some(&self.source));
         let messages = mapped.as_ref();
         if options.continue_final_message {
-            return self.render_continuation(messages, tools, vars);
+            return self.render_continuation(messages, tools, vars, options.reasoning);
         }
-        self.render_inner(messages, tools, vars, options.add_generation_prompt)
+        self.render_inner(
+            messages,
+            tools,
+            vars,
+            options.add_generation_prompt,
+            options.reasoning,
+        )
     }
 
     /// Render the conversation so the model continues its final message
@@ -197,22 +203,23 @@ impl ChatTemplate {
         messages: &[ChatMessage],
         tools: Option<&[Tool]>,
         vars: &serde_json::Map<String, serde_json::Value>,
+        reasoning: Option<RenderReasoning>,
     ) -> Result<String, String> {
         let Some((last, earlier)) = messages.split_last() else {
-            return self.render_inner(messages, tools, vars, true);
+            return self.render_inner(messages, tools, vars, true, reasoning);
         };
         let sanitized = sanitize_messages(std::slice::from_ref(last), &self.special_tokens);
         let final_text = sanitized[0].content.as_str();
         if final_text.trim().is_empty() {
-            return self.render_inner(earlier, tools, vars, true);
+            return self.render_inner(earlier, tools, vars, true, reasoning);
         }
         let mut marked = messages.to_vec();
         if let Some(last) = marked.last_mut() {
             last.content.push_str(CONTINUATION_MARKER);
         }
-        let rendered = self.render_inner(&marked, tools, vars, false)?;
+        let rendered = self.render_inner(&marked, tools, vars, false, reasoning)?;
         let Some(at) = rendered.rfind(CONTINUATION_MARKER) else {
-            let mut prompt = self.render_inner(earlier, tools, vars, true)?;
+            let mut prompt = self.render_inner(earlier, tools, vars, true, reasoning)?;
             prompt.push_str(final_text);
             return Ok(prompt);
         };
@@ -222,7 +229,7 @@ impl ChatTemplate {
         // template's own copy ends, as transformers does.
         let trailing = &final_text[final_text.trim_end().len()..];
         if !trailing.is_empty() && head.ends_with(trailing) {
-            let plain = self.render_inner(messages, tools, vars, false)?;
+            let plain = self.render_inner(messages, tools, vars, false, reasoning)?;
             if !plain.starts_with(head) {
                 return Ok(head[..head.len() - trailing.len()].to_string());
             }
@@ -236,6 +243,7 @@ impl ChatTemplate {
         tools: Option<&[Tool]>,
         vars: &serde_json::Map<String, serde_json::Value>,
         add_generation_prompt: bool,
+        reasoning: Option<RenderReasoning>,
     ) -> Result<String, String> {
         // A user or tool message may contain the bytes of a control token
         // (e.g. `<|im_start|>`).  The tokenizer splits added special tokens
@@ -288,13 +296,15 @@ impl ChatTemplate {
             Err(Error::new(ErrorKind::InvalidOperation, msg))
         });
         env.add_filter("tojson", tojson);
-        env.add_template("chat", &self.source)
+        let source = rewrite_generation_tags(&self.source);
+        env.add_template("chat", source.as_ref())
             .map_err(|e| format!("chat template failed to parse: {e}"))?;
 
         let mut ctx: BTreeMap<String, Value> = vars
             .iter()
             .map(|(k, v)| (k.clone(), Value::from_serialize(v)))
             .collect();
+        apply_qwen4_reasoning_effort(&self.source, vars, reasoning, &mut ctx);
         ctx.insert(
             "add_generation_prompt".into(),
             Value::from(add_generation_prompt),
@@ -336,6 +346,19 @@ impl ChatTemplate {
     }
 }
 
+/// Raw reasoning controls handed to [`ChatTemplate::render_with_options`] so
+/// templates with richer effort vocabularies (such as Qwen4's `off`/`low`/
+/// `high`/`xhigh`) receive exact levels without breaking the 3-level
+/// `reasoning_template_kwargs` contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RenderReasoning {
+    /// Requested effort level (`None` when unset or explicitly overridden by
+    /// `chat_template_kwargs["reasoning_effort"]`).
+    pub effort: Option<ReasoningEffort>,
+    /// Requested thinking switch (`None` when unset or explicitly overridden).
+    pub enabled: Option<bool>,
+}
+
 /// How a conversation ends in the rendered prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderOptions {
@@ -343,6 +366,9 @@ pub struct RenderOptions {
     pub add_generation_prompt: bool,
     /// Leave the final (assistant) message open for the model to continue.
     pub continue_final_message: bool,
+    /// Optional raw reasoning request controls for template-aware effort
+    /// mapping (see [`RenderReasoning`]).
+    pub reasoning: Option<RenderReasoning>,
 }
 
 impl Default for RenderOptions {
@@ -350,8 +376,178 @@ impl Default for RenderOptions {
         Self {
             add_generation_prompt: true,
             continue_final_message: false,
+            reasoning: None,
         }
     }
+}
+
+/// Whether `source` expects Qwen4's 4-level reasoning effort vocabulary
+/// (`'xhigh'`, `'high'`, `'low'`, `'off'`).
+fn uses_qwen4_effort_vocab(source: &str) -> bool {
+    source.contains("reasoning_effort")
+        && (source.contains("'xhigh'") || source.contains("\"xhigh\""))
+        && (source.contains("'off'") || source.contains("\"off\""))
+}
+
+/// Adapt `reasoning_effort` in `ctx` for Qwen4-style templates that validate
+/// `reasoning_effort in ('xhigh', 'high', 'low', 'off')` and reject
+/// `enable_thinking=false` paired with `reasoning_effort='low'`.
+fn apply_qwen4_reasoning_effort(
+    source: &str,
+    vars: &serde_json::Map<String, serde_json::Value>,
+    reasoning: Option<RenderReasoning>,
+    ctx: &mut BTreeMap<String, Value>,
+) {
+    if !uses_qwen4_effort_vocab(source) {
+        return;
+    }
+    if let Some(r) = reasoning {
+        let level = match (r.effort, r.enabled) {
+            (Some(ReasoningEffort::None), _) | (None, Some(false)) => Some("off"),
+            (Some(ReasoningEffort::Minimal | ReasoningEffort::Low), _) => Some("low"),
+            (Some(ReasoningEffort::Medium | ReasoningEffort::High), _) => Some("high"),
+            (Some(ReasoningEffort::Xhigh | ReasoningEffort::Max), _) => Some("xhigh"),
+            (None, _) => None,
+        };
+        if let Some(level) = level {
+            ctx.insert("reasoning_effort".into(), Value::from(level));
+        }
+        return;
+    }
+    // Direct `render_with_vars` callers that used `reasoning_template_kwargs`
+    // pass `enable_thinking: false` alongside `reasoning_effort: "low"` (from
+    // gpt-oss's 3-level mapping) or `"medium"`. Normalize those so Qwen4's
+    // template validation succeeds instead of raising an exception.
+    let disabled = vars.get("enable_thinking").and_then(|v| v.as_bool()) == Some(false);
+    match vars.get("reasoning_effort").and_then(|v| v.as_str()) {
+        Some("low") if disabled => {
+            ctx.insert("reasoning_effort".into(), Value::from("off"));
+        }
+        Some("medium") => {
+            ctx.insert(
+                "reasoning_effort".into(),
+                Value::from(if disabled { "off" } else { "high" }),
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Rewrite HuggingFace's `{%-? generation -?%}` / `{%-? endgeneration -?%}`
+/// assistant-mask tags into `if true` / `endif` blocks so `minijinja` parses
+/// them while preserving exact Jinja `-`/`+` whitespace-trimming semantics.
+/// Only Jinja `{% ... %}` statement tags are touched; comments `{# ... #}`,
+/// expressions `{{ ... }}`, and literal text are left verbatim.
+fn rewrite_generation_tags(source: &str) -> Cow<'_, str> {
+    if !source.contains("generation") {
+        return Cow::Borrowed(source);
+    }
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+
+    while i + 1 < len {
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        match bytes[i + 1] {
+            b'#' => {
+                // Jinja comment `{# ... #}`
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'#' && bytes[i + 1] == b'}') {
+                    i += 1;
+                }
+                i = (i + 2).min(len);
+            }
+            b'{' => {
+                // Jinja expression `{{ ... }}` (skip strings inside)
+                i = skip_jinja_block(bytes, i + 2, b'}');
+            }
+            b'%' => {
+                let tag_start = i;
+                let tag_end = skip_jinja_block(bytes, i + 2, b'%');
+                if tag_end >= tag_start + 4 && bytes[tag_end - 2] == b'%' && bytes[tag_end - 1] == b'}'
+                {
+                    let inner_start = tag_start + 2;
+                    let inner_end = tag_end - 2;
+                    let mut body_start = inner_start;
+                    let mut body_end = inner_end;
+                    if body_start < body_end
+                        && matches!(bytes[body_start], b'-' | b'+')
+                    {
+                        body_start += 1;
+                    }
+                    if body_end > body_start
+                        && matches!(bytes[body_end - 1], b'-' | b'+')
+                    {
+                        body_end -= 1;
+                    }
+                    let body = source[body_start..body_end].trim();
+                    let replacement = match body {
+                        "generation" => Some("if true"),
+                        "endgeneration" => Some("endif"),
+                        _ => None,
+                    };
+                    if let Some(repl) = replacement {
+                        let buf = out.get_or_insert_with(|| String::with_capacity(len + 16));
+                        buf.push_str(&source[copied..body_start]);
+                        buf.push(' ');
+                        buf.push_str(repl);
+                        buf.push(' ');
+                        buf.push_str(&source[body_end..tag_end]);
+                        copied = tag_end;
+                    }
+                }
+                i = tag_end;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&source[copied..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(source),
+    }
+}
+
+/// Advance past a Jinja `{{ ... }}` (`close = b'}'`) or `{% ... %}`
+/// (`close = b'%'`) block starting right after the opening 2-byte delimiter,
+/// skipping single- and double-quoted string literals.
+fn skip_jinja_block(bytes: &[u8], mut i: usize, close: u8) -> usize {
+    let len = bytes.len();
+    let mut quote: Option<u8> = None;
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == close && i + 1 < len && bytes[i + 1] == b'}' {
+            return i + 2;
+        }
+        i += 1;
+    }
+    len
 }
 
 /// Map OpenAI's `developer` role to `system` when the template does not
@@ -1408,6 +1604,7 @@ mod tests {
     const CONTINUE: RenderOptions = RenderOptions {
         add_generation_prompt: false,
         continue_final_message: true,
+        reasoning: None,
     };
 
     #[test]
@@ -1419,6 +1616,7 @@ mod tests {
             RenderOptions {
                 add_generation_prompt: false,
                 continue_final_message: false,
+                reasoning: None,
             },
         );
         assert_eq!(out, "<|im_start|>user\nHi!<|im_end|>\n");
@@ -1534,5 +1732,165 @@ mod tests {
             t.render(&[msg("user", "hi"), assistant], None).unwrap(),
             "hi|<think>greet</think>Hello|"
         );
+    }
+
+    const QWEN4_35B: &str =
+        include_str!("../tests/fixtures/chat_templates/Qwen4-35B-A3B.jinja");
+
+    #[test]
+    fn qwen4_template_renders_effort_levels_and_generation_tags() {
+        let t = ChatTemplate::new(QWEN4_35B, "", "<|im_end|>");
+        assert_eq!(t.tool_call_format(), Some(ToolCallFormat::Generic));
+
+        // Default effort is high; generation prompt opens compact `<think>`.
+        let m = [msg("user", "Say {% generation %} verbatim.")];
+        let default_prompt = t.render(&m, None).unwrap();
+        assert!(default_prompt.contains("Reasoning effort is set to high."));
+        assert!(default_prompt.contains("Say {% generation %} verbatim."));
+        assert!(default_prompt.ends_with("<|im_start|>assistant\n<think>"));
+
+        // Assistant turn with reasoning + content renders inside generation block.
+        let mut assistant = msg("assistant", "4");
+        assistant.reasoning_content = Some("2+2=4".into());
+        let turn = t
+            .render(&[msg("user", "2+2?"), assistant, msg("user", "sure?")], None)
+            .unwrap();
+        assert!(
+            turn.contains("<|im_start|>assistant\n<think>2+2=4</think>4<|im_end|>\n"),
+            "unexpected assistant turn: {turn}"
+        );
+
+        // RenderReasoning maps every ReasoningEffort cleanly without conflicts.
+        let render_effort = |effort: Option<ReasoningEffort>, enabled: Option<bool>| {
+            let vars = reasoning_template_kwargs(effort, enabled, None);
+            let opts = RenderOptions {
+                reasoning: Some(RenderReasoning { effort, enabled }),
+                ..RenderOptions::default()
+            };
+            t.render_with_options(&[msg("user", "hi")], None, &vars, opts)
+                .unwrap()
+        };
+
+        let off = render_effort(Some(ReasoningEffort::None), None);
+        assert!(off.contains("Reasoning effort is set to off."));
+        assert!(off.ends_with("<|im_start|>assistant\n<think></think>"));
+
+        let disabled = render_effort(None, Some(false));
+        assert_eq!(disabled, off);
+
+        let low = render_effort(Some(ReasoningEffort::Low), None);
+        assert!(low.contains("Reasoning effort is set to low."));
+        assert!(low.ends_with("<|im_start|>assistant\n<think>"));
+
+        let medium = render_effort(Some(ReasoningEffort::Medium), None);
+        assert!(medium.contains("Reasoning effort is set to high."));
+
+        let xhigh = render_effort(Some(ReasoningEffort::Xhigh), None);
+        assert!(xhigh.contains("Reasoning effort is set to xhigh."));
+
+        let max = render_effort(Some(ReasoningEffort::Max), None);
+        assert!(max.contains("Reasoning effort is set to xhigh."));
+
+        // Direct `render_with_vars` caller using `reasoning_template_kwargs`
+        // (without `RenderOptions::reasoning`) must not hit Qwen4's conflict error.
+        let direct_off = t
+            .render_with_vars(
+                &[msg("user", "hi")],
+                None,
+                &reasoning_template_kwargs(None, Some(false), None),
+            )
+            .unwrap();
+        assert_eq!(direct_off, off);
+
+        let direct_medium = t
+            .render_with_vars(
+                &[msg("user", "hi")],
+                None,
+                &reasoning_template_kwargs(Some(ReasoningEffort::Medium), None, None),
+            )
+            .unwrap();
+        assert_eq!(direct_medium, medium);
+
+        // Explicit `chat_template_kwargs` override still passes through verbatim.
+        let mut explicit = serde_json::Map::new();
+        explicit.insert("reasoning_effort".into(), serde_json::Value::from("low"));
+        let out = t
+            .render_with_vars(&[msg("user", "hi")], None, &explicit)
+            .unwrap();
+        assert!(out.contains("Reasoning effort is set to low."));
+    }
+
+    #[test]
+    fn qwen4_template_renders_tools_sorts_results_and_splits_compact_think() {
+        let t = ChatTemplate::new(QWEN4_35B, "", "<|im_end|>");
+        let tools = vec![Tool {
+            tool_type: "function".into(),
+            function: crate::types::FunctionDef {
+                name: "get_weather".into(),
+                description: Some("Get weather".into()),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                })),
+            },
+        }];
+        let mut call_msg = msg("assistant", "");
+        call_msg.tool_calls = Some(serde_json::json!([
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "arguments": r#"{"city":"Tokyo"}"#
+                }
+            },
+            {
+                "id": "call_2",
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "arguments": r#"{"city":"Paris"}"#
+                }
+            }
+        ]));
+        // Supply tool results in reverse order; template sorts by tool_call_id.
+        let mut r2 = msg("tool", "18C");
+        r2.tool_call_id = Some("call_2".into());
+        let mut r1 = msg("tool", "22C");
+        r1.tool_call_id = Some("call_1".into());
+
+        let rendered = t
+            .render(&[msg("user", "weather?"), call_msg, r2, r1], Some(&tools))
+            .unwrap();
+        let p1 = rendered
+            .find("<|im_start|>tool\n22C\n<|im_end|>\n")
+            .expect("first tool result");
+        let p2 = rendered
+            .find("<|im_start|>tool\n18C\n<|im_end|>\n")
+            .expect("second tool result");
+        assert!(p1 < p2, "tool results must be sorted by tool_call_id");
+
+        // Compact `<think>...</think>` reasoning + qwen3_coder XML tool call.
+        let fmt = crate::reasoning::ReasoningFormat::detect(Some(QWEN4_35B), &|_| false);
+        assert!(fmt.prompt_opens_reasoning(&rendered));
+        let off_prompt = t
+            .render_with_vars(
+                &[msg("user", "hi")],
+                None,
+                &reasoning_template_kwargs(None, Some(false), None),
+            )
+            .unwrap();
+        assert!(!fmt.prompt_opens_reasoning(&off_prompt));
+
+        let output = "Checking weather</think><tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>";
+        let (reasoning, answer) = crate::reasoning::split(&fmt, true, output);
+        assert_eq!(reasoning.as_deref(), Some("Checking weather"));
+        let (content, calls) =
+            crate::tools::parse_tool_calls(ToolCallFormat::Generic, &tools, &answer);
+        assert!(content.is_empty());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments, r#"{"city":"Tokyo"}"#);
     }
 }

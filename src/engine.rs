@@ -2326,20 +2326,13 @@ impl Engine {
 
         tracing::info!("Loading model from {:?}", gguf_path);
 
-        // Locate tokenizer.json in the same directory as the GGUF file.
+        // Locate tokenizer.json in the same directory as the GGUF file (or under
+        // `tokenizer-compat/tokenizer.json`, as Qwen4-35B-A3B ships it).
         let model_dir = gguf_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let tokenizer_path = model_dir.join("tokenizer.json");
-        if !tokenizer_path.exists() {
-            return Err(JoshuaError::ModelLoad(format!(
-                "tokenizer.json not found at {:?}.\n\
-                 Place it alongside the .gguf file \
-                 (download from the model's HuggingFace repository).",
-                tokenizer_path
-            )));
-        }
+        let tokenizer_path = resolve_tokenizer_path(&model_dir)?;
 
         let tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| JoshuaError::ModelLoad(format!("tokenizer load failed: {e}")))?;
@@ -4626,9 +4619,18 @@ impl Engine {
     ) -> Result<RenderedChat> {
         self.check_request_template(options)?;
         let continues = Self::continues_final_message(messages, options);
+        let reasoning = if options.reasoning_effort.is_some() || options.enable_thinking.is_some() {
+            Some(crate::template::RenderReasoning {
+                effort: options.reasoning_effort,
+                enabled: options.enable_thinking,
+            })
+        } else {
+            None
+        };
         let render = crate::template::RenderOptions {
             add_generation_prompt: options.add_generation_prompt && !continues,
             continue_final_message: continues,
+            reasoning,
         };
         let vars = &options.chat_template_kwargs;
         // A rendered chat template already contains every special token
@@ -9186,6 +9188,25 @@ fn default_hugepage_bytes() -> usize {
     FALLBACK
 }
 
+/// Locate `tokenizer.json` in `model_dir`, falling back to
+/// `model_dir/tokenizer-compat/tokenizer.json` (used by `Qwen/Qwen4-35B-A3B`).
+fn resolve_tokenizer_path(model_dir: &Path) -> Result<PathBuf> {
+    let direct = model_dir.join("tokenizer.json");
+    if direct.exists() {
+        return Ok(direct);
+    }
+    let compat = model_dir.join("tokenizer-compat").join("tokenizer.json");
+    if compat.exists() {
+        return Ok(compat);
+    }
+    Err(JoshuaError::ModelLoad(format!(
+        "tokenizer.json not found at {:?} (or {:?}).\n\
+         Place it alongside the .gguf file \
+         (download from the model's HuggingFace repository).",
+        direct, compat
+    )))
+}
+
 /// Walk `dir` and return the first `.gguf` file found.
 /// Find the single `.gguf` file in a model directory.
 pub fn find_gguf_in_dir(dir: &Path) -> Result<PathBuf> {
@@ -12603,6 +12624,28 @@ mod tests {
         // Remote URLs are not fetched (no SSRF).
         assert!(load_image_bytes("http://169.254.169.254/").is_err());
         assert!(load_image_bytes("https://example.com/x.png").is_err());
+    }
+
+    #[test]
+    fn resolve_tokenizer_path_falls_back_to_tokenizer_compat() {
+        let dir = std::env::temp_dir().join(format!(
+            "joshua-tok-compat-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let compat_dir = dir.join("tokenizer-compat");
+        std::fs::create_dir_all(&compat_dir).unwrap();
+        let compat_tok = compat_dir.join("tokenizer.json");
+        std::fs::write(&compat_tok, b"{}").unwrap();
+
+        assert_eq!(resolve_tokenizer_path(&dir).unwrap(), compat_tok);
+
+        // Root `tokenizer.json` wins when present.
+        let root_tok = dir.join("tokenizer.json");
+        std::fs::write(&root_tok, b"{}").unwrap();
+        assert_eq!(resolve_tokenizer_path(&dir).unwrap(), root_tok);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

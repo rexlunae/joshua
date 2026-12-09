@@ -1481,6 +1481,8 @@ async fn main() -> anyhow::Result<()> {
                 temperature,
                 seed,
                 chat_template_kwargs,
+                reasoning_effort,
+                enable_thinking,
                 ..engine.default_generation_options()
             };
             let (text, usage, prefill_tps, decode_tps) = engine.complete(&messages, &options)?;
