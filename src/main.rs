@@ -536,7 +536,8 @@ impl ModelLoadArgs {
     /// follows the model's size against RAM ([`cache_plan`]).  Without a
     /// model both stay off.
     fn with_cache_plan(&self, opts: EngineOptions, model: Option<&Path>) -> EngineOptions {
-        let (auto_pin, auto_prefetch) = model.map_or((false, false), cache_plan);
+        let (auto_pin, auto_prefetch) =
+            model.map_or((false, false), |m| cache_plan(m, self.ple.as_deref()));
         opts.pin_hot_weights(self.pin_hot_weights.unwrap_or(auto_pin))
             .prefetch_whole_model(self.prefetch_model.unwrap_or(auto_prefetch))
     }
@@ -1659,15 +1660,15 @@ fn total_ram_bytes() -> Option<u64> {
 }
 
 /// Size in bytes of the model file (a directory argument is resolved to the
-/// `.gguf` inside it).
-fn model_file_size(model: &Path) -> Option<u64> {
+/// `.gguf` inside it, excluding any configured `--ple` sidecar).
+fn model_file_size(model: &Path, exclude: Option<&Path>) -> Option<u64> {
     if joshua::engine::is_sllm_path(model) {
         return None;
     }
     if model.is_file() {
         return model.metadata().ok().map(|m| m.len());
     }
-    joshua::find_gguf_in_dir(model)
+    joshua::engine::find_gguf_in_dir_excluding(model, exclude)
         .ok()
         .and_then(|p| p.metadata().ok())
         .map(|m| m.len())
@@ -1747,8 +1748,8 @@ fn startup_model_is_managed(sllm: bool, model: &Path, root: &Path) -> anyhow::Re
 /// Auto decisions for the page-cache options, from the model size vs RAM:
 /// `(pin_hot_weights, prefetch_whole_model)`.  Logged so operators see which
 /// way the auto-resolution went and why.
-fn cache_plan(model: &Path) -> (bool, bool) {
-    let file = model_file_size(model);
+fn cache_plan(model: &Path, exclude: Option<&Path>) -> (bool, bool) {
+    let file = model_file_size(model, exclude);
     let ram = total_ram_bytes();
     match cache_plan_for(file, ram) {
         plan @ (true, false) => {
@@ -2111,5 +2112,28 @@ mod tests {
         if let Some(bytes) = total_ram_bytes() {
             assert!(bytes > 0, "reported RAM must be positive");
         }
+    }
+
+    /// Directory page-cache sizing excludes a configured `--ple` `.gguf`
+    /// sidecar even when it sorts alphabetically before the model file.
+    #[test]
+    fn model_file_size_excludes_ple_sidecar() {
+        let dir = std::env::temp_dir().join(format!(
+            "joshua-main-ple-size-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sidecar = dir.join("a_engram.gguf");
+        let model = dir.join("z_model.gguf");
+        std::fs::write(&sidecar, vec![0u8; 64]).unwrap();
+        std::fs::write(&model, vec![0u8; 4096]).unwrap();
+
+        assert_eq!(model_file_size(&dir, Some(&sidecar)), Some(4096));
+        assert_eq!(
+            cache_plan_for(model_file_size(&dir, Some(&sidecar)), Some(1024)),
+            (true, false)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -9554,7 +9554,9 @@ pub fn find_gguf_in_dir(dir: &Path) -> Result<PathBuf> {
     find_gguf_in_dir_excluding(dir, None)
 }
 
-fn find_gguf_in_dir_excluding(dir: &Path, exclude: Option<&Path>) -> Result<PathBuf> {
+/// Like [`find_gguf_in_dir`], excluding an explicitly configured sidecar path
+/// (e.g. `--ple`) so a `.gguf` sidecar sorting before the model is not chosen.
+pub fn find_gguf_in_dir_excluding(dir: &Path, exclude: Option<&Path>) -> Result<PathBuf> {
     let excluded_canon = exclude.and_then(|p| std::fs::canonicalize(p).ok());
     let is_excluded = |path: &Path| -> bool {
         let Some(ex) = exclude else {
