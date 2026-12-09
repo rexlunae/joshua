@@ -1536,26 +1536,7 @@ impl Engram {
     }
 }
 
-/// Engram residency, reported **separately** from the routed-expert cache.
-///
-/// The engram tables are latency-tolerant hash gathers an independent
-/// placement policy runs, so their residency is never folded into the
-/// expert-cache residency numbers.  They are always resolved straight from the
-/// mmap mapping (no Tier-1 VRAM slot, no Tier-2 host-slot budget); `tier`
-/// records whether a working subset was promoted to RAM (`PromoteToRam`) or
-/// pinned to storage (`ResolveFromMmap`, the default).
-#[derive(Debug, Clone)]
-pub struct EngramResidencyReport {
-    /// The resolved residency for this model (see
-    /// [`crate::placement::EngramResidency`]).
-    pub tier: crate::placement::EngramResidency,
-    /// Number of engram layers (each with its own mapped table).
-    pub layers: usize,
-    /// Total mapped bytes of every engram table (0 when not mmap-backed).
-    pub bytes_total: u64,
-    /// Memory resident now, when the kernel reports it (`None` off Linux).
-    pub resident_bytes: Option<u64>,
-}
+pub use crate::placement::EngramResidencyReport;
 
 // ─── Quantized-rotation helpers ─────────────────────────────────────────────
 

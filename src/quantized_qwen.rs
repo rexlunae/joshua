@@ -821,6 +821,8 @@ impl Attention {
 
 /// The Q/K/V + `z` input projection of a DeltaNet layer.
 enum DeltaInput {
+    /// Merged `attn_qkv_gate` (`[q ‖ k ‖ v ‖ z]`, llama.cpp #31028).
+    Fused(Weight),
     /// `attn_qkv` (`[q ‖ k ‖ v]`) plus `attn_gate` (`z`).
     Split { qkv: Weight, z: Weight },
     /// Legacy `ssm_in`: per key head `[q, k, v, z]`, regrouped at run time.
@@ -831,6 +833,9 @@ enum DeltaInput {
 enum BetaAlpha {
     /// Qwen3-Next `ssm_ba`: per key head `[β × r, α × r]`, `r = n_v / n_k`.
     Fused(Weight),
+    /// Qwen3.5 / Qwen4 `ssm_beta_alpha`: concatenated `[β | α]` (llama.cpp
+    /// #31028).
+    Cat(Weight),
     /// Qwen3.5 `ssm_beta` / `ssm_alpha`.
     Split { beta: Weight, alpha: Weight },
 }
@@ -987,7 +992,9 @@ struct GatedDeltaNet {
 impl GatedDeltaNet {
     fn load<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result<Self> {
         let ssm = cfg.ssm.clone().expect("recurrent layer without ssm config");
-        let input = if rd.has(&format!("{p}.attn_qkv.weight")) {
+        let input = if rd.has(&format!("{p}.attn_qkv_gate.weight")) {
+            DeltaInput::Fused(rd.qmatmul(&format!("{p}.attn_qkv_gate.weight"))?)
+        } else if rd.has(&format!("{p}.attn_qkv.weight")) {
             DeltaInput::Split {
                 qkv: rd.qmatmul(&format!("{p}.attn_qkv.weight"))?,
                 z: rd.qmatmul(&format!("{p}.attn_gate.weight"))?,
@@ -995,7 +1002,9 @@ impl GatedDeltaNet {
         } else {
             DeltaInput::Legacy(rd.qmatmul(&format!("{p}.ssm_in.weight"))?)
         };
-        let ba = if rd.has(&format!("{p}.ssm_ba.weight")) {
+        let ba = if rd.has(&format!("{p}.ssm_beta_alpha.weight")) {
+            BetaAlpha::Cat(rd.qmatmul(&format!("{p}.ssm_beta_alpha.weight"))?)
+        } else if rd.has(&format!("{p}.ssm_ba.weight")) {
             BetaAlpha::Fused(rd.qmatmul(&format!("{p}.ssm_ba.weight"))?)
         } else {
             BetaAlpha::Split {
@@ -1024,6 +1033,15 @@ impl GatedDeltaNet {
     fn project(&self, xs: &Tensor) -> Result<(Tensor, Tensor)> {
         let c = &self.ssm;
         match &self.input {
+            DeltaInput::Fused(w) => {
+                let y = w.forward(xs)?;
+                let conv_dim = c.conv_dim();
+                let value_dim = c.value_dim();
+                Ok((
+                    y.narrow(D::Minus1, 0, conv_dim)?.contiguous()?,
+                    y.narrow(D::Minus1, conv_dim, value_dim)?.contiguous()?,
+                ))
+            }
             DeltaInput::Split { qkv, z } => Ok((qkv.forward(xs)?, z.forward(xs)?)),
             DeltaInput::Legacy(w) => {
                 let t = xs.dim(0)?;
@@ -1051,6 +1069,13 @@ impl GatedDeltaNet {
                 (
                     y.narrow(2, 0, r)?.contiguous()?.reshape((t, c.n_v_heads))?,
                     y.narrow(2, r, r)?.contiguous()?.reshape((t, c.n_v_heads))?,
+                )
+            }
+            BetaAlpha::Cat(w) => {
+                let y = w.forward(xs)?;
+                (
+                    y.narrow(D::Minus1, 0, c.n_v_heads)?,
+                    y.narrow(D::Minus1, c.n_v_heads, c.n_v_heads)?,
                 )
             }
             BetaAlpha::Split { beta, alpha } => (beta.forward(xs)?, alpha.forward(xs)?),
@@ -1673,6 +1698,8 @@ pub struct Weights {
     n_expert: usize,
     /// The NextN / MTP draft block, when the file has one.
     mtp: Option<Mtp>,
+    /// Resolved PLE / engram residency tier (`qwen4exp`).
+    engram_residency: crate::placement::EngramResidency,
     /// The decode megakernel, when requested and the model fits it (see
     /// [`crate::megakernel`]).
     mega: Option<crate::megakernel::Plan>,
@@ -1750,7 +1777,7 @@ impl Mtp {
                 b: None,
             },
             head_norm: rd.rms_norm_opt(&format!("{p}.nextn.shared_head_norm.weight"), cfg.rms_eps)?,
-            layer: load_layer(rd, cfg, cfg.n_layer, n_embd, rope)?,
+            layer: load_layer(rd, cfg, cfg.n_layer, n_embd, rope, false)?,
         }))
     }
 }
@@ -2045,6 +2072,31 @@ fn split_experts<R: Read + Seek>(
     name: &str,
     n_expert: usize,
 ) -> Result<Vec<ExpertPart>> {
+    // Raw-format routed experts (IQ4_XS, IQ3_S, MXFP4, … in Unsloth dynamic
+    // quants): borrow each expert slice directly from the mapping on CPU and
+    // decode inside the matmul, matching `quantized_deepseek2` / `nemotron`.
+    if let Some(info) = rd.raw_info(name).cloned() {
+        let src = &mut rd.src;
+        let raw = src.raw.as_ref().expect("raw_info implies a raw header");
+        let split = crate::with_raw_block!(info.dtype, B => {
+            crate::moe::split_raw_experts::<B, R>(
+                src.arch,
+                raw,
+                &mut src.reader,
+                src.mmap.as_ref(),
+                &rd.expert_device,
+                name,
+                &info,
+                n_expert,
+            )
+        });
+        if let Some(experts) = split {
+            return experts?
+                .into_iter()
+                .map(|b| Ok((Weight::Candle(QMatMul::from_qtensor(b.tensor)?), b.prefetch)))
+                .collect();
+        }
+    }
     let et = rd.expert_tensor(name, n_expert)?;
     let host_experts = rd.expert_device.is_cpu();
     let candle = |qt: QTensor| -> Result<Weight> { Ok(Weight::Candle(QMatMul::from_qtensor(qt)?)) };
@@ -2462,21 +2514,88 @@ impl ModelWeights {
         mmap: Option<Arc<memmap2::Mmap>>,
         device_expert_cache_bytes: Option<u64>,
     ) -> Result<Self> {
-        let parts = load_parts(ct, raw, reader, device, expert_device, mmap,
-            device_expert_cache_bytes, None)?;
-        Ok(Self::from_weights(Weights {
-            arch: parts.arch,
-            tok_embeddings: parts.tok_embeddings.expect("full-model embedding"),
-            layers: parts.layers,
-            norm: parts.norm.expect("full-model norm"),
-            output: parts.output.expect("full-model head"),
-            streams: parts.streams,
-            device: device.clone(),
-            residency: parts.residency,
-            n_expert: parts.n_expert,
-            mtp: parts.mtp,
-            mega: None,
-        }.with_megakernel()))
+        Self::from_gguf_mmap_placed_with_engram(
+            ct,
+            raw,
+            reader,
+            device,
+            expert_device,
+            mmap,
+            device_expert_cache_bytes,
+            crate::placement::EngramTier::Auto,
+        )
+    }
+
+    /// [`ModelWeights::from_gguf_mmap_placed`] plus the `--engram-tier` policy
+    /// controlling whether `qwen4exp`'s CPU-mmap PLE table is prefetched into
+    /// RAM at load or demand-paged from storage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_gguf_mmap_placed_with_engram<R: Read + Seek>(
+        ct: gguf_file::Content,
+        raw: Option<GgufHeader>,
+        reader: &mut R,
+        device: &Device,
+        expert_device: &Device,
+        mmap: Option<Arc<memmap2::Mmap>>,
+        device_expert_cache_bytes: Option<u64>,
+        engram_tier: crate::placement::EngramTier,
+    ) -> Result<Self> {
+        let parts = load_parts(
+            ct,
+            raw,
+            reader,
+            device,
+            expert_device,
+            mmap,
+            device_expert_cache_bytes,
+            engram_tier,
+            None,
+        )?;
+        Ok(Self::from_weights(
+            Weights {
+                arch: parts.arch,
+                tok_embeddings: parts.tok_embeddings.expect("full-model embedding"),
+                layers: parts.layers,
+                norm: parts.norm.expect("full-model norm"),
+                output: parts.output.expect("full-model head"),
+                streams: parts.streams,
+                device: device.clone(),
+                residency: parts.residency,
+                n_expert: parts.n_expert,
+                mtp: parts.mtp,
+                engram_residency: parts.engram_residency,
+                mega: None,
+            }
+            .with_megakernel(),
+        ))
+    }
+
+    /// PLE n-gram table residency for `qwen4exp` models (`None` when the model
+    /// has no PLE layer).
+    pub fn engram_residency(&self) -> Option<crate::placement::EngramResidencyReport> {
+        let w = self.weights();
+        let mut layers = 0usize;
+        let mut bytes_total = 0u64;
+        let mut resident: Option<u64> = Some(0);
+        for layer in &w.layers {
+            if let Residual::Hyper { ple: Some(ple), .. } = &layer.residual {
+                layers += 1;
+                bytes_total = bytes_total.saturating_add(ple.mapped_bytes());
+                resident = match (resident, ple.resident_bytes()) {
+                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                    _ => None,
+                };
+            }
+        }
+        if layers == 0 {
+            return None;
+        }
+        Some(crate::placement::EngramResidencyReport {
+            tier: w.engram_residency,
+            layers,
+            bytes_total,
+            resident_bytes: resident,
+        })
     }
 }
 
@@ -2491,8 +2610,10 @@ struct LoadedParts {
     residency: Arc<dyn crate::residency::ExpertResidency>,
     n_expert: usize,
     mtp: Option<Mtp>,
+    engram_residency: crate::placement::EngramResidency,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_parts<R: Read + Seek>(
     ct: gguf_file::Content,
     raw: Option<GgufHeader>,
@@ -2501,6 +2622,7 @@ fn load_parts<R: Read + Seek>(
     expert_device: &Device,
     mmap: Option<Arc<memmap2::Mmap>>,
     device_expert_cache_bytes: Option<u64>,
+    engram_tier: crate::placement::EngramTier,
     range: Option<std::ops::Range<usize>>,
 ) -> Result<LoadedParts> {
         let arch = crate::model::Architecture::arch_name(&ct.metadata).unwrap_or_default();
@@ -2518,13 +2640,14 @@ fn load_parts<R: Read + Seek>(
             }
         }
         let owned = range.clone().unwrap_or(0..cfg.n_layer);
-        // Zero-copy Metal: bind the mapped weights into no-copy GPU buffers
-        // so quantized weights are never uploaded.  Best effort — if the
-        // mapping is not page-aligned or the device refuses the buffers, fall
-        // back to candle's copying path.  Chunk boundaries follow tensor
-        // boundaries so no weight straddles two buffers.
+        // Zero-copy Metal: bind the mapped dense (and, when on device, expert)
+        // weights into no-copy GPU buffers so quantized weights are never
+        // uploaded. Decoupled from `expert_device` so unified-memory Macs keep
+        // zero-copy Metal for dense weights even when raw-dtype routed experts
+        // stay on the CPU (`split_experts` gates its ZcWeight branch on
+        // `!host_experts`).
         let zc = match (&device, &mmap) {
-            (Device::Metal(md), Some(mmap)) if !expert_device.is_cpu() => {
+            (Device::Metal(md), Some(mmap)) => {
                 match ZcContext::new_for_tensors(md, mmap.clone(), &ct.tensor_infos, ct.tensor_data_offset)
                 {
                     Ok(zc) => {
@@ -2585,10 +2708,22 @@ fn load_parts<R: Read + Seek>(
         };
 
         // Kept quantized: dequantizing the table to f32 costs vocab × hidden
-        // × 4 bytes of anonymous memory per instance (1.2 GiB on 30B-A3B).
+        // × 4 bytes of anonymous memory per instance (1.2–2.0 GiB).  When
+        // `token_embd.weight` uses a non-candle raw dtype (e.g., `IQ4_NL` in
+        // Unsloth Qwen4-35B-A3B UD-Q4_K_XL) on an accelerator, borrow it on
+        // CPU mmap and transfer only the gathered rows to `device`.
         let tok_embeddings = if owned.start == 0 {
-            Some(TokenEmbedding::load(rd.qtensor("token_embd.weight")?, device)?)
-        } else { None };
+            if !device.is_cpu() && rd.raw_dtype("token_embd.weight").is_some() {
+                Some(TokenEmbedding::load_host(
+                    rd.qtensor_on_cpu("token_embd.weight")?,
+                    device,
+                )?)
+            } else {
+                Some(TokenEmbedding::load(rd.qtensor("token_embd.weight")?, device)?)
+            }
+        } else {
+            None
+        };
         let n_embd = match &tok_embeddings {
             Some(t) => t.hidden()?,
             None => crate::gguf_meta::Meta::new(&rd.src.ct.metadata, cfg.arch)
@@ -2612,9 +2747,22 @@ fn load_parts<R: Read + Seek>(
 
         let rope = Arc::new(cfg.rope(device)?);
 
+        let engram_residency = crate::placement::resolve_engram_residency(
+            engram_tier,
+            crate::placement::available_ram_bytes(),
+        );
+        let promote_engram = engram_residency == crate::placement::EngramResidency::PromoteToRam;
+
         let mut layers = Vec::with_capacity(owned.len());
         for layer_idx in owned {
-            layers.push(load_layer(&mut rd, &cfg, layer_idx, n_embd, &rope)?);
+            layers.push(load_layer(
+                &mut rd,
+                &cfg,
+                layer_idx,
+                n_embd,
+                &rope,
+                promote_engram,
+            )?);
         }
         let mtp = if range.is_none() { Mtp::load(&mut rd, &cfg, n_embd, &rope)? } else { None };
 
@@ -2638,6 +2786,7 @@ fn load_parts<R: Read + Seek>(
             residency,
             n_expert: cfg.n_expert,
             mtp,
+            engram_residency,
         })
 }
 
@@ -2650,6 +2799,7 @@ fn load_layer<R: Read + Seek>(
     layer_idx: usize,
     n_embd: usize,
     rope: &Arc<Rope>,
+    promote_engram: bool,
 ) -> Result<Layer> {
     let p = format!("blk.{layer_idx}");
     let residual = match cfg.hyper {
@@ -2657,9 +2807,15 @@ fn load_layer<R: Read + Seek>(
             attn: HyperMix::load(rd, &format!("{p}.hc_attn"), hc, n_embd, cfg.rms_eps)?,
             ffn: HyperMix::load(rd, &format!("{p}.hc_ffn"), hc, n_embd, cfg.rms_eps)?,
             ple: match &cfg.ple {
-                Some(pc) if pc.layer == layer_idx => {
-                    Some(Ple::load(rd, pc, &p, hc, n_embd, cfg.rms_eps)?)
-                }
+                Some(pc) if pc.layer == layer_idx => Some(Ple::load(
+                    rd,
+                    pc,
+                    &p,
+                    hc,
+                    n_embd,
+                    cfg.rms_eps,
+                    promote_engram,
+                )?),
                 _ => None,
             },
         },
@@ -2705,8 +2861,17 @@ impl CpuPipelineWeights {
         mmap: Option<Arc<memmap2::Mmap>>,
         range: std::ops::Range<usize>,
     ) -> Result<Self> {
-        let parts = load_parts(header.to_candle_content().map_err(candle_core::Error::wrap)?, Some(header), reader,
-            &Device::Cpu, &Device::Cpu, mmap, None, Some(range))?;
+        let parts = load_parts(
+            header.to_candle_content().map_err(candle_core::Error::wrap)?,
+            Some(header),
+            reader,
+            &Device::Cpu,
+            &Device::Cpu,
+            mmap,
+            None,
+            crate::placement::EngramTier::Auto,
+            Some(range),
+        )?;
         Ok(Self { parts })
     }
 

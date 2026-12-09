@@ -112,7 +112,7 @@ fn qwen_family_clear_resets_all_state() {
         let model = dir.join("model.gguf");
         common::write_tiny_qwen_gguf(&model, arch);
 
-        let mut m = load(&model);
+        let mut m = common::load_model(&model, true);
         assert!(m.supports_kv_clear(), "{arch}");
         let fresh = logits(&mut m, &[3, 8, 1], 0);
         let _ = logits(&mut m, &[5, 6], 3);
@@ -183,7 +183,7 @@ fn qwen_recurrent_verify_rollback_matches_incremental_decode() {
 
             // Subject: one multi-position verification pass over all `n` draft
             // tokens, roll it back to `keep`, then decode the same continuation.
-            let mut m = load(&model);
+            let mut m = common::load_model(&model, true);
             let input = Tensor::new(&draft[..n], &Device::Cpu).unwrap().unsqueeze(0).unwrap();
             m.forward_all_logits(&input, 0).unwrap();
             assert!(
@@ -215,7 +215,7 @@ fn qwen_family_truncation_support_matches_state_kind() {
         let model = dir.join("model.gguf");
         common::write_tiny_qwen_gguf(&model, arch);
 
-        let mut m = load(&model);
+        let mut m = common::load_model(&model, true);
         assert_eq!(m.supports_kv_truncate(), !recurrent, "{arch}");
         // Every architecture here snapshots its running state — the DeltaNet
         // matrices, the PLE conv window, the QSA indexer keys — so all of them
@@ -334,6 +334,105 @@ fn qwen4exp_matches_llama_cpp_reference_at_every_position() {
         assert_close(g, w, 1e-6, &format!("qwen4exp position {pos} vs llama.cpp reference"));
     }
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `qwen4exp` with merged weights (`hc_*_down_inject`, `attn_qkv_gate`,
+/// `ssm_beta_alpha`, plus optional fused full-attention `attn_qkv`, matching
+/// llama.cpp #31028/#33853) must match `qwen4exp_reference_logits.txt` at
+/// every position.
+#[test]
+fn qwen4exp_merged_tensors_match_reference_at_every_position() {
+    let tokens = [1u32, 4, 2, 7, 5, 9, 3, 6, 8, 4, 1];
+    let golden = include_str!("data/qwen4exp_reference_logits.txt");
+    let want: Vec<Vec<f32>> = golden
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .map(|l| l.split_whitespace().map(|x| x.parse().unwrap()).collect())
+        .collect();
+
+    for fused_full_qkv in [false, true] {
+        let dir = common::model_dir(&format!("qwen4exp-merged-{fused_full_qkv}"));
+        let model = dir.join("model.gguf");
+        common::write_tiny_qwen4exp_merged_gguf(&model, fused_full_qkv);
+        let mut m = common::load_model(&model, true);
+        let input = Tensor::new(&tokens[..], &Device::Cpu).unwrap().unsqueeze(0).unwrap();
+        let got: Vec<Vec<f32>> = m
+            .forward_all_logits(&input, 0)
+            .unwrap()
+            .squeeze(0)
+            .unwrap()
+            .to_vec2()
+            .unwrap();
+        for (pos, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert_close(
+                g,
+                w,
+                1e-6,
+                &format!("qwen4exp merged(fused_qkv={fused_full_qkv}) pos {pos}"),
+            );
+        }
+        // Engram / PLE residency must report the mapped PLE table separately.
+        let report = m.engram_residency().expect("qwen4exp PLE residency");
+        assert_eq!(report.layers, 1);
+        assert!(report.bytes_total > 0, "mapped PLE bytes must be positive");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// Dense `qwen4exp` (`expert_count = 0`, llama.cpp #33626) and raw-block
+/// `IQ4_NL` PLE (with `.scale`) + `IQ4_NL` `token_embd` + `IQ4_NL` routed
+/// experts all produce identical logits across prefill and incremental decode.
+#[test]
+fn qwen4exp_dense_and_raw_experts_prefill_matches_decode() {
+    let tokens = [1u32, 4, 2, 7, 5, 9, 3, 6];
+
+    // Dense qwen4exp.
+    let dir = common::model_dir("qwen4exp-dense");
+    let model = dir.join("model.gguf");
+    common::write_tiny_qwen4exp_dense_gguf(&model);
+    let mut whole = load(&model);
+    let want = logits(&mut whole, &tokens, 0);
+    let mut step = whole.new_session().unwrap();
+    let mut last = Vec::new();
+    for (i, &t) in tokens.iter().enumerate() {
+        last = logits(&mut step, &[t], i);
+    }
+    assert_close(&last, &want, 1e-5, "qwen4exp dense prefill vs decode");
+    std::fs::remove_dir_all(&dir).ok();
+
+    // Raw IQ4_NL token_embd + IQ4_NL PLE (with scale) + IQ4_NL routed experts.
+    let dir_a = common::model_dir("qwen4exp-raw-unscaled");
+    let model_a = dir_a.join("model.gguf");
+    common::write_tiny_qwen4exp_raw_gguf(&model_a, None);
+    let mut raw_a = common::load_model(&model_a, true);
+    let want_a = logits(&mut raw_a, &tokens, 0);
+    let mut step_a = raw_a.new_session().unwrap();
+    let mut last_a = Vec::new();
+    for (i, &t) in tokens.iter().enumerate() {
+        last_a = logits(&mut step_a, &[t], i);
+    }
+    assert_close(&last_a, &want_a, 1e-5, "qwen4exp raw prefill vs decode");
+    let report = raw_a.engram_residency().expect("raw PLE residency");
+    assert_eq!(report.layers, 1);
+    assert!(report.bytes_total > 0);
+
+    // Non-unit `per_layer_token_embd.scale` must measurably change outputs.
+    let dir_b = common::model_dir("qwen4exp-raw-scaled");
+    let model_b = dir_b.join("model.gguf");
+    common::write_tiny_qwen4exp_raw_gguf(&model_b, Some(2.5));
+    let mut raw_b = common::load_model(&model_b, true);
+    let want_b = logits(&mut raw_b, &tokens, 0);
+    let max_diff = want_a
+        .iter()
+        .zip(&want_b)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff > 1e-3,
+        "per_layer_token_embd.scale must affect logits (max_diff={max_diff})"
+    );
+    std::fs::remove_dir_all(&dir_a).ok();
+    std::fs::remove_dir_all(&dir_b).ok();
 }
 
 /// The layer-streaming prefill (layer-outer, chunk-inner) reproduces a

@@ -2542,10 +2542,14 @@ impl Engine {
         let expert_device_bytes = footprint.experts;
         let expert_bytes = expert_device_bytes;
         // Architectures whose loader keeps the experts on the CPU no matter
-        // what (deepseek4 off OpenCL: IQ2_XXS has a kernel only there) are
-        // resolved as host placement so the device accounting below matches
-        // what the loader actually uploads.
-        let experts_host_only = arch.is_some_and(|a| a.experts_always_on_host_for(&device));
+        // what (deepseek4 off OpenCL, or any native loader whose routed experts
+        // use a raw GGUF dtype such as IQ4_XS/IQ3_S/MXFP4 that runs through
+        // `split_raw_experts` on CPU) are resolved as host placement so the
+        // device accounting below matches what the loader actually uploads.
+        let raw_routed_experts = arch.is_some_and(|a| a.is_native() && !a.is_deepseek4())
+            && has_raw_routed_experts(&raw);
+        let experts_host_only =
+            arch.is_some_and(|a| a.experts_always_on_host_for(&device)) || raw_routed_experts;
         let requested_placement = if experts_host_only {
             if !device.is_cpu() && options.expert_placement == ExpertPlacement::Device {
                 tracing::info!(
@@ -8039,7 +8043,7 @@ fn probed_embedding_names(arch: Option<Architecture>) -> &'static [&'static str]
 /// `qwen2`, `qwen3`), deepseek4's hyper-connection, indexer and compressor
 /// projections, GLM-5.x's indexer key and KDA low-rank gate projections,
 /// and Kimi K3's full-rank KDA gate and latent-MoE projections.
-const QUANTIZED_MATRIX_STEMS: [&str; 68] = [
+const QUANTIZED_MATRIX_STEMS: &[&str] = &[
     "attn_q",
     "attn_k",
     "attn_v",
@@ -8090,25 +8094,38 @@ const QUANTIZED_MATRIX_STEMS: [&str; 68] = [
     "self_attn.v_proj",
     "self_attn.out_proj",
     "attn_gate",
+    "attn_qkv_gate",
     "ssm_in",
     "ssm_ba",
+    "ssm_beta_alpha",
     "ssm_beta",
     "ssm_alpha",
     "ssm_out",
     "hc_attn_down",
     "hc_attn_up",
     "hc_attn_inject",
+    "hc_attn_down_inject",
     "hc_ffn_down",
     "hc_ffn_up",
     "hc_ffn_inject",
+    "hc_ffn_down_inject",
     "output_hc_down",
     "output_hc_up",
     "ple_key",
     "ple_value",
     "indexer.q_proj",
     "indexer.k_proj",
-    "per_layer_token_embd",
 ];
+
+/// Whether any routed-expert tensor in `header` uses a non-candle raw GGUF
+/// dtype (e.g. `IQ4_XS`, `IQ3_S`, `MXFP4`), which `moe::split_raw_experts`
+/// borrows on CPU.
+fn has_raw_routed_experts(header: &crate::gguf_ext::GgufHeader) -> bool {
+    header
+        .tensors
+        .iter()
+        .any(|(name, info)| is_routed_expert(name) && !crate::gguf_ext::is_candle_supported(info.dtype))
+}
 
 /// Tensor-name stems a loader is known to hold as dequantized f32 on an
 /// accelerator (besides norms and biases, matched by name): deepseek2's
@@ -8209,10 +8226,18 @@ fn residency(
             _ => {}
         }
     }
-    if !crate::gguf_ext::is_candle_supported(info.dtype) {
+    if stem == "per_layer_token_embd" {
+        return Residency::Host;
+    }
+    if stem == "per_layer_token_embd.scale" {
         return Residency::F32;
     }
     if probed_embedding_names(Some(arch)).contains(&name) {
+        // Non-candle raw dtypes (e.g. Unsloth IQ4_NL `token_embd.weight`) stay
+        // CPU-mmap'd via `TokenEmbedding::load_host`, costing 0 GPU VRAM.
+        if arch.is_native() && !crate::gguf_ext::is_candle_supported(info.dtype) {
+            return Residency::Host;
+        }
         // GGUF dtype ids: 0 = F32, 1 = F16, 30 = BF16.
         let float_dtype = matches!(info.dtype, 0 | 1 | 30);
         return if arch.is_native() && !float_dtype {
@@ -8220,6 +8245,9 @@ fn residency(
         } else {
             Residency::F32
         };
+    }
+    if !crate::gguf_ext::is_candle_supported(info.dtype) {
+        return Residency::F32;
     }
     if OUTPUT_HEAD_NAMES.contains(&name) {
         return Residency::Quantized;
@@ -12624,6 +12652,112 @@ mod tests {
         // Remote URLs are not fetched (no SSRF).
         assert!(load_image_bytes("http://169.254.169.254/").is_err());
         assert!(load_image_bytes("https://example.com/x.png").is_err());
+    }
+
+    #[test]
+    fn qwen4exp_residency_keeps_ple_and_raw_tok_embd_on_host() {
+        use crate::gguf_ext::{GgufHeader, RawTensorInfo};
+        use crate::raw_block::RawBlock;
+        let arch = Some(Architecture::Qwen4Exp);
+        let iq4_nl = crate::iquants::BlockIq4Nl::GGML_TYPE;
+        let iq4_xs = crate::iquants::BlockIq4Xs::GGML_TYPE;
+        let q8 = 8u32;
+        let header = GgufHeader {
+            version: 3,
+            metadata: Default::default(),
+            tensors: [
+                (
+                    "per_layer_token_embd.weight".into(),
+                    RawTensorInfo {
+                        dtype: iq4_nl,
+                        dims: vec![160_003_584, 128],
+                        offset: 0,
+                    },
+                ),
+                (
+                    "per_layer_token_embd.scale".into(),
+                    RawTensorInfo {
+                        dtype: 0,
+                        dims: vec![1],
+                        offset: 0,
+                    },
+                ),
+                (
+                    "token_embd.weight".into(),
+                    RawTensorInfo {
+                        dtype: iq4_nl,
+                        dims: vec![248_320, 2048],
+                        offset: 0,
+                    },
+                ),
+                (
+                    "blk.0.hc_attn_down_inject.weight".into(),
+                    RawTensorInfo {
+                        dtype: q8,
+                        dims: vec![260, 8192],
+                        offset: 0,
+                    },
+                ),
+                (
+                    "blk.0.attn_qkv_gate.weight".into(),
+                    RawTensorInfo {
+                        dtype: q8,
+                        dims: vec![12288, 2048],
+                        offset: 0,
+                    },
+                ),
+                (
+                    "blk.0.ssm_beta_alpha.weight".into(),
+                    RawTensorInfo {
+                        dtype: q8,
+                        dims: vec![64, 2048],
+                        offset: 0,
+                    },
+                ),
+                (
+                    "blk.0.ffn_gate_exps.weight".into(),
+                    RawTensorInfo {
+                        dtype: iq4_xs,
+                        dims: vec![256, 512, 2048],
+                        offset: 0,
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            tensor_data_offset: 0,
+        };
+        assert_eq!(
+            resident_tensor_bounds(
+                arch,
+                "per_layer_token_embd.weight",
+                &header.tensors["per_layer_token_embd.weight"]
+            ),
+            (0, 0),
+            "PLE table must stay on host (0 VRAM bytes)"
+        );
+        assert_eq!(
+            resident_tensor_bounds(
+                arch,
+                "token_embd.weight",
+                &header.tensors["token_embd.weight"]
+            ),
+            (0, 0),
+            "raw-dtype token_embd stays on host (0 VRAM bytes)"
+        );
+        for stem in [
+            "blk.0.hc_attn_down_inject.weight",
+            "blk.0.attn_qkv_gate.weight",
+            "blk.0.ssm_beta_alpha.weight",
+        ] {
+            let (lo, hi) = resident_tensor_bounds(arch, stem, &header.tensors[stem]);
+            assert_eq!(lo, hi, "{stem} must have known quantized residency");
+            assert!(lo > 0);
+        }
+        assert!(
+            has_raw_routed_experts(&header),
+            "IQ4_XS routed experts must force host expert placement on accelerators"
+        );
     }
 
     #[test]

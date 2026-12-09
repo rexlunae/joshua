@@ -31,8 +31,17 @@ use candle_core::{DType, Device, Result, Tensor};
 
 /// A `[vocab, hidden]` token-embedding table.
 pub enum TokenEmbedding {
-    /// Quantized table, gathered per row through `QTensor::embedding`.
+    /// Quantized table on the model's compute device, gathered per row
+    /// through `QTensor::embedding`.
     Quantized(Arc<QTensor>),
+    /// Quantized table kept on the CPU (e.g., an mmap-borrowed raw dtype like
+    /// `IQ4_NL` whose blocks have no GPU gather kernel): rows are gathered on
+    /// the host and only the gathered `[..., hidden]` slice crosses to
+    /// `target`, avoiding a multi-GB F32 table in VRAM.
+    HostQuantized {
+        table: Arc<QTensor>,
+        target: Device,
+    },
     /// Dequantized f32 table, gathered with `index_select`.
     Dense(Tensor),
 }
@@ -49,6 +58,20 @@ impl TokenEmbedding {
     /// for float dtypes on CUDA/Metal and for Q8_1/Q8_K tables there.
     pub fn load(table: QTensor, device: &Device) -> Result<Self> {
         Self::from_arc(Arc::new(table), device)
+    }
+
+    /// Keep a CPU-resident quantized `table` (e.g., mmap-borrowed `IQ4_NL`) on
+    /// the host and transfer only the gathered rows to `target`.
+    pub fn load_host(table: QTensor, target: &Device) -> Result<Self> {
+        let table = Arc::new(table);
+        if target.is_cpu() {
+            Ok(Self::Quantized(table))
+        } else {
+            Ok(Self::HostQuantized {
+                table,
+                target: target.clone(),
+            })
+        }
     }
 
     /// [`load`] for a table already shared as an `Arc` — a loader that also
@@ -79,10 +102,11 @@ impl TokenEmbedding {
         }
     }
 
-    /// The device the table lives on.
+    /// The device the table's gathered outputs live on.
     pub fn device(&self) -> Device {
         match self {
             Self::Quantized(q) => q.device(),
+            Self::HostQuantized { target, .. } => target.clone(),
             Self::Dense(t) => t.device().clone(),
         }
     }
@@ -90,7 +114,7 @@ impl TokenEmbedding {
     /// Hidden size (the row width).
     pub fn hidden(&self) -> Result<usize> {
         match self {
-            Self::Quantized(q) => Ok(q.shape().dims2()?.1),
+            Self::Quantized(q) | Self::HostQuantized { table: q, .. } => Ok(q.shape().dims2()?.1),
             Self::Dense(t) => t.dim(1),
         }
     }
@@ -100,6 +124,19 @@ impl TokenEmbedding {
     pub fn forward(&self, ids: &Tensor) -> Result<Tensor> {
         match self {
             Self::Quantized(q) => q.embedding(ids)?.to_dtype(DType::F32),
+            Self::HostQuantized { table, target } => {
+                let ids_cpu = if ids.device().is_cpu() {
+                    ids.clone()
+                } else {
+                    ids.to_device(&Device::Cpu)?
+                };
+                let rows = table.embedding(&ids_cpu)?.to_dtype(DType::F32)?;
+                if target.is_cpu() {
+                    Ok(rows)
+                } else {
+                    rows.to_device(target)
+                }
+            }
             Self::Dense(t) => {
                 let mut dims = ids.dims().to_vec();
                 dims.push(t.dim(1)?);
@@ -110,7 +147,7 @@ impl TokenEmbedding {
 
     /// Whether the table is held quantized (diagnostics).
     pub fn is_quantized(&self) -> bool {
-        matches!(self, Self::Quantized(_))
+        matches!(self, Self::Quantized(_) | Self::HostQuantized { .. })
     }
 }
 

@@ -784,7 +784,7 @@ impl QuantizedModel {
             | Architecture::ChatGlm
             | Architecture::Glm4
             | Architecture::Glm4Moe => {
-                crate::quantized_qwen::ModelWeights::from_gguf_mmap_placed(
+                crate::quantized_qwen::ModelWeights::from_gguf_mmap_placed_with_engram(
                     gguf,
                     raw,
                     reader,
@@ -792,6 +792,7 @@ impl QuantizedModel {
                     expert_device,
                     mmap,
                     device_expert_cache_bytes,
+                    engram_tier,
                 )
                 .map(Self::Qwen)
             }
@@ -925,11 +926,13 @@ impl QuantizedModel {
         }
     }
 
-    /// Engram table residency, reported separately from the routed-expert
-    /// cache (`deepseek4`); `None` for models without engram tables.
-    pub fn engram_residency(&self) -> Option<crate::quantized_deepseek4::EngramResidencyReport> {
+    /// Engram / PLE n-gram table residency, reported separately from the
+    /// routed-expert cache (`deepseek41` and `qwen4exp`); `None` for models
+    /// without n-gram tables.
+    pub fn engram_residency(&self) -> Option<crate::placement::EngramResidencyReport> {
         match self {
             Self::DeepSeek4(m) => m.engram_residency(),
+            Self::Qwen(m) => m.engram_residency(),
             _ => None,
         }
     }

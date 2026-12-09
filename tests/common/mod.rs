@@ -1630,6 +1630,248 @@ pub fn write_tiny_qwen_gguf(path: &Path, arch: &str) {
     write_tiny_qwen_layers::<8, 16>(path, arch, None, false, false);
 }
 
+/// [`write_tiny_qwen_gguf`] for `qwen4exp` with llama.cpp #31028/#33853 merged
+/// weights (`hc_*_down_inject`, `attn_qkv_gate`, `ssm_beta_alpha`, and
+/// optionally fused full-attention `attn_qkv`).  The weights are the exact
+/// concatenations of the unmerged fixture, so logits match
+/// `qwen4exp_reference_logits.txt` identically.
+pub fn write_tiny_qwen4exp_merged_gguf(path: &Path, fused_full_qkv: bool) {
+    write_tiny_qwen_gguf(path, "qwen4exp");
+    let mut file = File::open(path).unwrap();
+    let content = gguf_file::Content::read(&mut file).unwrap();
+    let mut map: std::collections::BTreeMap<String, Tensor> = std::collections::BTreeMap::new();
+    for name in content.tensor_infos.keys() {
+        let qt = content.tensor(&mut file, name, &Device::Cpu).unwrap();
+        map.insert(name.clone(), qt.dequantize(&Device::Cpu).unwrap());
+    }
+    let cat0 = |a: Tensor, b: Tensor| Tensor::cat(&[&a, &b], 0).unwrap();
+    for i in 0..2 {
+        for m in ["hc_attn", "hc_ffn"] {
+            let down = map.remove(&format!("blk.{i}.{m}_down.weight")).unwrap();
+            let inj = map.remove(&format!("blk.{i}.{m}_inject.weight")).unwrap();
+            map.insert(format!("blk.{i}.{m}_down_inject.weight"), cat0(down, inj));
+        }
+    }
+    let qkv = map.remove("blk.0.attn_qkv.weight").unwrap();
+    let gate = map.remove("blk.0.attn_gate.weight").unwrap();
+    map.insert("blk.0.attn_qkv_gate.weight".into(), cat0(qkv, gate));
+    let beta = map.remove("blk.0.ssm_beta.weight").unwrap();
+    let alpha = map.remove("blk.0.ssm_alpha.weight").unwrap();
+    map.insert("blk.0.ssm_beta_alpha.weight".into(), cat0(beta, alpha));
+    if fused_full_qkv {
+        let q = map.remove("blk.1.attn_q.weight").unwrap();
+        let k = map.remove("blk.1.attn_k.weight").unwrap();
+        let v = map.remove("blk.1.attn_v.weight").unwrap();
+        map.insert(
+            "blk.1.attn_qkv.weight".into(),
+            Tensor::cat(&[&q, &k, &v], 0).unwrap(),
+        );
+    }
+    let qtensors: Vec<(String, QTensor)> = map
+        .into_iter()
+        .map(|(k, t)| (k, QTensor::quantize(&t, GgmlDType::F32).unwrap()))
+        .collect();
+    let refs: Vec<(&str, &QTensor)> = qtensors.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let metadata: Vec<(&str, &gguf_file::Value)> = content
+        .metadata
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    gguf_file::write(&mut File::create(path).unwrap(), &metadata, &refs).unwrap();
+}
+
+/// Tiny dense (`expert_count = 0`) `qwen4exp` fixture with merged weights
+/// (matching llama.cpp PR #33626 dense `qwen4exp` support).
+pub fn write_tiny_qwen4exp_dense_gguf(path: &Path) {
+    write_tiny_qwen4exp_merged_gguf(path, false);
+    let mut file = File::open(path).unwrap();
+    let content = gguf_file::Content::read(&mut file).unwrap();
+    let mut md = content.metadata.clone();
+    md.remove("qwen4exp.expert_count");
+    md.remove("qwen4exp.expert_used_count");
+    md.remove("qwen4exp.expert_feed_forward_length");
+    md.remove("qwen4exp.expert_shared_feed_forward_length");
+    md.insert(
+        "qwen4exp.feed_forward_length".into(),
+        gguf_file::Value::U32(16),
+    );
+    let mut tensors: Vec<(String, QTensor)> = Vec::new();
+    for name in content.tensor_infos.keys() {
+        if name.contains("_exps.") || name.contains("_shexp.") || name.contains("ffn_gate_inp.") {
+            continue;
+        }
+        let qt = content.tensor(&mut file, name, &Device::Cpu).unwrap();
+        tensors.push((name.clone(), qt));
+    }
+    let mut seed = 777u32;
+    let mut next = |n: usize| {
+        seed = seed.wrapping_add(13).wrapping_mul(2_654_435_761) | 1;
+        weights(n, seed)
+    };
+    for i in 0..2 {
+        tensors.push((format!("blk.{i}.ffn_gate.weight"), qtensor(next(16 * 8), &[16, 8])));
+        tensors.push((format!("blk.{i}.ffn_up.weight"), qtensor(next(16 * 8), &[16, 8])));
+        tensors.push((format!("blk.{i}.ffn_down.weight"), qtensor(next(8 * 16), &[8, 16])));
+    }
+    let refs: Vec<(&str, &QTensor)> = tensors.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let metadata: Vec<(&str, &gguf_file::Value)> = md.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    gguf_file::write(&mut File::create(path).unwrap(), &metadata, &refs).unwrap();
+}
+
+/// Tiny `qwen4exp` fixture using raw-block `IQ4_NL` for `token_embd.weight`,
+/// `per_layer_token_embd.weight` (plus optional `per_layer_token_embd.scale`),
+/// and `ffn_{gate,up,down}_exps.weight`, exercising raw-block host embeddings,
+/// PLE scaling, and `split_raw_experts` in `quantized_qwen`.
+pub fn write_tiny_qwen4exp_raw_gguf(path: &Path, ple_scale: Option<f32>) {
+    use joshua::iquants::BlockIq4Nl;
+    use joshua::raw_block::RawBlock;
+    const GGML_TYPE_IQ4_NL: u32 = BlockIq4Nl::GGML_TYPE;
+    const VOCAB: usize = 16;
+    const EMB: usize = 32;
+    const NE: usize = 4;
+    const NFE: usize = 32;
+    const HC: usize = 2;
+    const HC_RANK: usize = 4;
+    const H: usize = 2;
+    const KV: usize = 1;
+    const HD: usize = 16;
+    const IDX_H: usize = 2;
+    const IDX_D: usize = 8;
+    const NK: usize = 2;
+    const NV: usize = 4;
+    const SD: usize = 8;
+    const D_CONV: usize = 4;
+    const CONV_DIM: usize = 2 * NK * SD + NV * SD;
+    const PLE_ROWS: usize = 16;
+    const PLE_KERNEL: usize = 3;
+
+    let u32v = gguf_file::Value::U32;
+    let f32v = gguf_file::Value::F32;
+    let i32s = |v: &[i32]| {
+        gguf_file::Value::Array(v.iter().map(|&x| gguf_file::Value::I32(x)).collect())
+    };
+    let u64s = |v: &[u64]| {
+        gguf_file::Value::Array(v.iter().map(|&x| gguf_file::Value::U64(x)).collect())
+    };
+    let sections = |s: [u32; 4]| {
+        gguf_file::Value::Array(s.iter().map(|&x| gguf_file::Value::U32(x)).collect())
+    };
+    let mut metadata: Vec<(String, gguf_file::Value)> = vec![
+        ("general.architecture".into(), gguf_file::Value::String("qwen4exp".into())),
+        ("qwen4exp.attention.head_count".into(), u32v(H as u32)),
+        ("qwen4exp.attention.head_count_kv".into(), u32v(KV as u32)),
+        ("qwen4exp.block_count".into(), u32v(2)),
+        ("qwen4exp.embedding_length".into(), u32v(EMB as u32)),
+        ("qwen4exp.context_length".into(), u32v(128)),
+        ("qwen4exp.attention.layer_norm_rms_epsilon".into(), f32v(1e-5)),
+        ("qwen4exp.attention.key_length".into(), u32v(HD as u32)),
+        ("qwen4exp.rope.freq_base".into(), f32v(10_000.0)),
+        ("qwen4exp.rope.dimension_count".into(), u32v((HD / 2) as u32)),
+        ("qwen4exp.rope.dimension_sections".into(), sections([2, 1, 1, 0])),
+        ("qwen4exp.full_attention_interval".into(), u32v(2)),
+        ("qwen4exp.ssm.conv_kernel".into(), u32v(D_CONV as u32)),
+        ("qwen4exp.ssm.state_size".into(), u32v(SD as u32)),
+        ("qwen4exp.ssm.group_count".into(), u32v(NK as u32)),
+        ("qwen4exp.ssm.time_step_rank".into(), u32v(NV as u32)),
+        ("qwen4exp.ssm.inner_size".into(), u32v((NV * SD) as u32)),
+        ("qwen4exp.expert_count".into(), u32v(NE as u32)),
+        ("qwen4exp.expert_used_count".into(), u32v(2)),
+        ("qwen4exp.expert_feed_forward_length".into(), u32v(NFE as u32)),
+        ("qwen4exp.expert_shared_feed_forward_length".into(), u32v(NFE as u32)),
+        ("qwen4exp.hyper_connection.count".into(), u32v(HC as u32)),
+        ("qwen4exp.hyper_connection.low_rank".into(), u32v(HC_RANK as u32)),
+        ("qwen4exp.attention.indexer.head_count".into(), u32v(IDX_H as u32)),
+        ("qwen4exp.attention.indexer.key_length".into(), u32v(IDX_D as u32)),
+        ("qwen4exp.attention.indexer.top_k".into(), u32v(2)),
+        ("qwen4exp.attention.compress_ratios".into(), i32s(&[0, 2])),
+        ("qwen4exp.ple.layers".into(), i32s(&[0])),
+        ("qwen4exp.ple.ngram_size".into(), u32v(2)),
+        ("qwen4exp.ple.heads_per_ngram".into(), u32v(1)),
+        ("qwen4exp.ple.conv_kernel".into(), u32v(PLE_KERNEL as u32)),
+        ("qwen4exp.ple.eos_token_id".into(), u32v(3)),
+        ("qwen4exp.ple.layer_multipliers".into(), u64s(&[3, 1_000_003])),
+        ("qwen4exp.ple.head_offsets".into(), u64s(&[0])),
+        ("qwen4exp.ple.head_vocab_sizes".into(), u64s(&[PLE_ROWS as u64])),
+        ("qwen4exp.embedding_length_per_layer_input".into(), u32v(EMB as u32)),
+    ];
+    metadata.extend(tiny_tokenizer_metadata());
+
+    let mut seed = 41u32;
+    let mut next = |n: usize| {
+        seed = seed.wrapping_add(17).wrapping_mul(2_654_435_761) | 1;
+        weights(n, seed)
+    };
+    let gamma = |w: Vec<f32>| w.into_iter().map(|x| 1.0 + x).collect::<Vec<f32>>();
+    let iq4_tensor = |name: &str, dims: &[usize], s: u32| -> RawTensor {
+        let elems: usize = dims.iter().product();
+        let bytes = joshua::raw_block::synthetic_bytes(GGML_TYPE_IQ4_NL, elems / 32, s)
+            .expect("synthetic IQ4_NL");
+        RawTensor {
+            name: name.to_string(),
+            dims: dims.to_vec(),
+            dtype: GGML_TYPE_IQ4_NL,
+            data: bytes,
+        }
+    };
+
+    let wide = HC * EMB;
+    let mut tensors: Vec<RawTensor> = vec![
+        iq4_tensor("token_embd.weight", &[VOCAB, EMB], 101),
+        iq4_tensor("per_layer_token_embd.weight", &[PLE_ROWS, EMB], 102),
+        RawTensor::f32("output.weight", next(VOCAB * EMB), &[VOCAB, EMB]),
+        RawTensor::f32("output_hc_norm.weight", gamma(next(wide)), &[HC, EMB]),
+        RawTensor::f32("output_hc_down.weight", next(HC_RANK * wide), &[HC_RANK, wide]),
+        RawTensor::f32("output_hc_up.weight", next(wide * HC_RANK), &[wide, HC_RANK]),
+    ];
+    if let Some(scale) = ple_scale {
+        tensors.push(RawTensor::f32("per_layer_token_embd.scale", vec![scale], &[1]));
+    }
+    let q_dim = H * HD * 2;
+    for i in 0..2 {
+        let p = format!("blk.{i}");
+        for m in ["hc_attn", "hc_ffn"] {
+            tensors.push(RawTensor::f32(&format!("{p}.{m}_norm.weight"), gamma(next(wide)), &[HC, EMB]));
+            tensors.push(RawTensor::f32(&format!("{p}.{m}_down_inject.weight"), next((HC_RANK + HC) * wide), &[HC_RANK + HC, wide]));
+            tensors.push(RawTensor::f32(&format!("{p}.{m}_up.weight"), next(wide * HC_RANK), &[wide, HC_RANK]));
+        }
+        if i == 0 {
+            tensors.push(RawTensor::f32(&format!("{p}.ple_key.weight"), next(wide * EMB), &[wide, EMB]));
+            tensors.push(RawTensor::f32(&format!("{p}.ple_value.weight"), next(EMB * EMB), &[EMB, EMB]));
+            for n in ["ple_norm_key", "ple_norm_query", "ple_norm_conv"] {
+                tensors.push(RawTensor::f32(&format!("{p}.{n}.weight"), gamma(next(wide)), &[HC, EMB]));
+            }
+            tensors.push(RawTensor::f32(&format!("{p}.ple_conv1d.weight"), next(wide * PLE_KERNEL), &[wide, PLE_KERNEL]));
+            tensors.push(RawTensor::f32(&format!("{p}.attn_qkv_gate.weight"), next((CONV_DIM + NV * SD) * EMB), &[CONV_DIM + NV * SD, EMB]));
+            tensors.push(RawTensor::f32(&format!("{p}.ssm_conv1d.weight"), next(CONV_DIM * D_CONV), &[CONV_DIM, D_CONV]));
+            tensors.push(RawTensor::f32(&format!("{p}.ssm_dt.bias"), next(NV), &[NV]));
+            tensors.push(RawTensor::f32(&format!("{p}.ssm_a"), next(NV).into_iter().map(|x| -1.0 - x.abs()).collect(), &[NV]));
+            tensors.push(RawTensor::f32(&format!("{p}.ssm_beta_alpha.weight"), next(2 * NV * EMB), &[2 * NV, EMB]));
+            tensors.push(RawTensor::f32(&format!("{p}.ssm_norm.weight"), vec![1.0; SD], &[SD]));
+            tensors.push(RawTensor::f32(&format!("{p}.ssm_out.weight"), next(EMB * NV * SD), &[EMB, NV * SD]));
+        } else {
+            tensors.push(RawTensor::f32(&format!("{p}.indexer.q_proj.weight"), next(IDX_H * IDX_D * EMB), &[IDX_H * IDX_D, EMB]));
+            tensors.push(RawTensor::f32(&format!("{p}.indexer.k_proj.weight"), next(IDX_D * EMB), &[IDX_D, EMB]));
+            tensors.push(RawTensor::f32(&format!("{p}.indexer.q_norm.weight"), gamma(next(IDX_D)), &[IDX_D]));
+            tensors.push(RawTensor::f32(&format!("{p}.indexer.k_norm.weight"), gamma(next(IDX_D)), &[IDX_D]));
+            tensors.push(RawTensor::f32(&format!("{p}.attn_q.weight"), next(q_dim * EMB), &[q_dim, EMB]));
+            tensors.push(RawTensor::f32(&format!("{p}.attn_k.weight"), next(KV * HD * EMB), &[KV * HD, EMB]));
+            tensors.push(RawTensor::f32(&format!("{p}.attn_v.weight"), next(KV * HD * EMB), &[KV * HD, EMB]));
+            tensors.push(RawTensor::f32(&format!("{p}.attn_output.weight"), next(EMB * H * HD), &[EMB, H * HD]));
+            tensors.push(RawTensor::f32(&format!("{p}.attn_q_norm.weight"), vec![1.0; HD], &[HD]));
+            tensors.push(RawTensor::f32(&format!("{p}.attn_k_norm.weight"), vec![1.0; HD], &[HD]));
+        }
+        tensors.push(RawTensor::f32(&format!("{p}.ffn_gate_inp.weight"), next(NE * EMB), &[NE, EMB]));
+        tensors.push(iq4_tensor(&format!("{p}.ffn_gate_exps.weight"), &[NE, NFE, EMB], 200 + i as u32 * 3));
+        tensors.push(iq4_tensor(&format!("{p}.ffn_up_exps.weight"), &[NE, NFE, EMB], 201 + i as u32 * 3));
+        tensors.push(iq4_tensor(&format!("{p}.ffn_down_exps.weight"), &[NE, EMB, NFE], 202 + i as u32 * 3));
+        tensors.push(RawTensor::f32(&format!("{p}.ffn_gate_inp_shexp.weight"), next(EMB), &[EMB]));
+        tensors.push(RawTensor::f32(&format!("{p}.ffn_gate_shexp.weight"), next(NFE * EMB), &[NFE, EMB]));
+        tensors.push(RawTensor::f32(&format!("{p}.ffn_up_shexp.weight"), next(NFE * EMB), &[NFE, EMB]));
+        tensors.push(RawTensor::f32(&format!("{p}.ffn_down_shexp.weight"), next(EMB * NFE), &[EMB, NFE]));
+    }
+    write_raw_gguf(path, &metadata, &tensors);
+}
+
 /// [`write_tiny_qwen_gguf`] with a NextN / MTP block after the trunk
 /// (`blk.{n_layer}.nextn.*` plus an attention + FFN layer and a
 /// `shared_head_norm`), as Qwen3.5/3.6 and GLM-4.5+ GGUFs carry it.  The
