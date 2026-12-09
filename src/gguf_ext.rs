@@ -24,6 +24,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 use candle_core::quantized::gguf_file::{self, Value, VersionedMagic};
 use candle_core::quantized::GgmlDType;
@@ -224,28 +225,149 @@ impl gguf_file::ExternalTensors for RawBlockTensors {
     }
 }
 
+/// Split-file metadata carried by a multi-part GGUF (`split.count > 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitInfo {
+    /// 0-based part index (`split.no`).
+    pub no: u32,
+    /// Total number of parts (`split.count`).
+    pub count: u32,
+    /// Total tensor count across all parts (`split.tensors.count`), when
+    /// recorded by the splitter.
+    pub tensors_count: Option<u64>,
+}
+
+/// Parse a llama.cpp split GGUF filename (`<prefix>-00001-of-00002.gguf`) into
+/// `(prefix, 1-based part number, total parts)`.
+pub fn parse_split_path(path: &Path) -> Option<(String, u32, u32)> {
+    if path.extension().and_then(|e| e.to_str()) != Some("gguf") {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    let (head, total_str) = stem.rsplit_once("-of-")?;
+    let (prefix, part_str) = head.rsplit_once('-')?;
+    if prefix.is_empty()
+        || part_str.len() != 5
+        || total_str.len() != 5
+        || !part_str.bytes().all(|b| b.is_ascii_digit())
+        || !total_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let part: u32 = part_str.parse().ok()?;
+    let total: u32 = total_str.parse().ok()?;
+    if total <= 1 || part == 0 || part > total {
+        return None;
+    }
+    Some((prefix.to_string(), part, total))
+}
+
+/// Given the path to part 1 (`-00001-of-NNNNN.gguf`) of a `count`-part split
+/// GGUF, return the expected paths of sibling parts `2..=count` in the same
+/// directory.
+pub fn sibling_split_paths(first: &Path, count: u32) -> Result<Vec<PathBuf>> {
+    if count <= 1 {
+        return Ok(Vec::new());
+    }
+    let (prefix, part, total) = parse_split_path(first).ok_or_else(|| {
+        bad(format!(
+            "split GGUF {:?} does not match llama.cpp's `*-00001-of-{count:05}.gguf` naming",
+            first
+        ))
+    })?;
+    if part != 1 {
+        return Err(bad(format!(
+            "pass part 1 (`{prefix}-00001-of-{total:05}.gguf`) instead of part {part} ({:?})",
+            first
+        )));
+    }
+    if total != count {
+        return Err(bad(format!(
+            "filename {:?} claims {total} parts, but GGUF metadata says split.count={count}",
+            first
+        )));
+    }
+    let dir = first.parent().unwrap_or_else(|| Path::new("."));
+    Ok((2..=count)
+        .map(|i| dir.join(format!("{prefix}-{i:05}-of-{count:05}.gguf")))
+        .collect())
+}
+
+/// Merge tensor metadata from `primary` and `extra` shards into a single
+/// logical header for memory-accounting and residency inspection.
+///
+/// When `overrides` is `true` (an explicit `--ple` sidecar), its tensors
+/// replace any same-named entries from earlier shards.  Normal split shards
+/// (`overrides == false`) reject duplicate tensor names.
+pub fn merge_shard_headers(
+    primary: &GgufHeader,
+    extra: &[(&GgufHeader, bool)],
+) -> Result<GgufHeader> {
+    let mut tensors = primary.tensors.clone();
+    for &(shard, overrides) in extra {
+        for (name, info) in &shard.tensors {
+            if !overrides && tensors.contains_key(name) {
+                return Err(bad(format!(
+                    "duplicate tensor `{name}` across split GGUF shards"
+                )));
+            }
+            tensors.insert(name.clone(), info.clone());
+        }
+    }
+    Ok(GgufHeader {
+        version: primary.version,
+        metadata: primary.metadata.clone(),
+        tensors,
+        tensor_data_offset: primary.tensor_data_offset,
+    })
+}
+
 impl GgufHeader {
+    /// Split metadata when this file belongs to a multi-part GGUF
+    /// (`split.count > 1`), else `None`.
+    pub fn split_info(&self) -> Option<SplitInfo> {
+        let u64_val = |k: &str| match self.metadata.get(k) {
+            Some(Value::U16(v)) => Some(*v as u64),
+            Some(Value::U32(v)) => Some(*v as u64),
+            Some(Value::U64(v)) => Some(*v),
+            Some(Value::I32(v)) if *v >= 0 => Some(*v as u64),
+            Some(Value::I64(v)) if *v >= 0 => Some(*v as u64),
+            _ => None,
+        };
+        let count = u64_val("split.count").filter(|&n| n > 1)?;
+        let count = u32::try_from(count).ok()?;
+        let no = u64_val("split.no")
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        Some(SplitInfo {
+            no,
+            count,
+            tensors_count: u64_val("split.tensors.count"),
+        })
+    }
+
     /// Check the header against the file it came from (`file_len` bytes):
     /// refuse one part of a split GGUF, and any tensor that runs past the end
     /// of the file or into the next one.  Run before loading weights so a
     /// truncated or badly merged file fails here, by name, instead of
     /// decoding misframed blocks into NaN logits (#175).
     pub fn validate_layout(&self, file_len: u64) -> Result<()> {
-        let count = |k: &str| match self.metadata.get(k) {
-            Some(Value::U16(v)) => Some(*v as u64),
-            Some(Value::U32(v)) => Some(*v as u64),
-            Some(Value::I32(v)) if *v >= 0 => Some(*v as u64),
-            _ => None,
-        };
-        if let Some(n) = count("split.count").filter(|&n| n > 1) {
-            let no = count("split.no").map_or(String::new(), |i| format!("part {} of ", i + 1));
+        if let Some(split) = self.split_info() {
+            let no = format!("part {} of ", split.no + 1);
             return Err(bad(format!(
-                "this file is {no}a {n}-part split GGUF ({} tensors here); Joshua loads \
+                "this file is {no}a {}-part split GGUF ({} tensors here); Joshua loads \
                  single-file GGUFs, so merge the parts first with \
                  `llama-gguf-split --merge <first part> <output>`",
+                split.count,
                 self.tensors.len()
             )));
         }
+        self.validate_shard_layout(file_len)
+    }
+
+    /// Check one shard's internal tensor bounds against `file_len` bytes
+    /// (past-EOF and overlap checks) without rejecting `split.count > 1`.
+    pub fn validate_shard_layout(&self, file_len: u64) -> Result<()> {
         let data_len = file_len.saturating_sub(self.tensor_data_offset);
         let mut spans: Vec<(u64, u64, &str)> = self
             .tensors
@@ -1368,6 +1490,44 @@ mod tests {
         // A single-part "split" is just a file.
         let b = layout_file(&[("split.count", 1)], &[("a", 8, 0)], 32);
         layout(&b).unwrap();
+    }
+
+    #[test]
+    fn split_path_parsing_and_sibling_derivation() {
+        let p = Path::new("/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+        assert_eq!(
+            parse_split_path(p),
+            Some(("Qwen4-35B-A3B-UD-Q4_K_XL".into(), 1, 2))
+        );
+        assert_eq!(
+            sibling_split_paths(p, 2).unwrap(),
+            vec![PathBuf::from(
+                "/models/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+            )]
+        );
+        assert!(sibling_split_paths(
+            Path::new("/models/Qwen4-00002-of-00002.gguf"),
+            2
+        )
+        .is_err());
+        assert_eq!(parse_split_path(Path::new("/models/plain.gguf")), None);
+        assert_eq!(
+            parse_split_path(Path::new("/models/engram-00002-of-00002.gguf_file")),
+            None
+        );
+
+        // validate_shard_layout accepts valid multi-part shards.
+        let b = layout_file(&[("split.count", 2), ("split.no", 0)], &[("a", 8, 0)], 32);
+        let h = read_header(&mut Cursor::new(&b)).unwrap();
+        assert_eq!(
+            h.split_info(),
+            Some(SplitInfo {
+                no: 0,
+                count: 2,
+                tensors_count: None,
+            })
+        );
+        h.validate_shard_layout(b.len() as u64).unwrap();
     }
 }
 

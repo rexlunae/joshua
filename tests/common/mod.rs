@@ -1872,6 +1872,77 @@ pub fn write_tiny_qwen4exp_raw_gguf(path: &Path, ple_scale: Option<f32>) {
     write_raw_gguf(path, &metadata, &tensors);
 }
 
+/// Write a 2-part split `qwen4exp` GGUF in `dir` matching Unsloth's layout:
+/// `Qwen4-tiny-00001-of-00002.gguf` (all merged model weights) and
+/// `Qwen4-tiny-00002-of-00002.gguf` (`per_layer_token_embd.weight` alone).
+/// Returns `(shard1_path, shard2_path, total_tensors)`.
+pub fn write_tiny_qwen4exp_split_gguf(dir: &Path) -> (PathBuf, PathBuf, u64) {
+    let tmp = dir.join("_single_tmp.gguf");
+    write_tiny_qwen4exp_merged_gguf(&tmp, false);
+    let mut file = File::open(&tmp).unwrap();
+    let content = gguf_file::Content::read(&mut file).unwrap();
+    let total = content.tensor_infos.len() as u64;
+
+    let mut shard1_tensors: Vec<(String, QTensor)> = Vec::new();
+    let mut shard2_tensors: Vec<(String, QTensor)> = Vec::new();
+    for name in content.tensor_infos.keys() {
+        let qt = content.tensor(&mut file, name, &Device::Cpu).unwrap();
+        if name == "per_layer_token_embd.weight" {
+            shard2_tensors.push((name.clone(), qt));
+        } else {
+            shard1_tensors.push((name.clone(), qt));
+        }
+    }
+    assert_eq!(shard2_tensors.len(), 1);
+
+    let mut md1 = content.metadata.clone();
+    md1.insert("split.no".into(), gguf_file::Value::U16(0));
+    md1.insert("split.count".into(), gguf_file::Value::U16(2));
+    md1.insert("split.tensors.count".into(), gguf_file::Value::U32(total as u32));
+    let md2: Vec<(&str, gguf_file::Value)> = vec![
+        ("split.no", gguf_file::Value::U16(1)),
+        ("split.count", gguf_file::Value::U16(2)),
+        ("split.tensors.count", gguf_file::Value::U32(total as u32)),
+    ];
+
+    let shard1 = dir.join("Qwen4-tiny-00001-of-00002.gguf");
+    let shard2 = dir.join("Qwen4-tiny-00002-of-00002.gguf");
+    let md1_refs: Vec<(&str, &gguf_file::Value)> = md1.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let t1_refs: Vec<(&str, &QTensor)> = shard1_tensors.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    gguf_file::write(&mut File::create(&shard1).unwrap(), &md1_refs, &t1_refs).unwrap();
+
+    let md2_refs: Vec<(&str, &gguf_file::Value)> = md2.iter().map(|(k, v)| (*k, v)).collect();
+    let t2_refs: Vec<(&str, &QTensor)> = shard2_tensors.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    gguf_file::write(&mut File::create(&shard2).unwrap(), &md2_refs, &t2_refs).unwrap();
+
+    let _ = std::fs::remove_file(&tmp);
+    (shard1, shard2, total)
+}
+
+/// Write a standalone `--ple` sidecar `.gguf_file` carrying a scaled copy of
+/// `shard2`'s `per_layer_token_embd.weight` (with `split.no=1, split.count=2`,
+/// matching Unsloth's `engram/*.gguf_file` format).
+pub fn write_scaled_ple_sidecar(shard2: &Path, dst: &Path, scale: f32) {
+    let mut file = File::open(shard2).unwrap();
+    let content = gguf_file::Content::read(&mut file).unwrap();
+    let qt = content
+        .tensor(&mut file, "per_layer_token_embd.weight", &Device::Cpu)
+        .unwrap();
+    let scaled = (qt.dequantize(&Device::Cpu).unwrap() * scale as f64).unwrap();
+    let qt_scaled = QTensor::quantize(&scaled, GgmlDType::F32).unwrap();
+    let md_refs: Vec<(&str, &gguf_file::Value)> = content
+        .metadata
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    gguf_file::write(
+        &mut File::create(dst).unwrap(),
+        &md_refs,
+        &[("per_layer_token_embd.weight", &qt_scaled)],
+    )
+    .unwrap();
+}
+
 /// [`write_tiny_qwen_gguf`] with a NextN / MTP block after the trunk
 /// (`blk.{n_layer}.nextn.*` plus an attention + FFN layer and a
 /// `shared_head_norm`), as Qwen3.5/3.6 and GLM-4.5+ GGUFs carry it.  The

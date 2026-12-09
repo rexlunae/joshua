@@ -698,7 +698,51 @@ impl QuantizedModel {
         engram_tier: crate::placement::EngramTier,
         ssd_expert_cache: crate::placement::SsdExpertCache,
     ) -> Result<Self> {
+        Self::from_gguf_mmap_placed_with_shards(
+            gguf,
+            reader,
+            device,
+            expert_device,
+            mmap,
+            file,
+            n_ctx,
+            device_expert_cache_bytes,
+            engram_tier,
+            ssd_expert_cache,
+            Vec::new(),
+        )
+    }
+
+    /// [`QuantizedModel::from_gguf_mmap_placed_with_ssd`] plus additional
+    /// split-GGUF shards and/or an explicit `--ple` sidecar.
+    ///
+    /// Multi-shard loading is supported on all `TensorSource`-backed loaders
+    /// (`quantized_qwen`, `quantized_deepseek2`, `quantized_nemotron`).
+    /// `deepseek4` and candle's stock loaders return a clear error pointing to
+    /// `llama-gguf-split --merge`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_gguf_mmap_placed_with_shards<R: Read + Seek>(
+        gguf: gguf_file::Content,
+        reader: &mut R,
+        device: &Device,
+        expert_device: &Device,
+        mmap: Option<std::sync::Arc<memmap2::Mmap>>,
+        file: Option<std::sync::Arc<std::fs::File>>,
+        n_ctx: usize,
+        device_expert_cache_bytes: Option<u64>,
+        engram_tier: crate::placement::EngramTier,
+        ssd_expert_cache: crate::placement::SsdExpertCache,
+        extra_shards: Vec<crate::tensor_source::ExtraShard>,
+    ) -> Result<Self> {
         let arch = Architecture::detect(&gguf.metadata).map_err(candle_core::Error::Msg)?;
+
+        if !extra_shards.is_empty() && (!arch.is_native() || arch.is_deepseek4()) {
+            candle_core::bail!(
+                "{} does not support multi-part split GGUFs yet; merge the parts first with \
+                 `llama-gguf-split --merge <first part> <output>`",
+                arch.display_name()
+            );
+        }
 
         tracing::info!("Detected model architecture: {}", arch.display_name());
 
@@ -784,7 +828,7 @@ impl QuantizedModel {
             | Architecture::ChatGlm
             | Architecture::Glm4
             | Architecture::Glm4Moe => {
-                crate::quantized_qwen::ModelWeights::from_gguf_mmap_placed_with_engram(
+                crate::quantized_qwen::ModelWeights::from_gguf_mmap_placed_with_shards(
                     gguf,
                     raw,
                     reader,
@@ -793,6 +837,7 @@ impl QuantizedModel {
                     mmap,
                     device_expert_cache_bytes,
                     engram_tier,
+                    extra_shards,
                 )
                 .map(Self::Qwen)
             }
@@ -804,13 +849,14 @@ impl QuantizedModel {
                     .and_then(|n| crate::quantized_nemotron::ARCHES.iter().find(|a| **a == n))
                     .copied()
                     .unwrap_or("nemotron_h");
-                crate::quantized_nemotron::Weights::load(
+                crate::quantized_nemotron::Weights::load_with_shards(
                     gguf,
                     raw,
                     reader,
                     device,
                     mmap,
                     name,
+                    extra_shards,
                 )
                 .map(|w| Self::NemotronH(crate::native_session::Session::from_weights(w)))
             }
@@ -824,7 +870,7 @@ impl QuantizedModel {
             | Architecture::Glm5Next
             | Architecture::KimiLinear
             | Architecture::KimiK3 => {
-                crate::quantized_deepseek2::ModelWeights::from_gguf_mmap_placed(
+                crate::quantized_deepseek2::ModelWeights::from_gguf_mmap_placed_with_shards(
                     gguf,
                     raw,
                     reader,
@@ -832,6 +878,7 @@ impl QuantizedModel {
                     expert_device,
                     mmap,
                     device_expert_cache_bytes,
+                    extra_shards,
                 )
                 .map(Self::DeepSeek2)
             }

@@ -435,6 +435,153 @@ fn qwen4exp_dense_and_raw_experts_prefill_matches_decode() {
     std::fs::remove_dir_all(&dir_b).ok();
 }
 
+/// A 2-part split `qwen4exp` GGUF (`-00001-of-00002.gguf` + `-00002-of-00002.gguf`
+/// holding `per_layer_token_embd.weight`) matches `qwen4exp_reference_logits.txt`
+/// at every position and loads through `Engine::new` (both by shard-1 path and
+/// by directory).
+#[test]
+fn qwen4exp_split_gguf_matches_single_file_reference() {
+    use joshua::{Engine, GenerationOptions};
+    let tokens = [1u32, 4, 2, 7, 5, 9, 3, 6, 8, 4, 1];
+    let golden = include_str!("data/qwen4exp_reference_logits.txt");
+    let want: Vec<Vec<f32>> = golden
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .map(|l| l.split_whitespace().map(|x| x.parse().unwrap()).collect())
+        .collect();
+
+    let dir = common::model_dir("qwen4exp-split");
+    let (shard1, shard2, _) = common::write_tiny_qwen4exp_split_gguf(&dir);
+    // Place tokenizer.json under tokenizer-compat/ to exercise Qwen4's HF layout end-to-end.
+    std::fs::create_dir_all(dir.join("tokenizer-compat")).unwrap();
+    std::fs::write(
+        dir.join("tokenizer-compat").join("tokenizer.json"),
+        common::TOKENIZER_JSON,
+    )
+    .unwrap();
+
+    // Direct QuantizedModel multi-shard load matches golden logits to 1e-6.
+    let f1 = std::fs::File::open(&shard1).unwrap();
+    let m1 = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&f1).unwrap() });
+    let f2 = std::fs::File::open(&shard2).unwrap();
+    let m2 = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&f2).unwrap() });
+    let mut cur = std::io::Cursor::new(&m1[..]);
+    let ct = candle_core::quantized::gguf_file::Content::read(&mut cur).unwrap();
+    let extra = vec![joshua::tensor_source::ExtraShard::from_mmap(m2, false).unwrap()];
+    let mut model = joshua::model::QuantizedModel::from_gguf_mmap_placed_with_shards(
+        ct,
+        &mut cur,
+        &Device::Cpu,
+        &Device::Cpu,
+        Some(std::sync::Arc::clone(&m1)),
+        None,
+        512,
+        None,
+        joshua::placement::EngramTier::Auto,
+        joshua::placement::SsdExpertCache::Unset,
+        extra,
+    )
+    .unwrap();
+    let input = Tensor::new(&tokens[..], &Device::Cpu).unwrap().unsqueeze(0).unwrap();
+    let got: Vec<Vec<f32>> = model
+        .forward_all_logits(&input, 0)
+        .unwrap()
+        .squeeze(0)
+        .unwrap()
+        .to_vec2()
+        .unwrap();
+    for (pos, (g, w)) in got.iter().zip(&want).enumerate() {
+        assert_close(g, w, 1e-6, &format!("split qwen4exp pos {pos}"));
+    }
+    let report = model.engram_residency().expect("split PLE residency");
+    assert_eq!(report.layers, 1);
+    assert!(report.bytes_total > 0);
+
+    // Engine::new works via shard-1 path and via directory discovery, and
+    // matches a single-file Engine bit-for-bit.
+    let single_dir = common::model_dir("qwen4exp-split-single");
+    let single_path = single_dir.join("model.gguf");
+    common::write_tiny_qwen4exp_merged_gguf(&single_path, false);
+    std::fs::write(single_dir.join("tokenizer.json"), common::TOKENIZER_JSON).unwrap();
+    let single_eng = Engine::new(&single_path).unwrap();
+    let split_eng_file = Engine::new(&shard1).unwrap();
+    let split_eng_dir = Engine::new(&dir).unwrap();
+    let opts = GenerationOptions {
+        max_tokens: 6,
+        temperature: 0.0,
+        ..GenerationOptions::default()
+    };
+    let a = single_eng.complete_raw("a b c", &opts).unwrap().0;
+    let b = split_eng_file.complete_raw("a b c", &opts).unwrap().0;
+    let c = split_eng_dir.complete_raw("a b c", &opts).unwrap().0;
+    assert_eq!(a, b);
+    assert_eq!(a, c);
+
+    // Passing shard 2 directly is refused with a clear hint to pass part 1.
+    let err = Engine::new(&shard2)
+        .err()
+        .expect("shard 2 alone must fail")
+        .to_string();
+    assert!(err.contains("pass part 1"), "unexpected error: {err}");
+
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&single_dir).ok();
+}
+
+/// `--ple <sidecar.gguf_file>` overrides `per_layer_token_embd.weight` when
+/// shard 2 is present AND allows loading shard 1 when shard 2 is absent on
+/// disk; without `--ple`, a missing shard 2 fails naming the missing file.
+#[test]
+fn qwen4exp_ple_sidecar_overrides_and_works_without_shard_2() {
+    use joshua::{Engine, EngineOptions, GenerationOptions};
+
+    let dir = common::model_dir("qwen4exp-ple-sidecar");
+    let (shard1, shard2, _) = common::write_tiny_qwen4exp_split_gguf(&dir);
+    // Place tokenizer.json under tokenizer-compat/ to exercise Qwen4's HF layout end-to-end.
+    std::fs::create_dir_all(dir.join("tokenizer-compat")).unwrap();
+    std::fs::write(
+        dir.join("tokenizer-compat").join("tokenizer.json"),
+        common::TOKENIZER_JSON,
+    )
+    .unwrap();
+    let sidecar = dir.join("Qwen4-tiny-engram-custom.gguf_file");
+    common::write_scaled_ple_sidecar(&shard2, &sidecar, 3.0);
+
+    let opts = GenerationOptions {
+        max_tokens: 6,
+        temperature: 0.0,
+        ..GenerationOptions::default()
+    };
+    let with_both = Engine::with_options(
+        &shard1,
+        EngineOptions::default().ple_path(Some(sidecar.clone())),
+    )
+    .unwrap();
+    let out_override = with_both.complete_raw("a b c", &opts).unwrap().0;
+
+    // Remove shard 2: without --ple, Engine::new fails naming shard 2.
+    std::fs::remove_file(&shard2).unwrap();
+    let err = Engine::new(&shard1)
+        .err()
+        .expect("missing shard 2 without --ple must fail")
+        .to_string();
+    assert!(
+        err.contains("missing split GGUF part 2 of 2"),
+        "unexpected missing-shard error: {err}"
+    );
+
+    // With --ple, shard 1 alone succeeds and produces identical output.
+    let without_shard2 = Engine::with_options(
+        &shard1,
+        EngineOptions::default().ple_path(Some(sidecar)),
+    )
+    .unwrap();
+    let out_no_shard2 = without_shard2.complete_raw("a b c", &opts).unwrap().0;
+    assert_eq!(out_override, out_no_shard2);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The layer-streaming prefill (layer-outer, chunk-inner) reproduces a
 /// single forward for every architecture — including the ones whose layers
 /// carry recurrent state and read the token history (qwen4exp's PLE), which

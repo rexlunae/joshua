@@ -519,14 +519,18 @@ pub struct EngineOptions {
     /// host (the routed-expert placement is unaffected).  Ignored on the CPU
     /// device.
     pub dense_placement: DensePlacement,
-    /// Where the DeepSeek-V4.1 Engram n-gram tables are resident.  A separate
-    /// placement policy from the routed experts (see
+    /// Where the DeepSeek-V4.1 Engram / Qwen4 PLE n-gram tables are resident.
+    /// A separate placement policy from the routed experts (see
     /// [`crate::placement::EngramTier`]): the tables are always resolved
     /// straight from the mmap mapping — never a Tier-1 VRAM slot or a Tier-2
     /// host hot-expert slot — and this only controls whether a working subset
     /// is additionally promoted to RAM (`--engram-tier ram` / ample RAM on
     /// `auto`) or pinned to disk (the default, `--engram-tier disk`).
     pub engram_tier: EngramTier,
+    /// Optional path to a standalone PLE / engram GGUF sidecar (e.g.,
+    /// `Qwen4-35B-A3B-engram-Q8_0.gguf_file`), overriding any
+    /// `per_layer_token_embd.*` tensors from the primary or split GGUF files.
+    pub ple_path: Option<PathBuf>,
     /// Bytes of accelerator memory the model may use, overriding the probe
     /// for the [`ExpertPlacement::Auto`] decision and the per-device session
     /// cap.  `None` uses the probe where one exists.  This is the knob for
@@ -806,6 +810,12 @@ impl EngineOptions {
         self
     }
 
+    /// [`EngineOptions::ple_path`].
+    pub fn ple_path(mut self, path: Option<PathBuf>) -> Self {
+        self.ple_path = path;
+        self
+    }
+
     /// Cap the accelerator memory the model may use (bytes).  See
     /// [`EngineOptions::device_memory_budget`].
     pub fn device_memory_budget(mut self, bytes: Option<u64>) -> Self {
@@ -878,6 +888,10 @@ pub struct Engine {
     model_path: PathBuf,
     /// Shared GGUF mapping and tokenizer, or the persistent SLLM worker.
     mmap: Option<Arc<Mmap>>,
+    /// Additional mmap-backed shards (split GGUF parts `2..=N` and/or an
+    /// explicit `--ple` engram sidecar), paired with `overrides` (`true` for
+    /// `--ple`).
+    extra_mmaps: Vec<(Arc<Mmap>, bool)>,
     /// Kept as a field for the internal draft helper; SLLM never uses it.
     tokenizer: Arc<Tokenizer>,
     /// Present only for SLLM checkpoints, which have neither GGUF weights nor
@@ -2373,11 +2387,11 @@ impl Engine {
             .map_err(|e| JoshuaError::ModelLoad(format!("GGUF read failed: {e}")))?;
 
         // The raw header keeps every tensor's dtype id, so tensors in dtypes
-        // candle cannot name (IQ2_XXS, I32, MXFP4) are still classified into
-        // the dense / routed-expert split that hot-weight pinning and the
-        // expert placement below both need; the projected `Content` above
-        // drops them.
-        let raw = crate::gguf_ext::read_header(&mut Cursor::new(&mmap[..]))
+        // candle cannot name (IQ2_XXS, I32, MXFP4, IQ4_NL, IQ4_XS) are still
+        // classified into the dense / routed-expert split that hot-weight
+        // pinning and the expert placement below both need; the projected
+        // `Content` above drops them.
+        let primary_raw = crate::gguf_ext::read_header(&mut Cursor::new(&mmap[..]))
             .map_err(|e| JoshuaError::ModelLoad(format!("GGUF header re-read failed: {e}")))?;
         // Check the layout against the file's own length, not the mapping's:
         // the mapping is rounded up to a page, and a tensor cut short inside
@@ -2385,9 +2399,98 @@ impl Engine {
         let file_len = std::fs::metadata(&gguf_path)
             .map_err(|e| JoshuaError::ModelLoad(format!("stat of GGUF file failed: {e}")))?
             .len();
-        raw.validate_layout(file_len)
+        primary_raw
+            .validate_shard_layout(file_len)
             .map_err(|e| JoshuaError::ModelLoad(format!("GGUF layout check failed: {e}")))?;
-        let gguf_facts = crate::model_info::GgufFacts::from_header(&raw, file_len);
+
+        // Open any sibling split-GGUF shards (`split.count > 1`) and/or an
+        // explicit `--ple` engram sidecar.
+        let mut total_file_len = file_len;
+        let mut extra_shards: Vec<(Arc<Mmap>, crate::gguf_ext::GgufHeader, bool)> = Vec::new();
+        let split_info = primary_raw.split_info();
+        if let Some(split) = split_info {
+            if split.no != 0 {
+                return Err(JoshuaError::ModelLoad(format!(
+                    "GGUF layout check failed: {:?} is part {} of a {}-part split GGUF; \
+                     pass part 1 (`*-00001-of-{:05}.gguf`) instead",
+                    gguf_path,
+                    split.no + 1,
+                    split.count,
+                    split.count
+                )));
+            }
+            let siblings = crate::gguf_ext::sibling_split_paths(&gguf_path, split.count)
+                .map_err(|e| JoshuaError::ModelLoad(format!("split GGUF discovery failed: {e}")))?;
+            for (idx, sibling_path) in siblings.into_iter().enumerate() {
+                let part_no = (idx + 1) as u32;
+                if !sibling_path.exists() {
+                    // Unsloth's Qwen4-35B-A3B layout puts `per_layer_token_embd`
+                    // alone in shard 2 of 2 so users can download shard 1 + a
+                    // chosen `--ple` sidecar without shard 2.  If `--ple` was
+                    // supplied, defer to the merged tensor-count check below.
+                    if split.count == 2 && part_no == 1 && options.ple_path.is_some() {
+                        tracing::info!(
+                            "split shard 2 ({:?}) absent on disk; satisfying PLE from --ple {:?}",
+                            sibling_path,
+                            options.ple_path.as_ref().unwrap()
+                        );
+                        continue;
+                    }
+                    return Err(JoshuaError::ModelLoad(format!(
+                        "missing split GGUF part {} of {}: {:?}",
+                        part_no + 1,
+                        split.count,
+                        sibling_path
+                    )));
+                }
+                let (s_mmap, s_raw, s_len) = map_and_validate_extra_shard(&sibling_path)?;
+                match s_raw.split_info() {
+                    Some(si) if si.no == part_no && si.count == split.count => {}
+                    other => {
+                        return Err(JoshuaError::ModelLoad(format!(
+                            "split GGUF shard {:?} has unexpected split metadata {:?} \
+                             (expected split.no={part_no}, split.count={})",
+                            sibling_path, other, split.count
+                        )));
+                    }
+                }
+                total_file_len = total_file_len.saturating_add(s_len);
+                extra_shards.push((s_mmap, s_raw, false));
+            }
+        }
+        if let Some(ple_path) = &options.ple_path {
+            let (p_mmap, p_raw, p_len) = map_and_validate_extra_shard(ple_path)?;
+            if !p_raw.tensors.contains_key("per_layer_token_embd.weight") {
+                return Err(JoshuaError::ModelLoad(format!(
+                    "--ple file {:?} does not contain `per_layer_token_embd.weight`",
+                    ple_path
+                )));
+            }
+            tracing::info!("Attaching --ple engram sidecar from {:?}", ple_path);
+            total_file_len = total_file_len.saturating_add(p_len);
+            extra_shards.push((p_mmap, p_raw, true));
+        }
+        let raw = if extra_shards.is_empty() {
+            primary_raw.clone()
+        } else {
+            let refs: Vec<(&crate::gguf_ext::GgufHeader, bool)> = extra_shards
+                .iter()
+                .map(|(_, h, ov)| (h, *ov))
+                .collect();
+            let merged = crate::gguf_ext::merge_shard_headers(&primary_raw, &refs)
+                .map_err(|e| JoshuaError::ModelLoad(format!("GGUF shard merge failed: {e}")))?;
+            if let Some(expected) = split_info.and_then(|s| s.tensors_count) {
+                let got = merged.tensors.len() as u64;
+                if got != expected {
+                    return Err(JoshuaError::ModelLoad(format!(
+                        "split GGUF tensor count mismatch: loaded {got} tensors across shards, \
+                         expected split.tensors.count={expected}"
+                    )));
+                }
+            }
+            merged
+        };
+        let gguf_facts = crate::model_info::GgufFacts::from_header(&raw, total_file_len);
 
         // Prefetch and/or lock the always-touched weights, and advise random
         // access on routed experts, when requested.
@@ -2404,13 +2507,33 @@ impl Engine {
                 // mlock) still apply.
                 apply_hot_weight_pinning(
                     &mmap,
-                    &raw,
+                    &primary_raw,
                     options.pin_hot_weights && !options.prefetch_whole_model,
                     options.mlock_hot_weights,
                     options.mlock_weight_budget_bytes,
                 )?;
+                for (s_mmap, s_raw, is_ple_override) in &extra_shards {
+                    let ple_only = *is_ple_override
+                        || s_raw
+                            .tensors
+                            .keys()
+                            .all(|k| k.starts_with("per_layer_token_embd"));
+                    if !ple_only {
+                        apply_hot_weight_pinning(
+                            s_mmap,
+                            s_raw,
+                            options.pin_hot_weights && !options.prefetch_whole_model,
+                            options.mlock_hot_weights,
+                            options.mlock_weight_budget_bytes,
+                        )?;
+                    }
+                }
             }
         }
+        let extra_mmaps: Vec<(Arc<Mmap>, bool)> = extra_shards
+            .into_iter()
+            .map(|(m, _, ov)| (m, ov))
+            .collect();
 
         // The API identifier is the file stem — the documented contract on
         // `model_name` (see the field and accessor docs) — so clients keyed
@@ -2440,6 +2563,15 @@ impl Engine {
                 (None, Some(e))
             }
         };
+        if !extra_mmaps.is_empty() {
+            if let Some(a) = arch.filter(|a| !a.is_native() || a.is_deepseek4()) {
+                return Err(JoshuaError::ModelLoad(format!(
+                    "{} does not support multi-part split GGUFs yet; merge the parts first with \
+                     `llama-gguf-split --merge <first part> <output>`",
+                    a.display_name()
+                )));
+            }
+        }
 
         // Speculative decoding is per-architecture: it needs a verification
         // pass (all-position logits) plus a KV rollback past the rejected
@@ -3048,6 +3180,7 @@ impl Engine {
         let engine = Self {
             model_path: gguf_path,
             mmap: Some(Arc::new(mmap)),
+            extra_mmaps,
             tokenizer: Arc::new(tokenizer),
             sllm: None,
             model_file,
@@ -3173,6 +3306,7 @@ impl Engine {
             cache_epoch: uuid::Uuid::new_v4().to_string(),
             model_path,
             mmap: None,
+            extra_mmaps: Vec::new(),
             tokenizer: Arc::new(Tokenizer::new(tokenizers::models::bpe::BPE::default())),
             sllm: Some(backend),
             model_file: None,
@@ -7571,10 +7705,16 @@ impl Engine {
         let mut cursor = Cursor::new(&mmap[..]);
         let gguf = read_gguf_header(mmap)
             .map_err(|e| JoshuaError::ModelLoad(format!("GGUF read failed: {e}")))?;
+        let extra_shards: Vec<crate::tensor_source::ExtraShard> = self
+            .extra_mmaps
+            .iter()
+            .map(|(m, ov)| crate::tensor_source::ExtraShard::from_mmap(Arc::clone(m), *ov))
+            .collect::<candle_core::Result<_>>()
+            .map_err(|e| JoshuaError::ModelLoad(format!("extra shard header read failed: {e}")))?;
         // Hand the loader the mapping so architectures Joshua implements
         // itself can borrow weights in place rather than copying them.
         let load = || {
-            QuantizedModel::from_gguf_mmap_placed_with_ssd(
+            QuantizedModel::from_gguf_mmap_placed_with_shards(
                 gguf,
                 &mut cursor,
                 &self.dense_device,
@@ -7585,6 +7725,7 @@ impl Engine {
                 self.device_expert_cache,
                 self.engram_tier,
                 self.ssd_expert_cache,
+                extra_shards,
             )
         };
         // Read the NextN block only when it will draft.
@@ -9235,19 +9376,74 @@ fn resolve_tokenizer_path(model_dir: &Path) -> Result<PathBuf> {
     )))
 }
 
-/// Walk `dir` and return the first `.gguf` file found.
-/// Find the single `.gguf` file in a model directory.
+/// Map and validate one extra GGUF shard (a split part `2..=N` or a `--ple`
+/// engram sidecar) using regular file-backed `mmap` (never anonymous huge
+/// pages, so large PLE tables demand-page cleanly from storage).
+fn map_and_validate_extra_shard(
+    path: &Path,
+) -> Result<(Arc<Mmap>, crate::gguf_ext::GgufHeader, u64)> {
+    let file = File::open(path).map_err(|e| {
+        JoshuaError::ModelLoad(format!("failed to open GGUF shard {:?}: {e}", path))
+    })?;
+    let len = file
+        .metadata()
+        .map_err(|e| JoshuaError::ModelLoad(format!("stat of GGUF shard {:?} failed: {e}", path)))?
+        .len();
+    let mmap = Arc::new(
+        unsafe { Mmap::map(&file) }.map_err(|e| {
+            JoshuaError::ModelLoad(format!("mmap of GGUF shard {:?} failed: {e}", path))
+        })?,
+    );
+    let raw = crate::gguf_ext::read_header(&mut Cursor::new(&mmap[..])).map_err(|e| {
+        JoshuaError::ModelLoad(format!("GGUF header read failed for {:?}: {e}", path))
+    })?;
+    raw.validate_shard_layout(len).map_err(|e| {
+        JoshuaError::ModelLoad(format!("GGUF layout check failed for {:?}: {e}", path))
+    })?;
+    Ok((mmap, raw, len))
+}
+
+/// Find the primary `.gguf` file in a model directory.
+///
+/// Ignores non-`.gguf` files (such as Unsloth's standalone `*.gguf_file`
+/// engrams), ignores multimodal projector files (`mmproj*.gguf`) when model
+/// files exist, sorts deterministically, and prefers part 1
+/// (`*-00001-of-NNNNN.gguf`) of a split GGUF over later parts.
 pub fn find_gguf_in_dir(dir: &Path) -> Result<PathBuf> {
+    let mut files: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("gguf") {
-            return Ok(path);
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("gguf") {
+            files.push(path);
         }
     }
-    Err(JoshuaError::ModelLoad(format!(
-        "No .gguf file found in {:?}",
-        dir
-    )))
+    if files.is_empty() {
+        return Err(JoshuaError::ModelLoad(format!(
+            "No .gguf file found in {:?}",
+            dir
+        )));
+    }
+    files.sort();
+    let non_mmproj: Vec<&PathBuf> = files
+        .iter()
+        .filter(|p| {
+            !p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().starts_with("mmproj"))
+        })
+        .collect();
+    let pool: Vec<&PathBuf> = if non_mmproj.is_empty() {
+        files.iter().collect()
+    } else {
+        non_mmproj
+    };
+    if let Some(first_split) = pool
+        .iter()
+        .find(|p| matches!(crate::gguf_ext::parse_split_path(p), Some((_, 1, _))))
+    {
+        return Ok((*first_split).clone());
+    }
+    Ok(pool[0].clone())
 }
 
 /// Whether `path` names an SLLM model descriptor.
@@ -12779,6 +12975,26 @@ mod tests {
         std::fs::write(&root_tok, b"{}").unwrap();
         assert_eq!(resolve_tokenizer_path(&dir).unwrap(), root_tok);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_gguf_in_dir_prefers_split_part_one_and_skips_mmproj_and_gguf_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "joshua-find-gguf-split-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mmproj-BF16.gguf"), b"").unwrap();
+        std::fs::write(dir.join("engram-Q8_0.gguf_file"), b"").unwrap();
+        std::fs::write(dir.join("Qwen4-35B-A3B-00002-of-00002.gguf"), b"").unwrap();
+        std::fs::write(dir.join("Qwen4-35B-A3B-00001-of-00002.gguf"), b"").unwrap();
+
+        assert_eq!(
+            find_gguf_in_dir(&dir).unwrap(),
+            dir.join("Qwen4-35B-A3B-00001-of-00002.gguf")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

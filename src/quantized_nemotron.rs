@@ -806,38 +806,24 @@ fn expert_parts_raw<R: Read + Seek>(
     split_device: &Device,
     candle: &impl Fn(QTensor) -> Result<Weight>,
 ) -> Result<Option<(Vec<Weight>, Device)>> {
-    let Some(info) = src
-        .raw_dtype(name)
-        .and_then(|_| src.raw.as_ref()?.tensors.get(name).cloned())
-    else {
+    let Some(dtype) = src.raw_dtype(name) else {
         return Ok(None);
     };
-    let raw = src.raw.as_ref().expect("raw_dtype implies a raw header");
+    let has_mmap = src.shard_content_and_mmap(name).1.is_some();
     let map = |b: crate::moe::BorrowedExpert| -> Result<Weight> { candle(b.tensor) };
-    let split = crate::with_raw_block!(info.dtype, B => {
-        crate::moe::split_raw_experts::<B, R>(
-            src.arch,
-            raw,
-            &mut src.reader,
-            src.mmap.as_ref(),
-            split_device,
-            name,
-            &info,
-            n_expert,
-        )
-    });
+    let split = crate::with_raw_block!(dtype, B => {
+        src.split_raw_experts::<B>(name, split_device, n_expert)
+    })
+    .flatten();
     match split {
         Some(experts) => {
             let parts = experts?.into_iter().map(map).collect::<Result<Vec<_>>>()?;
-            // Raw blocks are borrowed from the mapping when one exists, and
-            // decoded on the split device otherwise.
-            let dev = if src.mmap.is_some() { Device::Cpu } else { split_device.clone() };
+            let dev = if has_mmap { Device::Cpu } else { split_device.clone() };
             Ok(Some((parts, dev)))
         }
         None => candle_core::bail!(
-            "{}: routed-expert tensor `{name}` has GGUF dtype {}, which has no decoder here",
+            "{}: routed-expert tensor `{name}` has GGUF dtype {dtype}, which has no decoder here",
             src.arch,
-            info.dtype
         ),
     }
 }
@@ -853,7 +839,7 @@ fn expert_parts<R: Read + Seek>(
     // dense set's device: report that so the MoE dispatch moves the block's
     // input to the CPU rather than handing accelerator tensors to CPU
     // weights.
-    if let Some(mmap) = src.mmap.clone() {
+    if let Some(mmap) = src.shard_content_and_mmap(name).1.cloned() {
         if let Some(borrowed) = et.borrow_host(&mmap)? {
             let parts = borrowed.into_iter().map(|b| candle(b.tensor)).collect::<Result<Vec<_>>>()?;
             return Ok((parts, Device::Cpu));
@@ -1255,6 +1241,18 @@ impl Weights {
         mmap: Option<Arc<memmap2::Mmap>>,
         arch: &'static str,
     ) -> Result<Self> {
+        Self::load_with_shards(ct, raw, reader, device, mmap, arch, Vec::new())
+    }
+
+    pub fn load_with_shards<R: Read + Seek>(
+        ct: gguf_file::Content,
+        raw: Option<GgufHeader>,
+        reader: R,
+        device: &Device,
+        mmap: Option<Arc<memmap2::Mmap>>,
+        arch: &'static str,
+        extra_shards: Vec<crate::tensor_source::ExtraShard>,
+    ) -> Result<Self> {
         // Where the routed experts actually live.  On the borrowed path they
         // are CPU-resident regardless of the dense set's device; on the
         // streamed path `expert_parts` materialises them on `device`.  Both
@@ -1276,6 +1274,7 @@ impl Weights {
             device: device.clone(),
             mmap,
             arch,
+            extra: extra_shards,
         };
         let tok_embeddings = TokenEmbedding::load(src.qtensor("token_embd.weight")?, device)?;
         let rope = Arc::new(cfg.rope(device)?);

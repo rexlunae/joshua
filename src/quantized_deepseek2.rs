@@ -1371,6 +1371,29 @@ impl ModelWeights {
         mmap: Option<std::sync::Arc<memmap2::Mmap>>,
         device_expert_cache_bytes: Option<u64>,
     ) -> Result<Self> {
+        Self::from_gguf_mmap_placed_with_shards(
+            ct,
+            raw,
+            reader,
+            device,
+            expert_device,
+            mmap,
+            device_expert_cache_bytes,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_gguf_mmap_placed_with_shards<R: Read + Seek>(
+        ct: gguf_file::Content,
+        raw: Option<crate::gguf_ext::GgufHeader>,
+        reader: &mut R,
+        device: &Device,
+        expert_device: &Device,
+        mmap: Option<std::sync::Arc<memmap2::Mmap>>,
+        device_expert_cache_bytes: Option<u64>,
+        extra_shards: Vec<crate::tensor_source::ExtraShard>,
+    ) -> Result<Self> {
         let arch = match crate::model::Architecture::arch_name(&ct.metadata).as_deref() {
             Some("deepseek") => "deepseek",
             Some("glm-dsa") => "glm-dsa",
@@ -1398,6 +1421,7 @@ impl ModelWeights {
                 device: device.clone(),
                 mmap,
                 arch,
+                extra: extra_shards,
             },
             expert_device: expert_device.clone(),
             device_expert_cache_bytes,
@@ -1688,25 +1712,13 @@ fn split_experts<R: Read + Seek>(
     n_expert: usize,
 ) -> Result<Vec<ExpertWeight>> {
     // Raw-format experts (MXFP4 in Kimi-K3 conversions): borrowed per expert
-    // from the mapping, decoded at matmul time.
-    let raw_info = rd
-        .raw_dtype(name)
-        .and_then(|_| rd.raw.as_ref()?.tensors.get(name).cloned());
-    if let Some(info) = raw_info {
-        let src = &mut rd.src;
-        let raw = src.raw.as_ref().expect("raw_dtype implies a raw header");
-        let split = crate::with_raw_block!(info.dtype, B => {
-            crate::moe::split_raw_experts::<B, R>(
-                src.arch,
-                raw,
-                &mut src.reader,
-                src.mmap.as_ref(),
-                &rd.expert_device,
-                name,
-                &info,
-                n_expert,
-            )
-        });
+    // from the owning shard's mapping, decoded at matmul time.
+    if let Some(dtype) = rd.raw_dtype(name) {
+        let expert_device = rd.expert_device.clone();
+        let split = crate::with_raw_block!(dtype, B => {
+            rd.src.split_raw_experts::<B>(name, &expert_device, n_expert)
+        })
+        .flatten();
         if let Some(experts) = split {
             return experts?
                 .into_iter()
@@ -1716,6 +1728,7 @@ fn split_experts<R: Read + Seek>(
     }
     let et = rd.expert_tensor(name, n_expert)?;
     let host_experts = rd.expert_device.is_cpu();
+    let shard_mmap = rd.src.shard_content_and_mmap(name).1.cloned();
     let uploaded = |qt: QTensor| -> Result<ExpertWeight> {
         Ok(ExpertWeight {
             qmatmul: QMatMul::from_qtensor(qt)?,
@@ -1728,7 +1741,7 @@ fn split_experts<R: Read + Seek>(
     // the `ExpertPlacement::Host` layout: dense set on the device, experts in
     // host RAM, activations hopping across in `Moe::dispatch`.
     if host_experts {
-        if let Some(mmap) = rd.mmap.as_ref() {
+        if let Some(mmap) = shard_mmap.as_ref() {
             if let Some(borrowed) = et.borrow_host(mmap)? {
                 return borrowed
                     .into_iter()
@@ -1746,7 +1759,7 @@ fn split_experts<R: Read + Seek>(
     // Device-resident experts with a mapping: upload each expert straight
     // from its bytes in the mapping (see `ExpertTensor::upload_from_mmap`).
     if !host_experts {
-        if let Some(mmap) = rd.mmap.as_ref() {
+        if let Some(mmap) = shard_mmap.as_ref() {
             if let Some(tensors) = et.upload_from_mmap(mmap, &rd.expert_device)? {
                 return tensors.into_iter().map(uploaded).collect();
             }
@@ -1754,7 +1767,9 @@ fn split_experts<R: Read + Seek>(
     }
 
     // No mapping (streamed load) or a tensor that cannot be sliced.
-    et.read_and_split(&rd.src.ct, &mut rd.src.reader, rd.src.arch, &rd.expert_device)?
+    let expert_device = rd.expert_device.clone();
+    rd.src
+        .read_expert_slices(name, &et, &expert_device)?
         .into_iter()
         .map(uploaded)
         .collect()

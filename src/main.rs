@@ -460,6 +460,11 @@ struct ModelLoadArgs {
     /// host-slot budget under any tier.
     #[arg(long, env = "JOSHUA_ENGRAM_TIER", default_value = "auto", value_parser = clap::value_parser!(EngramTier))]
     engram_tier: EngramTier,
+    /// Optional standalone PLE / engram GGUF sidecar (e.g.
+    /// `Qwen4-35B-A3B-engram-Q8_0.gguf_file`), overriding any
+    /// `per_layer_token_embd` table from the primary or split GGUF files.
+    #[arg(long, env = "JOSHUA_PLE_PATH")]
+    ple: Option<PathBuf>,
     /// Where the dense set (embeddings, norms, attention, routers, shared
     /// experts, output) runs on a GPU: `device` offloads it (right for a
     /// real GPU whose GEMM beats CPU-BLAS), `cpu` keeps it on CPU-BLAS
@@ -521,6 +526,7 @@ impl ModelLoadArgs {
             .expert_placement(self.expert_placement)
             .dense_placement(self.dense_placement)
             .engram_tier(self.engram_tier)
+            .ple_path(self.ple.clone())
             .device_memory_budget(self.vram_budget.map(mib_to_bytes));
         self.with_cache_plan(opts, model)
     }
