@@ -243,10 +243,12 @@ pub fn to_chat_request(
     match &req.thinking {
         Some(ThinkingConfig::Enabled { budget_tokens }) => {
             options.chat_template_kwargs = reasoning_template_kwargs(None, Some(true), None);
+            options.enable_thinking = Some(true);
             options.reasoning_budget = *budget_tokens;
         }
         Some(ThinkingConfig::Disabled {}) => {
             options.chat_template_kwargs = reasoning_template_kwargs(None, Some(false), None);
+            options.enable_thinking = Some(false);
         }
         Some(ThinkingConfig::Adaptive {}) | None => {}
     }

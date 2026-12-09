@@ -403,7 +403,7 @@ impl Config {
         } else {
             None
         };
-        let qsa = if qwen4 { QsaConfig::from_meta(&m, n_layer)? } else { None };
+        let qsa = if qwen4 { QsaConfig::from_meta(&m, block_count as usize)? } else { None };
         let ple = if qwen4 { PleConfig::from_meta(&m, n_layer)? } else { None };
         if let Some(p) = &ple {
             if !recurrent[p.layer] {
@@ -478,6 +478,9 @@ struct Reader<R: Read + Seek> {
     /// being uploaded.  `None` on CPU, without a mapping, or when the
     /// no-copy buffer could not be created (the loader then copies).
     zc: Option<Arc<ZcContext>>,
+    /// Per-extra-shard zero-copy Metal contexts (aligned with `src.extra`;
+    /// `None` for override/PLE shards, which stay CPU-mmap'd).
+    zc_extra: Vec<Option<Arc<ZcContext>>>,
     /// Opt-in bounded GPU weight cache (see `JOSHUA_GPU_WEIGHT_CACHE`).  When
     /// present, quantized experts are kept compressed in the mmap and uploaded
     /// to the device on demand instead of being copied up front.
@@ -498,9 +501,21 @@ impl<R: Read + Seek> std::ops::DerefMut for Reader<R> {
 }
 
 impl<R: Read + Seek> Reader<R> {
+    fn zc_for(&self, name: &str) -> (Option<&Arc<ZcContext>>, &gguf_file::Content) {
+        if let Some(idx) = self.src.extra_shard_index(name) {
+            (
+                self.zc_extra.get(idx).and_then(|z| z.as_ref()),
+                &self.src.extra[idx].ct,
+            )
+        } else {
+            (self.zc.as_ref(), &self.src.ct)
+        }
+    }
+
     fn qmatmul(&mut self, name: &str) -> Result<Weight> {
-        if let Some(zc) = &self.zc {
-            if let Some(w) = zc.weight(&self.src.ct, name)? {
+        let (zc, ct) = self.zc_for(name);
+        if let Some(zc) = zc {
+            if let Some(w) = zc.weight(ct, name)? {
                 return Ok(Weight::Zc(Arc::new(w)));
             }
         }
@@ -821,6 +836,8 @@ impl Attention {
 
 /// The Q/K/V + `z` input projection of a DeltaNet layer.
 enum DeltaInput {
+    /// Merged `attn_qkv_gate` (`[q ‖ k ‖ v ‖ z]`, llama.cpp #31028).
+    Fused(Weight),
     /// `attn_qkv` (`[q ‖ k ‖ v]`) plus `attn_gate` (`z`).
     Split { qkv: Weight, z: Weight },
     /// Legacy `ssm_in`: per key head `[q, k, v, z]`, regrouped at run time.
@@ -831,6 +848,9 @@ enum DeltaInput {
 enum BetaAlpha {
     /// Qwen3-Next `ssm_ba`: per key head `[β × r, α × r]`, `r = n_v / n_k`.
     Fused(Weight),
+    /// Qwen3.5 / Qwen4 `ssm_beta_alpha`: concatenated `[β | α]` (llama.cpp
+    /// #31028).
+    Cat(Weight),
     /// Qwen3.5 `ssm_beta` / `ssm_alpha`.
     Split { beta: Weight, alpha: Weight },
 }
@@ -987,7 +1007,9 @@ struct GatedDeltaNet {
 impl GatedDeltaNet {
     fn load<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result<Self> {
         let ssm = cfg.ssm.clone().expect("recurrent layer without ssm config");
-        let input = if rd.has(&format!("{p}.attn_qkv.weight")) {
+        let input = if rd.has(&format!("{p}.attn_qkv_gate.weight")) {
+            DeltaInput::Fused(rd.qmatmul(&format!("{p}.attn_qkv_gate.weight"))?)
+        } else if rd.has(&format!("{p}.attn_qkv.weight")) {
             DeltaInput::Split {
                 qkv: rd.qmatmul(&format!("{p}.attn_qkv.weight"))?,
                 z: rd.qmatmul(&format!("{p}.attn_gate.weight"))?,
@@ -995,7 +1017,9 @@ impl GatedDeltaNet {
         } else {
             DeltaInput::Legacy(rd.qmatmul(&format!("{p}.ssm_in.weight"))?)
         };
-        let ba = if rd.has(&format!("{p}.ssm_ba.weight")) {
+        let ba = if rd.has(&format!("{p}.ssm_beta_alpha.weight")) {
+            BetaAlpha::Cat(rd.qmatmul(&format!("{p}.ssm_beta_alpha.weight"))?)
+        } else if rd.has(&format!("{p}.ssm_ba.weight")) {
             BetaAlpha::Fused(rd.qmatmul(&format!("{p}.ssm_ba.weight"))?)
         } else {
             BetaAlpha::Split {
@@ -1024,6 +1048,15 @@ impl GatedDeltaNet {
     fn project(&self, xs: &Tensor) -> Result<(Tensor, Tensor)> {
         let c = &self.ssm;
         match &self.input {
+            DeltaInput::Fused(w) => {
+                let y = w.forward(xs)?;
+                let conv_dim = c.conv_dim();
+                let value_dim = c.value_dim();
+                Ok((
+                    y.narrow(D::Minus1, 0, conv_dim)?.contiguous()?,
+                    y.narrow(D::Minus1, conv_dim, value_dim)?.contiguous()?,
+                ))
+            }
             DeltaInput::Split { qkv, z } => Ok((qkv.forward(xs)?, z.forward(xs)?)),
             DeltaInput::Legacy(w) => {
                 let t = xs.dim(0)?;
@@ -1051,6 +1084,13 @@ impl GatedDeltaNet {
                 (
                     y.narrow(2, 0, r)?.contiguous()?.reshape((t, c.n_v_heads))?,
                     y.narrow(2, r, r)?.contiguous()?.reshape((t, c.n_v_heads))?,
+                )
+            }
+            BetaAlpha::Cat(w) => {
+                let y = w.forward(xs)?;
+                (
+                    y.narrow(D::Minus1, 0, c.n_v_heads)?,
+                    y.narrow(D::Minus1, c.n_v_heads, c.n_v_heads)?,
                 )
             }
             BetaAlpha::Split { beta, alpha } => (beta.forward(xs)?, alpha.forward(xs)?),
@@ -1673,28 +1713,47 @@ pub struct Weights {
     n_expert: usize,
     /// The NextN / MTP draft block, when the file has one.
     mtp: Option<Mtp>,
+    /// Resolved PLE / engram residency tier (`qwen4exp`).
+    engram_residency: crate::placement::EngramResidency,
     /// The decode megakernel, when requested and the model fits it (see
     /// [`crate::megakernel`]).
     mega: Option<crate::megakernel::Plan>,
 }
 
+/// Final norm of the MTP block before the shared `output` head.
+enum MtpHeadNorm {
+    /// Standard models: `nextn.shared_head_norm`, or the trunk's `output_norm` when absent.
+    Rms(Option<RmsNorm>),
+    /// Hyper-connection models (`qwen4exp`): `nextn.hc_head_{norm,down,up}`, or the
+    /// trunk's `output_hc_*` when absent.
+    Hyper(Option<HyperMix>),
+}
+
 /// The NextN / MTP block a GGUF appends after the trunk (`blk.{n_layer}`;
-/// GLM-4.5+, Qwen3.5/3.6): one more attention + FFN layer that reads a
-/// token's embedding together with the trunk's final normed hidden state of
-/// the position before it, and predicts the token after it.  Joshua uses it
-/// as a speculative drafter (see [`crate::native_session::Session::mtp_draft`]).
+/// GLM-4.5+, Qwen3.5/3.6, Qwen4): one more attention + FFN layer that reads a
+/// token's embedding together with the trunk's final hidden state of the
+/// position before it, and predicts the token after it.  Joshua uses it as a
+/// speculative drafter (see [`crate::native_session::Session::mtp_draft`]).
 ///
-/// Row `q` is `eh_proj([enorm(emb(t_q)) ‖ hnorm(h_{q-1})])` through the layer
-/// at position `q`, then `shared_head_norm` and the trunk's output head.  A
-/// chained draft seeds the next row with that normed output instead of a
-/// trunk hidden (Strata's `forward_mtp` / `spec_step`).
+/// * Standard models (`streams == 1`): row `q` is
+///   `eh_proj([enorm(emb(t_q)) ‖ hnorm(h_{q-1})])` through the layer at
+///   position `q`, then `shared_head_norm` and the trunk's output head.
+/// * Hyper-connection models (`qwen4exp`, `streams == hc`, llama.cpp
+///   `qwen4exp.cpp::graph_mtp`): `h_{q-1}` is the un-normed `hc`-stream
+///   residual `[1, t, hc·n_embd]`; `hnorm` runs one RMSNorm over the full
+///   `hc·n_embd` width before reshaping to `[1, t, hc, n_embd]`, `enorm(emb)`
+///   broadcasts across streams, `eh_proj` projects every stream (`2·n_embd →
+///   n_embd`), and the layer output (`[1, t, hc·n_embd]`) chains un-normed
+///   into the next draft step while `nextn.hc_head_*` collapses it for logits.
 struct Mtp {
     enorm: RmsNorm,
-    hnorm: RmsNorm,
+    /// `candle_nn::RmsNorm` so `nextn.hnorm.weight` works whether the GGUF
+    /// stores it as 1D `[hc * n_embd]` or 2D `[n_embd, hc]`.
+    hnorm: candle_nn::RmsNorm,
     eh_proj: Linear,
     layer: Layer,
-    /// `nextn.shared_head_norm`; the trunk's output norm when absent.
-    head_norm: Option<RmsNorm>,
+    head_norm: MtpHeadNorm,
+    streams: usize,
 }
 
 thread_local! {
@@ -1726,8 +1785,7 @@ pub fn with_mtp_block<T>(f: impl FnOnce() -> T) -> T {
 
 impl Mtp {
     /// The first NextN block, or `None` when the file has none or the load
-    /// is not inside [`with_mtp_block`].  Not for hyper-connection models,
-    /// whose trunk hidden is several streams wide.
+    /// is not inside [`with_mtp_block`].
     fn load<R: Read + Seek>(
         rd: &mut Reader<R>,
         cfg: &Config,
@@ -1736,21 +1794,36 @@ impl Mtp {
     ) -> Result<Option<Self>> {
         let p = format!("blk.{}", cfg.n_layer);
         if cfg.n_nextn == 0
-            || cfg.hyper.is_some()
             || !rd.has(&format!("{p}.nextn.eh_proj.weight"))
             || !LOAD_MTP.get()
         {
             return Ok(None);
         }
+        let streams = cfg.hyper.unwrap_or(1);
+        let hnorm_w = rd.f32_tensor(&format!("{p}.nextn.hnorm.weight"))?.flatten_all()?;
+        let head_norm = match cfg.hyper {
+            Some(hc) => {
+                let hc_head = if rd.has(&format!("{p}.nextn.hc_head_norm.weight")) {
+                    Some(HyperMix::load(rd, &format!("{p}.nextn.hc_head"), hc, n_embd, cfg.rms_eps, false)?)
+                } else {
+                    None
+                };
+                MtpHeadNorm::Hyper(hc_head)
+            }
+            None => MtpHeadNorm::Rms(
+                rd.rms_norm_opt(&format!("{p}.nextn.shared_head_norm.weight"), cfg.rms_eps)?,
+            ),
+        };
         Ok(Some(Self {
             enorm: rd.rms_norm(&format!("{p}.nextn.enorm.weight"), cfg.rms_eps)?,
-            hnorm: rd.rms_norm(&format!("{p}.nextn.hnorm.weight"), cfg.rms_eps)?,
+            hnorm: candle_nn::RmsNorm::new(hnorm_w, cfg.rms_eps),
             eh_proj: Linear {
                 w: rd.qmatmul(&format!("{p}.nextn.eh_proj.weight"))?,
                 b: None,
             },
-            head_norm: rd.rms_norm_opt(&format!("{p}.nextn.shared_head_norm.weight"), cfg.rms_eps)?,
-            layer: load_layer(rd, cfg, cfg.n_layer, n_embd, rope)?,
+            head_norm,
+            layer: load_layer(rd, cfg, cfg.n_layer, n_embd, rope, false)?,
+            streams,
         }))
     }
 }
@@ -1896,6 +1969,28 @@ impl crate::native_session::LayerStack for Weights {
         self.output.forward(normed)?.to_dtype(DType::F32)
     }
 
+    fn mtp_uses_raw_seed(&self) -> bool {
+        self.streams > 1
+    }
+
+    fn mtp_seed_dim(&self) -> Result<usize> {
+        Ok(self.streams * self.tok_embeddings.hidden()?)
+    }
+
+    fn mtp_logits(&self, mtp_out: &Tensor) -> Result<Tensor> {
+        let Some(m) = &self.mtp else {
+            candle_core::bail!("qwen loader: no MTP block loaded");
+        };
+        match &m.head_norm {
+            MtpHeadNorm::Rms(_) => self.head_logits(mtp_out),
+            MtpHeadNorm::Hyper(Some(hc_head)) => {
+                let normed = hc_head.mix(mtp_out)?.0;
+                self.head_logits(&normed)
+            }
+            MtpHeadNorm::Hyper(None) => self.head(mtp_out),
+        }
+    }
+
     fn mtp_forward(
         &self,
         state: &mut LayerState,
@@ -1906,12 +2001,33 @@ impl crate::native_session::LayerStack for Weights {
         let Some(m) = &self.mtp else {
             candle_core::bail!("qwen loader: no MTP block loaded");
         };
+        if m.streams > 1 {
+            // llama.cpp qwen4exp.cpp::graph_mtp (#29761, #33702, #33778):
+            // one RMSNorm over the full `hc * n_embd` seed vector, broadcast
+            // `enorm(emb)` across streams, project every stream with `eh_proj`,
+            // run the MTP layer (HyperMix + QSA full attention + FFN), and
+            // return the un-normed `[b, t, hc * n_embd]` residual as the next
+            // chained seed (`mtp_logits` collapses it via `nextn.hc_head_*`).
+            let (b, t, n) = emb.dims3()?;
+            let hc = m.streams;
+            let h_norm = m.hnorm.forward(seeds)?.reshape((b, t, hc, n))?;
+            let e_norm = m
+                .enorm
+                .forward(emb)?
+                .unsqueeze(2)?
+                .broadcast_as((b, t, hc, n))?;
+            let eh_in = Tensor::cat(&[&e_norm, &h_norm], 3)?.reshape((b, t * hc, 2 * n))?;
+            let x = m.eh_proj.forward(&eh_in)?.reshape((b, t, hc * n))?;
+            let (x, _routed) = m.layer.forward(state, &x, input, None)?;
+            return Ok(x);
+        }
         let x = Tensor::cat(&[m.enorm.forward(emb)?, m.hnorm.forward(seeds)?], 2)?;
         let x = m.eh_proj.forward(&x)?;
         let (x, _routed) = m.layer.forward(state, &x, input, None)?;
         match &m.head_norm {
-            Some(n) => n.forward(&x),
-            None => self.head_norm(&x),
+            MtpHeadNorm::Rms(Some(n)) => n.forward(&x),
+            MtpHeadNorm::Rms(None) => self.head_norm(&x),
+            MtpHeadNorm::Hyper(_) => unreachable!("streams == 1"),
         }
     }
 
@@ -1934,6 +2050,7 @@ impl crate::native_session::LayerStack for Weights {
             return Ok(());
         }
         crate::attention::truncate_kv(&mut state.kv, keep);
+        state.index.truncate(keep)?;
         Ok(())
     }
 
@@ -2045,16 +2162,33 @@ fn split_experts<R: Read + Seek>(
     name: &str,
     n_expert: usize,
 ) -> Result<Vec<ExpertPart>> {
+    // Raw-format routed experts (IQ4_XS, IQ3_S, MXFP4, … in Unsloth dynamic
+    // quants): borrow each expert slice directly from the mapping on CPU and
+    // decode inside the matmul, matching `quantized_deepseek2` / `nemotron`.
+    if let Some(dtype) = rd.raw_dtype(name) {
+        let expert_device = rd.expert_device.clone();
+        let split = crate::with_raw_block!(dtype, B => {
+            rd.src.split_raw_experts::<B>(name, &expert_device, n_expert)
+        })
+        .flatten();
+        if let Some(experts) = split {
+            return experts?
+                .into_iter()
+                .map(|b| Ok((Weight::Candle(QMatMul::from_qtensor(b.tensor)?), b.prefetch)))
+                .collect();
+        }
+    }
     let et = rd.expert_tensor(name, n_expert)?;
     let host_experts = rd.expert_device.is_cpu();
     let candle = |qt: QTensor| -> Result<Weight> { Ok(Weight::Candle(QMatMul::from_qtensor(qt)?)) };
+    let shard_mmap = rd.src.shard_content_and_mmap(name).1.cloned();
 
     // Host-resident experts with a mapping: borrow each expert's slice of the
     // mapping (see `ExpertTensor::borrow_host`).  On an accelerator this is
     // the `ExpertPlacement::Host` layout: dense set on the device, experts in
     // host RAM, activations hopping across in `Moe::dispatch`.
     if host_experts {
-        if let Some(mmap) = rd.mmap.as_ref() {
+        if let Some(mmap) = shard_mmap.as_ref() {
             if let Some(borrowed) = et.borrow_host(mmap)? {
                 return borrowed
                     .into_iter()
@@ -2067,8 +2201,9 @@ fn split_experts<R: Read + Seek>(
     // Zero-copy Metal path: each expert is a byte range inside the shared
     // no-copy buffer.  No reads, no uploads.
     if !host_experts {
+        let (zc, ct) = rd.zc_for(name);
         if let (Some(per_bytes), Some(zc), Some(info)) =
-            (et.bytes_per_expert(), &rd.zc, rd.ct.tensor_infos.get(name))
+            (et.bytes_per_expert(), zc, ct.tensor_infos.get(name))
         {
             let [out, inn] = [et.expert_shape().0, et.expert_shape().1];
             let mut experts = Vec::with_capacity(n_expert);
@@ -2077,7 +2212,7 @@ fn split_experts<R: Read + Seek>(
                     Weight::Zc(Arc::new(ZcWeight::expert(
                         zc,
                         info,
-                        rd.ct.tensor_data_offset,
+                        ct.tensor_data_offset,
                         [out, inn],
                         e * per_bytes,
                     )?)),
@@ -2090,8 +2225,9 @@ fn split_experts<R: Read + Seek>(
 
     // GPU paging path: keep each expert's quantized block compressed in the
     // mmap and upload it to the device on demand through the bounded cache,
-    // instead of copying every expert up front.
-    if !host_experts {
+    // instead of copying every expert up front.  Only applies to shard 0
+    // (`WeightCache` binds the primary mmap).
+    if !host_experts && rd.src.extra_shard_index(name).is_none() {
         if let (Some(per_bytes), Some(cache)) = (et.bytes_per_expert(), rd.gpu_cache.clone()) {
             let (out, inn) = et.expert_shape();
             let mut paged = Vec::with_capacity(n_expert);
@@ -2113,7 +2249,7 @@ fn split_experts<R: Read + Seek>(
     // Device-resident experts with a mapping: upload each expert straight
     // from its bytes in the mapping (see `ExpertTensor::upload_from_mmap`).
     if !host_experts {
-        if let Some(mmap) = rd.mmap.as_ref() {
+        if let Some(mmap) = shard_mmap.as_ref() {
             if let Some(uploaded) = et.upload_from_mmap(mmap, &rd.expert_device)? {
                 return uploaded.into_iter().map(|qt| Ok((candle(qt)?, None))).collect();
             }
@@ -2121,7 +2257,9 @@ fn split_experts<R: Read + Seek>(
     }
 
     // No mapping (streamed load) or a tensor that cannot be sliced.
-    et.read_and_split(&rd.src.ct, &mut rd.src.reader, rd.src.arch, &rd.expert_device)?
+    let expert_device = rd.expert_device.clone();
+    rd.src
+        .read_expert_slices(name, &et, &expert_device)?
         .into_iter()
         .map(|qt| Ok((candle(qt)?, None)))
         .collect()
@@ -2462,21 +2600,116 @@ impl ModelWeights {
         mmap: Option<Arc<memmap2::Mmap>>,
         device_expert_cache_bytes: Option<u64>,
     ) -> Result<Self> {
-        let parts = load_parts(ct, raw, reader, device, expert_device, mmap,
-            device_expert_cache_bytes, None)?;
-        Ok(Self::from_weights(Weights {
-            arch: parts.arch,
-            tok_embeddings: parts.tok_embeddings.expect("full-model embedding"),
-            layers: parts.layers,
-            norm: parts.norm.expect("full-model norm"),
-            output: parts.output.expect("full-model head"),
-            streams: parts.streams,
-            device: device.clone(),
-            residency: parts.residency,
-            n_expert: parts.n_expert,
-            mtp: parts.mtp,
-            mega: None,
-        }.with_megakernel()))
+        Self::from_gguf_mmap_placed_with_engram(
+            ct,
+            raw,
+            reader,
+            device,
+            expert_device,
+            mmap,
+            device_expert_cache_bytes,
+            crate::placement::EngramTier::Auto,
+        )
+    }
+
+    /// [`ModelWeights::from_gguf_mmap_placed`] plus the `--engram-tier` policy
+    /// controlling whether `qwen4exp`'s CPU-mmap PLE table is prefetched into
+    /// RAM at load or demand-paged from storage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_gguf_mmap_placed_with_engram<R: Read + Seek>(
+        ct: gguf_file::Content,
+        raw: Option<GgufHeader>,
+        reader: &mut R,
+        device: &Device,
+        expert_device: &Device,
+        mmap: Option<Arc<memmap2::Mmap>>,
+        device_expert_cache_bytes: Option<u64>,
+        engram_tier: crate::placement::EngramTier,
+    ) -> Result<Self> {
+        Self::from_gguf_mmap_placed_with_shards(
+            ct,
+            raw,
+            reader,
+            device,
+            expert_device,
+            mmap,
+            device_expert_cache_bytes,
+            engram_tier,
+            Vec::new(),
+        )
+    }
+
+    /// [`ModelWeights::from_gguf_mmap_placed_with_engram`] plus additional
+    /// split GGUF shards and/or an explicit `--ple` engram sidecar.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_gguf_mmap_placed_with_shards<R: Read + Seek>(
+        ct: gguf_file::Content,
+        raw: Option<GgufHeader>,
+        reader: &mut R,
+        device: &Device,
+        expert_device: &Device,
+        mmap: Option<Arc<memmap2::Mmap>>,
+        device_expert_cache_bytes: Option<u64>,
+        engram_tier: crate::placement::EngramTier,
+        extra_shards: Vec<crate::tensor_source::ExtraShard>,
+    ) -> Result<Self> {
+        let parts = load_parts(
+            ct,
+            raw,
+            reader,
+            device,
+            expert_device,
+            mmap,
+            device_expert_cache_bytes,
+            engram_tier,
+            extra_shards,
+            None,
+        )?;
+        Ok(Self::from_weights(
+            Weights {
+                arch: parts.arch,
+                tok_embeddings: parts.tok_embeddings.expect("full-model embedding"),
+                layers: parts.layers,
+                norm: parts.norm.expect("full-model norm"),
+                output: parts.output.expect("full-model head"),
+                streams: parts.streams,
+                device: device.clone(),
+                residency: parts.residency,
+                n_expert: parts.n_expert,
+                mtp: parts.mtp,
+                engram_residency: parts.engram_residency,
+                mega: None,
+            }
+            .with_megakernel(),
+        ))
+    }
+
+    /// PLE n-gram table residency for `qwen4exp` models (`None` when the model
+    /// has no PLE layer).
+    pub fn engram_residency(&self) -> Option<crate::placement::EngramResidencyReport> {
+        let w = self.weights();
+        let mut layers = 0usize;
+        let mut bytes_total = 0u64;
+        let mut resident: Option<u64> = Some(0);
+        for layer in &w.layers {
+            if let Residual::Hyper { ple: Some(ple), .. } = &layer.residual {
+                layers += 1;
+                bytes_total = bytes_total.saturating_add(ple.mapped_bytes());
+                resident = match (resident, ple.resident_bytes()) {
+                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                    _ => None,
+                };
+            }
+        }
+        if layers == 0 {
+            return None;
+        }
+        Some(crate::placement::EngramResidencyReport {
+            tier: w.engram_residency,
+            layers,
+            bytes_total,
+            resident_bytes: resident,
+        })
     }
 }
 
@@ -2491,8 +2724,10 @@ struct LoadedParts {
     residency: Arc<dyn crate::residency::ExpertResidency>,
     n_expert: usize,
     mtp: Option<Mtp>,
+    engram_residency: crate::placement::EngramResidency,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_parts<R: Read + Seek>(
     ct: gguf_file::Content,
     raw: Option<GgufHeader>,
@@ -2501,6 +2736,8 @@ fn load_parts<R: Read + Seek>(
     expert_device: &Device,
     mmap: Option<Arc<memmap2::Mmap>>,
     device_expert_cache_bytes: Option<u64>,
+    engram_tier: crate::placement::EngramTier,
+    extra_shards: Vec<crate::tensor_source::ExtraShard>,
     range: Option<std::ops::Range<usize>>,
 ) -> Result<LoadedParts> {
         let arch = crate::model::Architecture::arch_name(&ct.metadata).unwrap_or_default();
@@ -2518,34 +2755,82 @@ fn load_parts<R: Read + Seek>(
             }
         }
         let owned = range.clone().unwrap_or(0..cfg.n_layer);
-        // Zero-copy Metal: bind the mapped weights into no-copy GPU buffers
-        // so quantized weights are never uploaded.  Best effort — if the
-        // mapping is not page-aligned or the device refuses the buffers, fall
-        // back to candle's copying path.  Chunk boundaries follow tensor
-        // boundaries so no weight straddles two buffers.
+        // Zero-copy Metal: bind the mapped dense (and, when on device, expert)
+        // weights into no-copy GPU buffers so quantized weights are never
+        // uploaded. Decoupled from `expert_device` so unified-memory Macs keep
+        // zero-copy Metal for dense weights even when raw-dtype routed experts
+        // stay on the CPU (`split_experts` gates its ZcWeight branch on
+        // `!host_experts`). Filter out `per_layer_token_embd*` so even a
+        // single-file or mixed shard never wraps the CPU-only PLE table into
+        // Metal GPU buffers.
+        let non_ple_infos = |infos: &std::collections::HashMap<String, gguf_file::TensorInfo>| {
+            infos
+                .iter()
+                .filter(|(k, _)| !crate::gguf_ext::is_ple_tensor(k))
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        gguf_file::TensorInfo {
+                            ggml_dtype: v.ggml_dtype,
+                            shape: v.shape.clone(),
+                            offset: v.offset,
+                        },
+                    )
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        };
         let zc = match (&device, &mmap) {
-            (Device::Metal(md), Some(mmap)) if !expert_device.is_cpu() => {
-                match ZcContext::new_for_tensors(md, mmap.clone(), &ct.tensor_infos, ct.tensor_data_offset)
-                {
-                    Ok(zc) => {
-                        tracing::info!(
-                            "zero-copy Metal: binding {} bytes of weights into {} no-copy GPU buffers",
-                            zc.len(),
-                            zc.num_chunks()
-                        );
-                        Some(Arc::new(zc))
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "zero-copy Metal unavailable ({}); copying weights onto the GPU",
-                            e
-                        );
-                        None
+            (Device::Metal(md), Some(mmap)) => {
+                let infos = non_ple_infos(&ct.tensor_infos);
+                if infos.is_empty() {
+                    None
+                } else {
+                    match ZcContext::new_for_tensors(md, mmap.clone(), &infos, ct.tensor_data_offset) {
+                        Ok(zc) => {
+                            tracing::info!(
+                                "zero-copy Metal: binding {} bytes of weights into {} no-copy GPU buffers",
+                                zc.len(),
+                                zc.num_chunks()
+                            );
+                            Some(Arc::new(zc))
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "zero-copy Metal unavailable ({}); copying weights onto the GPU",
+                                e
+                            );
+                            None
+                        }
                     }
                 }
             }
             _ => None,
         };
+        let zc_extra: Vec<Option<Arc<ZcContext>>> = extra_shards
+            .iter()
+            .map(|shard| {
+                // Skip override shards and filter out PLE tensors from mixed
+                // shards so `per_layer_token_embd` stays CPU-mmap'd.
+                if shard.overrides {
+                    return None;
+                }
+                let infos = non_ple_infos(&shard.ct.tensor_infos);
+                if infos.is_empty() {
+                    return None;
+                }
+                match device {
+                    Device::Metal(md) => ZcContext::new_for_tensors(
+                        md,
+                        shard.mmap.clone(),
+                        &infos,
+                        shard.ct.tensor_data_offset,
+                    )
+                    .ok()
+                    .map(Arc::new),
+                    _ => None,
+                }
+            })
+            .collect();
         // Opt-in bounded GPU weight cache.  Heed the env budget (MiB); 0/unset
         // disables.  Only meaningful with an mmap-backed model on a device that
         // can hold quantized blocks; building it is best-effort.
@@ -2577,18 +2862,32 @@ fn load_parts<R: Read + Seek>(
                 device: device.clone(),
                 mmap,
                 arch: cfg.arch,
+                extra: extra_shards,
             },
             expert_device: expert_device.clone(),
             device_expert_cache_bytes,
             zc,
+            zc_extra,
             gpu_cache,
         };
 
         // Kept quantized: dequantizing the table to f32 costs vocab × hidden
-        // × 4 bytes of anonymous memory per instance (1.2 GiB on 30B-A3B).
+        // × 4 bytes of anonymous memory per instance (1.2–2.0 GiB).  When
+        // `token_embd.weight` uses a non-candle raw dtype (e.g., `IQ4_NL` in
+        // Unsloth Qwen4-35B-A3B UD-Q4_K_XL) on an accelerator, borrow it on
+        // CPU mmap and transfer only the gathered rows to `device`.
         let tok_embeddings = if owned.start == 0 {
-            Some(TokenEmbedding::load(rd.qtensor("token_embd.weight")?, device)?)
-        } else { None };
+            if !device.is_cpu() && rd.raw_dtype("token_embd.weight").is_some() {
+                Some(TokenEmbedding::load_host(
+                    rd.qtensor_on_cpu("token_embd.weight")?,
+                    device,
+                )?)
+            } else {
+                Some(TokenEmbedding::load(rd.qtensor("token_embd.weight")?, device)?)
+            }
+        } else {
+            None
+        };
         let n_embd = match &tok_embeddings {
             Some(t) => t.hidden()?,
             None => crate::gguf_meta::Meta::new(&rd.src.ct.metadata, cfg.arch)
@@ -2596,7 +2895,7 @@ fn load_parts<R: Read + Seek>(
         };
         let norm = if owned.end == cfg.n_layer {
             Some(match cfg.hyper {
-                Some(hc) => HeadNorm::Hyper(HyperMix::load(&mut rd, "output_hc", hc, n_embd, cfg.rms_eps)?),
+                Some(hc) => HeadNorm::Hyper(HyperMix::load(&mut rd, "output_hc", hc, n_embd, cfg.rms_eps, false)?),
                 None => HeadNorm::Rms(rd.rms_norm("output_norm.weight", cfg.rms_eps)?),
             })
         } else { None };
@@ -2612,9 +2911,22 @@ fn load_parts<R: Read + Seek>(
 
         let rope = Arc::new(cfg.rope(device)?);
 
+        let engram_residency = crate::placement::resolve_engram_residency(
+            engram_tier,
+            crate::placement::available_ram_bytes(),
+        );
+        let promote_engram = engram_residency == crate::placement::EngramResidency::PromoteToRam;
+
         let mut layers = Vec::with_capacity(owned.len());
         for layer_idx in owned {
-            layers.push(load_layer(&mut rd, &cfg, layer_idx, n_embd, &rope)?);
+            layers.push(load_layer(
+                &mut rd,
+                &cfg,
+                layer_idx,
+                n_embd,
+                &rope,
+                promote_engram,
+            )?);
         }
         let mtp = if range.is_none() { Mtp::load(&mut rd, &cfg, n_embd, &rope)? } else { None };
 
@@ -2638,6 +2950,7 @@ fn load_parts<R: Read + Seek>(
             residency,
             n_expert: cfg.n_expert,
             mtp,
+            engram_residency,
         })
 }
 
@@ -2650,16 +2963,23 @@ fn load_layer<R: Read + Seek>(
     layer_idx: usize,
     n_embd: usize,
     rope: &Arc<Rope>,
+    promote_engram: bool,
 ) -> Result<Layer> {
     let p = format!("blk.{layer_idx}");
     let residual = match cfg.hyper {
         Some(hc) => Residual::Hyper {
-            attn: HyperMix::load(rd, &format!("{p}.hc_attn"), hc, n_embd, cfg.rms_eps)?,
-            ffn: HyperMix::load(rd, &format!("{p}.hc_ffn"), hc, n_embd, cfg.rms_eps)?,
+            attn: HyperMix::load(rd, &format!("{p}.hc_attn"), hc, n_embd, cfg.rms_eps, true)?,
+            ffn: HyperMix::load(rd, &format!("{p}.hc_ffn"), hc, n_embd, cfg.rms_eps, true)?,
             ple: match &cfg.ple {
-                Some(pc) if pc.layer == layer_idx => {
-                    Some(Ple::load(rd, pc, &p, hc, n_embd, cfg.rms_eps)?)
-                }
+                Some(pc) if pc.layer == layer_idx => Some(Ple::load(
+                    rd,
+                    pc,
+                    &p,
+                    hc,
+                    n_embd,
+                    cfg.rms_eps,
+                    promote_engram,
+                )?),
                 _ => None,
             },
         },
@@ -2705,8 +3025,18 @@ impl CpuPipelineWeights {
         mmap: Option<Arc<memmap2::Mmap>>,
         range: std::ops::Range<usize>,
     ) -> Result<Self> {
-        let parts = load_parts(header.to_candle_content().map_err(candle_core::Error::wrap)?, Some(header), reader,
-            &Device::Cpu, &Device::Cpu, mmap, None, Some(range))?;
+        let parts = load_parts(
+            header.to_candle_content().map_err(candle_core::Error::wrap)?,
+            Some(header),
+            reader,
+            &Device::Cpu,
+            &Device::Cpu,
+            mmap,
+            None,
+            crate::placement::EngramTier::Auto,
+            Vec::new(),
+            Some(range),
+        )?;
         Ok(Self { parts })
     }
 

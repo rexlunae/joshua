@@ -223,7 +223,8 @@ fn matmul_t_rows<B: RawBlock>(
     let level = crate::simd::simd_level();
     let kernel = B::row_kernel(level);
     #[cfg(target_arch = "x86_64")]
-    let avx512 = B::DECODE_AVX512 && level == crate::simd::SimdLevel::Avx512;
+    let avx512 =
+        B::DECODE_AVX512 && B::QK.is_multiple_of(32) && level == crate::simd::SimdLevel::Avx512;
     #[cfg(not(target_arch = "x86_64"))]
     let avx512 = false;
     // The portable worker sums a row a block at a time, so the destination
@@ -273,7 +274,9 @@ pub(crate) unsafe fn matmul_row_avx512<B: RawBlock>(
     row: usize,
     dst: &crate::simd::DstPtr,
 ) {
-    const { assert!(B::QK.is_multiple_of(32)) };
+    // A runtime check: a format with sub-32 blocks (F8_E4M3) still
+    // instantiates this worker, though `DECODE_AVX512` keeps it unused.
+    debug_assert!(B::QK.is_multiple_of(32));
     crate::simd::row_tiles_avx512(m, n, rhs, blocks_per_row, row, dst, |b, block, acc, m0, mcnt| {
         for c in 0..B::QK / 32 {
             let w = block.decode_avx512(c);
@@ -398,6 +401,10 @@ macro_rules! with_raw_block {
                 type $B = $crate::mxfp4::BlockNvfp4;
                 Some($body)
             }
+            <$crate::mxfp4::BlockF8E4M3 as $crate::raw_block::RawBlock>::GGML_TYPE => {
+                type $B = $crate::mxfp4::BlockF8E4M3;
+                Some($body)
+            }
             _ => None,
         }
     }};
@@ -448,6 +455,12 @@ pub fn synthetic_bytes(dtype: u32, n_blocks: usize, seed: u32) -> Option<Vec<u8>
             39 => block[0] = 120 + (b % 8) as u8,
             // NVFP4's UE4M3 scales are finite for every byte.
             40 => {}
+            // F8_E4M3 is one value per block: steer clear of its NaN.
+            43 => {
+                if block[0] & 0x7F == 0x7F {
+                    block[0] ^= 1;
+                }
+            }
             _ => put_f16(0),
         }
     }
@@ -562,7 +575,7 @@ mod tests {
 
     #[test]
     fn empty_products_assign_zero_and_validate_shapes_for_every_format() {
-        for id in [16, 17, 18, 19, 20, 21, 22, 23, 29, 34, 35, 39, 40, 41, 42] {
+        for id in [16, 17, 18, 19, 20, 21, 22, 23, 29, 34, 35, 39, 40, 41, 42, 43] {
             crate::with_raw_block!(id, B => {
                 let mut output = [f32::NAN; 6];
                 B::matmul_t((3, 0, 2), &[], &[], &mut output).unwrap();

@@ -134,11 +134,33 @@ pub trait LayerStack: Send + Sync + 'static {
         candle_core::bail!("these weights have no MTP block")
     }
 
+    /// Whether the MTP block's seeds are the un-normed trunk residual
+    /// (`true` for hyper-connection models like `qwen4exp`, where the residual
+    /// is `hc` streams wide) rather than the `head_norm`-ed hidden (`false`).
+    fn mtp_uses_raw_seed(&self) -> bool {
+        false
+    }
+
+    /// Width of one MTP seed row (defaults to `tok_embeddings().hidden()`;
+    /// `hc * hidden` for hyper-connection models).
+    fn mtp_seed_dim(&self) -> Result<usize> {
+        self.tok_embeddings().hidden()
+    }
+
+    /// Output head over the MTP block's output rows: defaults to
+    /// [`Self::head_logits`] (standard models return normed hidden from
+    /// [`Self::mtp_forward`]); hyper-connection models collapse the streams
+    /// via `nextn.hc_head_*` first.
+    fn mtp_logits(&self, mtp_out: &Tensor) -> Result<Tensor> {
+        self.head_logits(mtp_out)
+    }
+
     /// The MTP block over `n` rows at `input.offset..`: `emb` is the rows'
-    /// token embeddings and `seeds` the normed trunk hidden of each row's
-    /// previous position, both `[1, n, hidden]`.  Appends the block's KV to
-    /// `state` and returns each row's normed output `[1, n, hidden]` (the
-    /// head's input, and a chained draft's seed).
+    /// un-lifted token embeddings (`[1, n, hidden]`) and `seeds` the trunk
+    /// hidden of each row's previous position (`[1, n, mtp_seed_dim]`).
+    /// Appends the block's KV (and any indexer state) to `state` and returns
+    /// each row's output `[1, n, mtp_seed_dim]` (the next chained draft's seed;
+    /// pass to [`Self::mtp_logits`] for draft logits).
     fn mtp_forward(
         &self,
         _state: &mut Self::State,
@@ -635,15 +657,25 @@ impl<W: LayerStack> Session<W> {
         Arc::strong_count(&self.weights)
     }
 
+    /// The device token-ID tensors should be created on before passing to
+    /// [`Self::forward`] (avoids an accelerator round-trip when token
+    /// embeddings are host-resident).
+    pub fn input_device(&self) -> Device {
+        self.weights.tok_embeddings().lookup_device()
+    }
+
     /// Whether the token-embedding table is held quantized (diagnostics).
     pub fn embeddings_quantized(&self) -> bool {
         self.weights.tok_embeddings().is_quantized()
     }
 
-    fn embed(&self, ids: &Tensor, seq_len: usize) -> Result<Tensor> {
+    fn embed_raw(&self, ids: &Tensor, seq_len: usize) -> Result<Tensor> {
         let emb = self.weights.tok_embeddings();
-        let xs = emb.forward(&ids.flatten_all()?)?.reshape((1, seq_len, emb.hidden()?))?;
-        self.weights.lift(xs)
+        emb.forward(&ids.flatten_all()?)?.reshape((1, seq_len, emb.hidden()?))
+    }
+
+    fn embed(&self, ids: &Tensor, seq_len: usize) -> Result<Tensor> {
+        self.weights.lift(self.embed_raw(ids, seq_len)?)
     }
 
     /// Record `new` as the tokens at `offset..` of the history (when the
@@ -689,10 +721,15 @@ impl<W: LayerStack> Session<W> {
         }
         // Positions from `offset` on are rewritten by this pass.
         self.prefix.invalidate_after(offset);
-        let mut xs = self.embed(input, seq_len)?;
-        // The MTP block reads each row's embedding (the trunk carries a
-        // plain residual whenever it has the block).
-        let emb = self.mtp.is_some().then(|| xs.clone());
+        // The MTP block reads each row's un-lifted token embedding `[1, seq, hidden]`,
+        // while the trunk carries `lift(emb)` (`[1, seq, hc * hidden]` for hyper-connections).
+        let (mut xs, emb) = if self.mtp.is_some() {
+            let raw = self.embed_raw(input, seq_len)?;
+            let lifted = self.weights.lift(raw.clone())?;
+            (lifted, Some(raw))
+        } else {
+            (self.embed(input, seq_len)?, None)
+        };
         let mask = if seq_len == 1 {
             None
         } else {
@@ -788,15 +825,21 @@ impl<W: LayerStack> Session<W> {
         }
 
         if let (Some(m), Some(emb)) = (self.mtp.as_mut(), emb) {
-            // The trunk's normed rows seed the MTP block; the head reads the
-            // same rows, so the logits are those of `head`.
-            let normed = w.head_norm(&xs)?;
-            mtp_advance(&*w, m, &emb, &normed, offset, mask.as_ref(), all_logits)?;
-            return if all_logits {
-                w.head_logits(&normed)
+            if w.mtp_uses_raw_seed() {
+                // Hyper-connection models seed MTP with the un-normed wide
+                // residual `xs` and compute trunk logits via `w.head` below.
+                mtp_advance(&*w, m, &emb, &xs, offset, mask.as_ref(), all_logits)?;
             } else {
-                w.head_logits(&normed.narrow(1, seq_len - 1, 1)?)?.squeeze(1)
-            };
+                // Standard models seed MTP with the trunk's normed rows; the
+                // head reads the same rows, so reuse them for `head_logits`.
+                let normed = w.head_norm(&xs)?;
+                mtp_advance(&*w, m, &emb, &normed, offset, mask.as_ref(), all_logits)?;
+                return if all_logits {
+                    w.head_logits(&normed)
+                } else {
+                    w.head_logits(&normed.narrow(1, seq_len - 1, 1)?)?.squeeze(1)
+                };
+            }
         }
         if all_logits {
             w.head(&xs)
@@ -888,6 +931,7 @@ impl<W: LayerStack> Session<W> {
         }
         let emb_table = w.tok_embeddings();
         let hidden = emb_table.hidden()?;
+        let seed_dim = w.mtp_seed_dim()?;
         // Each pick stays on the device and feeds the next row's embedding
         // directly; the draft is read back once, at the end.
         let mut ids = Tensor::new(&[next], w.device())?;
@@ -897,11 +941,11 @@ impl<W: LayerStack> Session<W> {
             let emb = emb_table.forward(&ids)?.reshape((1, 1, hidden))?;
             let s = match seed.take() {
                 Some(s) => s,
-                None => emb.zeros_like()?,
+                None => Tensor::zeros((1, 1, seed_dim), emb.dtype(), emb.device())?,
             };
             let input = LayerInput { mask: None, offset: pos + d, tokens: &[], verify: false, lora: None };
             let out = w.mtp_forward(&mut m.state, &emb, &s, &input)?;
-            ids = w.head_logits(&out)?.flatten_all()?.argmax_keepdim(0)?;
+            ids = w.mtp_logits(&out)?.flatten_all()?.argmax_keepdim(0)?;
             picks.push(ids.clone());
             seed = Some(out);
         }
@@ -1262,9 +1306,10 @@ impl<W: LayerStack> crate::stream_prefill::StreamPrefill for Session<W> {
         self.state.len()
     }
 
-    fn embed_chunk(&self, tokens: &[u32], device: &Device) -> Result<Tensor> {
+    fn embed_chunk(&self, tokens: &[u32], _device: &Device) -> Result<Tensor> {
+        let lookup_dev = self.input_device();
         self.embed(
-            &Tensor::new(tokens, device)?.unsqueeze(0)?,
+            &Tensor::new(tokens, &lookup_dev)?.unsqueeze(0)?,
             tokens.len(),
         )
     }
@@ -1323,13 +1368,18 @@ impl<W: LayerStack> crate::stream_prefill::StreamPrefill for Session<W> {
             return Ok(());
         }
         let w = Arc::clone(&self.weights);
+        let lookup_dev = self.input_device();
         for (chunk, act) in chunks.iter().zip(acts) {
             let n = chunk.tokens.len();
-            let emb = self.embed(&Tensor::new(chunk.tokens, w.device())?.unsqueeze(0)?, n)?;
-            let normed = w.head_norm(act)?;
+            let emb = self.embed_raw(&Tensor::new(chunk.tokens, &lookup_dev)?.unsqueeze(0)?, n)?;
+            let seeds = if w.mtp_uses_raw_seed() {
+                act.clone()
+            } else {
+                w.head_norm(act)?
+            };
             let mask = if n == 1 { None } else { Some(self.mask.mask(n, chunk.pos)?) };
             let m = self.mtp.as_mut().expect("checked above");
-            mtp_advance(&*w, m, &emb, &normed, chunk.pos, mask.as_ref(), false)?;
+            mtp_advance(&*w, m, &emb, &seeds, chunk.pos, mask.as_ref(), false)?;
         }
         Ok(())
     }

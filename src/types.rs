@@ -448,6 +448,21 @@ pub struct GenerationOptions {
     /// (llama.cpp's `reasoning_budget_message`).
     #[serde(default)]
     pub reasoning_budget_message: Option<String>,
+    /// Raw reasoning effort requested by the caller (when not explicitly
+    /// overridden via `chat_template_kwargs["reasoning_effort"]`), preserved so
+    /// templates with 4-level vocabularies (Qwen4: `off`/`low`/`high`/`xhigh`)
+    /// get exact levels without breaking `reasoning_template_kwargs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Raw thinking switch requested by the caller (when not explicitly
+    /// overridden via `chat_template_kwargs["enable_thinking"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_thinking: Option<bool>,
+    /// Whether the caller explicitly set `chat_template_kwargs["reasoning_effort"]`
+    /// (preserves caller precedence over `enable_thinking: false` during Qwen4
+    /// effort adaptation).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reasoning_effort_explicit: bool,
     /// A structured-output constraint applied while sampling.
     ///
     /// Parsed from the request's `response_format`; `None` leaves decoding
@@ -653,6 +668,9 @@ impl Default for GenerationOptions {
             dry: crate::sampling::DryOptions::default(),
             reasoning_budget: None,
             reasoning_budget_message: None,
+            reasoning_effort: None,
+            enable_thinking: None,
+            reasoning_effort_explicit: false,
             constraint: None,
             logprobs: None,
             prompt_logprobs: None,
@@ -1433,6 +1451,9 @@ impl ChatCompletionRequest {
         }
         let mut chat_template_kwargs =
             reasoning_template_kwargs(effort, enabled.map(|(_, on)| on), reasoning.max_tokens);
+        let mut raw_effort = effort;
+        let mut raw_enabled = enabled.map(|(_, on)| on);
+        let mut explicit_effort = false;
         if let Some(documents) = &self.documents {
             chat_template_kwargs.insert(
                 "documents".to_string(),
@@ -1445,6 +1466,13 @@ impl ChatCompletionRequest {
                 .find(|k| RESERVED_TEMPLATE_VARS.contains(&k.as_str()))
             {
                 return Err(format!("chat_template_kwargs may not set `{key}`"));
+            }
+            if extra.contains_key("reasoning_effort") {
+                raw_effort = None;
+                explicit_effort = true;
+            }
+            if extra.contains_key("enable_thinking") {
+                raw_enabled = None;
             }
             chat_template_kwargs.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
@@ -1486,6 +1514,9 @@ impl ChatCompletionRequest {
         options.continue_final_message = continue_final_message;
         options.reasoning_budget = reasoning_budget;
         options.reasoning_budget_message = self.reasoning_budget_message.clone();
+        options.reasoning_effort = raw_effort;
+        options.enable_thinking = raw_enabled;
+        options.reasoning_effort_explicit = explicit_effort;
         options.constraint = constraint;
         options.logprobs = logprobs;
         Ok(options)

@@ -807,6 +807,28 @@ pub enum EngramResidency {
     PromoteToRam,
 }
 
+/// Engram / PLE n-gram table residency, reported **separately** from the
+/// routed-expert cache.
+///
+/// The n-gram tables (`deepseek41`'s `engram_embd` and `qwen4exp`'s
+/// `per_layer_token_embd`) are latency-tolerant hash gathers an independent
+/// placement policy runs, so their residency is never folded into the
+/// expert-cache residency numbers.  They are always resolved straight from the
+/// CPU mmap mapping (no Tier-1 VRAM slot, no Tier-2 host-slot budget); `tier`
+/// records whether a working subset was promoted to RAM (`PromoteToRam`) or
+/// pinned to storage (`ResolveFromMmap`, the default).
+#[derive(Debug, Clone)]
+pub struct EngramResidencyReport {
+    /// The resolved residency for this model.
+    pub tier: EngramResidency,
+    /// Number of n-gram / engram tables carried by this model.
+    pub layers: usize,
+    /// Total mapped bytes of every table (0 when not mmap-backed).
+    pub bytes_total: u64,
+    /// Memory resident now, when the kernel reports it (`None` off Linux).
+    pub resident_bytes: Option<u64>,
+}
+
 /// Host RAM, in bytes, above which the *default* engran tier (`auto`) treats
 /// the budget as "ample" and promotes a working subset of the engram tables
 /// into RAM.  DeepSeek-V4.1's engram tables are ~189 GiB; with less than this

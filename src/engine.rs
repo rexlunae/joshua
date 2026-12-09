@@ -519,14 +519,18 @@ pub struct EngineOptions {
     /// host (the routed-expert placement is unaffected).  Ignored on the CPU
     /// device.
     pub dense_placement: DensePlacement,
-    /// Where the DeepSeek-V4.1 Engram n-gram tables are resident.  A separate
-    /// placement policy from the routed experts (see
+    /// Where the DeepSeek-V4.1 Engram / Qwen4 PLE n-gram tables are resident.
+    /// A separate placement policy from the routed experts (see
     /// [`crate::placement::EngramTier`]): the tables are always resolved
     /// straight from the mmap mapping — never a Tier-1 VRAM slot or a Tier-2
     /// host hot-expert slot — and this only controls whether a working subset
     /// is additionally promoted to RAM (`--engram-tier ram` / ample RAM on
     /// `auto`) or pinned to disk (the default, `--engram-tier disk`).
     pub engram_tier: EngramTier,
+    /// Optional path to a standalone PLE / engram GGUF sidecar (e.g.,
+    /// `Qwen4-35B-A3B-engram-Q8_0.gguf_file`), overriding any
+    /// `per_layer_token_embd.*` tensors from the primary or split GGUF files.
+    pub ple_path: Option<PathBuf>,
     /// Bytes of accelerator memory the model may use, overriding the probe
     /// for the [`ExpertPlacement::Auto`] decision and the per-device session
     /// cap.  `None` uses the probe where one exists.  This is the knob for
@@ -806,6 +810,12 @@ impl EngineOptions {
         self
     }
 
+    /// [`EngineOptions::ple_path`].
+    pub fn ple_path(mut self, path: Option<PathBuf>) -> Self {
+        self.ple_path = path;
+        self
+    }
+
     /// Cap the accelerator memory the model may use (bytes).  See
     /// [`EngineOptions::device_memory_budget`].
     pub fn device_memory_budget(mut self, bytes: Option<u64>) -> Self {
@@ -878,6 +888,10 @@ pub struct Engine {
     model_path: PathBuf,
     /// Shared GGUF mapping and tokenizer, or the persistent SLLM worker.
     mmap: Option<Arc<Mmap>>,
+    /// Additional mmap-backed shards (split GGUF parts `2..=N` and/or an
+    /// explicit `--ple` engram sidecar), paired with `overrides` (`true` for
+    /// `--ple`).
+    extra_mmaps: Vec<(Arc<Mmap>, bool)>,
     /// Kept as a field for the internal draft helper; SLLM never uses it.
     tokenizer: Arc<Tokenizer>,
     /// Present only for SLLM checkpoints, which have neither GGUF weights nor
@@ -1370,7 +1384,8 @@ impl GenSession {
     fn forward_tokens(&mut self, tokens: &[u32], pos: usize, device: &Device) -> Result<Vec<f32>> {
         match self {
             Self::Candle(model) => {
-                let input = Tensor::new(tokens, device)
+                let input_dev = model.input_device(device);
+                let input = Tensor::new(tokens, &input_dev)
                     .and_then(|t| t.unsqueeze(0))
                     .map_err(|e| JoshuaError::Inference(e.to_string()))?;
                 let logits = model
@@ -1393,7 +1408,8 @@ impl GenSession {
     ) -> Result<Vec<Vec<f32>>> {
         match self {
             Self::Candle(model) => {
-                let input = Tensor::new(tokens, device)
+                let input_dev = model.input_device(device);
+                let input = Tensor::new(tokens, &input_dev)
                     .and_then(|t| t.unsqueeze(0))
                     .map_err(|e| JoshuaError::Inference(e.to_string()))?;
                 model
@@ -2287,7 +2303,7 @@ impl Engine {
     /// Load a GGUF model or SLLM descriptor with full [`EngineOptions`].
     pub fn with_options(model_path: impl AsRef<Path>, options: EngineOptions) -> Result<Self> {
         let raw_path = if model_path.as_ref().is_dir() {
-            find_model_in_dir(model_path.as_ref())?
+            find_model_in_dir_excluding(model_path.as_ref(), options.ple_path.as_deref())?
         } else {
             model_path.as_ref().to_path_buf()
         };
@@ -2326,20 +2342,13 @@ impl Engine {
 
         tracing::info!("Loading model from {:?}", gguf_path);
 
-        // Locate tokenizer.json in the same directory as the GGUF file.
+        // Locate tokenizer.json in the same directory as the GGUF file (or under
+        // `tokenizer-compat/tokenizer.json`, as Qwen4-35B-A3B ships it).
         let model_dir = gguf_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let tokenizer_path = model_dir.join("tokenizer.json");
-        if !tokenizer_path.exists() {
-            return Err(JoshuaError::ModelLoad(format!(
-                "tokenizer.json not found at {:?}.\n\
-                 Place it alongside the .gguf file \
-                 (download from the model's HuggingFace repository).",
-                tokenizer_path
-            )));
-        }
+        let tokenizer_path = resolve_tokenizer_path(&model_dir)?;
 
         let tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| JoshuaError::ModelLoad(format!("tokenizer load failed: {e}")))?;
@@ -2380,11 +2389,11 @@ impl Engine {
             .map_err(|e| JoshuaError::ModelLoad(format!("GGUF read failed: {e}")))?;
 
         // The raw header keeps every tensor's dtype id, so tensors in dtypes
-        // candle cannot name (IQ2_XXS, I32, MXFP4) are still classified into
-        // the dense / routed-expert split that hot-weight pinning and the
-        // expert placement below both need; the projected `Content` above
-        // drops them.
-        let raw = crate::gguf_ext::read_header(&mut Cursor::new(&mmap[..]))
+        // candle cannot name (IQ2_XXS, I32, MXFP4, IQ4_NL, IQ4_XS) are still
+        // classified into the dense / routed-expert split that hot-weight
+        // pinning and the expert placement below both need; the projected
+        // `Content` above drops them.
+        let primary_raw = crate::gguf_ext::read_header(&mut Cursor::new(&mmap[..]))
             .map_err(|e| JoshuaError::ModelLoad(format!("GGUF header re-read failed: {e}")))?;
         // Check the layout against the file's own length, not the mapping's:
         // the mapping is rounded up to a page, and a tensor cut short inside
@@ -2392,9 +2401,131 @@ impl Engine {
         let file_len = std::fs::metadata(&gguf_path)
             .map_err(|e| JoshuaError::ModelLoad(format!("stat of GGUF file failed: {e}")))?
             .len();
-        raw.validate_layout(file_len)
+        primary_raw
+            .validate_shard_layout(file_len)
             .map_err(|e| JoshuaError::ModelLoad(format!("GGUF layout check failed: {e}")))?;
-        let gguf_facts = crate::model_info::GgufFacts::from_header(&raw, file_len);
+
+        // Open any sibling split-GGUF shards (`split.count > 1`) and/or an
+        // explicit `--ple` engram sidecar.
+        let mut total_file_len = file_len;
+        let mut extra_shards: Vec<(Arc<Mmap>, crate::gguf_ext::GgufHeader, bool)> = Vec::new();
+        let mut missing_shard2_for_ple = false;
+        let split_info = primary_raw.split_info();
+        if let Some(split) = split_info {
+            if split.no != 0 {
+                return Err(JoshuaError::ModelLoad(format!(
+                    "GGUF layout check failed: {:?} is part {} of a {}-part split GGUF; \
+                     pass part 1 (`*-00001-of-{:05}.gguf`) instead",
+                    gguf_path,
+                    split.no + 1,
+                    split.count,
+                    split.count
+                )));
+            }
+            let siblings = crate::gguf_ext::sibling_split_paths(&gguf_path, split.count)
+                .map_err(|e| JoshuaError::ModelLoad(format!("split GGUF discovery failed: {e}")))?;
+            for (idx, sibling_path) in siblings.into_iter().enumerate() {
+                let part_no = (idx + 1) as u32;
+                if !sibling_path.exists() {
+                    // Unsloth's Qwen4-35B-A3B layout puts `per_layer_token_embd`
+                    // alone in shard 2 of 2 so users can download shard 1 + a
+                    // chosen `--ple` sidecar without shard 2.
+                    if split.count == 2 && part_no == 1 && options.ple_path.is_some() {
+                        tracing::info!(
+                            "split shard 2 ({:?}) absent on disk; satisfying PLE from --ple {:?}",
+                            sibling_path,
+                            options.ple_path.as_ref().unwrap()
+                        );
+                        missing_shard2_for_ple = true;
+                        continue;
+                    }
+                    return Err(JoshuaError::ModelLoad(format!(
+                        "missing split GGUF part {} of {}: {:?}",
+                        part_no + 1,
+                        split.count,
+                        sibling_path
+                    )));
+                }
+                let (s_mmap, s_raw, s_len) = map_and_validate_extra_shard(&sibling_path)?;
+                match s_raw.split_info() {
+                    Some(si) if si.no == part_no && si.count == split.count => {}
+                    other => {
+                        return Err(JoshuaError::ModelLoad(format!(
+                            "split GGUF shard {:?} has unexpected split metadata {:?} \
+                             (expected split.no={part_no}, split.count={})",
+                            sibling_path, other, split.count
+                        )));
+                    }
+                }
+                total_file_len = total_file_len.saturating_add(s_len);
+                extra_shards.push((s_mmap, s_raw, false));
+            }
+        }
+        // Validate the original split shard set's tensor count BEFORE applying
+        // `--ple` overrides so a sidecar that adds or removes the optional
+        // `per_layer_token_embd.scale` scalar is never rejected against the
+        // original split's `split.tensors.count`.
+        let base_merged = if extra_shards.is_empty() {
+            primary_raw.clone()
+        } else {
+            let split_refs: Vec<(&crate::gguf_ext::GgufHeader, bool)> = extra_shards
+                .iter()
+                .map(|(_, h, ov)| (h, *ov))
+                .collect();
+            crate::gguf_ext::merge_shard_headers(&primary_raw, &split_refs)
+                .map_err(|e| JoshuaError::ModelLoad(format!("GGUF shard merge failed: {e}")))?
+        };
+        if let Some(expected) = split_info.and_then(|s| s.tensors_count) {
+            let got = base_merged.tensors.len() as u64;
+            if missing_shard2_for_ple {
+                // Shard 2 of a 2-part split holds the PLE table (1 tensor, or 2
+                // with `per_layer_token_embd.scale`) that `--ple` replaces.
+                let missing = expected.saturating_sub(got);
+                let ok = !base_merged.tensors.contains_key("per_layer_token_embd.weight")
+                    && (missing == 1 || missing == 2);
+                if !ok {
+                    return Err(JoshuaError::ModelLoad(format!(
+                        "split GGUF tensor count mismatch: part 1 has {got} tensors and \
+                         split.tensors.count={expected}, so missing part 2 cannot be \
+                         satisfied by --ple alone"
+                    )));
+                }
+            } else if got != expected {
+                return Err(JoshuaError::ModelLoad(format!(
+                    "split GGUF tensor count mismatch: loaded {got} tensors across shards, \
+                     expected split.tensors.count={expected}"
+                )));
+            }
+        }
+        let raw = if let Some(ple_path) = &options.ple_path {
+            let (p_mmap, p_raw, p_len) = map_and_validate_extra_shard(ple_path)?;
+            if !p_raw.tensors.contains_key("per_layer_token_embd.weight") {
+                return Err(JoshuaError::ModelLoad(format!(
+                    "--ple file {:?} does not contain `per_layer_token_embd.weight`",
+                    ple_path
+                )));
+            }
+            if let Some(non_ple) = p_raw
+                .tensors
+                .keys()
+                .find(|k| !crate::gguf_ext::is_ple_tensor(k))
+            {
+                tracing::warn!(
+                    "--ple sidecar {:?} contains non-PLE tensor `{non_ple}`; ignoring all non-PLE entries",
+                    ple_path
+                );
+            }
+            tracing::info!("Attaching --ple engram sidecar from {:?}", ple_path);
+            total_file_len = total_file_len.saturating_add(p_len);
+            let merged =
+                crate::gguf_ext::merge_shard_headers(&base_merged, &[(&p_raw, true)])
+                    .map_err(|e| JoshuaError::ModelLoad(format!("GGUF shard merge failed: {e}")))?;
+            extra_shards.push((p_mmap, p_raw, true));
+            merged
+        } else {
+            base_merged
+        };
+        let gguf_facts = crate::model_info::GgufFacts::from_header(&raw, total_file_len);
 
         // Prefetch and/or lock the always-touched weights, and advise random
         // access on routed experts, when requested.
@@ -2406,18 +2537,33 @@ impl Engine {
                      resident. Use --huge-pages transparent (or none) for either to matter."
                 );
             } else {
-                // A whole-file prefetch already covers the dense ranges, so the
-                // dense WILLNEED is skipped; the expert RANDOM advice (and any
-                // mlock) still apply.
-                apply_hot_weight_pinning(
-                    &mmap,
-                    &raw,
+                // Collect all non-PLE shards so `--mlock-weight-budget` and
+                // `RLIMIT_MEMLOCK` are enforced across the whole model rather
+                // than per shard.
+                let mut pin_targets: Vec<(&Mmap, &crate::gguf_ext::GgufHeader)> =
+                    vec![(&mmap, &primary_raw)];
+                for (s_mmap, s_raw, is_ple_override) in &extra_shards {
+                    let ple_only = *is_ple_override
+                        || s_raw
+                            .tensors
+                            .keys()
+                            .all(|k| crate::gguf_ext::is_ple_tensor(k));
+                    if !ple_only {
+                        pin_targets.push((s_mmap, s_raw));
+                    }
+                }
+                apply_hot_weight_pinning_shards(
+                    &pin_targets,
                     options.pin_hot_weights && !options.prefetch_whole_model,
                     options.mlock_hot_weights,
                     options.mlock_weight_budget_bytes,
                 )?;
             }
         }
+        let extra_mmaps: Vec<(Arc<Mmap>, bool)> = extra_shards
+            .into_iter()
+            .map(|(m, _, ov)| (m, ov))
+            .collect();
 
         // The API identifier is the file stem — the documented contract on
         // `model_name` (see the field and accessor docs) — so clients keyed
@@ -2447,6 +2593,15 @@ impl Engine {
                 (None, Some(e))
             }
         };
+        if !extra_mmaps.is_empty() {
+            if let Some(a) = arch.filter(|a| !a.is_native() || a.is_deepseek4()) {
+                return Err(JoshuaError::ModelLoad(format!(
+                    "{} does not support multi-part split GGUFs yet; merge the parts first with \
+                     `llama-gguf-split --merge <first part> <output>`",
+                    a.display_name()
+                )));
+            }
+        }
 
         // Speculative decoding is per-architecture: it needs a verification
         // pass (all-position logits) plus a KV rollback past the rejected
@@ -2549,10 +2704,14 @@ impl Engine {
         let expert_device_bytes = footprint.experts;
         let expert_bytes = expert_device_bytes;
         // Architectures whose loader keeps the experts on the CPU no matter
-        // what (deepseek4 off OpenCL: IQ2_XXS has a kernel only there) are
-        // resolved as host placement so the device accounting below matches
-        // what the loader actually uploads.
-        let experts_host_only = arch.is_some_and(|a| a.experts_always_on_host_for(&device));
+        // what (deepseek4 off OpenCL, or any native loader whose routed experts
+        // use a raw GGUF dtype such as IQ4_XS/IQ3_S/MXFP4 that runs through
+        // `split_raw_experts` on CPU) are resolved as host placement so the
+        // device accounting below matches what the loader actually uploads.
+        let raw_routed_experts = arch.is_some_and(|a| a.is_native() && !a.is_deepseek4())
+            && has_raw_routed_experts(&raw);
+        let experts_host_only =
+            arch.is_some_and(|a| a.experts_always_on_host_for(&device)) || raw_routed_experts;
         let requested_placement = if experts_host_only {
             if !device.is_cpu() && options.expert_placement == ExpertPlacement::Device {
                 tracing::info!(
@@ -3051,6 +3210,7 @@ impl Engine {
         let engine = Self {
             model_path: gguf_path,
             mmap: Some(Arc::new(mmap)),
+            extra_mmaps,
             tokenizer: Arc::new(tokenizer),
             sllm: None,
             model_file,
@@ -3176,6 +3336,7 @@ impl Engine {
             cache_epoch: uuid::Uuid::new_v4().to_string(),
             model_path,
             mmap: None,
+            extra_mmaps: Vec::new(),
             tokenizer: Arc::new(Tokenizer::new(tokenizers::models::bpe::BPE::default())),
             sllm: Some(backend),
             model_file: None,
@@ -4626,9 +4787,22 @@ impl Engine {
     ) -> Result<RenderedChat> {
         self.check_request_template(options)?;
         let continues = Self::continues_final_message(messages, options);
+        let reasoning = if options.reasoning_effort.is_some()
+            || options.enable_thinking.is_some()
+            || options.reasoning_effort_explicit
+        {
+            Some(crate::template::RenderReasoning {
+                effort: options.reasoning_effort,
+                enabled: options.enable_thinking,
+                explicit_effort: options.reasoning_effort_explicit,
+            })
+        } else {
+            None
+        };
         let render = crate::template::RenderOptions {
             add_generation_prompt: options.add_generation_prompt && !continues,
             continue_final_message: continues,
+            reasoning,
         };
         let vars = &options.chat_template_kwargs;
         // A rendered chat template already contains every special token
@@ -7565,10 +7739,16 @@ impl Engine {
         let mut cursor = Cursor::new(&mmap[..]);
         let gguf = read_gguf_header(mmap)
             .map_err(|e| JoshuaError::ModelLoad(format!("GGUF read failed: {e}")))?;
+        let extra_shards: Vec<crate::tensor_source::ExtraShard> = self
+            .extra_mmaps
+            .iter()
+            .map(|(m, ov)| crate::tensor_source::ExtraShard::from_mmap(Arc::clone(m), *ov))
+            .collect::<candle_core::Result<_>>()
+            .map_err(|e| JoshuaError::ModelLoad(format!("extra shard header read failed: {e}")))?;
         // Hand the loader the mapping so architectures Joshua implements
         // itself can borrow weights in place rather than copying them.
         let load = || {
-            QuantizedModel::from_gguf_mmap_placed_with_ssd(
+            QuantizedModel::from_gguf_mmap_placed_with_shards(
                 gguf,
                 &mut cursor,
                 &self.dense_device,
@@ -7579,6 +7759,7 @@ impl Engine {
                 self.device_expert_cache,
                 self.engram_tier,
                 self.ssd_expert_cache,
+                extra_shards,
             )
         };
         // Read the NextN block only when it will draft.
@@ -8037,7 +8218,7 @@ fn probed_embedding_names(arch: Option<Architecture>) -> &'static [&'static str]
 /// `qwen2`, `qwen3`), deepseek4's hyper-connection, indexer and compressor
 /// projections, GLM-5.x's indexer key and KDA low-rank gate projections,
 /// and Kimi K3's full-rank KDA gate and latent-MoE projections.
-const QUANTIZED_MATRIX_STEMS: [&str; 68] = [
+const QUANTIZED_MATRIX_STEMS: &[&str] = &[
     "attn_q",
     "attn_k",
     "attn_v",
@@ -8088,25 +8269,41 @@ const QUANTIZED_MATRIX_STEMS: [&str; 68] = [
     "self_attn.v_proj",
     "self_attn.out_proj",
     "attn_gate",
+    "attn_qkv_gate",
     "ssm_in",
     "ssm_ba",
+    "ssm_beta_alpha",
     "ssm_beta",
     "ssm_alpha",
     "ssm_out",
     "hc_attn_down",
     "hc_attn_up",
     "hc_attn_inject",
+    "hc_attn_down_inject",
     "hc_ffn_down",
     "hc_ffn_up",
     "hc_ffn_inject",
+    "hc_ffn_down_inject",
     "output_hc_down",
     "output_hc_up",
     "ple_key",
     "ple_value",
     "indexer.q_proj",
     "indexer.k_proj",
-    "per_layer_token_embd",
+    "nextn.eh_proj",
+    "nextn.hc_head_down",
+    "nextn.hc_head_up",
 ];
+
+/// Whether any routed-expert tensor in `header` uses a non-candle raw GGUF
+/// dtype (e.g. `IQ4_XS`, `IQ3_S`, `MXFP4`), which `moe::split_raw_experts`
+/// borrows on CPU.
+fn has_raw_routed_experts(header: &crate::gguf_ext::GgufHeader) -> bool {
+    header
+        .tensors
+        .iter()
+        .any(|(name, info)| is_routed_expert(name) && !crate::gguf_ext::is_candle_supported(info.dtype))
+}
 
 /// Tensor-name stems a loader is known to hold as dequantized f32 on an
 /// accelerator (besides norms and biases, matched by name): deepseek2's
@@ -8186,6 +8383,28 @@ enum Residency {
 ///   [`F32_STEMS`] are f32.
 /// * Anything else — or anything at all for a model candle cannot load —
 ///   is [`Residency::Unknown`].
+/// Architectures served by `quantized_qwen` (the loader that keeps raw-dtype
+/// `token_embd.weight` host-resident via `TokenEmbedding::load_host`).
+fn uses_qwen_loader(arch: Architecture) -> bool {
+    matches!(
+        arch,
+        Architecture::Qwen
+            | Architecture::Qwen2Moe
+            | Architecture::Qwen2Vl
+            | Architecture::Qwen3
+            | Architecture::Qwen3Moe
+            | Architecture::Qwen3Vl
+            | Architecture::Qwen3VlMoe
+            | Architecture::Qwen3Next
+            | Architecture::Qwen35
+            | Architecture::Qwen35Moe
+            | Architecture::Qwen4Exp
+            | Architecture::ChatGlm
+            | Architecture::Glm4
+            | Architecture::Glm4Moe
+    )
+}
+
 fn residency(
     arch: Option<Architecture>,
     name: &str,
@@ -8207,10 +8426,24 @@ fn residency(
             _ => {}
         }
     }
-    if !crate::gguf_ext::is_candle_supported(info.dtype) {
+    if stem == "per_layer_token_embd" {
+        return Residency::Host;
+    }
+    if stem == "per_layer_token_embd.scale" {
         return Residency::F32;
     }
     if probed_embedding_names(Some(arch)).contains(&name) {
+        // Non-candle raw dtypes (e.g. Unsloth IQ4_NL `token_embd.weight`) stay
+        // CPU-mmap'd via `TokenEmbedding::load_host` in `quantized_qwen`,
+        // costing 0 GPU VRAM for the input embedding table.  Other loaders
+        // decode raw embeddings to device F32.
+        if !crate::gguf_ext::is_candle_supported(info.dtype) {
+            return if uses_qwen_loader(arch) {
+                Residency::Host
+            } else {
+                Residency::F32
+            };
+        }
         // GGUF dtype ids: 0 = F32, 1 = F16, 30 = BF16.
         let float_dtype = matches!(info.dtype, 0 | 1 | 30);
         return if arch.is_native() && !float_dtype {
@@ -8218,6 +8451,9 @@ fn residency(
         } else {
             Residency::F32
         };
+    }
+    if !crate::gguf_ext::is_candle_supported(info.dtype) {
+        return Residency::F32;
     }
     if OUTPUT_HEAD_NAMES.contains(&name) {
         return Residency::Quantized;
@@ -8395,7 +8631,7 @@ fn tensor_bytes(header: &crate::gguf_ext::GgufHeader, name: &str) -> u64 {
 fn scanned_head_bytes(header: &crate::gguf_ext::GgufHeader) -> u64 {
     OUTPUT_HEAD_NAMES
         .iter()
-        .fold(0u64, |acc, n| acc.saturating_add(tensor_bytes(header, n)))
+        .fold(0u64, |acc, n| acc.saturating_add(head_tensor_bytes(header, n)))
 }
 
 /// Bytes of the output head the loader ends up with on the device, sized
@@ -8410,13 +8646,40 @@ fn scanned_head_bytes(header: &crate::gguf_ext::GgufHeader) -> u64 {
 /// by the size difference between a head and the embedding (same shape,
 /// possibly a different dtype).  Head tensors the loader never probes are
 /// not candidates.
+/// Bytes of a head tensor on device: raw non-candle dtypes decode to F32 when
+/// loaded onto an accelerator via `qmatmul`, while candle-supported dtypes stay
+/// quantized.
+fn head_tensor_bytes(header: &crate::gguf_ext::GgufHeader, name: &str) -> u64 {
+    let Some(info) = header.tensors.get(name) else {
+        return 0;
+    };
+    if !crate::gguf_ext::is_candle_supported(info.dtype) {
+        return (info.elem_count() as u64).saturating_mul(4);
+    }
+    tensor_bytes(header, name)
+}
+
 fn resident_head_bytes(header: &crate::gguf_ext::GgufHeader, arch: Option<Architecture>) -> u64 {
-    probed_head_names(arch)
+    let has_explicit_head = probed_head_names(arch)
         .iter()
-        .chain(probed_embedding_names(arch).iter())
-        .map(|n| tensor_bytes(header, n))
+        .any(|n| header.tensors.contains_key(*n));
+    let head_max = probed_head_names(arch)
+        .iter()
+        .map(|n| head_tensor_bytes(header, n))
         .max()
-        .unwrap_or(0)
+        .unwrap_or(0);
+    let emb_max = probed_embedding_names(arch)
+        .iter()
+        .map(|n| {
+            if has_explicit_head {
+                tensor_bytes(header, n)
+            } else {
+                head_tensor_bytes(header, n)
+            }
+        })
+        .max()
+        .unwrap_or(0);
+    head_max.max(emb_max)
 }
 
 /// Byte ranges of the model file holding dense vs routed-expert weights.
@@ -8561,7 +8824,8 @@ fn bounded_weight_lock_ranges(
 /// `mlock` call: [`MlockMode::On`] warns once and degrades to advisory when
 /// the limit is too low, [`MlockMode::Required`] fails the load.  Never
 /// affects correctness.
-#[cfg(unix)]
+/// Single-shard wrapper around [`apply_hot_weight_pinning_shards`].
+#[cfg(test)]
 fn apply_hot_weight_pinning(
     mmap: &Mmap,
     header: &crate::gguf_ext::GgufHeader,
@@ -8569,70 +8833,112 @@ fn apply_hot_weight_pinning(
     mlock: MlockMode,
     lock_budget: Option<u64>,
 ) -> Result<()> {
-    let (dense, experts) = weight_ranges(header, mmap.len() as u64);
+    apply_hot_weight_pinning_shards(&[(mmap, header)], prefetch, mlock, lock_budget)
+}
+
+/// Apply hot-weight pinning across one or more non-PLE shard mappings,
+/// enforcing `--mlock-weight-budget` and `RLIMIT_MEMLOCK` against the model-wide
+/// aggregate rather than per shard.
+#[cfg(unix)]
+fn apply_hot_weight_pinning_shards(
+    shards: &[(&Mmap, &crate::gguf_ext::GgufHeader)],
+    prefetch: bool,
+    mlock: MlockMode,
+    lock_budget: Option<u64>,
+) -> Result<()> {
+    let page = base_page_size();
+    let mut remaining_budget = (mlock != MlockMode::Off)
+        .then_some(lock_budget)
+        .flatten()
+        .map(|budget| {
+            let effective = crate::placement::available_ram_bytes()
+                .map_or(budget, |free| budget.min(free.saturating_sub(LOW_MEM_FLOOR * 2)));
+            if effective < budget {
+                tracing::warn!(
+                    "weight lock budget reduced from {} to {} MiB to reserve 3 GiB of available RAM",
+                    budget / (1 << 20),
+                    effective / (1 << 20)
+                );
+            }
+            effective
+        });
+
     let gib =
         |r: &[ByteRange]| r.iter().map(|(_, l)| *l as u64).sum::<u64>() as f64 / 2f64.powi(30);
-    tracing::info!(
-        "hot-weight pinning: {} dense range(s) ({:.2} GiB, WILLNEED {}) and {} expert range(s) ({:.2} GiB, RANDOM)",
-        dense.len(),
-        gib(&dense),
-        if prefetch { "on" } else { "off" },
-        experts.len(),
-        gib(&experts),
-    );
+    let mut per_shard_resident: Vec<(&Mmap, Vec<ByteRange>)> = Vec::with_capacity(shards.len());
+    let mut total_required = 0u64;
 
-    let page = base_page_size();
-    let locked_ranges = (mlock != MlockMode::Off).then_some(lock_budget).flatten().map(|budget| {
-        let effective = crate::placement::available_ram_bytes()
-            .map_or(budget, |free| budget.min(free.saturating_sub(LOW_MEM_FLOOR * 2)));
-        if effective < budget {
-            tracing::warn!("weight lock budget reduced from {} to {} MiB to reserve 3 GiB of available RAM", budget / (1 << 20), effective / (1 << 20));
-        }
-        bounded_weight_lock_ranges(header, mmap.len(), page, effective)
-    });
-    // A lock budget also bounds the load-time prefetch to the selected pages.
-    let resident = locked_ranges.as_deref().unwrap_or(&dense);
+    for &(mmap, header) in shards {
+        let (dense, experts) = weight_ranges(header, mmap.len() as u64);
+        tracing::info!(
+            "hot-weight pinning: {} dense range(s) ({:.2} GiB, WILLNEED {}) and {} expert range(s) ({:.2} GiB, RANDOM)",
+            dense.len(),
+            gib(&dense),
+            if prefetch { "on" } else { "off" },
+            experts.len(),
+            gib(&experts),
+        );
 
-    if prefetch {
-        let mut failed = 0usize;
-        for &(off, len) in resident {
-            if mmap
-                .advise_range(memmap2::Advice::WillNeed, off, len)
-                .is_err()
-            {
-                failed += 1;
+        let resident = match remaining_budget.as_mut() {
+            Some(rem) => {
+                let selected = if *rem == 0 {
+                    Vec::new()
+                } else {
+                    bounded_weight_lock_ranges(header, mmap.len(), page, *rem)
+                };
+                let used = aligned_range_bytes(&selected, page, mmap.len());
+                *rem = rem.saturating_sub(used);
+                selected
+            }
+            None => dense,
+        };
+
+        if prefetch {
+            let mut failed = 0usize;
+            for &(off, len) in &resident {
+                if mmap
+                    .advise_range(memmap2::Advice::WillNeed, off, len)
+                    .is_err()
+                {
+                    failed += 1;
+                }
+            }
+            if failed > 0 {
+                tracing::warn!(
+                    "{failed}/{} dense ranges ignored the WILLNEED prefetch hint",
+                    resident.len()
+                );
             }
         }
-        if failed > 0 {
-            tracing::warn!(
-                "{failed}/{} dense ranges ignored the WILLNEED prefetch hint",
-                resident.len()
-            );
-        }
-    }
 
-    {
-        let mut failed = 0usize;
-        for &(off, len) in &experts {
-            if mmap
-                .advise_range(memmap2::Advice::Random, off, len)
-                .is_err()
-            {
-                failed += 1;
+        {
+            let mut failed = 0usize;
+            for &(off, len) in &experts {
+                if mmap
+                    .advise_range(memmap2::Advice::Random, off, len)
+                    .is_err()
+                {
+                    failed += 1;
+                }
+            }
+            if failed > 0 {
+                tracing::warn!(
+                    "{failed}/{} expert ranges ignored the RANDOM access hint",
+                    experts.len()
+                );
             }
         }
-        if failed > 0 {
-            tracing::warn!(
-                "{failed}/{} expert ranges ignored the RANDOM access hint",
-                experts.len()
-            );
+
+        if mlock != MlockMode::Off {
+            total_required =
+                total_required.saturating_add(aligned_range_bytes(&resident, page, mmap.len()));
+            per_shard_resident.push((mmap, resident));
         }
     }
 
     if mlock != MlockMode::Off {
-        let dense = resident;
-        let required = aligned_range_bytes(dense, page, mmap.len());
-        if required == 0 && lock_budget.is_some_and(|budget| budget > 0)
+        if total_required == 0
+            && lock_budget.is_some_and(|budget| budget > 0)
             && mlock == MlockMode::Required
         {
             return Err(JoshuaError::ModelLoad(
@@ -8640,17 +8946,25 @@ fn apply_hot_weight_pinning(
             ));
         }
         if let Some(budget) = lock_budget {
-            tracing::info!("bounded weight residency: {:.2} GiB selected within {:.2} GiB budget", required as f64 / 2f64.powi(30), budget as f64 / 2f64.powi(30));
+            tracing::info!(
+                "bounded weight residency: {:.2} GiB selected within {:.2} GiB budget",
+                total_required as f64 / 2f64.powi(30),
+                budget as f64 / 2f64.powi(30)
+            );
         }
         let limit = memlock_limit_bytes();
-        match mlock_decision(mlock, limit, required) {
+        match mlock_decision(mlock, limit, total_required) {
             MlockDecision::Proceed => {
-                let failed = mlock_ranges(mmap, dense, page);
-                if failed > 0 && mlock == MlockMode::Required {
+                let mut total_failed = 0usize;
+                let mut total_ranges = 0usize;
+                for (mmap, resident) in &per_shard_resident {
+                    total_ranges += resident.len();
+                    total_failed += mlock_ranges(mmap, resident, page);
+                }
+                if total_failed > 0 && mlock == MlockMode::Required {
                     return Err(JoshuaError::ModelLoad(format!(
-                        "mlock of the hot weight set failed ({failed}/{} ranges) despite \
-                         RLIMIT_MEMLOCK appearing sufficient — see the warnings above",
-                        dense.len()
+                        "mlock of the hot weight set failed ({total_failed}/{total_ranges} ranges) \
+                         despite RLIMIT_MEMLOCK appearing sufficient — see the warnings above"
                     )));
                 }
             }
@@ -8660,7 +8974,7 @@ fn apply_hot_weight_pinning(
                  (`{user} - memlock unlimited`), `LimitMEMLOCK=infinity` (systemd), or \
                  `ulimit -l unlimited`; for a live systemd user session apply it without \
                  re-login: `sudo prlimit --pid <user manager pid> --memlock=-1:-1`.",
-                required as f64 / 2f64.powi(30),
+                total_required as f64 / 2f64.powi(30),
                 limit = display_memlock_limit(limit),
                 user = whoami(),
             ),
@@ -8672,7 +8986,7 @@ fn apply_hot_weight_pinning(
                      `LimitMEMLOCK=infinity` (systemd), or `ulimit -l unlimited`; for a \
                      live systemd user session: `sudo prlimit --pid <user manager pid> \
                      --memlock=-1:-1`.",
-                    required as f64 / 2f64.powi(30),
+                    total_required as f64 / 2f64.powi(30),
                     limit = display_memlock_limit(limit),
                     user = whoami(),
                 )))
@@ -8683,9 +8997,8 @@ fn apply_hot_weight_pinning(
 }
 
 #[cfg(not(unix))]
-fn apply_hot_weight_pinning(
-    _mmap: &Mmap,
-    _header: &crate::gguf_ext::GgufHeader,
+fn apply_hot_weight_pinning_shards(
+    _shards: &[(&Mmap, &crate::gguf_ext::GgufHeader)],
     _prefetch: bool,
     _mlock: MlockMode,
     _lock_budget: Option<u64>,
@@ -9186,19 +9499,114 @@ fn default_hugepage_bytes() -> usize {
     FALLBACK
 }
 
-/// Walk `dir` and return the first `.gguf` file found.
-/// Find the single `.gguf` file in a model directory.
-pub fn find_gguf_in_dir(dir: &Path) -> Result<PathBuf> {
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("gguf") {
-            return Ok(path);
-        }
+/// Locate `tokenizer.json` in `model_dir`, falling back to
+/// `model_dir/tokenizer-compat/tokenizer.json` (used by `Qwen/Qwen4-35B-A3B`).
+fn resolve_tokenizer_path(model_dir: &Path) -> Result<PathBuf> {
+    let direct = model_dir.join("tokenizer.json");
+    if direct.exists() {
+        return Ok(direct);
+    }
+    let compat = model_dir.join("tokenizer-compat").join("tokenizer.json");
+    if compat.exists() {
+        return Ok(compat);
     }
     Err(JoshuaError::ModelLoad(format!(
-        "No .gguf file found in {:?}",
-        dir
+        "tokenizer.json not found at {:?} (or {:?}).\n\
+         Place it alongside the .gguf file \
+         (download from the model's HuggingFace repository).",
+        direct, compat
     )))
+}
+
+/// Map and validate one extra GGUF shard (a split part `2..=N` or a `--ple`
+/// engram sidecar) using regular file-backed `mmap` (never anonymous huge
+/// pages, so large PLE tables demand-page cleanly from storage).
+fn map_and_validate_extra_shard(
+    path: &Path,
+) -> Result<(Arc<Mmap>, crate::gguf_ext::GgufHeader, u64)> {
+    let file = File::open(path).map_err(|e| {
+        JoshuaError::ModelLoad(format!("failed to open GGUF shard {:?}: {e}", path))
+    })?;
+    let len = file
+        .metadata()
+        .map_err(|e| JoshuaError::ModelLoad(format!("stat of GGUF shard {:?} failed: {e}", path)))?
+        .len();
+    // Pad the mapping length to a whole page (matching `map_model_file_padded`)
+    // so non-PLE split shards stay eligible for Metal zero-copy buffers, while
+    // validating tensor bounds against the true on-disk file length `len`.
+    let mmap = Arc::new(map_model_file_padded(&file)?);
+    let raw = crate::gguf_ext::read_header(&mut Cursor::new(&mmap[..])).map_err(|e| {
+        JoshuaError::ModelLoad(format!("GGUF header read failed for {:?}: {e}", path))
+    })?;
+    raw.validate_shard_layout(len).map_err(|e| {
+        JoshuaError::ModelLoad(format!("GGUF layout check failed for {:?}: {e}", path))
+    })?;
+    Ok((mmap, raw, len))
+}
+
+/// Find the primary `.gguf` file in a model directory.
+///
+/// Ignores non-`.gguf` files (such as Unsloth's standalone `*.gguf_file`
+/// engrams), ignores multimodal projector files (`mmproj*.gguf`) when model
+/// files exist, sorts deterministically, and prefers part 1
+/// (`*-00001-of-NNNNN.gguf`) of a split GGUF over later parts.
+pub fn find_gguf_in_dir(dir: &Path) -> Result<PathBuf> {
+    find_gguf_in_dir_excluding(dir, None)
+}
+
+/// Like [`find_gguf_in_dir`], excluding an explicitly configured sidecar path
+/// (e.g. `--ple`) so a `.gguf` sidecar sorting before the model is not chosen.
+pub fn find_gguf_in_dir_excluding(dir: &Path, exclude: Option<&Path>) -> Result<PathBuf> {
+    let excluded_canon = exclude.and_then(|p| std::fs::canonicalize(p).ok());
+    let is_excluded = |path: &Path| -> bool {
+        let Some(ex) = exclude else {
+            return false;
+        };
+        if path == ex {
+            return true;
+        }
+        match (&excluded_canon, std::fs::canonicalize(path).ok()) {
+            (Some(a), Some(b)) => a == &b,
+            _ => false,
+        }
+    };
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("gguf")
+            && !is_excluded(&path)
+        {
+            files.push(path);
+        }
+    }
+    if files.is_empty() {
+        return Err(JoshuaError::ModelLoad(format!(
+            "No .gguf file found in {:?}",
+            dir
+        )));
+    }
+    files.sort();
+    let non_mmproj: Vec<&PathBuf> = files
+        .iter()
+        .filter(|p| {
+            !p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().starts_with("mmproj"))
+        })
+        .collect();
+    let pool: Vec<&PathBuf> = if non_mmproj.is_empty() {
+        files.iter().collect()
+    } else {
+        non_mmproj
+    };
+    if let Some(first_split) = pool
+        .iter()
+        .find(|p| matches!(crate::gguf_ext::parse_split_path(p), Some((_, 1, _))))
+    {
+        return Ok((*first_split).clone());
+    }
+    Ok(pool[0].clone())
 }
 
 /// Whether `path` names an SLLM model descriptor.
@@ -9210,6 +9618,10 @@ pub fn is_sllm_path(path: &Path) -> bool {
 
 /// Resolve a model directory containing either one SLLM descriptor or GGUFs.
 pub fn find_model_in_dir(dir: &Path) -> Result<PathBuf> {
+    find_model_in_dir_excluding(dir, None)
+}
+
+fn find_model_in_dir_excluding(dir: &Path, exclude_gguf: Option<&Path>) -> Result<PathBuf> {
     let mut descriptors = Vec::new();
     let mut has_gguf = false;
     for entry in std::fs::read_dir(dir)? {
@@ -9221,7 +9633,7 @@ pub fn find_model_in_dir(dir: &Path) -> Result<PathBuf> {
         }
     }
     match descriptors.len() {
-        0 => find_gguf_in_dir(dir),
+        0 => find_gguf_in_dir_excluding(dir, exclude_gguf),
         1 if !has_gguf => Ok(descriptors.remove(0)),
         _ => Err(JoshuaError::ModelLoad(format!(
             "ambiguous model directory {}; select a .gguf or .sllm.json file explicitly",
@@ -12603,6 +13015,154 @@ mod tests {
         // Remote URLs are not fetched (no SSRF).
         assert!(load_image_bytes("http://169.254.169.254/").is_err());
         assert!(load_image_bytes("https://example.com/x.png").is_err());
+    }
+
+    #[test]
+    fn qwen4exp_residency_keeps_ple_and_raw_tok_embd_on_host() {
+        use crate::gguf_ext::{GgufHeader, RawTensorInfo};
+        use crate::raw_block::RawBlock;
+        let arch = Some(Architecture::Qwen4Exp);
+        let iq4_nl = crate::iquants::BlockIq4Nl::GGML_TYPE;
+        let iq4_xs = crate::iquants::BlockIq4Xs::GGML_TYPE;
+        let q8 = 8u32;
+        let header = GgufHeader {
+            version: 3,
+            metadata: Default::default(),
+            tensors: [
+                (
+                    "per_layer_token_embd.weight".into(),
+                    RawTensorInfo {
+                        dtype: iq4_nl,
+                        dims: vec![160_003_584, 128],
+                        offset: 0,
+                    },
+                ),
+                (
+                    "per_layer_token_embd.scale".into(),
+                    RawTensorInfo {
+                        dtype: 0,
+                        dims: vec![1],
+                        offset: 0,
+                    },
+                ),
+                (
+                    "token_embd.weight".into(),
+                    RawTensorInfo {
+                        dtype: iq4_nl,
+                        dims: vec![248_320, 2048],
+                        offset: 0,
+                    },
+                ),
+                (
+                    "blk.0.hc_attn_down_inject.weight".into(),
+                    RawTensorInfo {
+                        dtype: q8,
+                        dims: vec![260, 8192],
+                        offset: 0,
+                    },
+                ),
+                (
+                    "blk.0.attn_qkv_gate.weight".into(),
+                    RawTensorInfo {
+                        dtype: q8,
+                        dims: vec![12288, 2048],
+                        offset: 0,
+                    },
+                ),
+                (
+                    "blk.0.ssm_beta_alpha.weight".into(),
+                    RawTensorInfo {
+                        dtype: q8,
+                        dims: vec![64, 2048],
+                        offset: 0,
+                    },
+                ),
+                (
+                    "blk.0.ffn_gate_exps.weight".into(),
+                    RawTensorInfo {
+                        dtype: iq4_xs,
+                        dims: vec![256, 512, 2048],
+                        offset: 0,
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            tensor_data_offset: 0,
+        };
+        assert_eq!(
+            resident_tensor_bounds(
+                arch,
+                "per_layer_token_embd.weight",
+                &header.tensors["per_layer_token_embd.weight"]
+            ),
+            (0, 0),
+            "PLE table must stay on host (0 VRAM bytes)"
+        );
+        assert_eq!(
+            resident_tensor_bounds(
+                arch,
+                "token_embd.weight",
+                &header.tensors["token_embd.weight"]
+            ),
+            (0, 0),
+            "raw-dtype token_embd stays on host (0 VRAM bytes)"
+        );
+        for stem in [
+            "blk.0.hc_attn_down_inject.weight",
+            "blk.0.attn_qkv_gate.weight",
+            "blk.0.ssm_beta_alpha.weight",
+        ] {
+            let (lo, hi) = resident_tensor_bounds(arch, stem, &header.tensors[stem]);
+            assert_eq!(lo, hi, "{stem} must have known quantized residency");
+            assert!(lo > 0);
+        }
+        assert!(
+            has_raw_routed_experts(&header),
+            "IQ4_XS routed experts must force host expert placement on accelerators"
+        );
+    }
+
+    #[test]
+    fn resolve_tokenizer_path_falls_back_to_tokenizer_compat() {
+        let dir = std::env::temp_dir().join(format!(
+            "joshua-tok-compat-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let compat_dir = dir.join("tokenizer-compat");
+        std::fs::create_dir_all(&compat_dir).unwrap();
+        let compat_tok = compat_dir.join("tokenizer.json");
+        std::fs::write(&compat_tok, b"{}").unwrap();
+
+        assert_eq!(resolve_tokenizer_path(&dir).unwrap(), compat_tok);
+
+        // Root `tokenizer.json` wins when present.
+        let root_tok = dir.join("tokenizer.json");
+        std::fs::write(&root_tok, b"{}").unwrap();
+        assert_eq!(resolve_tokenizer_path(&dir).unwrap(), root_tok);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_gguf_in_dir_prefers_split_part_one_and_skips_mmproj_and_gguf_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "joshua-find-gguf-split-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mmproj-BF16.gguf"), b"").unwrap();
+        std::fs::write(dir.join("engram-Q8_0.gguf_file"), b"").unwrap();
+        std::fs::write(dir.join("Qwen4-35B-A3B-00002-of-00002.gguf"), b"").unwrap();
+        std::fs::write(dir.join("Qwen4-35B-A3B-00001-of-00002.gguf"), b"").unwrap();
+
+        assert_eq!(
+            find_gguf_in_dir(&dir).unwrap(),
+            dir.join("Qwen4-35B-A3B-00001-of-00002.gguf")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -18,13 +18,14 @@
 use std::io::{Read, Seek};
 use std::sync::Arc;
 
-use candle_core::{DType, Device, Module, Result, Tensor};
+use candle_core::{DType, Device, Module, Result, Tensor, D};
 use candle_nn::ops::{sigmoid, silu};
 use candle_transformers::quantized_nn::RmsNorm;
 
 use super::{Reader, Weight};
 use crate::attention::Rope;
 use crate::gguf_meta::Meta;
+use crate::mmap_tensor::MmapPrefetch;
 use crate::ngram::grouped_rms;
 use crate::token_embedding::TokenEmbedding;
 
@@ -40,13 +41,23 @@ fn stream_gamma<R: Read + Seek>(
 
 // ─── Hyper-Connections ───────────────────────────────────────────────────────
 
-/// One hyper-connection mixer (`hc_attn_*`, `hc_ffn_*` or `output_hc_*`).
+/// How a hyper-connection mixer's down-projection and scatter weights are
+/// stored in the GGUF.
+enum HyperDown {
+    /// Merged `[down | inject]` weight (`hc_*_down_inject.weight`, llama.cpp
+    /// #31028): one matmul over `hc·n_embd` producing `low_rank + hc` outputs.
+    Merged { w: Weight, low_rank: usize },
+    /// Separate `hc_*_down.weight` and optional `hc_*_inject.weight` (older
+    /// conversions and the output / MTP head mixers, which have no inject).
+    Split { down: Weight, inject: Option<Weight> },
+}
+
+/// One hyper-connection mixer (`hc_attn_*`, `hc_ffn_*`, `output_hc_*`, or
+/// `nextn.hc_head_*`).
 pub(super) struct HyperMix {
     norm: Tensor, // [hc, n_embd]
-    down: Weight, // hc·n_embd → low_rank
-    up: Weight,   // low_rank → hc·n_embd
-    /// The per-stream scatter weights; absent on the output mixer.
-    inject: Option<Weight>, // hc·n_embd → hc
+    down: HyperDown,
+    up: Weight, // low_rank → hc·n_embd
     hc: usize,
     eps: f64,
 }
@@ -58,44 +69,88 @@ impl HyperMix {
         hc: usize,
         n_embd: usize,
         eps: f64,
+        require_inject: bool,
     ) -> Result<Self> {
-        let inject = format!("{prefix}_inject.weight");
-        Ok(Self {
-            norm: stream_gamma(rd, &format!("{prefix}_norm.weight"), hc, n_embd)?,
-            down: rd.qmatmul(&format!("{prefix}_down.weight"))?,
-            up: rd.qmatmul(&format!("{prefix}_up.weight"))?,
-            inject: if rd.has(&inject) {
-                Some(rd.qmatmul(&inject)?)
+        let merged = format!("{prefix}_down_inject.weight");
+        let down = if rd.has(&merged) {
+            let w = rd.qmatmul(&merged)?;
+            let out_dim = w.dims().map(|(o, _)| o).ok_or_else(|| {
+                candle_core::Error::Msg(format!(
+                    "qwen4exp: `{merged}` has unknown dimensions"
+                ))
+            })?;
+            if out_dim <= hc {
+                candle_core::bail!(
+                    "qwen4exp: `{merged}` output dim {out_dim} must exceed hc {hc}"
+                );
+            }
+            HyperDown::Merged {
+                w,
+                low_rank: out_dim - hc,
+            }
+        } else {
+            let inject_name = format!("{prefix}_inject.weight");
+            let inject = if rd.has(&inject_name) {
+                Some(rd.qmatmul(&inject_name)?)
+            } else if require_inject {
+                candle_core::bail!(
+                    "qwen4exp: missing `{inject_name}` (and merged `{merged}`)"
+                );
             } else {
                 None
-            },
+            };
+            HyperDown::Split {
+                down: rd.qmatmul(&format!("{prefix}_down.weight"))?,
+                inject,
+            }
+        };
+        Ok(Self {
+            norm: stream_gamma(rd, &format!("{prefix}_norm.weight"), hc, n_embd)?,
+            down,
+            up: rd.qmatmul(&format!("{prefix}_up.weight"))?,
             hc,
             eps,
         })
     }
 
     /// Mix the streams `res` (`[1, t, hc·n]`) into one block input
-    /// `[1, t, n]`, plus the scatter logits `[1, t, hc]` for [`Self::combine`].
+    /// `[1, t, n]`, plus the pre-scaled scatter logits `[1, t, hc]` (already
+    /// divided by `hc`, matching llama.cpp `build_hc_mix`) for [`Self::combine`].
     pub(super) fn mix(&self, res: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
         let (b, t, wide) = res.dims3()?;
         let n = wide / self.hc;
         let xn = grouped_rms(&res.reshape((b, t, self.hc, n))?, &self.norm, self.eps)?
             .reshape((b, t, wide))?;
-        let lo = silu(&(self.down.forward(&xn)? / self.hc as f64)?)?;
+        let hc_f = self.hc as f64;
+        let (lo, inject) = match &self.down {
+            HyperDown::Merged { w, low_rank } => {
+                let both = (w.forward(&xn)? / hc_f)?;
+                let lo = silu(&both.narrow(D::Minus1, 0, *low_rank)?)?;
+                let inject = both.narrow(D::Minus1, *low_rank, self.hc)?;
+                (lo, Some(inject))
+            }
+            HyperDown::Split { down, inject } => {
+                let lo = silu(&(down.forward(&xn)? / hc_f)?)?;
+                let inject = inject
+                    .as_ref()
+                    .map(|w| w.forward(&xn)? / hc_f)
+                    .transpose()?;
+                (lo, inject)
+            }
+        };
         let gate = self.up.forward(&lo)?;
-        let mixed = (xn.clone() * sigmoid(&gate)?)?
+        let mixed = (xn * sigmoid(&gate)?)?
             .reshape((b, t, self.hc, n))?
             .mean(2)?;
-        let inject = self.inject.as_ref().map(|w| w.forward(&xn)).transpose()?;
         Ok((mixed, inject))
     }
 
     /// Add the block output `out` (`[1, t, n]`) to every stream of `res`,
-    /// scaled per stream by `2·sigmoid(inject / hc)` — a zero injection is a
-    /// plain residual add.
+    /// scaled per stream by `2·sigmoid(inject)` (`inject` is already scaled by
+    /// `1/hc` in [`Self::mix`]) — a zero injection is a plain residual add.
     pub(super) fn combine(&self, res: &Tensor, out: &Tensor, inject: &Tensor) -> Result<Tensor> {
         let (b, t, wide) = res.dims3()?;
-        let w = (sigmoid(&(inject / self.hc as f64)?)? * 2.0)?; // [b, t, hc]
+        let w = (sigmoid(inject)? * 2.0)?; // [b, t, hc]
         let add = out.unsqueeze(2)?.broadcast_mul(&w.unsqueeze(3)?)?; // [b, t, hc, n]
         res + add.reshape((b, t, wide))?
     }
@@ -211,9 +266,19 @@ impl PleConfig {
 }
 
 /// The PLE block of one layer.
+///
+/// The n-gram lookup table (`per_layer_token_embd.weight`, ~20.5B parameters on
+/// Qwen4-35B-A3B) always stays on `Device::Cpu` (mmap-borrowed when mapped):
+/// only the tiny `[t · n_heads, ple_dim]` rows gathered for the current step
+/// cross to the model's compute device, mirroring DeepSeek-V4.1's engram.
 pub(super) struct Ple {
     hash: PleHash,
     table: TokenEmbedding,
+    /// Optional scalar scale (`per_layer_token_embd.scale`, FP8 checkpoints).
+    scale: Option<f32>,
+    /// Byte-range prefetch handle for the mapped table (`--engram-tier ram`
+    /// and the separate `engram_residency` report).
+    prefetch: Option<Arc<dyn MmapPrefetch>>,
     key: Weight,   // n_embd → hc·n_embd
     value: Weight, // n_embd → n_embd
     norm_key: Tensor,
@@ -233,12 +298,37 @@ impl Ple {
         hc: usize,
         n_embd: usize,
         eps: f64,
+        promote_to_ram: bool,
     ) -> Result<Self> {
         let wide = hc * n_embd;
-        let device = rd.device.clone();
+        let (table_qt, prefetch) = rd.qtensor_on_cpu_with_prefetch("per_layer_token_embd.weight")?;
+        if promote_to_ram {
+            if let Some(p) = &prefetch {
+                p.prefetch();
+            }
+        }
+        let scale = if rd.has("per_layer_token_embd.scale") {
+            let vals = rd
+                .qtensor_on_cpu("per_layer_token_embd.scale")?
+                .dequantize(&Device::Cpu)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            if vals.len() != 1 {
+                candle_core::bail!(
+                    "qwen4exp: per_layer_token_embd.scale must be a scalar, got {} elements",
+                    vals.len()
+                );
+            }
+            Some(vals[0])
+        } else {
+            None
+        };
         Ok(Self {
             hash: cfg.hash.clone(),
-            table: TokenEmbedding::load(rd.qtensor("per_layer_token_embd.weight")?, &device)?,
+            table: TokenEmbedding::load(table_qt, &Device::Cpu)?,
+            scale,
+            prefetch,
             key: rd.qmatmul(&format!("{p}.ple_key.weight"))?,
             value: rd.qmatmul(&format!("{p}.ple_value.weight"))?,
             norm_key: stream_gamma(rd, &format!("{p}.ple_norm_key.weight"), hc, n_embd)?,
@@ -251,6 +341,26 @@ impl Ple {
             hc,
             eps,
         })
+    }
+
+    /// Mapped byte size of the PLE table (0 when not mmap-backed).
+    pub(super) fn mapped_bytes(&self) -> u64 {
+        self.prefetch
+            .as_ref()
+            .and_then(|p| p.mapped_range())
+            .map_or(0, |r| r.len as u64)
+    }
+
+    /// Currently resident bytes of the mapped PLE table (`None` off Linux or
+    /// when not mmap-backed).
+    pub(super) fn resident_bytes(&self) -> Option<u64> {
+        let range = self.prefetch.as_ref()?.mapped_range()?;
+        let (resident, total) = range.resident_pages()?;
+        if total == 0 {
+            return Some(0);
+        }
+        let page = range.len.div_ceil(total) as u64;
+        Some((resident as u64).saturating_mul(page).min(range.len as u64))
     }
 
     /// History the dilated conv needs: `(kernel - 1) · ngram` positions.
@@ -273,9 +383,14 @@ impl Ple {
         if history.len() < t {
             candle_core::bail!("PLE needs the token history of every input position");
         }
-        // Gather the hashed rows and lay each token's heads side by side.
-        let rows = Tensor::new(self.hash.rows(history, t), dev)?;
-        let emb = self.table.forward(&rows)?.reshape((b, t, ()))?;
+        // Gather the hashed rows on the host (the 20.5B table stays CPU-mmap'd)
+        // and transfer only the gathered `[b, t, n_heads * ple_dim]` rows.
+        let rows = Tensor::new(self.hash.rows(history, t), &Device::Cpu)?;
+        let mut emb = self.table.forward(&rows)?;
+        if let Some(scale) = self.scale {
+            emb = (emb * scale as f64)?;
+        }
+        let emb = if dev.is_cpu() { emb } else { emb.to_device(dev)? }.reshape((b, t, ()))?;
 
         // Per-stream gate from a key/query dot product with a signed sqrt.
         let key = grouped_rms(
@@ -441,6 +556,35 @@ impl QsaCache {
         })
     }
 
+    /// Cut the cache back to its first `keep` positions in place, dropping any
+    /// pooled blocks that reach past `keep`.
+    pub(super) fn truncate(&mut self, keep: usize) -> Result<()> {
+        if keep == 0 {
+            *self = Self::default();
+            return Ok(());
+        }
+        if let Some(k) = self.keys.as_mut() {
+            if k.dim(0)? > keep {
+                *k = k.narrow(0, 0, keep)?;
+            }
+        }
+        if let Some(p) = self.pooled.as_mut() {
+            let blocks = p.dim(0)?;
+            if blocks > 0 {
+                let r = self.pooled_to / blocks;
+                let n = (self.pooled_to.min(keep) / r.max(1)).min(blocks);
+                if n == 0 {
+                    self.pooled = None;
+                    self.pooled_to = 0;
+                } else if n < blocks {
+                    *p = p.narrow(0, 0, n)?;
+                    self.pooled_to = n * r;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Bytes the cached keys hold.
     pub(super) fn bytes(&self) -> u64 {
         use crate::attention::tensor_bytes;
@@ -459,7 +603,7 @@ impl Qsa {
         rope: Arc<Rope>,
         eps: f64,
     ) -> Result<Option<Self>> {
-        let ratio = cfg.ratios[layer];
+        let ratio = cfg.ratios.get(layer).copied().unwrap_or(0);
         if ratio == 0 || !rd.has(&format!("{p}.indexer.k_proj.weight")) {
             return Ok(None);
         }
@@ -774,6 +918,22 @@ mod tests {
         for (a, b) in pf.iter().zip(&pr) {
             assert!(approx_eq(a, b), "rewound pooled parity");
         }
+
+        // Explicit `truncate` drops both raw keys and pooled blocks past `keep`,
+        // matching `fork` and keeping subsequent forwards identical to fresh.
+        let mut trunc = inc.clone();
+        trunc.truncate(5)?;
+        assert_eq!(trunc.keys.as_ref().unwrap().dim(0)?, 5);
+        assert_eq!(trunc.pooled.as_ref().unwrap().dim(0)?, 1);
+        assert_eq!(trunc.pooled_to, 4);
+        let mt = qsa
+            .mask(&mut trunc, &xs.narrow(1, 0, 1)?, 5)?
+            .expect("truncated mask at len 6")
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert_eq!(mt, mf[5 * 6..6 * 6], "truncated mask row");
+        trunc.truncate(0)?;
+        assert!(trunc.keys.is_none() && trunc.pooled.is_none() && trunc.pooled_to == 0);
         Ok(())
     }
 }
