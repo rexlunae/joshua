@@ -550,6 +550,35 @@ impl QsaCache {
         })
     }
 
+    /// Cut the cache back to its first `keep` positions in place, dropping any
+    /// pooled blocks that reach past `keep`.
+    pub(super) fn truncate(&mut self, keep: usize) -> Result<()> {
+        if keep == 0 {
+            *self = Self::default();
+            return Ok(());
+        }
+        if let Some(k) = self.keys.as_mut() {
+            if k.dim(0)? > keep {
+                *k = k.narrow(0, 0, keep)?;
+            }
+        }
+        if let Some(p) = self.pooled.as_mut() {
+            let blocks = p.dim(0)?;
+            if blocks > 0 {
+                let r = self.pooled_to / blocks;
+                let n = (self.pooled_to.min(keep) / r.max(1)).min(blocks);
+                if n == 0 {
+                    self.pooled = None;
+                    self.pooled_to = 0;
+                } else if n < blocks {
+                    *p = p.narrow(0, 0, n)?;
+                    self.pooled_to = n * r;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Bytes the cached keys hold.
     pub(super) fn bytes(&self) -> u64 {
         use crate::attention::tensor_bytes;
@@ -568,7 +597,7 @@ impl Qsa {
         rope: Arc<Rope>,
         eps: f64,
     ) -> Result<Option<Self>> {
-        let ratio = cfg.ratios[layer];
+        let ratio = cfg.ratios.get(layer).copied().unwrap_or(0);
         if ratio == 0 || !rd.has(&format!("{p}.indexer.k_proj.weight")) {
             return Ok(None);
         }
@@ -883,6 +912,22 @@ mod tests {
         for (a, b) in pf.iter().zip(&pr) {
             assert!(approx_eq(a, b), "rewound pooled parity");
         }
+
+        // Explicit `truncate` drops both raw keys and pooled blocks past `keep`,
+        // matching `fork` and keeping subsequent forwards identical to fresh.
+        let mut trunc = inc.clone();
+        trunc.truncate(5)?;
+        assert_eq!(trunc.keys.as_ref().unwrap().dim(0)?, 5);
+        assert_eq!(trunc.pooled.as_ref().unwrap().dim(0)?, 1);
+        assert_eq!(trunc.pooled_to, 4);
+        let mt = qsa
+            .mask(&mut trunc, &xs.narrow(1, 0, 1)?, 5)?
+            .expect("truncated mask at len 6")
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert_eq!(mt, mf[5 * 6..6 * 6], "truncated mask row");
+        trunc.truncate(0)?;
+        assert!(trunc.keys.is_none() && trunc.pooled.is_none() && trunc.pooled_to == 0);
         Ok(())
     }
 }

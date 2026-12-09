@@ -403,7 +403,7 @@ impl Config {
         } else {
             None
         };
-        let qsa = if qwen4 { QsaConfig::from_meta(&m, n_layer)? } else { None };
+        let qsa = if qwen4 { QsaConfig::from_meta(&m, block_count as usize)? } else { None };
         let ple = if qwen4 { PleConfig::from_meta(&m, n_layer)? } else { None };
         if let Some(p) = &ple {
             if !recurrent[p.layer] {
@@ -1720,23 +1720,40 @@ pub struct Weights {
     mega: Option<crate::megakernel::Plan>,
 }
 
+/// Final norm of the MTP block before the shared `output` head.
+enum MtpHeadNorm {
+    /// Standard models: `nextn.shared_head_norm`, or the trunk's `output_norm` when absent.
+    Rms(Option<RmsNorm>),
+    /// Hyper-connection models (`qwen4exp`): `nextn.hc_head_{norm,down,up}`, or the
+    /// trunk's `output_hc_*` when absent.
+    Hyper(Option<HyperMix>),
+}
+
 /// The NextN / MTP block a GGUF appends after the trunk (`blk.{n_layer}`;
-/// GLM-4.5+, Qwen3.5/3.6): one more attention + FFN layer that reads a
-/// token's embedding together with the trunk's final normed hidden state of
-/// the position before it, and predicts the token after it.  Joshua uses it
-/// as a speculative drafter (see [`crate::native_session::Session::mtp_draft`]).
+/// GLM-4.5+, Qwen3.5/3.6, Qwen4): one more attention + FFN layer that reads a
+/// token's embedding together with the trunk's final hidden state of the
+/// position before it, and predicts the token after it.  Joshua uses it as a
+/// speculative drafter (see [`crate::native_session::Session::mtp_draft`]).
 ///
-/// Row `q` is `eh_proj([enorm(emb(t_q)) ‖ hnorm(h_{q-1})])` through the layer
-/// at position `q`, then `shared_head_norm` and the trunk's output head.  A
-/// chained draft seeds the next row with that normed output instead of a
-/// trunk hidden (Strata's `forward_mtp` / `spec_step`).
+/// * Standard models (`streams == 1`): row `q` is
+///   `eh_proj([enorm(emb(t_q)) ‖ hnorm(h_{q-1})])` through the layer at
+///   position `q`, then `shared_head_norm` and the trunk's output head.
+/// * Hyper-connection models (`qwen4exp`, `streams == hc`, llama.cpp
+///   `qwen4exp.cpp::graph_mtp`): `h_{q-1}` is the un-normed `hc`-stream
+///   residual `[1, t, hc·n_embd]`; `hnorm` runs one RMSNorm over the full
+///   `hc·n_embd` width before reshaping to `[1, t, hc, n_embd]`, `enorm(emb)`
+///   broadcasts across streams, `eh_proj` projects every stream (`2·n_embd →
+///   n_embd`), and the layer output (`[1, t, hc·n_embd]`) chains un-normed
+///   into the next draft step while `nextn.hc_head_*` collapses it for logits.
 struct Mtp {
     enorm: RmsNorm,
-    hnorm: RmsNorm,
+    /// `candle_nn::RmsNorm` so `nextn.hnorm.weight` works whether the GGUF
+    /// stores it as 1D `[hc * n_embd]` or 2D `[n_embd, hc]`.
+    hnorm: candle_nn::RmsNorm,
     eh_proj: Linear,
     layer: Layer,
-    /// `nextn.shared_head_norm`; the trunk's output norm when absent.
-    head_norm: Option<RmsNorm>,
+    head_norm: MtpHeadNorm,
+    streams: usize,
 }
 
 thread_local! {
@@ -1768,8 +1785,7 @@ pub fn with_mtp_block<T>(f: impl FnOnce() -> T) -> T {
 
 impl Mtp {
     /// The first NextN block, or `None` when the file has none or the load
-    /// is not inside [`with_mtp_block`].  Not for hyper-connection models,
-    /// whose trunk hidden is several streams wide.
+    /// is not inside [`with_mtp_block`].
     fn load<R: Read + Seek>(
         rd: &mut Reader<R>,
         cfg: &Config,
@@ -1778,21 +1794,36 @@ impl Mtp {
     ) -> Result<Option<Self>> {
         let p = format!("blk.{}", cfg.n_layer);
         if cfg.n_nextn == 0
-            || cfg.hyper.is_some()
             || !rd.has(&format!("{p}.nextn.eh_proj.weight"))
             || !LOAD_MTP.get()
         {
             return Ok(None);
         }
+        let streams = cfg.hyper.unwrap_or(1);
+        let hnorm_w = rd.f32_tensor(&format!("{p}.nextn.hnorm.weight"))?.flatten_all()?;
+        let head_norm = match cfg.hyper {
+            Some(hc) => {
+                let hc_head = if rd.has(&format!("{p}.nextn.hc_head_norm.weight")) {
+                    Some(HyperMix::load(rd, &format!("{p}.nextn.hc_head"), hc, n_embd, cfg.rms_eps)?)
+                } else {
+                    None
+                };
+                MtpHeadNorm::Hyper(hc_head)
+            }
+            None => MtpHeadNorm::Rms(
+                rd.rms_norm_opt(&format!("{p}.nextn.shared_head_norm.weight"), cfg.rms_eps)?,
+            ),
+        };
         Ok(Some(Self {
             enorm: rd.rms_norm(&format!("{p}.nextn.enorm.weight"), cfg.rms_eps)?,
-            hnorm: rd.rms_norm(&format!("{p}.nextn.hnorm.weight"), cfg.rms_eps)?,
+            hnorm: candle_nn::RmsNorm::new(hnorm_w, cfg.rms_eps),
             eh_proj: Linear {
                 w: rd.qmatmul(&format!("{p}.nextn.eh_proj.weight"))?,
                 b: None,
             },
-            head_norm: rd.rms_norm_opt(&format!("{p}.nextn.shared_head_norm.weight"), cfg.rms_eps)?,
+            head_norm,
             layer: load_layer(rd, cfg, cfg.n_layer, n_embd, rope, false)?,
+            streams,
         }))
     }
 }
@@ -1938,6 +1969,28 @@ impl crate::native_session::LayerStack for Weights {
         self.output.forward(normed)?.to_dtype(DType::F32)
     }
 
+    fn mtp_uses_raw_seed(&self) -> bool {
+        self.streams > 1
+    }
+
+    fn mtp_seed_dim(&self) -> Result<usize> {
+        Ok(self.streams * self.tok_embeddings.hidden()?)
+    }
+
+    fn mtp_logits(&self, mtp_out: &Tensor) -> Result<Tensor> {
+        let Some(m) = &self.mtp else {
+            candle_core::bail!("qwen loader: no MTP block loaded");
+        };
+        match &m.head_norm {
+            MtpHeadNorm::Rms(_) => self.head_logits(mtp_out),
+            MtpHeadNorm::Hyper(Some(hc_head)) => {
+                let normed = hc_head.mix(mtp_out)?.0;
+                self.head_logits(&normed)
+            }
+            MtpHeadNorm::Hyper(None) => self.head(mtp_out),
+        }
+    }
+
     fn mtp_forward(
         &self,
         state: &mut LayerState,
@@ -1948,12 +2001,33 @@ impl crate::native_session::LayerStack for Weights {
         let Some(m) = &self.mtp else {
             candle_core::bail!("qwen loader: no MTP block loaded");
         };
+        if m.streams > 1 {
+            // llama.cpp qwen4exp.cpp::graph_mtp (#29761, #33702, #33778):
+            // one RMSNorm over the full `hc * n_embd` seed vector, broadcast
+            // `enorm(emb)` across streams, project every stream with `eh_proj`,
+            // run the MTP layer (HyperMix + QSA full attention + FFN), and
+            // return the un-normed `[b, t, hc * n_embd]` residual as the next
+            // chained seed (`mtp_logits` collapses it via `nextn.hc_head_*`).
+            let (b, t, n) = emb.dims3()?;
+            let hc = m.streams;
+            let h_norm = m.hnorm.forward(seeds)?.reshape((b, t, hc, n))?;
+            let e_norm = m
+                .enorm
+                .forward(emb)?
+                .unsqueeze(2)?
+                .broadcast_as((b, t, hc, n))?;
+            let eh_in = Tensor::cat(&[&e_norm, &h_norm], 3)?.reshape((b, t * hc, 2 * n))?;
+            let x = m.eh_proj.forward(&eh_in)?.reshape((b, t, hc * n))?;
+            let (x, _routed) = m.layer.forward(state, &x, input, None)?;
+            return Ok(x);
+        }
         let x = Tensor::cat(&[m.enorm.forward(emb)?, m.hnorm.forward(seeds)?], 2)?;
         let x = m.eh_proj.forward(&x)?;
         let (x, _routed) = m.layer.forward(state, &x, input, None)?;
         match &m.head_norm {
-            Some(n) => n.forward(&x),
-            None => self.head_norm(&x),
+            MtpHeadNorm::Rms(Some(n)) => n.forward(&x),
+            MtpHeadNorm::Rms(None) => self.head_norm(&x),
+            MtpHeadNorm::Hyper(_) => unreachable!("streams == 1"),
         }
     }
 
@@ -1976,6 +2050,7 @@ impl crate::native_session::LayerStack for Weights {
             return Ok(());
         }
         crate::attention::truncate_kv(&mut state.kv, keep);
+        state.index.truncate(keep)?;
         Ok(())
     }
 

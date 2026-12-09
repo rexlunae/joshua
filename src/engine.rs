@@ -8256,6 +8256,9 @@ const QUANTIZED_MATRIX_STEMS: &[&str] = &[
     "ple_value",
     "indexer.q_proj",
     "indexer.k_proj",
+    "nextn.eh_proj",
+    "nextn.hc_head_down",
+    "nextn.hc_head_up",
 ];
 
 /// Whether any routed-expert tensor in `header` uses a non-candle raw GGUF

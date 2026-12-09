@@ -2128,7 +2128,10 @@ fn write_tiny_qwen_layers<const EMB: usize, const NFF: usize>(path: &Path, arch:
             (key("attention.indexer.head_count"), u32v(idx_heads as u32)),
             (key("attention.indexer.key_length"), u32v(idx_dim as u32)),
             (key("attention.indexer.top_k"), u32v(2)),
-            (key("attention.compress_ratios"), i32s(&[0, 2])),
+            (
+                key("attention.compress_ratios"),
+                i32s(if nextn > 0 { &[0, 2, 2] } else { &[0, 2] }),
+            ),
             (key("ple.layers"), i32s(&[0])),
             (key("ple.ngram_size"), u32v(3)),
             (key("ple.heads_per_ngram"), u32v(2)),
@@ -2209,9 +2212,25 @@ fn write_tiny_qwen_layers<const EMB: usize, const NFF: usize>(path: &Path, arch:
             // The NextN block's own inputs; its layer tensors follow below.
             push("nextn.eh_proj.weight", next(EMB * 2 * EMB), &[EMB, 2 * EMB]);
             push("nextn.enorm.weight", gamma(next(EMB)), &[EMB]);
-            push("nextn.hnorm.weight", gamma(next(EMB)), &[EMB]);
-            if mtp {
-                push("nextn.shared_head_norm.weight", gamma(next(EMB)), &[EMB]);
+            if hyper {
+                let wide = hc * EMB;
+                push("nextn.hnorm.weight", gamma(next(wide)), &[wide]);
+                push("nextn.hc_head_norm.weight", gamma(next(wide)), &[hc, EMB]);
+                push(
+                    "nextn.hc_head_down.weight",
+                    next(hc_rank * wide).iter().map(|x| x * 10.0).collect(),
+                    &[hc_rank, wide],
+                );
+                push(
+                    "nextn.hc_head_up.weight",
+                    next(wide * hc_rank).iter().map(|x| x * 10.0).collect(),
+                    &[wide, hc_rank],
+                );
+            } else {
+                push("nextn.hnorm.weight", gamma(next(EMB)), &[EMB]);
+                if mtp {
+                    push("nextn.shared_head_norm.weight", gamma(next(EMB)), &[EMB]);
+                }
             }
         }
         if hyper {
