@@ -157,10 +157,9 @@ fn count_allocs_min(reps: usize, mut f: impl FnMut()) -> Census {
     best.unwrap()
 }
 
-/// The row-parallel pool's chunk count, mirroring `joshua::simd`'s
-/// ~4-chunks-per-thread split.
+/// The row-parallel pool's thread count, queried directly from `joshua::simd`.
 fn pool_threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+    joshua::simd::pool_threads()
 }
 
 /// How many times `joshua::simd`'s splitter calls `f` for `n` rows.

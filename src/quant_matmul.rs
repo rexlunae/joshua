@@ -373,6 +373,19 @@ fn try_simd_kquant<T: GgmlType>(
     if crate::kquant_dot::try_matmul_fused(T::DTYPE, mkn, lhs, block_bytes, dst, parallel) {
         return true;
     }
+    if m >= crate::simd::TILED_GEMM_MIN_M
+        && n >= crate::simd::TILED_GEMM_MIN_N
+        && T::BLCK_SIZE <= crate::simd::TILED_GEMM_K_PANEL
+    {
+        let k_step = (crate::simd::TILED_GEMM_K_PANEL / T::BLCK_SIZE) * T::BLCK_SIZE;
+        if crate::simd::try_tiled_gemm(mkn, k_step, lhs, dst, parallel, |row, k0, out| {
+            let b0 = row * blocks_per_row + k0 / T::BLCK_SIZE;
+            let nb = out.len() / T::BLCK_SIZE;
+            T::to_float(&blocks[b0..b0 + nb], out);
+        }) {
+            return true;
+        }
+    }
     let dst_ptr = crate::simd::DstPtr::new(dst);
     let worker = move |rows: std::ops::Range<usize>| {
         // One dequantization scratch per task, reused across the task's
@@ -818,13 +831,13 @@ mod tests {
         check!(BlockQ4K, GgmlDType::Q4K);
     }
 
-    /// The fused Q6_K and Q5_K kernels replaced the dequantize-then-dot
-    /// path (candle's `to_float` row, then [`dot_row_simd`]) and must
-    /// reproduce it bit for bit: through the dispatcher at whatever SIMD
-    /// level this process selected, and on x86_64 also through the AVX2
-    /// kernels directly against [`dot_row_avx2`], so an AVX-512 host still
-    /// checks them.  k = 6144 and 14336 are the real model's Q5_K `ssm_out`
-    /// and a Q6_K `ffn_down`-sized row.
+    /// Below the L1-tiled prefill cutoff (`m < TILED_GEMM_MIN_M || n < TILED_GEMM_MIN_N`),
+    /// the fused Q6_K and Q5_K row kernels must reproduce the dequantize-then-dot
+    /// path (candle's `to_float` row, then [`dot_row_simd`]) bit for bit: through
+    /// the dispatcher at whatever SIMD level this process selected, and on x86_64
+    /// also through the AVX2 kernels directly against [`dot_row_avx2`], so an
+    /// AVX-512 host still checks them.  k = 6144 and 14336 are the real model's
+    /// Q5_K `ssm_out` and a Q6_K `ffn_down`-sized row.
     fn assert_fused_matches_dequantized_row_dot<T: GgmlType>(dtype: GgmlDType) {
         let n = 17;
         for k in [256, 1024, 6144, 14336] {
@@ -882,6 +895,107 @@ mod tests {
     #[test]
     fn fused_q5k_matches_dequantized_row_dot_bit_exact() {
         assert_fused_matches_dequantized_row_dot::<BlockQ5K>(GgmlDType::Q5K);
+    }
+
+    /// At tiled prefill shapes (`m >= TILED_GEMM_MIN_M && n >= TILED_GEMM_MIN_N`),
+    /// Q6_K and Q5_K still decode bit-identical weights to `to_float` and
+    /// accumulate in `TILED_GEMM_K_PANEL`-blocked FMA order.  Verify bit-exact
+    /// agreement with that blocked reference (and tight f32 parity with
+    /// [`dot_row_simd`]) across full panels, +1 masked tail columns, and
+    /// multi-panel widths (`n = 32, 33, 48`, `m = 16, 17, 32`), both serial
+    /// and parallel.
+    fn assert_tiled_matches_blocked_to_float<T: GgmlType>(dtype: GgmlDType) {
+        use crate::simd::{SimdLevel, TILED_GEMM_K_PANEL};
+
+        let is_simd = crate::simd::simd_level() != SimdLevel::Scalar;
+        for n in [32usize, 33, 48] {
+            for k in [256usize, 768] {
+                let blocks = quantized_blocks::<T>(n, k, dtype);
+                let mut weights = vec![0f32; n * k];
+                T::to_float(&blocks, &mut weights);
+                for m in [16usize, 17, 32] {
+                    let lhs: Vec<f32> = (0..m * k)
+                        .map(|i| ((i * 40503 % 997) as f32 - 500.0) / 100.0)
+                        .collect();
+                    let mut got = vec![0f32; m * n];
+                    matmul_kquant::<T>((m, k, n), &lhs, &blocks, &mut got).unwrap();
+
+                    let mut blocked = vec![0f32; m * n];
+                    for ii in 0..m {
+                        for jj in 0..n {
+                            let mut total = 0f32;
+                            let mut k0 = 0;
+                            while k0 < k {
+                                let k_end = (k0 + TILED_GEMM_K_PANEL).min(k);
+                                let mut psum = 0f32;
+                                for kk in k0..k_end {
+                                    psum = lhs[ii * k + kk].mul_add(weights[jj * k + kk], psum);
+                                }
+                                total = if k0 == 0 { psum } else { total + psum };
+                                k0 = k_end;
+                            }
+                            blocked[ii * n + jj] = total;
+                        }
+                    }
+
+                    let mut row_dot = vec![0f32; m * n];
+                    let dst = crate::simd::DstPtr::new(&mut row_dot);
+                    for row in 0..n {
+                        unsafe {
+                            dot_row_simd(m, k, n, &lhs, &weights[row * k..(row + 1) * k], row, &dst);
+                        }
+                    }
+
+                    if is_simd {
+                        assert_eq!(got, blocked, "tiled {dtype:?} m={m}, k={k}, n={n}");
+                    } else {
+                        assert_eq!(got, row_dot, "scalar {dtype:?} m={m}, k={k}, n={n}");
+                    }
+                    for (idx, (&g, &r)) in got.iter().zip(&row_dot).enumerate() {
+                        let tol = 1e-3 * r.abs().max(1.0);
+                        assert!(
+                            (g - r).abs() <= tol,
+                            "tiled {dtype:?} m={m}, k={k}, n={n} dst[{idx}]: {g} vs {r} (tol {tol})"
+                        );
+                    }
+
+                    #[cfg(target_arch = "x86_64")]
+                    if crate::simd::avx2_fma_available() {
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                blocks.as_ptr() as *const u8,
+                                std::mem::size_of_val(blocks.as_slice()),
+                            )
+                        };
+                        for parallel in [false, true] {
+                            let mut avx2_got = vec![0f32; m * n];
+                            assert!(crate::kquant_dot::try_matmul_fused_avx2(
+                                dtype,
+                                (m, k, n),
+                                &lhs,
+                                bytes,
+                                &mut avx2_got,
+                                parallel
+                            ));
+                            assert_eq!(
+                                avx2_got, blocked,
+                                "AVX2 tiled {dtype:?} m={m}, k={k}, n={n}, parallel={parallel}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_q6k_matches_blocked_to_float_bit_exact() {
+        assert_tiled_matches_blocked_to_float::<BlockQ6K>(GgmlDType::Q6K);
+    }
+
+    #[test]
+    fn tiled_q5k_matches_blocked_to_float_bit_exact() {
+        assert_tiled_matches_blocked_to_float::<BlockQ5K>(GgmlDType::Q5K);
     }
 
     /// The row splitter behind `crate::simd::for_each_row_chunks` must not

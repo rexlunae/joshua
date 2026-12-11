@@ -51,12 +51,12 @@ impl crate::raw_block::RawBlock for BlockIq2Xxs {
     /// ±1 multiply and no cross-lane shuffles, so the decode stays cheap
     /// even at one activation row.
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma,f16c")]
     #[inline]
     unsafe fn decode_avx512(&self, ib32: usize) -> [std::arch::x86_64::__m512; 2] {
         use std::arch::x86_64::*;
         let zero = _mm512_setzero_ps();
-        let d = half::f16::from_le_bytes(self.d).to_f32();
+        let d = crate::simd::f16_to_f32_f16c(self.d);
         let q = &self.qs[ib32 * 8..ib32 * 8 + 8];
         let lo = u32::from_le_bytes([q[0], q[1], q[2], q[3]]);
         let hi = u32::from_le_bytes([q[4], q[5], q[6], q[7]]);

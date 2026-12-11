@@ -465,10 +465,10 @@ impl RawBlock for BlockIq4Nl {
     }
 
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma,f16c")]
     #[inline]
     unsafe fn decode_avx512(&self, _c: usize) -> [std::arch::x86_64::__m512; 2] {
-        iq4_decode_avx512(&self.qs, f16_at(self.d))
+        iq4_decode_avx512(&self.qs, crate::simd::f16_to_f32_f16c(self.d))
     }
 }
 
