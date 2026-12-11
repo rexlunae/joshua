@@ -58,8 +58,8 @@ pub fn avx2_fma_available() -> bool {
 
 /// Whether this CPU has the AVX-512 subset the 16-lane kernels use: F
 /// (the 512-bit f32/i32 core), BW and VL (byte ops and 256-bit forms of
-/// them), DQ (256-bit lane inserts), plus AVX2+FMA.  Every AVX-512 CPU
-/// since Skylake-SP implements all of these.
+/// them), DQ (256-bit lane inserts), F16C (hardware f16 scale loads), plus
+/// AVX2+FMA.  Every AVX-512 CPU since Skylake-SP implements all of these.
 pub fn avx512_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -69,6 +69,7 @@ pub fn avx512_available() -> bool {
             && has!("avx512bw")
             && has!("avx512vl")
             && has!("avx512dq")
+            && has!("f16c")
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -167,18 +168,80 @@ pub fn neon_available() -> bool {
     }
 }
 
-/// The rayon pool used for row-parallel matmuls.
-static POOL: LazyLock<ThreadPool> = LazyLock::new(|| {
-    let threads = std::thread::available_parallelism()
+/// Default thread count for Joshua's matmul pool.
+///
+/// Prefers explicit `JOSHUA_THREADS` / `RAYON_NUM_THREADS` overrides, then
+/// physical core count on SMT hosts (bounded by `available_parallelism()` so
+/// cgroup / `taskset` quotas are respected).  Running 1 worker per physical
+/// core avoids two SMT siblings competing for the same L1D cache (where the
+/// tiled GEMM panel lives), FMA pipes, and DRAM streams.
+fn default_pool_threads() -> usize {
+    for var in ["JOSHUA_THREADS", "RAYON_NUM_THREADS"] {
+        if let Ok(v) = std::env::var(var) {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                if n >= 1 {
+                    return n;
+                }
+            }
+        }
+    }
+    let avail = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .max(1);
+    #[cfg(target_os = "linux")]
+    if let Some(phys) = linux_physical_cores() {
+        return phys.min(avail).max(1);
+    }
+    avail
+}
+
+#[cfg(target_os = "linux")]
+fn linux_physical_cores() -> Option<usize> {
+    use std::collections::HashSet;
+    let mut cores: HashSet<(u32, u32)> = HashSet::new();
+    let entries = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Some(rest) = s.strip_prefix("cpu") else { continue };
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let dir = entry.path();
+        if let Ok(online) = std::fs::read_to_string(dir.join("online")) {
+            if online.trim() == "0" {
+                continue;
+            }
+        }
+        let topo = dir.join("topology");
+        let Ok(pkg) = std::fs::read_to_string(topo.join("physical_package_id")) else {
+            continue;
+        };
+        let Ok(core) = std::fs::read_to_string(topo.join("core_id")) else {
+            continue;
+        };
+        if let (Ok(p), Ok(c)) = (pkg.trim().parse::<u32>(), core.trim().parse::<u32>()) {
+            cores.insert((p, c));
+        }
+    }
+    (!cores.is_empty()).then_some(cores.len())
+}
+
+/// The rayon pool used for row-parallel matmuls.
+static POOL: LazyLock<ThreadPool> = LazyLock::new(|| {
+    let threads = default_pool_threads();
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|i| format!("joshua-matmul-{i}"))
         .build()
         .expect("failed to build the joshua matmul thread pool")
 });
+
+/// Number of worker threads in Joshua's row-parallel matmul pool.
+pub fn pool_threads() -> usize {
+    POOL.current_num_threads()
+}
 
 /// Run `f(row)` for every row in `0..n`, in parallel across the global pool
 /// when there is enough work to amortize the dispatch cost.
@@ -339,6 +402,15 @@ impl<'a> DstPtr<'a> {
         *self.ptr.add(idx) = val;
     }
 
+    /// Raw pointer to `dst[offset]`.
+    ///
+    /// # Safety
+    /// Same disjoint-column contract as [`DstPtr::write`].
+    #[inline(always)]
+    pub(crate) unsafe fn ptr_at(&self, offset: usize) -> *mut f32 {
+        self.ptr.add(offset)
+    }
+
     /// Rebase writes onto an activation tile's first output row.
     ///
     /// # Safety
@@ -387,18 +459,28 @@ pub(crate) unsafe fn hsum256(v: std::arch::x86_64::__m256) -> f32 {
     _mm_cvtss_f32(s)
 }
 
+/// Convert an IEEE-754 little-endian f16 byte pair to f32 via hardware F16C
+/// (`vcvtph2ps`).  Bit-identical to `half::f16::from_le_bytes(b).to_f32()`,
+/// without per-call runtime CPUID checks or software fallback code in hot loops.
+///
+/// # Safety
+/// The CPU must support `f16c` (checked by [`avx512_available`]).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "f16c")]
+#[inline]
+pub(crate) unsafe fn f16_to_f32_f16c(bytes: [u8; 2]) -> f32 {
+    use std::arch::x86_64::*;
+    let bits = u16::from_le_bytes(bytes) as i32;
+    _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits)))
+}
+
 /// Horizontal sum of a 16-lane f32 vector (x86_64 AVX-512).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
+#[inline]
 pub(crate) unsafe fn hsum512(v: std::arch::x86_64::__m512) -> f32 {
     std::arch::x86_64::_mm512_reduce_add_ps(v)
 }
-
-// ─── AVX-512 fused-kernel scaffolding ─────────────────────────────────────
-//
-// Shared by the AVX-512 row kernels of `kquant_dot` and `iq2xxs`: a kernel
-// decodes one block into 16-lane weight vectors and hands them to
-// `fma_tile_avx512`; `row_tiles_avx512` walks the m-tiles and writes sums.
 
 /// Activation rows per AVX-512 m-tile.
 #[cfg(target_arch = "x86_64")]
@@ -412,10 +494,10 @@ pub(crate) const MTILE_AVX512: usize = 8;
 /// AVX-512 must be available; `lhs` must hold `col + 16 * w.len()` columns
 /// for every row `m0..m0+mcnt`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma,f16c")]
 #[inline]
-pub(crate) unsafe fn fma_tile_avx512(
-    acc: &mut [std::arch::x86_64::__m512; MTILE_AVX512],
+pub(crate) unsafe fn fma_tile_avx512<const M: usize>(
+    acc: &mut [std::arch::x86_64::__m512; M],
     lhs: &[f32],
     k: usize,
     m0: usize,
@@ -428,62 +510,6 @@ pub(crate) unsafe fn fma_tile_avx512(
         let p = lhs.as_ptr().add((m0 + i) * k + col);
         for (j, wj) in w.iter().enumerate() {
             *a = _mm512_fmadd_ps(_mm512_loadu_ps(p.add(16 * j)), *wj, *a);
-        }
-    }
-}
-
-/// Run `per_block(block_index, block, acc, m0, mcnt)` over one weight row's
-/// blocks for each m-tile, then write the tile's horizontal sums.
-///
-/// # Safety
-/// AVX-512 must be available; row-disjointness as in the module's safety model.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn row_tiles_avx512<B>(
-    m: usize,
-    n: usize,
-    blocks: &[B],
-    blocks_per_row: usize,
-    row: usize,
-    dst: &DstPtr,
-    mut per_block: impl FnMut(usize, &B, &mut [std::arch::x86_64::__m512; MTILE_AVX512], usize, usize),
-) {
-    use std::arch::x86_64::*;
-    let row_blocks = &blocks[row * blocks_per_row..(row + 1) * blocks_per_row];
-    if m == 1 {
-        // Decode always has one activation row. Give the inlined block
-        // kernel a constant live-row count so it can eliminate the other
-        // seven accumulators and their per-group branches. The block, FMA
-        // and horizontal reduction order is identical to the tiled path.
-        let mut acc = [_mm512_setzero_ps(); MTILE_AVX512];
-        for (b, block) in row_blocks.iter().enumerate() {
-            per_block(b, block, &mut acc, 0, 1);
-        }
-        dst.write(row, hsum512(acc[0]));
-        return;
-    }
-    let mut m0 = 0;
-    while m - m0 >= MTILE_AVX512 {
-        let mut acc = [_mm512_setzero_ps(); MTILE_AVX512];
-        for (b, block) in row_blocks.iter().enumerate() {
-            per_block(b, block, &mut acc, m0, MTILE_AVX512);
-        }
-        for (i, acc_i) in acc.iter().enumerate() {
-            dst.write((m0 + i) * n + row, hsum512(*acc_i));
-        }
-        m0 += MTILE_AVX512;
-    }
-    if m0 < m {
-        let mcnt = m - m0;
-        let mut acc = [_mm512_setzero_ps(); MTILE_AVX512];
-        for (b, block) in row_blocks.iter().enumerate() {
-            per_block(b, block, &mut acc, m0, mcnt);
-        }
-        for (i, acc_i) in acc.iter().enumerate().take(mcnt) {
-            // SAFETY: row `row` owns dst[i*n + row] for all i; disjoint per row.
-            dst.write((m0 + i) * n + row, hsum512(*acc_i));
         }
     }
 }
@@ -589,6 +615,977 @@ unsafe fn dot_neon(a: &[f32], b: &[f32]) -> f32 {
 #[cfg(target_arch = "aarch64")]
 pub(crate) unsafe fn hsum128(v: std::arch::aarch64::float32x4_t) -> f32 {
     std::arch::aarch64::vaddvq_f32(v)
+}
+
+// ─── Shared L1-tiled F32 GEMM microkernels (prefill) ──────────────────────
+//
+// For prefill batches (`m >= 16`, `n >= 32`), re-dequantizing each weight
+// block for every small M-tile wastes most cycles on dequantization and hits
+// 4 KiB L1D set-conflict aliasing on power-of-two/multiple-of-1024 hidden
+// dims.  Instead, each worker dequantizes one compact `[NR, K_PANEL]` tile
+// (`NR = 32` on AVX-512, `16` on AVX2/NEON; `K_PANEL <= 256`, <= 32 KiB
+// total) into a stack buffer once, transposes it into `[K_PANEL, NR]`
+// column-panel order, and runs a pure F32 outer-product FMA microkernel over
+// all `m` activation rows.
+//
+// * Zero persistent memory (stack scratch only, bounded at <= 64 KiB/thread).
+// * Exact F32 activations (no activation quantization).
+// * Each column panel `n0..n0+nr` is independent and deterministic, so
+//   parallel and serial execution agree bit for bit.
+
+/// Minimum activation rows (`m`) where the tiled outer-product GEMM engages.
+/// Below this (decode, speculative verify, tiny MoE batches), the fused
+/// inner-dot kernels avoid transpose overhead and preserve decode parity.
+pub(crate) const TILED_GEMM_MIN_M: usize = 16;
+
+/// Minimum output columns (`n`) where the tiled outer-product GEMM engages.
+pub(crate) const TILED_GEMM_MIN_N: usize = 32;
+
+/// Maximum K columns per L1-resident weight panel.
+pub(crate) const TILED_GEMM_K_PANEL: usize = 256;
+
+/// Visit `f(n0, nr)` over contiguous output-column panels of width `nr_max`
+/// covering `0..n` (the last panel may have `nr < nr_max`).  Each panel is
+/// processed independently so parallel and serial runs are bit-identical.
+pub(crate) fn for_each_panel(
+    n: usize,
+    nr_max: usize,
+    parallel: bool,
+    f: impl Fn(usize, usize) + Send + Sync,
+) {
+    let n_panels = n.div_ceil(nr_max);
+    let run_panel = |p: usize| {
+        let n0 = p * nr_max;
+        let nr = (n - n0).min(nr_max);
+        f(n0, nr);
+    };
+    if !parallel || n_panels <= 1 {
+        for p in 0..n_panels {
+            run_panel(p);
+        }
+        return;
+    }
+    let pool = &*POOL;
+    let threads = pool.current_num_threads();
+    if threads <= 1 {
+        for p in 0..n_panels {
+            run_panel(p);
+        }
+        return;
+    }
+    pool.install(|| {
+        (0..n_panels).into_par_iter().for_each(run_panel);
+    });
+}
+
+/// Transpose `nr` rows of length `k_len` (`src[r][k]`, row stride `TILED_GEMM_K_PANEL`)
+/// into `panel[k * NR + r]` (zero-filling unused lanes `nr..NR`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn transpose_to_panel_avx2<const NR: usize>(
+    src: &[[f32; TILED_GEMM_K_PANEL]; NR],
+    nr: usize,
+    k_len: usize,
+    panel: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let full_r = nr & !7;
+    let full_k = k_len & !7;
+    let mut r = 0;
+    while r < full_r {
+        let mut kk = 0;
+        while kk < full_k {
+            let r0 = _mm256_loadu_ps(src[r].as_ptr().add(kk));
+            let r1 = _mm256_loadu_ps(src[r + 1].as_ptr().add(kk));
+            let r2 = _mm256_loadu_ps(src[r + 2].as_ptr().add(kk));
+            let r3 = _mm256_loadu_ps(src[r + 3].as_ptr().add(kk));
+            let r4 = _mm256_loadu_ps(src[r + 4].as_ptr().add(kk));
+            let r5 = _mm256_loadu_ps(src[r + 5].as_ptr().add(kk));
+            let r6 = _mm256_loadu_ps(src[r + 6].as_ptr().add(kk));
+            let r7 = _mm256_loadu_ps(src[r + 7].as_ptr().add(kk));
+
+            let t0 = _mm256_unpacklo_ps(r0, r1);
+            let t1 = _mm256_unpackhi_ps(r0, r1);
+            let t2 = _mm256_unpacklo_ps(r2, r3);
+            let t3 = _mm256_unpackhi_ps(r2, r3);
+            let t4 = _mm256_unpacklo_ps(r4, r5);
+            let t5 = _mm256_unpackhi_ps(r4, r5);
+            let t6 = _mm256_unpacklo_ps(r6, r7);
+            let t7 = _mm256_unpackhi_ps(r6, r7);
+
+            let s0 = _mm256_shuffle_ps(t0, t2, 0x44);
+            let s1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+            let s2 = _mm256_shuffle_ps(t1, t3, 0x44);
+            let s3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+            let s4 = _mm256_shuffle_ps(t4, t6, 0x44);
+            let s5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+            let s6 = _mm256_shuffle_ps(t5, t7, 0x44);
+            let s7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+
+            let p = panel.as_mut_ptr().add(kk * NR + r);
+            _mm256_storeu_ps(p, _mm256_permute2f128_ps(s0, s4, 0x20));
+            _mm256_storeu_ps(p.add(NR), _mm256_permute2f128_ps(s1, s5, 0x20));
+            _mm256_storeu_ps(p.add(2 * NR), _mm256_permute2f128_ps(s2, s6, 0x20));
+            _mm256_storeu_ps(p.add(3 * NR), _mm256_permute2f128_ps(s3, s7, 0x20));
+            _mm256_storeu_ps(p.add(4 * NR), _mm256_permute2f128_ps(s0, s4, 0x31));
+            _mm256_storeu_ps(p.add(5 * NR), _mm256_permute2f128_ps(s1, s5, 0x31));
+            _mm256_storeu_ps(p.add(6 * NR), _mm256_permute2f128_ps(s2, s6, 0x31));
+            _mm256_storeu_ps(p.add(7 * NR), _mm256_permute2f128_ps(s3, s7, 0x31));
+            kk += 8;
+        }
+        for k in full_k..k_len {
+            for dr in 0..8 {
+                *panel.get_unchecked_mut(k * NR + r + dr) = src[r + dr][k];
+            }
+        }
+        r += 8;
+    }
+    if full_r < nr {
+        for k in 0..k_len {
+            for rr in full_r..nr {
+                *panel.get_unchecked_mut(k * NR + rr) = src[rr][k];
+            }
+            for rr in nr..NR {
+                *panel.get_unchecked_mut(k * NR + rr) = 0.0;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn transpose_to_panel_portable<const NR: usize>(
+    src: &[[f32; TILED_GEMM_K_PANEL]; NR],
+    nr: usize,
+    k_len: usize,
+    panel: &mut [f32],
+) {
+    for k in 0..k_len {
+        let base = k * NR;
+        for r in 0..nr {
+            panel[base + r] = src[r][k];
+        }
+        for r in nr..NR {
+            panel[base + r] = 0.0;
+        }
+    }
+}
+
+/// Pure AVX-512 outer-product F32 microkernel: accumulates `A[m, k_len] * panel[k_len, 32]`
+/// into `C[m, n0..n0+nr]` (24 `zmm` accumulators in the `12×32` main loop).
+///
+/// # Safety
+/// Caller must have verified `avx512_available()`, bounds of `lhs_sub`/`panel`,
+/// and exclusive ownership of columns `n0..n0+nr` in `dst`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma,f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_panel_avx512(
+    m: usize,
+    k_len: usize,
+    lda: usize,
+    ldc: usize,
+    lhs_sub: *const f32,
+    panel: *const f32,
+    dst_col: *mut f32,
+    nr: usize,
+    first: bool,
+) {
+    use std::arch::x86_64::*;
+    if nr == 32 {
+        let mut m0 = 0;
+        while m0 + 12 <= m {
+            let mut c0 = [_mm512_setzero_ps(); 12];
+            let mut c1 = [_mm512_setzero_ps(); 12];
+            let a_base = lhs_sub.add(m0 * lda);
+            let mut bp = panel;
+            for kk in 0..k_len {
+                let b0 = _mm512_loadu_ps(bp);
+                let b1 = _mm512_loadu_ps(bp.add(16));
+                bp = bp.add(32);
+                for i in 0..12 {
+                    let a = _mm512_set1_ps(*a_base.add(i * lda + kk));
+                    c0[i] = _mm512_fmadd_ps(a, b0, c0[i]);
+                    c1[i] = _mm512_fmadd_ps(a, b1, c1[i]);
+                }
+            }
+            for i in 0..12 {
+                let cp = dst_col.add((m0 + i) * ldc);
+                if !first {
+                    c0[i] = _mm512_add_ps(_mm512_loadu_ps(cp), c0[i]);
+                    c1[i] = _mm512_add_ps(_mm512_loadu_ps(cp.add(16)), c1[i]);
+                }
+                _mm512_storeu_ps(cp, c0[i]);
+                _mm512_storeu_ps(cp.add(16), c1[i]);
+            }
+            m0 += 12;
+        }
+        while m0 + 4 <= m {
+            let mut c0 = [_mm512_setzero_ps(); 4];
+            let mut c1 = [_mm512_setzero_ps(); 4];
+            let a_base = lhs_sub.add(m0 * lda);
+            let mut bp = panel;
+            for kk in 0..k_len {
+                let b0 = _mm512_loadu_ps(bp);
+                let b1 = _mm512_loadu_ps(bp.add(16));
+                bp = bp.add(32);
+                for i in 0..4 {
+                    let a = _mm512_set1_ps(*a_base.add(i * lda + kk));
+                    c0[i] = _mm512_fmadd_ps(a, b0, c0[i]);
+                    c1[i] = _mm512_fmadd_ps(a, b1, c1[i]);
+                }
+            }
+            for i in 0..4 {
+                let cp = dst_col.add((m0 + i) * ldc);
+                if !first {
+                    c0[i] = _mm512_add_ps(_mm512_loadu_ps(cp), c0[i]);
+                    c1[i] = _mm512_add_ps(_mm512_loadu_ps(cp.add(16)), c1[i]);
+                }
+                _mm512_storeu_ps(cp, c0[i]);
+                _mm512_storeu_ps(cp.add(16), c1[i]);
+            }
+            m0 += 4;
+        }
+        while m0 < m {
+            let cp = dst_col.add(m0 * ldc);
+            let mut c0 = _mm512_setzero_ps();
+            let mut c1 = _mm512_setzero_ps();
+            let ap = lhs_sub.add(m0 * lda);
+            let mut bp = panel;
+            for kk in 0..k_len {
+                let a = _mm512_set1_ps(*ap.add(kk));
+                c0 = _mm512_fmadd_ps(a, _mm512_loadu_ps(bp), c0);
+                c1 = _mm512_fmadd_ps(a, _mm512_loadu_ps(bp.add(16)), c1);
+                bp = bp.add(32);
+            }
+            if !first {
+                c0 = _mm512_add_ps(_mm512_loadu_ps(cp), c0);
+                c1 = _mm512_add_ps(_mm512_loadu_ps(cp.add(16)), c1);
+            }
+            _mm512_storeu_ps(cp, c0);
+            _mm512_storeu_ps(cp.add(16), c1);
+            m0 += 1;
+        }
+        return;
+    }
+
+    // Masked tail panel (`1 <= nr < 32`, at most one panel per matrix).
+    let lo_mask: __mmask16 = if nr >= 16 { 0xFFFF } else { ((1u32 << nr) - 1) as u16 };
+    let hi_mask: __mmask16 = if nr <= 16 { 0 } else { ((1u32 << (nr - 16)) - 1) as u16 };
+    let mut m0 = 0;
+    while m0 + 4 <= m {
+        let mut c0 = [_mm512_setzero_ps(); 4];
+        let mut c1 = [_mm512_setzero_ps(); 4];
+        let a_base = lhs_sub.add(m0 * lda);
+        let mut bp = panel;
+        for kk in 0..k_len {
+            let b0 = _mm512_loadu_ps(bp);
+            let b1 = _mm512_loadu_ps(bp.add(16));
+            bp = bp.add(32);
+            for i in 0..4 {
+                let a = _mm512_set1_ps(*a_base.add(i * lda + kk));
+                c0[i] = _mm512_fmadd_ps(a, b0, c0[i]);
+                if hi_mask != 0 {
+                    c1[i] = _mm512_fmadd_ps(a, b1, c1[i]);
+                }
+            }
+        }
+        for i in 0..4 {
+            let cp = dst_col.add((m0 + i) * ldc);
+            if !first {
+                c0[i] = _mm512_add_ps(_mm512_maskz_loadu_ps(lo_mask, cp), c0[i]);
+                if hi_mask != 0 {
+                    c1[i] = _mm512_add_ps(_mm512_maskz_loadu_ps(hi_mask, cp.add(16)), c1[i]);
+                }
+            }
+            _mm512_mask_storeu_ps(cp, lo_mask, c0[i]);
+            if hi_mask != 0 {
+                _mm512_mask_storeu_ps(cp.add(16), hi_mask, c1[i]);
+            }
+        }
+        m0 += 4;
+    }
+    while m0 < m {
+        let cp = dst_col.add(m0 * ldc);
+        let mut c0 = _mm512_setzero_ps();
+        let mut c1 = _mm512_setzero_ps();
+        let ap = lhs_sub.add(m0 * lda);
+        let mut bp = panel;
+        for kk in 0..k_len {
+            let a = _mm512_set1_ps(*ap.add(kk));
+            c0 = _mm512_fmadd_ps(a, _mm512_loadu_ps(bp), c0);
+            if hi_mask != 0 {
+                c1 = _mm512_fmadd_ps(a, _mm512_loadu_ps(bp.add(16)), c1);
+            }
+            bp = bp.add(32);
+        }
+        if !first {
+            c0 = _mm512_add_ps(_mm512_maskz_loadu_ps(lo_mask, cp), c0);
+            if hi_mask != 0 {
+                c1 = _mm512_add_ps(_mm512_maskz_loadu_ps(hi_mask, cp.add(16)), c1);
+            }
+        }
+        _mm512_mask_storeu_ps(cp, lo_mask, c0);
+        if hi_mask != 0 {
+            _mm512_mask_storeu_ps(cp.add(16), hi_mask, c1);
+        }
+        m0 += 1;
+    }
+}
+
+/// Pure AVX2+FMA outer-product F32 microkernel (`4×16` main loop, 8 `ymm` accumulators).
+///
+/// # Safety
+/// Caller must have verified `avx2_fma_available()`, bounds, and disjoint `n0..n0+nr`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_panel_avx2(
+    m: usize,
+    k_len: usize,
+    lda: usize,
+    ldc: usize,
+    lhs_sub: *const f32,
+    panel: *const f32,
+    dst_col: *mut f32,
+    nr: usize,
+    first: bool,
+) {
+    use std::arch::x86_64::*;
+    if nr == 16 {
+        let mut m0 = 0;
+        while m0 + 4 <= m {
+            let mut c0 = [_mm256_setzero_ps(); 4];
+            let mut c1 = [_mm256_setzero_ps(); 4];
+            let a_base = lhs_sub.add(m0 * lda);
+            let mut bp = panel;
+            for kk in 0..k_len {
+                let b0 = _mm256_loadu_ps(bp);
+                let b1 = _mm256_loadu_ps(bp.add(8));
+                bp = bp.add(16);
+                for i in 0..4 {
+                    let a = _mm256_set1_ps(*a_base.add(i * lda + kk));
+                    c0[i] = _mm256_fmadd_ps(a, b0, c0[i]);
+                    c1[i] = _mm256_fmadd_ps(a, b1, c1[i]);
+                }
+            }
+            for i in 0..4 {
+                let cp = dst_col.add((m0 + i) * ldc);
+                if !first {
+                    c0[i] = _mm256_add_ps(_mm256_loadu_ps(cp), c0[i]);
+                    c1[i] = _mm256_add_ps(_mm256_loadu_ps(cp.add(8)), c1[i]);
+                }
+                _mm256_storeu_ps(cp, c0[i]);
+                _mm256_storeu_ps(cp.add(8), c1[i]);
+            }
+            m0 += 4;
+        }
+        while m0 < m {
+            let cp = dst_col.add(m0 * ldc);
+            let mut c0 = _mm256_setzero_ps();
+            let mut c1 = _mm256_setzero_ps();
+            let ap = lhs_sub.add(m0 * lda);
+            let mut bp = panel;
+            for kk in 0..k_len {
+                let a = _mm256_set1_ps(*ap.add(kk));
+                c0 = _mm256_fmadd_ps(a, _mm256_loadu_ps(bp), c0);
+                c1 = _mm256_fmadd_ps(a, _mm256_loadu_ps(bp.add(8)), c1);
+                bp = bp.add(16);
+            }
+            if !first {
+                c0 = _mm256_add_ps(_mm256_loadu_ps(cp), c0);
+                c1 = _mm256_add_ps(_mm256_loadu_ps(cp.add(8)), c1);
+            }
+            _mm256_storeu_ps(cp, c0);
+            _mm256_storeu_ps(cp.add(8), c1);
+            m0 += 1;
+        }
+        return;
+    }
+
+    let mut tmp = [0f32; 16];
+    for m0 in 0..m {
+        let cp = dst_col.add(m0 * ldc);
+        let mut c0 = _mm256_setzero_ps();
+        let mut c1 = _mm256_setzero_ps();
+        let ap = lhs_sub.add(m0 * lda);
+        let mut bp = panel;
+        for kk in 0..k_len {
+            let a = _mm256_set1_ps(*ap.add(kk));
+            c0 = _mm256_fmadd_ps(a, _mm256_loadu_ps(bp), c0);
+            c1 = _mm256_fmadd_ps(a, _mm256_loadu_ps(bp.add(8)), c1);
+            bp = bp.add(16);
+        }
+        _mm256_storeu_ps(tmp.as_mut_ptr(), c0);
+        _mm256_storeu_ps(tmp.as_mut_ptr().add(8), c1);
+        if first {
+            std::ptr::copy_nonoverlapping(tmp.as_ptr(), cp, nr);
+        } else {
+            for j in 0..nr {
+                *cp.add(j) += tmp[j];
+            }
+        }
+    }
+}
+
+/// Pure NEON outer-product F32 microkernel (`4×16` main loop, 16 `v` accumulators).
+///
+/// # Safety
+/// Caller must ensure bounds and disjoint `n0..n0+nr`.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_panel_neon(
+    m: usize,
+    k_len: usize,
+    lda: usize,
+    ldc: usize,
+    lhs_sub: *const f32,
+    panel: *const f32,
+    dst_col: *mut f32,
+    nr: usize,
+    first: bool,
+) {
+    use std::arch::aarch64::*;
+    if nr == 16 {
+        let mut m0 = 0;
+        while m0 + 4 <= m {
+            let mut c = [[vdupq_n_f32(0.0); 4]; 4];
+            let a_base = lhs_sub.add(m0 * lda);
+            let mut bp = panel;
+            for kk in 0..k_len {
+                let b0 = vld1q_f32(bp);
+                let b1 = vld1q_f32(bp.add(4));
+                let b2 = vld1q_f32(bp.add(8));
+                let b3 = vld1q_f32(bp.add(12));
+                bp = bp.add(16);
+                for i in 0..4 {
+                    let a = vdupq_n_f32(*a_base.add(i * lda + kk));
+                    c[i][0] = vfmaq_f32(c[i][0], a, b0);
+                    c[i][1] = vfmaq_f32(c[i][1], a, b1);
+                    c[i][2] = vfmaq_f32(c[i][2], a, b2);
+                    c[i][3] = vfmaq_f32(c[i][3], a, b3);
+                }
+            }
+            for i in 0..4 {
+                let cp = dst_col.add((m0 + i) * ldc);
+                for j in 0..4 {
+                    let v = if first {
+                        c[i][j]
+                    } else {
+                        vaddq_f32(vld1q_f32(cp.add(4 * j)), c[i][j])
+                    };
+                    vst1q_f32(cp.add(4 * j), v);
+                }
+            }
+            m0 += 4;
+        }
+        while m0 < m {
+            let cp = dst_col.add(m0 * ldc);
+            let mut c = [vdupq_n_f32(0.0); 4];
+            let ap = lhs_sub.add(m0 * lda);
+            let mut bp = panel;
+            for kk in 0..k_len {
+                let a = vdupq_n_f32(*ap.add(kk));
+                c[0] = vfmaq_f32(c[0], a, vld1q_f32(bp));
+                c[1] = vfmaq_f32(c[1], a, vld1q_f32(bp.add(4)));
+                c[2] = vfmaq_f32(c[2], a, vld1q_f32(bp.add(8)));
+                c[3] = vfmaq_f32(c[3], a, vld1q_f32(bp.add(12)));
+                bp = bp.add(16);
+            }
+            for j in 0..4 {
+                let v = if first {
+                    c[j]
+                } else {
+                    vaddq_f32(vld1q_f32(cp.add(4 * j)), c[j])
+                };
+                vst1q_f32(cp.add(4 * j), v);
+            }
+            m0 += 1;
+        }
+        return;
+    }
+
+    let mut tmp = [0f32; 16];
+    for m0 in 0..m {
+        let cp = dst_col.add(m0 * ldc);
+        let mut c = [vdupq_n_f32(0.0); 4];
+        let ap = lhs_sub.add(m0 * lda);
+        let mut bp = panel;
+        for kk in 0..k_len {
+            let a = vdupq_n_f32(*ap.add(kk));
+            c[0] = vfmaq_f32(c[0], a, vld1q_f32(bp));
+            c[1] = vfmaq_f32(c[1], a, vld1q_f32(bp.add(4)));
+            c[2] = vfmaq_f32(c[2], a, vld1q_f32(bp.add(8)));
+            c[3] = vfmaq_f32(c[3], a, vld1q_f32(bp.add(12)));
+            bp = bp.add(16);
+        }
+        for j in 0..4 {
+            vst1q_f32(tmp.as_mut_ptr().add(4 * j), c[j]);
+        }
+        if first {
+            std::ptr::copy_nonoverlapping(tmp.as_ptr(), cp, nr);
+        } else {
+            for j in 0..nr {
+                *cp.add(j) += tmp[j];
+            }
+        }
+    }
+}
+
+/// Shared L1-tiled F32 GEMM driver for any quantized weight format.
+///
+/// `dequant_row(row, k0, &mut out[..k_len])` decodes columns `k0..k0+k_len`
+/// of weight row `row` into `out` (`k_len <= TILED_GEMM_K_PANEL`, aligned to
+/// the caller's block size).  Returns `true` if a SIMD tiled GEMM ran.
+pub(crate) fn try_tiled_gemm(
+    mkn: (usize, usize, usize),
+    k_step: usize,
+    lhs: &[f32],
+    dst: &mut [f32],
+    parallel: bool,
+    dequant_row: impl Fn(usize, usize, &mut [f32]) + Send + Sync,
+) -> bool {
+    try_tiled_gemm_for(simd_level(), mkn, k_step, lhs, dst, parallel, dequant_row)
+}
+
+/// Same as [`try_tiled_gemm`] for an explicit [`SimdLevel`] (so family-specific
+/// dispatchers like `try_matmul_fused_avx2` exercise their own microkernel).
+pub(crate) fn try_tiled_gemm_for(
+    level: SimdLevel,
+    (m, k, n): (usize, usize, usize),
+    k_step: usize,
+    lhs: &[f32],
+    dst: &mut [f32],
+    parallel: bool,
+    dequant_row: impl Fn(usize, usize, &mut [f32]) + Send + Sync,
+) -> bool {
+    if m < TILED_GEMM_MIN_M || n < TILED_GEMM_MIN_N || k == 0 || k_step == 0 || k_step > TILED_GEMM_K_PANEL {
+        return false;
+    }
+    let dst_ptr = DstPtr::new(dst);
+    match level {
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx512 => {
+            const NR: usize = 32;
+            for_each_panel(n, NR, parallel, |n0, nr| {
+                let mut tmp = [[0f32; TILED_GEMM_K_PANEL]; NR];
+                let mut panel = [0f32; TILED_GEMM_K_PANEL * NR];
+                let mut k0 = 0;
+                while k0 < k {
+                    let k_len = (k - k0).min(k_step);
+                    for (r, row_buf) in tmp.iter_mut().enumerate().take(nr) {
+                        dequant_row(n0 + r, k0, &mut row_buf[..k_len]);
+                    }
+                    unsafe {
+                        transpose_to_panel_avx2::<NR>(&tmp, nr, k_len, &mut panel);
+                        gemm_panel_avx512(
+                            m,
+                            k_len,
+                            k,
+                            n,
+                            lhs.as_ptr().add(k0),
+                            panel.as_ptr(),
+                            dst_ptr.ptr_at(n0),
+                            nr,
+                            k0 == 0,
+                        );
+                    }
+                    k0 += k_len;
+                }
+            });
+            true
+        }
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx2 => {
+            const NR: usize = 16;
+            for_each_panel(n, NR, parallel, |n0, nr| {
+                let mut tmp = [[0f32; TILED_GEMM_K_PANEL]; NR];
+                let mut panel = [0f32; TILED_GEMM_K_PANEL * NR];
+                let mut k0 = 0;
+                while k0 < k {
+                    let k_len = (k - k0).min(k_step);
+                    for (r, row_buf) in tmp.iter_mut().enumerate().take(nr) {
+                        dequant_row(n0 + r, k0, &mut row_buf[..k_len]);
+                    }
+                    unsafe {
+                        transpose_to_panel_avx2::<NR>(&tmp, nr, k_len, &mut panel);
+                        gemm_panel_avx2(
+                            m,
+                            k_len,
+                            k,
+                            n,
+                            lhs.as_ptr().add(k0),
+                            panel.as_ptr(),
+                            dst_ptr.ptr_at(n0),
+                            nr,
+                            k0 == 0,
+                        );
+                    }
+                    k0 += k_len;
+                }
+            });
+            true
+        }
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => {
+            const NR: usize = 16;
+            for_each_panel(n, NR, parallel, |n0, nr| {
+                let mut tmp = [[0f32; TILED_GEMM_K_PANEL]; NR];
+                let mut panel = [0f32; TILED_GEMM_K_PANEL * NR];
+                let mut k0 = 0;
+                while k0 < k {
+                    let k_len = (k - k0).min(k_step);
+                    for (r, row_buf) in tmp.iter_mut().enumerate().take(nr) {
+                        dequant_row(n0 + r, k0, &mut row_buf[..k_len]);
+                    }
+                    transpose_to_panel_portable::<NR>(&tmp, nr, k_len, &mut panel);
+                    unsafe {
+                        gemm_panel_neon(
+                            m,
+                            k_len,
+                            k,
+                            n,
+                            lhs.as_ptr().add(k0),
+                            panel.as_ptr(),
+                            dst_ptr.ptr_at(n0),
+                            nr,
+                            k0 == 0,
+                        );
+                    }
+                    k0 += k_len;
+                }
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Run `f(head)` over `0..n`, in parallel on Joshua's matmul pool when
+/// `parallel` is true and `n > 1`, avoiding wakeups on Candle's global pool.
+pub(crate) fn for_each_head(n: usize, parallel: bool, f: impl Fn(usize) + Send + Sync) {
+    if !parallel || n <= 1 {
+        for h in 0..n {
+            f(h);
+        }
+        return;
+    }
+    let pool = &*POOL;
+    if pool.current_num_threads() <= 1 {
+        for h in 0..n {
+            f(h);
+        }
+        return;
+    }
+    pool.install(|| {
+        (0..n).into_par_iter().for_each(f);
+    });
+}
+
+/// Return the `axpy` implementation for the active SIMD level so inner loops
+/// can hoist the dispatch outside the per-row loop.
+pub(crate) fn axpy_fn() -> fn(&mut [f32], f32, &[f32]) {
+    match simd_level() {
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx512 => |dst, alpha, x| {
+            let n = dst.len().min(x.len());
+            unsafe { axpy_avx512(&mut dst[..n], alpha, &x[..n]) }
+        },
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx2 => |dst, alpha, x| {
+            let n = dst.len().min(x.len());
+            unsafe { axpy_avx2(&mut dst[..n], alpha, &x[..n]) }
+        },
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => |dst, alpha, x| {
+            let n = dst.len().min(x.len());
+            unsafe { axpy_neon(&mut dst[..n], alpha, &x[..n]) }
+        },
+        _ => |dst, alpha, x| {
+            let n = dst.len().min(x.len());
+            for (d, &v) in dst[..n].iter_mut().zip(&x[..n]) {
+                *d = alpha.mul_add(v, *d);
+            }
+        },
+    }
+}
+
+/// `dst[i] += alpha * x[i]` over the common length, using the widest SIMD
+/// FMA kernel [`simd_level`] allows.
+#[allow(dead_code)]
+pub(crate) fn axpy(dst: &mut [f32], alpha: f32, x: &[f32]) {
+    axpy_fn()(dst, alpha, x);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn axpy_avx512(dst: &mut [f32], alpha: f32, x: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let av = _mm512_set1_ps(alpha);
+    let mut i = 0;
+    while i + 16 <= n {
+        let dp = dst.as_mut_ptr().add(i);
+        let d = _mm512_loadu_ps(dp);
+        let xv = _mm512_loadu_ps(x.as_ptr().add(i));
+        _mm512_storeu_ps(dp, _mm512_fmadd_ps(av, xv, d));
+        i += 16;
+    }
+    if i < n {
+        let mask: __mmask16 = ((1u32 << (n - i)) - 1) as u16;
+        let dp = dst.as_mut_ptr().add(i);
+        let d = _mm512_maskz_loadu_ps(mask, dp);
+        let xv = _mm512_maskz_loadu_ps(mask, x.as_ptr().add(i));
+        _mm512_mask_storeu_ps(dp, mask, _mm512_fmadd_ps(av, xv, d));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_avx2(dst: &mut [f32], alpha: f32, x: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let av = _mm256_set1_ps(alpha);
+    let mut i = 0;
+    while i + 8 <= n {
+        let dp = dst.as_mut_ptr().add(i);
+        let d = _mm256_loadu_ps(dp);
+        let xv = _mm256_loadu_ps(x.as_ptr().add(i));
+        _mm256_storeu_ps(dp, _mm256_fmadd_ps(av, xv, d));
+        i += 8;
+    }
+    for j in i..n {
+        dst[j] = alpha.mul_add(x[j], dst[j]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn axpy_neon(dst: &mut [f32], alpha: f32, x: &[f32]) {
+    use std::arch::aarch64::*;
+    let n = dst.len();
+    let av = vdupq_n_f32(alpha);
+    let mut i = 0;
+    while i + 4 <= n {
+        let dp = dst.as_mut_ptr().add(i);
+        let d = vld1q_f32(dp);
+        let xv = vld1q_f32(x.as_ptr().add(i));
+        vst1q_f32(dp, vfmaq_f32(d, av, xv));
+        i += 4;
+    }
+    for j in i..n {
+        dst[j] = alpha.mul_add(x[j], dst[j]);
+    }
+}
+
+/// Fused decay + dot step for Gated DeltaNet: for each `j`,
+/// `row[j] *= decay; u[j] += row[j] * ki`.
+pub(crate) fn delta_decay_dot(row: &mut [f32], decay: f32, ki: f32, u: &mut [f32]) {
+    let n = row.len().min(u.len());
+    match simd_level() {
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx512 => unsafe { delta_decay_dot_avx512(&mut row[..n], decay, ki, &mut u[..n]) },
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx2 => unsafe { delta_decay_dot_avx2(&mut row[..n], decay, ki, &mut u[..n]) },
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => unsafe { delta_decay_dot_neon(&mut row[..n], decay, ki, &mut u[..n]) },
+        _ => {
+            for j in 0..n {
+                row[j] *= decay;
+                u[j] += row[j] * ki;
+            }
+        }
+    }
+}
+
+/// Fused rank-1 update + output dot for Gated DeltaNet: for each `j`,
+/// `row[j] += ki * u[j]; o[j] += row[j] * qi`.
+pub(crate) fn delta_rank1_dot(row: &mut [f32], ki: f32, qi: f32, u: &[f32], o: &mut [f32]) {
+    let n = row.len().min(u.len()).min(o.len());
+    match simd_level() {
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx512 => unsafe { delta_rank1_dot_avx512(&mut row[..n], ki, qi, &u[..n], &mut o[..n]) },
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx2 => unsafe { delta_rank1_dot_avx2(&mut row[..n], ki, qi, &u[..n], &mut o[..n]) },
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => unsafe { delta_rank1_dot_neon(&mut row[..n], ki, qi, &u[..n], &mut o[..n]) },
+        _ => {
+            for j in 0..n {
+                row[j] += ki * u[j];
+                o[j] += row[j] * qi;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn delta_decay_dot_neon(row: &mut [f32], decay: f32, ki: f32, u: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let n = row.len();
+    let dv = vdupq_n_f32(decay);
+    let kv = vdupq_n_f32(ki);
+    let mut i = 0;
+    while i + 4 <= n {
+        let rp = row.as_mut_ptr().add(i);
+        let up = u.as_mut_ptr().add(i);
+        let r = vmulq_f32(vld1q_f32(rp), dv);
+        vst1q_f32(rp, r);
+        vst1q_f32(up, vfmaq_f32(vld1q_f32(up), r, kv));
+        i += 4;
+    }
+    for j in i..n {
+        row[j] *= decay;
+        u[j] += row[j] * ki;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn delta_rank1_dot_neon(row: &mut [f32], ki: f32, qi: f32, u: &[f32], o: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let n = row.len();
+    let kv = vdupq_n_f32(ki);
+    let qv = vdupq_n_f32(qi);
+    let mut i = 0;
+    while i + 4 <= n {
+        let rp = row.as_mut_ptr().add(i);
+        let op = o.as_mut_ptr().add(i);
+        let r = vfmaq_f32(vld1q_f32(rp), kv, vld1q_f32(u.as_ptr().add(i)));
+        vst1q_f32(rp, r);
+        vst1q_f32(op, vfmaq_f32(vld1q_f32(op), r, qv));
+        i += 4;
+    }
+    for j in i..n {
+        row[j] += ki * u[j];
+        o[j] += row[j] * qi;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn delta_decay_dot_avx512(row: &mut [f32], decay: f32, ki: f32, u: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = row.len();
+    let dv = _mm512_set1_ps(decay);
+    let kv = _mm512_set1_ps(ki);
+    let mut i = 0;
+    while i + 16 <= n {
+        let rp = row.as_mut_ptr().add(i);
+        let up = u.as_mut_ptr().add(i);
+        let r = _mm512_mul_ps(_mm512_loadu_ps(rp), dv);
+        _mm512_storeu_ps(rp, r);
+        _mm512_storeu_ps(up, _mm512_fmadd_ps(r, kv, _mm512_loadu_ps(up)));
+        i += 16;
+    }
+    for j in i..n {
+        row[j] *= decay;
+        u[j] += row[j] * ki;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn delta_decay_dot_avx2(row: &mut [f32], decay: f32, ki: f32, u: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = row.len();
+    let dv = _mm256_set1_ps(decay);
+    let kv = _mm256_set1_ps(ki);
+    let mut i = 0;
+    while i + 8 <= n {
+        let rp = row.as_mut_ptr().add(i);
+        let up = u.as_mut_ptr().add(i);
+        let r = _mm256_mul_ps(_mm256_loadu_ps(rp), dv);
+        _mm256_storeu_ps(rp, r);
+        _mm256_storeu_ps(up, _mm256_fmadd_ps(r, kv, _mm256_loadu_ps(up)));
+        i += 8;
+    }
+    for j in i..n {
+        row[j] *= decay;
+        u[j] += row[j] * ki;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn delta_rank1_dot_avx512(row: &mut [f32], ki: f32, qi: f32, u: &[f32], o: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = row.len();
+    let kv = _mm512_set1_ps(ki);
+    let qv = _mm512_set1_ps(qi);
+    let mut i = 0;
+    while i + 16 <= n {
+        let rp = row.as_mut_ptr().add(i);
+        let op = o.as_mut_ptr().add(i);
+        let uv = _mm512_loadu_ps(u.as_ptr().add(i));
+        let r = _mm512_fmadd_ps(kv, uv, _mm512_loadu_ps(rp));
+        _mm512_storeu_ps(rp, r);
+        _mm512_storeu_ps(op, _mm512_fmadd_ps(r, qv, _mm512_loadu_ps(op)));
+        i += 16;
+    }
+    for j in i..n {
+        row[j] += ki * u[j];
+        o[j] += row[j] * qi;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn delta_rank1_dot_avx2(row: &mut [f32], ki: f32, qi: f32, u: &[f32], o: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = row.len();
+    let kv = _mm256_set1_ps(ki);
+    let qv = _mm256_set1_ps(qi);
+    let mut i = 0;
+    while i + 8 <= n {
+        let rp = row.as_mut_ptr().add(i);
+        let op = o.as_mut_ptr().add(i);
+        let uv = _mm256_loadu_ps(u.as_ptr().add(i));
+        let r = _mm256_fmadd_ps(kv, uv, _mm256_loadu_ps(rp));
+        _mm256_storeu_ps(rp, r);
+        _mm256_storeu_ps(op, _mm256_fmadd_ps(r, qv, _mm256_loadu_ps(op)));
+        i += 8;
+    }
+    for j in i..n {
+        row[j] += ki * u[j];
+        o[j] += row[j] * qi;
+    }
+}
+
+/// Fused `silu(gate) * up` on contiguous f32 slices, written directly into a
+/// single output `Vec<f32>` (parallelized on `POOL` only for large prefill
+/// tensors).
+pub(crate) fn fused_swiglu_f32(gate: &[f32], up: &[f32]) -> Vec<f32> {
+    let n = gate.len().min(up.len());
+    let mut out = vec![0f32; n];
+    if n <= 32768 {
+        for i in 0..n {
+            let g = gate[i];
+            out[i] = (g / (1.0 + (-g).exp())) * up[i];
+        }
+        return out;
+    }
+    let pool = &*POOL;
+    let threads = pool.current_num_threads();
+    if threads <= 1 {
+        for i in 0..n {
+            let g = gate[i];
+            out[i] = (g / (1.0 + (-g).exp())) * up[i];
+        }
+        return out;
+    }
+    let chunk = (n / (threads * 2)).max(4096);
+    pool.install(|| {
+        out.par_chunks_mut(chunk)
+            .enumerate()
+            .for_each(|(ci, dst)| {
+                let start = ci * chunk;
+                let g = &gate[start..start + dst.len()];
+                let u = &up[start..start + dst.len()];
+                for i in 0..dst.len() {
+                    let v = g[i];
+                    dst[i] = (v / (1.0 + (-v).exp())) * u[i];
+                }
+            });
+    });
+    out
 }
 
 #[cfg(test)]

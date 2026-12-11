@@ -220,6 +220,21 @@ fn matmul_t_rows<B: RawBlock>(
         dst.fill(0.0);
         return Ok(());
     }
+    if m >= crate::simd::TILED_GEMM_MIN_M
+        && n >= crate::simd::TILED_GEMM_MIN_N
+        && B::QK <= crate::simd::TILED_GEMM_K_PANEL
+    {
+        let k_step = (crate::simd::TILED_GEMM_K_PANEL / B::QK) * B::QK;
+        if crate::simd::try_tiled_gemm((m, k, n), k_step, lhs, dst, parallel, |row, k0, out| {
+            let b0 = row * blocks_per_row + k0 / B::QK;
+            let nb = out.len() / B::QK;
+            for (i, blk) in rhs[b0..b0 + nb].iter().enumerate() {
+                blk.dequantize_block(&mut out[i * B::QK..(i + 1) * B::QK]);
+            }
+        }) {
+            return Ok(());
+        }
+    }
     let level = crate::simd::simd_level();
     let kernel = B::row_kernel(level);
     #[cfg(target_arch = "x86_64")]
@@ -265,7 +280,7 @@ fn matmul_t_rows<B: RawBlock>(
 /// AVX-512 must be available, `B::DECODE_AVX512` true, and each row handed
 /// to one task only (see `crate::simd`).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma,f16c")]
 pub(crate) unsafe fn matmul_row_avx512<B: RawBlock>(
     (m, k, n): (usize, usize, usize),
     lhs: &[f32],
@@ -274,15 +289,63 @@ pub(crate) unsafe fn matmul_row_avx512<B: RawBlock>(
     row: usize,
     dst: &crate::simd::DstPtr,
 ) {
+    use std::arch::x86_64::*;
     // A runtime check: a format with sub-32 blocks (F8_E4M3) still
     // instantiates this worker, though `DECODE_AVX512` keeps it unused.
     debug_assert!(B::QK.is_multiple_of(32));
-    crate::simd::row_tiles_avx512(m, n, rhs, blocks_per_row, row, dst, |b, block, acc, m0, mcnt| {
-        for c in 0..B::QK / 32 {
-            let w = block.decode_avx512(c);
-            crate::simd::fma_tile_avx512(acc, lhs, k, m0, mcnt, b * B::QK + 32 * c, &w);
+    let row_blocks = &rhs[row * blocks_per_row..(row + 1) * blocks_per_row];
+    let chunks = B::QK / 32;
+    if m == 1 {
+        let mut acc = _mm512_setzero_ps();
+        for (b, block) in row_blocks.iter().enumerate() {
+            let base = b * B::QK;
+            for c in 0..chunks {
+                let w = block.decode_avx512(c);
+                let p = lhs.as_ptr().add(base + 32 * c);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(p), w[0], acc);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(p.add(16)), w[1], acc);
+            }
         }
-    });
+        dst.write(row, crate::simd::hsum512(acc));
+        return;
+    }
+    let mut m0 = 0;
+    while m - m0 >= crate::simd::MTILE_AVX512 {
+        let mut acc = [_mm512_setzero_ps(); crate::simd::MTILE_AVX512];
+        for (b, block) in row_blocks.iter().enumerate() {
+            let base = b * B::QK;
+            for c in 0..chunks {
+                let w = block.decode_avx512(c);
+                crate::simd::fma_tile_avx512(
+                    &mut acc,
+                    lhs,
+                    k,
+                    m0,
+                    crate::simd::MTILE_AVX512,
+                    base + 32 * c,
+                    &w,
+                );
+            }
+        }
+        for (i, &acc_i) in acc.iter().enumerate() {
+            dst.write((m0 + i) * n + row, crate::simd::hsum512(acc_i));
+        }
+        m0 += crate::simd::MTILE_AVX512;
+    }
+    if m0 < m {
+        let mcnt = m - m0;
+        let mut acc = [_mm512_setzero_ps(); crate::simd::MTILE_AVX512];
+        for (b, block) in row_blocks.iter().enumerate() {
+            let base = b * B::QK;
+            for c in 0..chunks {
+                let w = block.decode_avx512(c);
+                crate::simd::fma_tile_avx512(&mut acc, lhs, k, m0, mcnt, base + 32 * c, &w);
+            }
+        }
+        for (i, &acc_i) in acc.iter().enumerate().take(mcnt) {
+            dst.write((m0 + i) * n + row, crate::simd::hsum512(acc_i));
+        }
+    }
 }
 
 /// Portable per-row worker: decode each block of weight row `row` and

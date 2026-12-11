@@ -15,10 +15,8 @@ thread_local! {
 pub(crate) fn position(offset: usize) {
     POSITION.with(|p| p.set(Some(offset)));
 }
-// The disabled path returns before inspecting, allocating or reading a tensor.
-#[inline]
-pub(crate) fn record(label: &str, x: &Tensor) -> Result<()> {
-    let Some((root, limit, position)) = CONFIG.get_or_init(|| {
+fn config() -> &'static Option<(PathBuf, usize, Option<usize>)> {
+    CONFIG.get_or_init(|| {
         let root = std::env::var_os("JOSHUA_ACTIVATION_TRACE")?;
         let limit = std::env::var("JOSHUA_ACTIVATION_TRACE_LIMIT")
             .ok()
@@ -28,7 +26,19 @@ pub(crate) fn record(label: &str, x: &Tensor) -> Result<()> {
             .ok()
             .and_then(|s| s.parse().ok());
         Some((PathBuf::from(root), limit, position))
-    }) else {
+    })
+}
+
+/// Whether `JOSHUA_ACTIVATION_TRACE` is active (checked once per process).
+#[inline]
+pub(crate) fn enabled() -> bool {
+    config().is_some()
+}
+
+// The disabled path returns before inspecting, allocating or reading a tensor.
+#[inline]
+pub(crate) fn record(label: &str, x: &Tensor) -> Result<()> {
+    let Some((root, limit, position)) = config() else {
         return Ok(());
     };
     if position.is_some() && POSITION.with(|p| p.get()) != *position {

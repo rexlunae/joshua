@@ -57,11 +57,11 @@ impl RawBlock for BlockQ1_0 {
 
     /// Each 16 values' sign bits are one lane mask selecting `+d` or `-d`.
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma,f16c")]
     #[inline]
     unsafe fn decode_avx512(&self, c: usize) -> [std::arch::x86_64::__m512; 2] {
         use std::arch::x86_64::*;
-        let d = f16::from_le_bytes(self.d).to_f32();
+        let d = crate::simd::f16_to_f32_f16c(self.d);
         let (pos, neg) = (_mm512_set1_ps(d), _mm512_set1_ps(-d));
         let q = &self.qs[4 * c..4 * c + 4];
         [
@@ -90,11 +90,11 @@ impl RawBlock for BlockQ2_0 {
     /// Each 16 values' 2-bit codes are one u32, broadcast and shifted per
     /// lane; `(q - 1)·d` is one fmsub.
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma,f16c")]
     #[inline]
     unsafe fn decode_avx512(&self, c: usize) -> [std::arch::x86_64::__m512; 2] {
         use std::arch::x86_64::*;
-        let d = _mm512_set1_ps(f16::from_le_bytes(self.d).to_f32());
+        let d = _mm512_set1_ps(crate::simd::f16_to_f32_f16c(self.d));
         let shifts = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
         let three = _mm512_set1_epi32(3);
         let q = &self.qs[8 * c..8 * c + 8];
@@ -184,11 +184,11 @@ impl RawBlock for BlockTq1_0 {
     /// digits of `qs[32..48]`, and the last 16 the four digits of `qh`
     /// (lane `4n + j`: digit `n` of `qh[j]`).
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma,f16c")]
     #[inline]
     unsafe fn decode_avx512(&self, c: usize) -> [std::arch::x86_64::__m512; 2] {
         use std::arch::x86_64::*;
-        let d = _mm512_set1_ps(f16::from_le_bytes(self.d).to_f32());
+        let d = _mm512_set1_ps(crate::simd::f16_to_f32_f16c(self.d));
         let mut w = [_mm512_setzero_ps(); 2];
         for (i, wi) in w.iter_mut().enumerate() {
             let h = 2 * c + i;
@@ -236,11 +236,11 @@ impl RawBlock for BlockTq2_0 {
     /// Values `[32c, 32c + 32)` are the 2-bit fields at bit `2·(c % 4)` of
     /// bytes `qs[32·(c / 4)..][..32]`: shifted, masked, `(q − 1)·d`.
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma,f16c")]
     #[inline]
     unsafe fn decode_avx512(&self, c: usize) -> [std::arch::x86_64::__m512; 2] {
         use std::arch::x86_64::*;
-        let d = _mm512_set1_ps(f16::from_le_bytes(self.d).to_f32());
+        let d = _mm512_set1_ps(crate::simd::f16_to_f32_f16c(self.d));
         let shift = _mm_cvtsi32_si128(2 * (c % 4) as i32);
         let base = 32 * (c / 4);
         let mut w = [_mm512_setzero_ps(); 2];

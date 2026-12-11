@@ -1253,13 +1253,10 @@ fn gated_delta_rule(
                 let decay = g[tok * nv + h].exp();
                 let b = beta[tok * nv + h];
                 // Decay, then Sᵀk.
-                u.iter_mut().for_each(|x| *x = 0.0);
+                u.fill(0.0);
                 for (i, &ki) in kv.iter().enumerate() {
                     let row = &mut s[i * dv..(i + 1) * dv];
-                    for (j, sij) in row.iter_mut().enumerate() {
-                        *sij *= decay;
-                        u[j] += *sij * ki;
-                    }
+                    crate::simd::delta_decay_dot(row, decay, ki, &mut u);
                 }
                 for (j, uj) in u.iter_mut().enumerate() {
                     *uj = b * (vv[j] - *uj);
@@ -1269,10 +1266,7 @@ fn gated_delta_rule(
                 for i in 0..dk {
                     let (ki, qi) = (kv[i], qv[i] * scale);
                     let row = &mut s[i * dv..(i + 1) * dv];
-                    for j in 0..dv {
-                        row[j] += ki * u[j];
-                        o[j] += row[j] * qi;
-                    }
+                    crate::simd::delta_rank1_dot(row, ki, qi, &u, o);
                 }
             }
             out
@@ -1344,9 +1338,39 @@ impl Mlp {
         };
         crate::activation_trace::record("qwen-ffn-gate", &w1)?;
         crate::activation_trace::record("qwen-ffn-up", &w3)?;
-        let act = silu(&w1)?;
-        crate::activation_trace::record("qwen-ffn-silu", &act)?;
-        let act = (act * w3)?;
+        let act = if !crate::activation_trace::enabled()
+            && w1.device().is_cpu()
+            && w1.dtype() == DType::F32
+            && w3.dtype() == DType::F32
+            && w1.is_contiguous()
+            && w3.is_contiguous()
+            && w1.dims() == w3.dims()
+        {
+            let fused = {
+                let (s1, l1) = w1.storage_and_layout();
+                let (s3, l3) = w3.storage_and_layout();
+                match (&*s1, &*s3) {
+                    (
+                        candle_core::Storage::Cpu(candle_core::CpuStorage::F32(g)),
+                        candle_core::Storage::Cpu(candle_core::CpuStorage::F32(u)),
+                    ) => {
+                        let o1 = l1.start_offset();
+                        let o3 = l3.start_offset();
+                        let len = l1.shape().elem_count();
+                        Some(crate::simd::fused_swiglu_f32(&g[o1..o1 + len], &u[o3..o3 + len]))
+                    }
+                    _ => None,
+                }
+            };
+            match fused {
+                Some(v) => Tensor::from_vec(v, w1.shape(), w1.device())?,
+                None => (silu(&w1)? * w3)?,
+            }
+        } else {
+            let act = silu(&w1)?;
+            crate::activation_trace::record("qwen-ffn-silu", &act)?;
+            (act * w3)?
+        };
         crate::activation_trace::record("qwen-ffn-product", &act)?;
         self.down.forward_lora(&act, d_down)
     }

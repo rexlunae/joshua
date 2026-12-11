@@ -370,13 +370,48 @@ pub fn cached_attention(
     let (b, n_head, seq_len, dk) = q.dims4()?;
     let n_kv = k_new.dim(1)?;
     let dv = v_new.dim(3)?;
-    let rep = n_head / n_kv;
 
     if kv_cache.is_none() {
         *kv_cache = Some(SeqKvCache::new(&k_new, &v_new)?);
     }
     let cache = kv_cache.as_mut().expect("cache just built");
     cache.append(&k_new, &v_new)?;
+    let seq_total = cache.len;
+    // Fast path for single-token CPU decode (`b == 1, seq_len == 1, no mask`,
+    // f32): avoids `q.contiguous()`, two Candle `gemm` dispatches, intermediate
+    // score/prob tensors, global-rayon softmax, and final `permute().contiguous()`.
+    if q.device().is_cpu()
+        && b == 1
+        && seq_len == 1
+        && mask.is_none()
+        && q.dtype() == candle_core::DType::F32
+        && cache.k.dtype() == candle_core::DType::F32
+        && cache.v.dtype() == candle_core::DType::F32
+        && !crate::activation_trace::enabled()
+    {
+        if let Some(res) =
+            cached_attention_cpu_decode(q, &cache.k, &cache.v, n_head, n_kv, seq_total, dk, dv, softmax_scale as f32)
+        {
+            return res;
+        }
+    }
+    cached_attention_gemm(cache, q, b, n_head, n_kv, seq_len, dk, dv, mask, softmax_scale)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_attention_gemm(
+    cache: &SeqKvCache,
+    q: &Tensor,
+    b: usize,
+    n_head: usize,
+    n_kv: usize,
+    seq_len: usize,
+    dk: usize,
+    dv: usize,
+    mask: Option<&Tensor>,
+    softmax_scale: f64,
+) -> Result<Tensor> {
+    let rep = n_head / n_kv;
     let seq_total = cache.len;
     // Views over the cached rows: keys transposed to [b, n_kv, dk, seq_total],
     // values as stored, [b, n_kv, seq_total, dv].  The gemm backends take
@@ -418,6 +453,164 @@ pub fn cached_attention(
         .permute((0, 4, 1, 3, 2))? // [b, seq, n_kv, rep, dv]
         .contiguous()?
         .reshape((b, seq_len, n_head * dv))
+}
+
+/// Fused single-token (`b = 1, seq_len = 1`) CPU GQA decode attention.
+///
+/// Streams each cached `K` and `V` row once across all `rep = n_head / n_kv`
+/// query heads that share a KV head (cutting KV DRAM traffic by `rep`×),
+/// computes softmax in-register / L1 without allocating intermediate tensors
+/// or waking Candle's global rayon pool, and writes the `[1, 1, n_head * dv]`
+/// output directly in final head order.
+#[allow(clippy::too_many_arguments)]
+fn cached_attention_cpu_decode(
+    q: &Tensor,
+    k_buf: &Tensor,
+    v_buf: &Tensor,
+    n_head: usize,
+    n_kv: usize,
+    seq_total: usize,
+    dk: usize,
+    dv: usize,
+    scale: f32,
+) -> Option<Result<Tensor>> {
+    use candle_core::CpuStorage;
+
+    if n_kv == 0 || n_head == 0 || n_head % n_kv != 0 || seq_total == 0 {
+        return None;
+    }
+    let rep = n_head / n_kv;
+    let out = {
+        let (q_s, q_l) = q.storage_and_layout();
+        let (k_s, k_l) = k_buf.storage_and_layout();
+        let (v_s, v_l) = v_buf.storage_and_layout();
+        let Storage::Cpu(CpuStorage::F32(q_data)) = &*q_s else {
+            return None;
+        };
+        let Storage::Cpu(CpuStorage::F32(k_data)) = &*k_s else {
+            return None;
+        };
+        let Storage::Cpu(CpuStorage::F32(v_data)) = &*v_s else {
+            return None;
+        };
+        if !k_l.is_contiguous() || !v_l.is_contiguous() {
+            return None;
+        }
+        // `q` is `[1, n_head, 1, dk]`. Accept contiguous or any head-strided
+        // layout whose innermost `dk` dimension is unit-stride.
+        let q_stride = q_l.stride();
+        if dk > 1 && q_stride[3] != 1 {
+            return None;
+        }
+        let q_off = q_l.start_offset();
+        let q_head_stride = q_stride[1];
+        if q_off + (n_head - 1) * q_head_stride + dk > q_data.len() {
+            return None;
+        }
+        let k_cap = k_l.dims()[2];
+        let v_cap = v_l.dims()[2];
+        if seq_total > k_cap || seq_total > v_cap {
+            return None;
+        }
+        let k_off = k_l.start_offset();
+        let v_off = v_l.start_offset();
+        let k_kv_stride = k_cap * dk;
+        let v_kv_stride = v_cap * dv;
+        if k_off + n_kv * k_kv_stride > k_data.len() || v_off + n_kv * v_kv_stride > v_data.len() {
+            return None;
+        }
+
+        let mut out = vec![0f32; n_head * dv];
+        let out_ptr = crate::simd::DstPtr::new(&mut out);
+        let dot = crate::simd::dot_fn();
+        let axpy = crate::simd::axpy_fn();
+        let parallel = n_kv > 1 && seq_total.saturating_mul(n_kv).saturating_mul(dk + dv) >= 65_536;
+
+        crate::simd::for_each_head(n_kv, parallel, |kv| {
+            let k_kv = &k_data[k_off + kv * k_kv_stride..k_off + kv * k_kv_stride + seq_total * dk];
+            let v_kv = &v_data[v_off + kv * v_kv_stride..v_off + kv * v_kv_stride + seq_total * dv];
+
+            let needed = rep * seq_total;
+            const STACK_SCORES: usize = 4096;
+            let mut stack_buf = [0f32; STACK_SCORES];
+            let mut heap_buf = Vec::new();
+            let scores: &mut [f32] = if needed <= STACK_SCORES {
+                &mut stack_buf[..needed]
+            } else {
+                heap_buf.resize(needed, 0f32);
+                &mut heap_buf
+            };
+
+            // Pass 1: score each cached key row once against all `rep` query
+            // heads sharing this KV head.
+            let h0 = kv * rep;
+            if rep == 1 {
+                let q_row = &q_data[q_off + h0 * q_head_stride..q_off + h0 * q_head_stride + dk];
+                for t in 0..seq_total {
+                    let k_row = &k_kv[t * dk..(t + 1) * dk];
+                    scores[t] = dot(q_row, k_row) * scale;
+                }
+            } else {
+                for t in 0..seq_total {
+                    let k_row = &k_kv[t * dk..(t + 1) * dk];
+                    for r in 0..rep {
+                        let q_start = q_off + (h0 + r) * q_head_stride;
+                        let q_row = &q_data[q_start..q_start + dk];
+                        scores[r * seq_total + t] = dot(q_row, k_row) * scale;
+                    }
+                }
+            }
+
+            // Pass 2: max-shifted softmax per query head.
+            for r in 0..rep {
+                let s = &mut scores[r * seq_total..(r + 1) * seq_total];
+                let mut max_v = f32::NEG_INFINITY;
+                for &v in s.iter() {
+                    if v > max_v {
+                        max_v = v;
+                    }
+                }
+                let mut sum = 0f32;
+                for v in s.iter_mut() {
+                    let e = (*v - max_v).exp();
+                    *v = e;
+                    sum += e;
+                }
+                let inv = 1.0 / sum;
+                for v in s.iter_mut() {
+                    *v *= inv;
+                }
+            }
+
+            // Pass 3: stream each cached value row once across all `rep`
+            // output heads belonging to this KV head (disjoint across `kv`).
+            if rep == 1 {
+                let out_h = unsafe { std::slice::from_raw_parts_mut(out_ptr.ptr_at(h0 * dv), dv) };
+                for t in 0..seq_total {
+                    let p = scores[t];
+                    if p != 0.0 {
+                        let v_row = &v_kv[t * dv..(t + 1) * dv];
+                        axpy(out_h, p, v_row);
+                    }
+                }
+            } else {
+                for t in 0..seq_total {
+                    let v_row = &v_kv[t * dv..(t + 1) * dv];
+                    for r in 0..rep {
+                        let p = scores[r * seq_total + t];
+                        if p != 0.0 {
+                            let out_h = unsafe {
+                                std::slice::from_raw_parts_mut(out_ptr.ptr_at((h0 + r) * dv), dv)
+                            };
+                            axpy(out_h, p, v_row);
+                        }
+                    }
+                }
+            }
+        });
+        out
+    };
+    Some(Tensor::from_vec(out, (1, 1, n_head * dv), q.device()))
 }
 
 impl SeqKvCache {
@@ -893,18 +1086,33 @@ mod tests {
                     None
                 };
                 let q = q.narrow(2, offset, seq)?;
-                let got = cached_attention(
+                let k_new = k.narrow(2, offset, seq)?;
+                let v_new = v.narrow(2, offset, seq)?;
+                let got_decode = cached_attention(
                     &mut kv,
                     &q,
-                    k.narrow(2, offset, seq)?,
-                    v.narrow(2, offset, seq)?,
+                    k_new,
+                    v_new,
                     mask.as_ref(),
                     scale,
                 )?;
                 offset += seq;
 
-                // The accelerator form over the same cache views and probs.
+                // The gemm CPU `probs · v` form must stay bit-identical to the
+                // accelerator `vᵀ · probsᵀ` form across every shape.
                 let cache = kv.as_ref().unwrap();
+                let got = cached_attention_gemm(
+                    cache,
+                    &q,
+                    b,
+                    n_head,
+                    n_kv,
+                    seq,
+                    dk,
+                    dv,
+                    mask.as_ref(),
+                    scale,
+                )?;
                 let k_cache = cache.k.narrow(2, 0, offset)?.transpose(2, 3)?;
                 let v_cache = cache.v.narrow(2, 0, offset)?.transpose(2, 3)?;
                 let q = q.contiguous()?.reshape((b, n_kv, rep * seq, dk))?;
@@ -925,6 +1133,19 @@ mod tests {
                     bits(&got)? == bits(&want)?,
                     "context differs: b {b}, n_head {n_head}, n_kv {n_kv}, dk {dk}, \
                      dv {dv}, seq {seq}, seq_total {offset}"
+                );
+                // And the fused CPU decode path (`b = 1, seq = 1, mask = None`)
+                // must agree with the gemm path to tight f32 rounding parity.
+                assert_eq!(got_decode.dims(), want.dims());
+                let max_err = (&got_decode - &want)?
+                    .abs()?
+                    .flatten_all()?
+                    .max(0)?
+                    .to_scalar::<f32>()?;
+                assert!(
+                    max_err < 1e-5,
+                    "fused decode attention diverged ({max_err}): b {b}, n_head {n_head}, \
+                     n_kv {n_kv}, dk {dk}, dv {dv}, seq {seq}, seq_total {offset}"
                 );
             }
         }

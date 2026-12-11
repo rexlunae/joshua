@@ -373,6 +373,19 @@ fn try_simd_kquant<T: GgmlType>(
     if crate::kquant_dot::try_matmul_fused(T::DTYPE, mkn, lhs, block_bytes, dst, parallel) {
         return true;
     }
+    if m >= crate::simd::TILED_GEMM_MIN_M
+        && n >= crate::simd::TILED_GEMM_MIN_N
+        && T::BLCK_SIZE <= crate::simd::TILED_GEMM_K_PANEL
+    {
+        let k_step = (crate::simd::TILED_GEMM_K_PANEL / T::BLCK_SIZE) * T::BLCK_SIZE;
+        if crate::simd::try_tiled_gemm(mkn, k_step, lhs, dst, parallel, |row, k0, out| {
+            let b0 = row * blocks_per_row + k0 / T::BLCK_SIZE;
+            let nb = out.len() / T::BLCK_SIZE;
+            T::to_float(&blocks[b0..b0 + nb], out);
+        }) {
+            return true;
+        }
+    }
     let dst_ptr = crate::simd::DstPtr::new(dst);
     let worker = move |rows: std::ops::Range<usize>| {
         // One dequantization scratch per task, reused across the task's
