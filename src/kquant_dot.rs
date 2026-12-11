@@ -1340,9 +1340,12 @@ fn try_fused<B: Sync, const BLOCK_ELEMS: usize>(
 // each block into 8-lane registers, FMA-accumulate against the m-tile of
 // activation rows.  Results differ from the scalar dequant+dot path by at
 // most FMA rounding (the dequant `d·dl·q − dmin·dh` is a single fmsub
-// instead of two rounded ops), far below the tests' tolerances.  The Q6_K
-// and Q5_K kernels are pinned bit-identical to the dequantize-then-dot path
-// they replaced: their tests compare bits, not tolerances.
+// instead of two rounded ops), far below the tests' tolerances.  Below the
+// tiled prefill cutoff (`m < TILED_GEMM_MIN_M || n < TILED_GEMM_MIN_N`), the
+// Q6_K and Q5_K row kernels are pinned bit-identical to `dot_row_simd` /
+// `dot_row_avx2`; at tiled prefill shapes (`m >= 16 && n >= 32`),
+// `try_tiled_*` keeps bit-identical `to_float` weights and accumulates in
+// `TILED_GEMM_K_PANEL`-blocked FMA order.
 
 /// # Safety
 /// Caller must have verified AVX2+FMA and row-disjointness (see
