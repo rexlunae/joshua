@@ -2279,10 +2279,6 @@ async fn an_overlong_chat_prompt_is_refused_before_the_stream() {
             error["error"]["type"], "invalid_request_error",
             "{path}: {text}"
         );
-        assert_eq!(
-            error["error"]["code"], "context_length_exceeded",
-            "{path}: {text}"
-        );
         assert!(
             error["error"]["message"]
                 .as_str()
@@ -2290,7 +2286,53 @@ async fn an_overlong_chat_prompt_is_refused_before_the_stream() {
                 .contains("Prompt too long"),
             "{path}: {text}"
         );
+        if path == "/v1/messages" {
+            assert_eq!(error["type"], "error", "{path}: {text}");
+        } else {
+            assert_eq!(
+                error["error"]["code"], "context_length_exceeded",
+                "{path}: {text}"
+            );
+        }
     }
+}
+
+#[tokio::test]
+async fn an_image_only_chat_preflight_defers_to_the_multimodal_backend() {
+    let dir = model_dir("server-media-preflight");
+    write_tiny_llama_gguf(&dir.join("model.gguf"));
+    let engine = Engine::with_options(
+        &dir,
+        joshua::EngineOptions::with_n_ctx(64).trust_request_chat_template(true),
+    )
+    .expect("engine should load tiny model");
+    let app = create_router(Arc::new(ServerState::new(Arc::new(engine))));
+    let res = app
+        .oneshot(post_json(
+            "/v1/chat/completions",
+            None,
+            serde_json::json!({
+                "model": "model",
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,AAAA"}
+                    }]
+                }],
+                "max_tokens": 1,
+                "stream": true,
+                "chat_template": "{% if messages[0].content | trim == '' %}{{ raise_exception('blank content') }}{% endif %}hello {{ messages[0].content }} world",
+            }),
+        ))
+        .await
+        .unwrap();
+    // The preflight must not render the blank text before media markers are
+    // inserted; generation proceeds to the vision backend (which reports its
+    // own missing-plugin error in the stream).
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = body_text(res).await;
+    assert!(!body.contains("blank content"), "{body}");
 }
 
 #[tokio::test]

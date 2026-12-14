@@ -5538,8 +5538,10 @@ impl Engine {
     /// will, so an API layer can refuse it before a stream starts.  Returns
     /// the prompt tokens the request will use, after any
     /// [`GenerationOptions::truncate_prompt_tokens`].  Media messages are
-    /// counted without the window check: the multimodal backend only knows
-    /// the full prompt length once its plugin has tokenized the media too.
+    /// counted best-effort from their text portion and left to the
+    /// multimodal backend's post-prefill window check: the backend inserts
+    /// media markers before rendering, so a template that expects them must
+    /// not fail the preflight render.
     pub fn check_chat_prompt(
         &self,
         messages: &[ChatMessage],
@@ -5549,15 +5551,14 @@ impl Engine {
         if self.is_sllm() {
             return self.count_chat_tokens(messages, tools, options);
         }
-        let n_whole = self.tokenize_chat(messages, tools, options)?.len();
-        let n_prompt = if messages
+        if messages
             .iter()
             .any(|message| message.images.as_ref().is_some_and(|images| !images.is_empty()))
         {
-            n_whole
-        } else {
-            self.checked_prompt_len(n_whole, options)?
-        };
+            return Ok(self.count_chat_tokens(messages, tools, options).unwrap_or(0));
+        }
+        let n_whole = self.tokenize_chat(messages, tools, options)?.len();
+        let n_prompt = self.checked_prompt_len(n_whole, options)?;
         u32::try_from(n_prompt)
             .map_err(|_| JoshuaError::InvalidRequest("prompt is too large".into()))
     }
