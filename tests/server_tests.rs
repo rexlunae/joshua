@@ -2322,17 +2322,56 @@ async fn an_image_only_chat_preflight_defers_to_the_multimodal_backend() {
                 }],
                 "max_tokens": 1,
                 "stream": true,
+                "tools": [{
+                    "type": "function",
+                    "function": {"name": "describe_scene", "description": "describe an image"}
+                }],
                 "chat_template": "{% if messages[0].content | trim == '' %}{{ raise_exception('blank content') }}{% endif %}hello {{ messages[0].content }} world",
             }),
         ))
         .await
         .unwrap();
-    // The preflight must not render the blank text before media markers are
-    // inserted; generation proceeds to the vision backend (which reports its
-    // own missing-plugin error in the stream).
+    // The preflight and parser selection must not render the blank text
+    // before media markers are inserted; generation proceeds to the vision
+    // backend (which reports its own missing-plugin error in the stream).
     assert_eq!(res.status(), StatusCode::OK);
     let body = body_text(res).await;
     assert!(!body.contains("blank content"), "{body}");
+}
+
+#[tokio::test]
+async fn an_invalid_template_is_refused_before_a_media_stream() {
+    let dir = model_dir("server-media-invalid-template");
+    write_tiny_llama_gguf(&dir.join("model.gguf"));
+    let engine = Engine::with_options(
+        &dir,
+        joshua::EngineOptions::with_n_ctx(64).trust_request_chat_template(true),
+    )
+    .expect("engine should load tiny model");
+    let app = create_router(Arc::new(ServerState::new(Arc::new(engine))));
+    let res = app
+        .oneshot(post_json(
+            "/v1/chat/completions",
+            None,
+            serde_json::json!({
+                "model": "model",
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,AAAA"}
+                    }]
+                }],
+                "max_tokens": 1,
+                "stream": true,
+                "chat_template": "{% if %}",
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let body = body_text(res).await;
+    assert!(body.contains("invalid_request_error"), "{body}");
 }
 
 #[tokio::test]

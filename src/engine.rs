@@ -4697,13 +4697,31 @@ impl Engine {
         if self.tool_call_parser.is_some() {
             return Ok(self.tool_call_format());
         }
-        let (messages, tools) = self.stable_chat(messages, tools, false);
-        let rendered = self.render_chat(&messages, tools.as_deref(), options)?;
+        let rendered = if has_media(messages) {
+            self.render_chat_marked(messages, tools, options)?
+        } else {
+            let (messages, tools) = self.stable_chat(messages, tools, false);
+            self.render_chat(&messages, tools.as_deref(), options)?
+        };
         Ok(crate::tools::ToolCallFormat::select(
             self.tool_call_parser,
             rendered.tool_call_format,
             self.arch,
         ))
+    }
+
+    /// Render `messages` with media markers inserted (without decoding image
+    /// bytes) and tools in their stable order, for callers that only need the
+    /// template's output (prompt preflight and tool-call parser selection).
+    fn render_chat_marked(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[Tool]>,
+        options: &GenerationOptions,
+    ) -> Result<RenderedChat> {
+        let marked = mark_message_media(messages);
+        let (marked, tools) = self.stable_chat(&marked, tools, false);
+        self.render_chat(&marked, tools.as_deref(), options)
     }
 
     /// Format messages as a ChatML prompt and end it as `render` asks: with
@@ -5551,11 +5569,11 @@ impl Engine {
         if self.is_sllm() {
             return self.count_chat_tokens(messages, tools, options);
         }
-        if messages
-            .iter()
-            .any(|message| message.images.as_ref().is_some_and(|images| !images.is_empty()))
-        {
-            return Ok(self.count_chat_tokens(messages, tools, options).unwrap_or(0));
+        if has_media(messages) {
+            let rendered = self.render_chat_marked(messages, tools, options)?;
+            let tokens = self.tokenize(&rendered.text, rendered.add_special_tokens)?;
+            return u32::try_from(tokens.len())
+                .map_err(|_| JoshuaError::InvalidRequest("prompt is too large".into()));
         }
         let n_whole = self.tokenize_chat(messages, tools, options)?.len();
         let n_prompt = self.checked_prompt_len(n_whole, options)?;
@@ -7935,23 +7953,45 @@ impl Engine {
 
 // ─── Media helpers ────────────────────────────────────────────────────────────
 
-/// Resolve message-attached images to raw bytes and inject one media marker
-/// per image into the owning message's content (marker order == byte order),
-/// following llama.cpp's `mtmd` prompt convention.
-fn resolve_message_media(messages: &[ChatMessage]) -> Result<(Vec<ChatMessage>, Vec<Vec<u8>>)> {
+/// Whether any message carries an attached image.
+fn has_media(messages: &[ChatMessage]) -> bool {
+    messages
+        .iter()
+        .any(|message| message.images.as_ref().is_some_and(|images| !images.is_empty()))
+}
+
+/// Insert one media marker per attached image into the owning message's
+/// content (marker order == image order), following llama.cpp's `mtmd` prompt
+/// convention, without decoding the image bytes.
+fn mark_message_media(messages: &[ChatMessage]) -> Vec<ChatMessage> {
     let mut marked = messages.to_vec();
-    let mut images = Vec::new();
     for msg in &mut marked {
         let Some(attached) = msg.images.take() else {
             continue;
         };
         let mut markers = String::new();
-        for source in &attached {
-            images.push(load_image_bytes(source)?);
+        for _ in &attached {
             markers.push_str(crate::npu::MEDIA_MARKER);
             markers.push('\n');
         }
         msg.content = format!("{markers}{}", msg.content);
+    }
+    marked
+}
+
+/// Resolve message-attached images to raw bytes and inject one media marker
+/// per image into the owning message's content (marker order == byte order),
+/// following llama.cpp's `mtmd` prompt convention.
+fn resolve_message_media(messages: &[ChatMessage]) -> Result<(Vec<ChatMessage>, Vec<Vec<u8>>)> {
+    let marked = mark_message_media(messages);
+    let mut images = Vec::new();
+    for msg in messages {
+        let Some(attached) = &msg.images else {
+            continue;
+        };
+        for source in attached {
+            images.push(load_image_bytes(source)?);
+        }
     }
     Ok((marked, images))
 }
