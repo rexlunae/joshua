@@ -3071,9 +3071,10 @@ async fn messages(
                 .keep_alive(axum::response::sse::KeepAlive::default())
                 .into_response());
         }
-        let input_tokens = engine
-            .check_chat_prompt(&messages, tools.as_deref(), &options)
-            .map_err(ApiError::from)?;
+        let input_tokens = match engine.check_chat_prompt(&messages, tools.as_deref(), &options) {
+            Ok(tokens) => tokens,
+            Err(error) => return Ok(anthropic_error_response(ApiError::from(error))),
+        };
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<AnthropicSse>();
         let cancel = CancelOnDrop::new();
         let flag = cancel.flag();
@@ -3991,6 +3992,34 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.status, Json(self.body)).into_response()
     }
+}
+
+/// Anthropic's HTTP error envelope for a request refused before its stream
+/// starts: `{"type":"error","error":{"type":...,"message":...}}`.  Other
+/// OpenAI-shaped HTTP errors on the Messages route are left unchanged.
+fn anthropic_error_response(error: ApiError) -> Response {
+    let status = error.status;
+    let error_type = match status {
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => "invalid_request_error",
+        StatusCode::UNAUTHORIZED => "authentication_error",
+        StatusCode::FORBIDDEN => "permission_error",
+        StatusCode::NOT_FOUND => "not_found_error",
+        StatusCode::PAYLOAD_TOO_LARGE => "request_too_large",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
+        StatusCode::SERVICE_UNAVAILABLE => "overloaded_error",
+        _ => "api_error",
+    };
+    (
+        status,
+        Json(json!({
+            "type": "error",
+            "error": {
+                "type": error_type,
+                "message": error.body.error.message,
+            },
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

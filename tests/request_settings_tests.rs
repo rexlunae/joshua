@@ -4,7 +4,7 @@
 
 mod common;
 
-use joshua::types::reasoning_template_kwargs;
+use joshua::types::{reasoning_template_kwargs, Tool};
 use joshua::{ChatMessage, Engine, GenerationOptions, JoshuaError, ReasoningEffort};
 
 fn greedy(max_tokens: u32) -> GenerationOptions {
@@ -84,6 +84,53 @@ fn seed_reproduces_sampled_output() {
         assert_eq!(first, again, "seed {seed}: same engine");
         assert_eq!(first, other_engine, "seed {seed}: fresh engine");
     }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn image_only_preflight_and_parser_use_media_markers() {
+    let dir = common::model_dir("req-media-preflight");
+    let model = dir.join("model.gguf");
+    common::write_tiny_llama_gguf(&model);
+    let engine = joshua::Engine::with_options(
+        &dir,
+        joshua::EngineOptions::with_n_ctx(64).trust_request_chat_template(true),
+    )
+    .expect("engine should load tiny model");
+    let message: ChatMessage = serde_json::from_value(serde_json::json!({
+        "role": "user",
+        "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+    }))
+    .expect("image-only message");
+    let tools: Vec<Tool> = serde_json::from_value(serde_json::json!([{
+        "type": "function",
+        "function": {"name": "describe_scene", "description": "describe an image"}
+    }]))
+    .expect("tool");
+    let options = GenerationOptions {
+        chat_template: Some(
+            "{% if messages[0].content | trim == '' %}{{ raise_exception('blank content') }}{% endif %}hello {{ messages[0].content }} world".into(),
+        ),
+        ..GenerationOptions::default()
+    };
+    // Both preflight and parser selection insert the media marker before
+    // rendering, so the template sees nonblank content; neither does it by
+    // decoding the image.
+    engine
+        .check_chat_prompt(std::slice::from_ref(&message), Some(&tools), &options)
+        .expect("image-only preflight should render marked content");
+    engine
+        .tool_call_format_for_request(&[message.clone()], Some(&tools), &options)
+        .expect("parser inference should render marked content");
+    // A genuinely invalid template still fails the preflight.
+    let invalid = GenerationOptions {
+        chat_template: Some("{% if %}".into()),
+        ..GenerationOptions::default()
+    };
+    assert!(matches!(
+        engine.check_chat_prompt(&[message], Some(&tools), &invalid),
+        Err(JoshuaError::InvalidRequest(_))
+    ));
     std::fs::remove_dir_all(&dir).ok();
 }
 
