@@ -285,10 +285,12 @@ impl SamplingArgs {
 /// [`EngineOptions`].
 #[derive(clap::Args, Debug, Clone)]
 struct ModelLoadArgs {
-    /// Context window size in tokens (prompt + generated), fixed at load:
-    /// it sizes the KV cache and RoPE tables.  On `serve`, a request may ask
-    /// for a smaller window with `context_window` (or `num_ctx`), never a
-    /// larger one.
+    /// Context window size in tokens (prompt + generated) for a model loaded
+    /// without its own, fixed at load: it sizes the KV cache and RoPE tables.
+    /// With `serve --model-dir`, `POST /v1/models/load` may set each model's
+    /// `n_ctx` instead, overriding this default; a request may ask for a
+    /// smaller window with `context_window` (or `num_ctx`), never a larger one
+    /// than the model was loaded with.
     #[arg(long, env = "JOSHUA_N_CTX", default_value_t = 4096)]
     n_ctx: u32,
     /// Compute backend: auto, cpu, metal, cuda, opencl, vulkan, or sycl.

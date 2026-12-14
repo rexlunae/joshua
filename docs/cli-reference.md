@@ -121,7 +121,7 @@ Options:
           [default: 127.0.0.1:8080]
 
       --n-ctx <N_CTX>
-          Context window size in tokens (prompt + generated), fixed at load: it sizes the KV cache and RoPE tables.  On `serve`, a request may ask for a smaller window with `context_window` (or `num_ctx`), never a larger one
+          Context window size in tokens (prompt + generated) for a model loaded without its own, fixed at load: it sizes the KV cache and RoPE tables. With `serve --model-dir`, `POST /v1/models/load` may set each model's `n_ctx` instead, overriding this default; a request may ask for a smaller window with `context_window` (or `num_ctx`), never a larger one than the model was loaded with
           
           [env: JOSHUA_N_CTX=]
           [default: 4096]
@@ -551,7 +551,7 @@ Options:
           [possible values: true, false]
 
       --n-ctx <N_CTX>
-          Context window size in tokens (prompt + generated), fixed at load: it sizes the KV cache and RoPE tables.  On `serve`, a request may ask for a smaller window with `context_window` (or `num_ctx`), never a larger one
+          Context window size in tokens (prompt + generated) for a model loaded without its own, fixed at load: it sizes the KV cache and RoPE tables. With `serve --model-dir`, `POST /v1/models/load` may set each model's `n_ctx` instead, overriding this default; a request may ask for a smaller window with `context_window` (or `num_ctx`), never a larger one than the model was loaded with
           
           [env: JOSHUA_N_CTX=]
           [default: 4096]
@@ -741,7 +741,7 @@ Options:
           Sampler seed
 
       --n-ctx <N_CTX>
-          Context window size in tokens (prompt + generated), fixed at load: it sizes the KV cache and RoPE tables.  On `serve`, a request may ask for a smaller window with `context_window` (or `num_ctx`), never a larger one
+          Context window size in tokens (prompt + generated) for a model loaded without its own, fixed at load: it sizes the KV cache and RoPE tables. With `serve --model-dir`, `POST /v1/models/load` may set each model's `n_ctx` instead, overriding this default; a request may ask for a smaller window with `context_window` (or `num_ctx`), never a larger one than the model was loaded with
           
           [env: JOSHUA_N_CTX=]
           [default: 4096]
@@ -922,7 +922,7 @@ Options:
           UTF-8 text file to score.  `-` reads standard input
 
       --n-ctx <N_CTX>
-          Context window size in tokens (prompt + generated), fixed at load: it sizes the KV cache and RoPE tables.  On `serve`, a request may ask for a smaller window with `context_window` (or `num_ctx`), never a larger one
+          Context window size in tokens (prompt + generated) for a model loaded without its own, fixed at load: it sizes the KV cache and RoPE tables. With `serve --model-dir`, `POST /v1/models/load` may set each model's `n_ctx` instead, overriding this default; a request may ask for a smaller window with `context_window` (or `num_ctx`), never a larger one than the model was loaded with
           
           [env: JOSHUA_N_CTX=]
           [default: 4096]

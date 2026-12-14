@@ -777,7 +777,7 @@ under `joshua`.  For `joshua serve --model Qwen3-0.6B-Q4_K_M.gguf --n-ctx 8192`:
 
 | Field | Meaning |
 |---|---|
-| `context_length` | The most tokens, prompt and output together, one request may use: the `--n-ctx` the model is loaded with.  A request's `context_window` (`n_ctx`, `num_ctx`) may not exceed it. |
+| `context_length` | The most tokens, prompt and output together, one request may use: the context window the model is loaded with (`--n-ctx` by default; with `--model-dir`, `POST /v1/models/load` may set the model's own `n_ctx`, overriding the server's `--n-ctx`).  A request's `context_window` (`n_ctx`, `num_ctx`) may not exceed it. |
 | `max_context_length` | The context the model was trained with (the GGUF's `<arch>.context_length`). |
 | `max_output_tokens` | The `--max-output-tokens` ceiling on one request's output (default 4096).  A request is also bounded by `context_length`, whichever runs out first. |
 | `max_model_len`, `root`, `parent`, `permission` | vLLM's: `max_model_len` is `context_length`, `root` the GGUF's path, `parent` `null` for a base model. |
