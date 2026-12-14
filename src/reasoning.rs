@@ -30,7 +30,7 @@ use crate::tools::harmony::{
     self, CHANNEL as H_CHANNEL, ENDS as H_ENDS, MESSAGE as H_MESSAGE, START as H_START,
 };
 use crate::tools::{find_first, partial_suffix};
-use crate::types::ReasoningEffort;
+use crate::types::{ChatCompletionRequest, GenerationOptions, ReasoningEffort};
 
 /// How a model marks its reasoning in generated text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -471,8 +471,7 @@ pub struct ReasoningSupport {
     /// Whether the model reasons at all.
     pub reasons: bool,
     /// The `reasoning_effort` values that change what the model does, least
-    /// first: `none` when its template can turn thinking off, then the
-    /// levels its template tells apart.  Empty for a model that always
+    /// first; see [`ReasoningSupport::of`].  Empty for a model that always
     /// reasons the same way.
     pub efforts: Vec<ReasoningEffort>,
     /// Whether a reasoning budget (`thinking_token_budget`) is enforced:
@@ -480,99 +479,168 @@ pub struct ReasoningSupport {
     pub budget: bool,
 }
 
+/// Every `reasoning_effort` a request may send, least first.
+const EFFORTS: [ReasoningEffort; 7] = [
+    ReasoningEffort::None,
+    ReasoningEffort::Minimal,
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+    ReasoningEffort::Xhigh,
+    ReasoningEffort::Max,
+];
+
+/// Which effort names a set of efforts that render the same prompt, first
+/// found: the levels clients know best before the rarer ones.
+const PREFERRED: [ReasoningEffort; 6] = [
+    ReasoningEffort::High,
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::Xhigh,
+    ReasoningEffort::Max,
+    ReasoningEffort::Minimal,
+];
+
 impl ReasoningSupport {
-    /// The controls a model with reasoning `format` and chat `template`
-    /// has; none for a model that does not reason.
+    /// The controls of a model with reasoning `format` whose prompt for a
+    /// request sending one `reasoning_effort` is `render(effort)` (`None`
+    /// when it cannot be rendered).
     ///
-    /// * A template that reads `enable_thinking` or `thinking` can turn
-    ///   reasoning off: `none`.
-    /// * Qwen4's effort vocabulary tells `low`, `high` and `xhigh` apart
-    ///   (and `off`, which is `none`).
-    /// * Any other template that reads `reasoning_effort` (gpt-oss) tells
-    ///   `low`, `medium` and `high` apart.
-    /// * A template with only the switch thinks the same at every level
-    ///   short of `none`, so it lists `high` as the one level that is on.
-    pub fn of(format: &ReasoningFormat, template: Option<&str>) -> Self {
-        use ReasoningEffort as E;
-        if !format.is_some() {
-            return Self {
-                reasons: false,
-                efforts: Vec::new(),
-                budget: false,
-            };
-        }
-        let template = template.unwrap_or("");
-        let toggles = reads(template, "enable_thinking") || reads(template, "thinking");
+    /// Efforts are told apart by what they do to the prompt, through the
+    /// same request mapping a client's request takes, so only a choice that
+    /// changes the prompt is listed, whatever the template reads.  Efforts
+    /// that render the same prompt are one choice: `none` when it is `none`
+    /// alone (thinking can be turned off), else the first of [`PREFERRED`]
+    /// among them.  A model with a single prompt has nothing to choose.
+    pub fn of(
+        format: &ReasoningFormat,
+        render: impl Fn(ReasoningEffort) -> Option<String>,
+    ) -> Self {
         let mut efforts = Vec::new();
-        if crate::template::uses_qwen4_effort_vocab(template) {
-            efforts.extend([E::None, E::Low, E::High, E::Xhigh]);
-        } else {
-            if toggles {
-                efforts.push(E::None);
+        if format.is_some() {
+            let mut groups: Vec<(String, Vec<ReasoningEffort>)> = Vec::new();
+            for effort in EFFORTS {
+                let Some(prompt) = render(effort) else {
+                    continue;
+                };
+                match groups.iter_mut().find(|(p, _)| *p == prompt) {
+                    Some((_, members)) => members.push(effort),
+                    None => groups.push((prompt, vec![effort])),
+                }
             }
-            if reads(template, "reasoning_effort") {
-                efforts.extend([E::Low, E::Medium, E::High]);
-            } else if toggles {
-                efforts.push(E::High);
+            if groups.len() > 1 {
+                efforts = groups
+                    .iter()
+                    .filter_map(|(_, members)| match members.as_slice() {
+                        [only] => Some(*only),
+                        _ => PREFERRED.into_iter().find(|e| members.contains(e)),
+                    })
+                    .collect();
+                efforts.sort_by_key(|e| EFFORTS.iter().position(|x| x == e));
             }
         }
         Self {
-            reasons: true,
+            reasons: format.is_some(),
             efforts,
             budget: matches!(format, ReasoningFormat::Tags { .. }),
         }
     }
-}
 
-/// Whether `template` names the top-level variable `name`: a whole
-/// identifier that is not a field (`message.thinking` is gpt-oss's
-/// reasoning text, not a switch).
-fn reads(template: &str, name: &str) -> bool {
-    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    template.match_indices(name).any(|(at, _)| {
-        !template[..at].ends_with(|c: char| ident(c) || c == '.' || c == '\'' || c == '"')
-            && !template[at + name.len()..].starts_with(ident)
-    })
+    /// The generation options a chat request sending only `effort` gets,
+    /// for rendering the prompt [`ReasoningSupport::of`] compares.
+    pub fn probe(effort: ReasoningEffort) -> GenerationOptions {
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "probe",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": effort,
+        }))
+        .expect("a probe request is a valid chat request");
+        request
+            .to_generation_options()
+            .expect("a probe request maps to generation options")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// [`ReasoningSupport::of`] for a model with `template`, rendered the
+    /// way [`crate::engine::Engine::reasoning_support`] renders it.
     fn support(format: ReasoningFormat, template: &str) -> ReasoningSupport {
-        ReasoningSupport::of(&format, Some(template))
+        use crate::template::{ChatTemplate, RenderOptions};
+        let template = ChatTemplate::new(template, "<s>", "</s>");
+        let messages = [crate::types::ChatMessage::text("user", "Hi")];
+        ReasoningSupport::of(&format, |effort| {
+            let options = ReasoningSupport::probe(effort);
+            template
+                .render_with_options(
+                    &messages,
+                    None,
+                    &options.chat_template_kwargs,
+                    RenderOptions::for_request(&options, false),
+                )
+                .ok()
+        })
+    }
+
+    /// A real template; gpt-oss's `strftime_now`, which the renderer does
+    /// not have, pinned as in the tool template tests.
+    fn fixture(name: &str) -> String {
+        let path = format!(
+            "{}/tests/fixtures/chat_templates/{name}.jinja",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{path}: {e}"))
+            .replace("strftime_now(\"%Y-%m-%d\")", "\"2026-01-01\"")
     }
 
     #[test]
-    fn reasoning_controls_follow_the_template() {
+    fn reasoning_controls_are_the_efforts_that_change_the_prompt() {
         use ReasoningEffort as E;
-        let qwen3 = "{%- if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>{%- endif %}";
-        let s = support(think(), qwen3);
+        // Qwen3: an off switch, and every other level the same.
+        let s = support(think(), &fixture("Qwen-Qwen3-0.6B"));
         assert!(s.reasons && s.budget);
         assert_eq!(s.efforts, [E::None, E::High]);
 
-        let deepseek = "{% if thinking %}<think>{% else %}</think>{% endif %}";
-        assert_eq!(support(think(), deepseek).efforts, [E::None, E::High]);
+        // DeepSeek-V3.1 switches with `thinking`.
+        let s = support(think(), &fixture("deepseek-ai-DeepSeek-V3.1"));
+        assert_eq!(s.efforts, [E::None, E::High]);
 
-        // gpt-oss reads `reasoning_effort` and only *mentions*
-        // `message.thinking`: no off switch, and no enforced budget.
-        let gpt_oss = "Reasoning: {{ reasoning_effort }}{% if message.thinking %}{{ message.thinking }}{% endif %}";
-        let s = support(ReasoningFormat::Harmony, gpt_oss);
+        // gpt-oss cannot turn reasoning off: `none` is its `low`, and its
+        // error strings that mention `thinking` are no switch.
+        let s = support(ReasoningFormat::Harmony, &fixture("openai-gpt-oss-120b"));
         assert!(s.reasons && !s.budget);
         assert_eq!(s.efforts, [E::Low, E::Medium, E::High]);
 
-        let qwen4 = "{% if reasoning_effort not in ('xhigh', 'high', 'low', 'off') %}{{ raise_exception('bad') }}{% endif %}";
-        assert_eq!(
-            support(think(), qwen4).efforts,
-            [E::None, E::Low, E::High, E::Xhigh]
+        // DeepSeek-V4 reads `reasoning_effort` only to tell `max` apart,
+        // which a request's `max` does not reach: off, and one level on.
+        let s = support(think(), &fixture("deepseek-ai-DeepSeek-V4"));
+        assert_eq!(s.efforts, [E::None, E::High]);
+
+        // Nemotron Nano v2 switches on `/think` in the conversation, not on
+        // a request: nothing to choose.
+        let s = support(think(), &fixture("NVIDIA-Nemotron-Nano-v2"));
+        assert!(s.reasons && s.efforts.is_empty(), "{:?}", s.efforts);
+
+        // Qwen4 tells off, low, high and xhigh apart.
+        let s = support(think(), &fixture("Qwen4-35B-A3B"));
+        assert_eq!(s.efforts, [E::None, E::Low, E::High, E::Xhigh]);
+
+        // This R1-Distill template takes the switch too.
+        let s = support(
+            think(),
+            &fixture("deepseek-ai-DeepSeek-R1-Distill-Qwen-32B"),
         );
+        assert_eq!(s.efforts, [E::None, E::High]);
 
         // Always thinks: it reasons, with nothing to choose.
-        let r1 = "<｜Assistant｜><think>\n";
+        let r1 = "{% for m in messages %}{{ m.content }}{% endfor %}<｜Assistant｜><think>\n";
         let s = support(think(), r1);
-        assert!(s.reasons && s.efforts.is_empty());
+        assert!(s.reasons && s.efforts.is_empty(), "{:?}", s.efforts);
 
-        let plain = support(ReasoningFormat::None, qwen3);
+        let plain = support(ReasoningFormat::None, &fixture("Qwen-Qwen3-0.6B"));
         assert!(!plain.reasons && plain.efforts.is_empty() && !plain.budget);
     }
 

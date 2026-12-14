@@ -22,7 +22,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::Engine;
 use crate::gguf_ext::GgufHeader;
-use crate::reasoning::ReasoningSupport;
 use crate::types::{unix_time, JoshuaModelExtras, LlamaCppModelMeta, ModelCard, ModelPermission};
 
 /// What a GGUF header says about a model, read without touching a weight.
@@ -354,7 +353,7 @@ pub struct ModelInfo {
     /// Where it runs, once loaded.
     pub placement: Option<Placement>,
     /// Its reasoning controls, once loaded (they come from its template).
-    pub reasoning: Option<ReasoningSupport>,
+    pub reasoning: Option<crate::reasoning::ReasoningSupport>,
 }
 
 impl ModelInfo {
@@ -392,9 +391,7 @@ impl ModelInfo {
             facts,
             limits: Some(engine.limits()),
             placement: Some(Placement::of_engine(engine)),
-            reasoning: (!engine.is_sllm()).then(|| {
-                ReasoningSupport::of(engine.reasoning_format(), engine.chat_template_source())
-            }),
+            reasoning: (!engine.is_sllm()).then(|| engine.reasoning_support()),
             ..Self::new(id, created)
         }
     }
@@ -424,6 +421,9 @@ impl ModelInfo {
     /// The model's `/v1/models` entry.
     pub fn card(&self) -> ModelCard {
         let facts = self.facts.as_ref();
+        // Only a loaded model's own: an unloaded adapter copies its base's
+        // description, and its controls are known once it loads.
+        let reasoning = self.reasoning.as_ref().filter(|_| self.loaded);
         let context = self.limits.map(|l| l.context_length);
         let n_ctx_train = self
             .limits
@@ -437,9 +437,8 @@ impl ModelInfo {
             context_length: context,
             max_context_length: n_ctx_train,
             max_output_tokens: self.limits.map(|l| l.max_output_tokens),
-            supports_reasoning: self.reasoning.as_ref().map(|r| r.reasons),
-            supported_reasoning_efforts: self
-                .reasoning
+            supports_reasoning: reasoning.map(|r| r.reasons),
+            supported_reasoning_efforts: reasoning
                 .iter()
                 .flat_map(|r| &r.efforts)
                 .copied()
@@ -477,7 +476,7 @@ impl ModelInfo {
                         .map(|metadata| metadata.len())
                 }),
                 placement: self.placement.clone(),
-                reasoning_budget: self.reasoning.as_ref().map(|r| r.budget),
+                reasoning_budget: reasoning.map(|r| r.budget),
             }),
         }
     }

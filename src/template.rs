@@ -374,6 +374,30 @@ pub struct RenderOptions {
     pub reasoning: Option<RenderReasoning>,
 }
 
+impl RenderOptions {
+    /// How a request's `options` render: with its raw reasoning controls
+    /// when it set any, continuing its final message when `continues`.
+    pub fn for_request(options: &crate::types::GenerationOptions, continues: bool) -> Self {
+        let reasoning = if options.reasoning_effort.is_some()
+            || options.enable_thinking.is_some()
+            || options.reasoning_effort_explicit
+        {
+            Some(RenderReasoning {
+                effort: options.reasoning_effort,
+                enabled: options.enable_thinking,
+                explicit_effort: options.reasoning_effort_explicit,
+            })
+        } else {
+            None
+        };
+        Self {
+            add_generation_prompt: options.add_generation_prompt && !continues,
+            continue_final_message: continues,
+            reasoning,
+        }
+    }
+}
+
 impl Default for RenderOptions {
     fn default() -> Self {
         Self {
@@ -386,7 +410,7 @@ impl Default for RenderOptions {
 
 /// Whether `source` expects Qwen4's 4-level reasoning effort vocabulary
 /// (`'xhigh'`, `'high'`, `'low'`, `'off'`).
-pub(crate) fn uses_qwen4_effort_vocab(source: &str) -> bool {
+fn uses_qwen4_effort_vocab(source: &str) -> bool {
     source.contains("reasoning_effort")
         && (source.contains("'xhigh'") || source.contains("\"xhigh\""))
         && (source.contains("'off'") || source.contains("\"off\""))

@@ -2884,6 +2884,13 @@ mod model_info_tests {
             serde_json::json!(["none", "high"])
         );
         assert_eq!(value["joshua"]["reasoning_budget"], true);
+
+        // An unloaded entry (an adapter copying its base) reports none.
+        entry.loaded = false;
+        let value = serde_json::to_value(entry.card()).unwrap();
+        assert!(value.get("supports_reasoning").is_none());
+        assert!(value.get("supported_reasoning_efforts").is_none());
+        assert!(value["joshua"].get("reasoning_budget").is_none());
     }
 
     #[test]
