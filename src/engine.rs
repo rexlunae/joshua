@@ -5502,14 +5502,10 @@ impl Engine {
         }
     }
 
-    /// Tokenize `prompt` and check it as generation will, so an API layer
-    /// can refuse it before a stream starts: token ids within the
-    /// vocabulary, and, after any `truncate_prompt_tokens`, a prompt that is
-    /// not empty and leaves room in the request's context window.  Returns
-    /// whether `truncate_prompt_tokens` cuts the prompt (llama-server's
-    /// `truncated`).
-    pub fn check_prompt(&self, prompt: &RawPrompt, options: &GenerationOptions) -> Result<bool> {
-        let n_whole = self.tokenize_prompt(prompt)?.len();
+    /// The prompt length generation will use after any
+    /// [`GenerationOptions::truncate_prompt_tokens`], checked against the
+    /// request's context window.
+    fn checked_prompt_len(&self, n_whole: usize, options: &GenerationOptions) -> Result<usize> {
         let n_ctx = self.request_n_ctx(options)?;
         let n_prompt = match self.prompt_keep(options, n_ctx)? {
             Some(keep) => n_whole.min(keep),
@@ -5523,7 +5519,47 @@ impl Engine {
         if n_prompt >= n_ctx {
             return Err(JoshuaError::PromptTooLong(n_prompt, n_ctx));
         }
+        Ok(n_prompt)
+    }
+
+    /// Tokenize `prompt` and check it as generation will, so an API layer
+    /// can refuse it before a stream starts: token ids within the
+    /// vocabulary, and, after any `truncate_prompt_tokens`, a prompt that is
+    /// not empty and leaves room in the request's context window.  Returns
+    /// whether `truncate_prompt_tokens` cuts the prompt (llama-server's
+    /// `truncated`).
+    pub fn check_prompt(&self, prompt: &RawPrompt, options: &GenerationOptions) -> Result<bool> {
+        let n_whole = self.tokenize_prompt(prompt)?.len();
+        let n_prompt = self.checked_prompt_len(n_whole, options)?;
         Ok(n_prompt < n_whole)
+    }
+
+    /// Render and tokenize a chat request's prompt and check it as generation
+    /// will, so an API layer can refuse it before a stream starts.  Returns
+    /// the prompt tokens the request will use, after any
+    /// [`GenerationOptions::truncate_prompt_tokens`].  Media messages are
+    /// counted without the window check: the multimodal backend only knows
+    /// the full prompt length once its plugin has tokenized the media too.
+    pub fn check_chat_prompt(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[Tool]>,
+        options: &GenerationOptions,
+    ) -> Result<u32> {
+        if self.is_sllm() {
+            return self.count_chat_tokens(messages, tools, options);
+        }
+        let n_whole = self.tokenize_chat(messages, tools, options)?.len();
+        let n_prompt = if messages
+            .iter()
+            .any(|message| message.images.as_ref().is_some_and(|images| !images.is_empty()))
+        {
+            n_whole
+        } else {
+            self.checked_prompt_len(n_whole, options)?
+        };
+        u32::try_from(n_prompt)
+            .map_err(|_| JoshuaError::InvalidRequest("prompt is too large".into()))
     }
 
     /// Check a request's options against this model before any work, as

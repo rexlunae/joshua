@@ -2417,6 +2417,13 @@ async fn chat_completions(
     let wants_logprobs = options.logprobs.is_some();
     if stream {
         // ── Streaming path ────────────────────────────────────────────────────
+        // Answer a prompt the window cannot hold as a client error before
+        // the stream starts, not as a generic in-stream server error.
+        if !engine.is_sllm() {
+            engine
+                .check_chat_prompt(&messages, tools.as_deref(), &options)
+                .map_err(ApiError::from)?;
+        }
         if wants_logprobs {
             options.logprob_sink = Some(Default::default());
         }
@@ -3064,8 +3071,8 @@ async fn messages(
                 .into_response());
         }
         let input_tokens = engine
-            .count_chat_tokens(&messages, tools.as_deref(), &options)
-            .unwrap_or(0);
+            .check_chat_prompt(&messages, tools.as_deref(), &options)
+            .map_err(ApiError::from)?;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<AnthropicSse>();
         let cancel = CancelOnDrop::new();
         let flag = cancel.flag();
@@ -3954,9 +3961,13 @@ impl From<JoshuaError> for ApiError {
         match &err {
             // Client errors carry a caller-actionable message and are safe
             // to echo verbatim.
-            JoshuaError::InvalidRequest(_) | JoshuaError::PromptTooLong(_, _) => Self {
+            JoshuaError::InvalidRequest(_) => Self {
                 status: StatusCode::BAD_REQUEST,
                 body: ErrorResponse::invalid_request(err.to_string()),
+            },
+            JoshuaError::PromptTooLong(_, _) => Self {
+                status: StatusCode::BAD_REQUEST,
+                body: ErrorResponse::context_length_exceeded(err.to_string()),
             },
             JoshuaError::Overloaded(_) => Self {
                 status: StatusCode::SERVICE_UNAVAILABLE,

@@ -443,7 +443,7 @@ Besides `model`, `messages`, `stream` and `tools`:
 | `chat_template` | Render this request with this Jinja template instead of the model's; a **400** unless the server runs with `--trust-request-chat-template` (vLLM's rule) |
 | `add_generation_prompt`, `continue_final_message` | Template controls (vLLM); a conversation ending in an assistant message is continued (prefill) unless `continue_final_message` is `false`; both `true` is a **400** |
 | `documents`, `echo` | Passed to the template as `documents`; `echo` repeats the continued assistant message |
-| `context_window` (alias `num_ctx`, `n_ctx`) | Per-request context window; **400** when larger than the server's `--n-ctx` (the KV cache and RoPE tables are sized at load), and the prompt must fit inside it |
+| `context_window` (alias `num_ctx`, `n_ctx`) | Per-request context window; **400** when larger than the server's `--n-ctx` (the KV cache and RoPE tables are sized at load), and the prompt must fit inside it — a prompt that does not fit, streaming or not, gets **400** `invalid_request_error` with code `context_length_exceeded` before any stream starts |
 | `tool_choice` | `"none"` hides `tools`; a named function (`{"type": "function", "function": {"name": …}}`) offers that tool alone; `"required"` offers them all without forcing a call.  A name not in `tools`, `"required"` without tools, or any other value is a **400** |
 | `prompt_cache_key` | OpenAI's cache key: requests sharing it share a prompt-cache namespace and, behind `joshua route`, a worker (an `x-joshua-affinity` handle wins over it) |
 | `stream_options` | Accepted; usage is always sent on the final chunk |
