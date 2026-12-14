@@ -2244,6 +2244,56 @@ async fn prompt_logprobs_score_the_prompt_as_decoding_scores_its_tokens() {
 }
 
 #[tokio::test]
+async fn an_overlong_chat_prompt_is_refused_before_the_stream() {
+    let app = create_router(tiny_state("server-prompt-too-long", None));
+    let content = "a ".repeat(100);
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": content}],
+                "max_tokens": 4,
+                "stream": true,
+            }),
+        ),
+        (
+            "/v1/messages",
+            serde_json::json!({
+                "model": "model",
+                "max_tokens": 4,
+                "messages": [{"role": "user", "content": content}],
+                "stream": true,
+            }),
+        ),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(post_json(path, None, body))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{path}");
+        let text = body_text(res).await;
+        let error: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            error["error"]["type"], "invalid_request_error",
+            "{path}: {text}"
+        );
+        assert_eq!(
+            error["error"]["code"], "context_length_exceeded",
+            "{path}: {text}"
+        );
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Prompt too long"),
+            "{path}: {text}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn chat_tool_choice_must_name_an_offered_tool() {
     let app = create_router(tiny_state("server-tool-choice", None));
     let tools = serde_json::json!([{"type": "function", "function": {"name": "f"}}]);

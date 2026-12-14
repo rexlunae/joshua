@@ -2171,6 +2171,14 @@ impl ErrorResponse {
         Self::new(message, "server_error")
     }
 
+    /// OpenAI's answer for a prompt that does not fit the context window:
+    /// `invalid_request_error`, `code: "context_length_exceeded"`.
+    pub fn context_length_exceeded(message: impl Into<String>) -> Self {
+        let mut body = Self::invalid_request(message);
+        body.error.code = Some("context_length_exceeded".to_string());
+        body
+    }
+
     /// OpenAI's answer for a model it cannot serve, saying why in
     /// `message`: `invalid_request_error`, `param: "model"`,
     /// `code: "model_not_found"`.
