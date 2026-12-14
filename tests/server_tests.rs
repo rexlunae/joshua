@@ -1330,7 +1330,9 @@ async fn model_cards_use_vllm_and_llama_cpp_field_names() {
     .into();
     assert!(keys(meta).is_subset(&llama_cpp_meta), "{meta:?}");
     // Nothing joshua adds shadows an upstream name: its own facts sit under
-    // `joshua`, and the rest is #260's three limits.
+    // `joshua`, and the rest is #260's three limits and the reasoning
+    // fields OpenAI-compatible catalogs (LiteLLM) use.  The test model does
+    // not reason, so it lists no efforts.
     let upstream: std::collections::BTreeSet<_> = [
         "id",
         "object",
@@ -1352,9 +1354,11 @@ async fn model_cards_use_vllm_and_llama_cpp_field_names() {
             "context_length",
             "joshua",
             "max_context_length",
-            "max_output_tokens"
+            "max_output_tokens",
+            "supports_reasoning"
         ]
     );
+    assert_eq!(card["supports_reasoning"], false);
 }
 
 #[tokio::test]

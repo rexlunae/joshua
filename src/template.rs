@@ -386,7 +386,7 @@ impl Default for RenderOptions {
 
 /// Whether `source` expects Qwen4's 4-level reasoning effort vocabulary
 /// (`'xhigh'`, `'high'`, `'low'`, `'off'`).
-fn uses_qwen4_effort_vocab(source: &str) -> bool {
+pub(crate) fn uses_qwen4_effort_vocab(source: &str) -> bool {
     source.contains("reasoning_effort")
         && (source.contains("'xhigh'") || source.contains("\"xhigh\""))
         && (source.contains("'off'") || source.contains("\"off\""))

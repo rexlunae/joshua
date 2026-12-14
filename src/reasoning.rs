@@ -30,6 +30,7 @@ use crate::tools::harmony::{
     self, CHANNEL as H_CHANNEL, ENDS as H_ENDS, MESSAGE as H_MESSAGE, START as H_START,
 };
 use crate::tools::{find_first, partial_suffix};
+use crate::types::ReasoningEffort;
 
 /// How a model marks its reasoning in generated text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -463,9 +464,117 @@ pub fn split(format: &ReasoningFormat, in_reasoning: bool, text: &str) -> (Optio
     (reasoning, all.content)
 }
 
+/// What a loaded model's reasoning controls do, as `/v1/models` reports
+/// them so a client can offer only the settings that change something.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReasoningSupport {
+    /// Whether the model reasons at all.
+    pub reasons: bool,
+    /// The `reasoning_effort` values that change what the model does, least
+    /// first: `none` when its template can turn thinking off, then the
+    /// levels its template tells apart.  Empty for a model that always
+    /// reasons the same way.
+    pub efforts: Vec<ReasoningEffort>,
+    /// Whether a reasoning budget (`thinking_token_budget`) is enforced:
+    /// the reasoning ends in a tag the engine can force.
+    pub budget: bool,
+}
+
+impl ReasoningSupport {
+    /// The controls a model with reasoning `format` and chat `template`
+    /// has; none for a model that does not reason.
+    ///
+    /// * A template that reads `enable_thinking` or `thinking` can turn
+    ///   reasoning off: `none`.
+    /// * Qwen4's effort vocabulary tells `low`, `high` and `xhigh` apart
+    ///   (and `off`, which is `none`).
+    /// * Any other template that reads `reasoning_effort` (gpt-oss) tells
+    ///   `low`, `medium` and `high` apart.
+    /// * A template with only the switch thinks the same at every level
+    ///   short of `none`, so it lists `high` as the one level that is on.
+    pub fn of(format: &ReasoningFormat, template: Option<&str>) -> Self {
+        use ReasoningEffort as E;
+        if !format.is_some() {
+            return Self {
+                reasons: false,
+                efforts: Vec::new(),
+                budget: false,
+            };
+        }
+        let template = template.unwrap_or("");
+        let toggles = reads(template, "enable_thinking") || reads(template, "thinking");
+        let mut efforts = Vec::new();
+        if crate::template::uses_qwen4_effort_vocab(template) {
+            efforts.extend([E::None, E::Low, E::High, E::Xhigh]);
+        } else {
+            if toggles {
+                efforts.push(E::None);
+            }
+            if reads(template, "reasoning_effort") {
+                efforts.extend([E::Low, E::Medium, E::High]);
+            } else if toggles {
+                efforts.push(E::High);
+            }
+        }
+        Self {
+            reasons: true,
+            efforts,
+            budget: matches!(format, ReasoningFormat::Tags { .. }),
+        }
+    }
+}
+
+/// Whether `template` names the top-level variable `name`: a whole
+/// identifier that is not a field (`message.thinking` is gpt-oss's
+/// reasoning text, not a switch).
+fn reads(template: &str, name: &str) -> bool {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    template.match_indices(name).any(|(at, _)| {
+        !template[..at].ends_with(|c: char| ident(c) || c == '.' || c == '\'' || c == '"')
+            && !template[at + name.len()..].starts_with(ident)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn support(format: ReasoningFormat, template: &str) -> ReasoningSupport {
+        ReasoningSupport::of(&format, Some(template))
+    }
+
+    #[test]
+    fn reasoning_controls_follow_the_template() {
+        use ReasoningEffort as E;
+        let qwen3 = "{%- if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>{%- endif %}";
+        let s = support(think(), qwen3);
+        assert!(s.reasons && s.budget);
+        assert_eq!(s.efforts, [E::None, E::High]);
+
+        let deepseek = "{% if thinking %}<think>{% else %}</think>{% endif %}";
+        assert_eq!(support(think(), deepseek).efforts, [E::None, E::High]);
+
+        // gpt-oss reads `reasoning_effort` and only *mentions*
+        // `message.thinking`: no off switch, and no enforced budget.
+        let gpt_oss = "Reasoning: {{ reasoning_effort }}{% if message.thinking %}{{ message.thinking }}{% endif %}";
+        let s = support(ReasoningFormat::Harmony, gpt_oss);
+        assert!(s.reasons && !s.budget);
+        assert_eq!(s.efforts, [E::Low, E::Medium, E::High]);
+
+        let qwen4 = "{% if reasoning_effort not in ('xhigh', 'high', 'low', 'off') %}{{ raise_exception('bad') }}{% endif %}";
+        assert_eq!(
+            support(think(), qwen4).efforts,
+            [E::None, E::Low, E::High, E::Xhigh]
+        );
+
+        // Always thinks: it reasons, with nothing to choose.
+        let r1 = "<｜Assistant｜><think>\n";
+        let s = support(think(), r1);
+        assert!(s.reasons && s.efforts.is_empty());
+
+        let plain = support(ReasoningFormat::None, qwen3);
+        assert!(!plain.reasons && plain.efforts.is_empty() && !plain.budget);
+    }
 
     fn think() -> ReasoningFormat {
         ReasoningFormat::Tags {
