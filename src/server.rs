@@ -786,7 +786,8 @@ pub struct LoadModelRequest {
     /// Exclusive layer ends per worker; defaults to splitting by free memory.
     #[serde(default)]
     pub ends: Option<Vec<usize>>,
-    /// Context window; defaults to the server's, capped by the model.
+    /// Context window; defaults to the server's `--n-ctx` and overrides it
+    /// for this model (on workers, no more than the model's trained context).
     #[serde(default)]
     pub n_ctx: Option<usize>,
     /// Concurrent remote sessions the workers reserve KV for; defaults to one.

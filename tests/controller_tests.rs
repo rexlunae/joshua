@@ -123,10 +123,19 @@ async fn a_server_without_a_model_loads_and_unloads_through_the_api() {
         .map(|m| m["id"].clone())
         .collect();
     assert_eq!(ids, ["tiny", "second"]);
+    // A per-model load's n_ctx overrides the server's 64-token default and is
+    // reflected in the model card alongside the trained limit.
+    assert_eq!(body["data"][0]["context_length"], 64, "{body}");
+    assert_eq!(body["data"][1]["context_length"], 128, "{body}");
+    assert_eq!(body["data"][1]["max_context_length"], 512, "{body}");
     let (status, body) = call(&app, "POST", "/v1/completions", completion("second")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     // Responses name the model by the id it was loaded under.
     assert_eq!(body["model"], "second");
+    let mut at_window = completion("second");
+    at_window["context_window"] = serde_json::json!(128);
+    let (status, body) = call(&app, "POST", "/v1/completions", at_window).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     // With two models loaded, a request must name one of them.
     let (status, body) = call(&app, "POST", "/v1/completions", completion("other")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
