@@ -139,6 +139,13 @@ impl DeviceExpertSlot for GateUp {
     }
 }
 
+/// Full slots (gate/up + down) are the default: the down projection is a third
+/// of a cached expert's work and measured ~25% faster decode on a 5060 Ti.
+/// `JOSHUA_QWEN4_CUDA_DOWN=0` keeps gate/up only.
+fn full_slots_default(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
 pub(super) struct GateUpCache {
     uploader: Arc<ExpertUploader<GateUp>>,
     rows: usize,
@@ -157,10 +164,10 @@ pub(super) fn attach(
     budget: u64,
     cpu: CpuResidency,
 ) -> Arc<dyn ExpertResidency> {
-    let full = std::env::var_os("JOSHUA_QWEN4_CUDA_DOWN").is_some_and(|v| v == "1");
+    let full = full_slots_default(std::env::var_os("JOSHUA_QWEN4_CUDA_DOWN").as_deref());
     let cache = GateUpCache::new(layers, device, budget, full);
     let cache = if full && cache.is_none() {
-        tracing::warn!("qwen4exp: full CUDA slots unavailable; trying gate/up only");
+        tracing::warn!("qwen4exp: full CUDA slots unavailable (down weights not cacheable here or budget smaller than one slot); trying gate/up only");
         GateUpCache::new(layers, device, budget, false)
     } else {
         cache
@@ -465,5 +472,19 @@ impl GateUpCache {
             .arg(&stride);
         unsafe { args.launch(cfg) }.w()?;
         dev.clone_dtoh(&out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::full_slots_default;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn full_slots_are_the_default_unless_explicitly_disabled() {
+        assert!(full_slots_default(None));
+        assert!(full_slots_default(Some(OsStr::new("1"))));
+        assert!(full_slots_default(Some(OsStr::new(""))));
+        assert!(!full_slots_default(Some(OsStr::new("0"))));
     }
 }

@@ -97,8 +97,10 @@ fit.  Placement moves only the routed experts: a budget the dense set does
 not fit with headroom is refused at load, naming both numbers, rather than
 deferred to an out-of-memory upload.  `deepseek4` keeps its IQ2_XXS
 experts borrowed on the CPU on every backend and can cache a subset on
-OpenCL, SYCL, Vulkan or CUDA. `qwen4exp` can cache Q4_K gate/up pairs on
-CUDA with AVX-512 host experts. `--vram-expert-cache auto` is the default:
+OpenCL, SYCL, Vulkan or CUDA. `qwen4exp` can cache Q4_K gate/up pairs and
+their Q4_K/Q6_K down projection on CUDA with AVX-512 host experts (gate/up
+only with `JOSHUA_QWEN4_CUDA_DOWN=0`, or when no slot fits the full set).
+`--vram-expert-cache auto` is the default:
 supported caches share a model-wide budget sized from spare device memory,
 even with `--expert-placement host`. Set `--vram-expert-cache 0` to disable
 the cache. See [accelerator backends](accelerator-backends.md) for sizing.

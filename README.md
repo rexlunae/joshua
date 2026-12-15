@@ -372,10 +372,13 @@ small decay vector goes through host `expf` to preserve host rounding. Allow
 saved prefix checkpoints; a verification pass also retains its starting state.
 
 For mmap-backed `qwen4exp` with CUDA dense layers and AVX-512 host experts,
-the cache holds Q4_K gate/up pairs across all layers and sessions. Single-token decode batches
-the cached projections on CUDA while misses run on the CPU. SwiGLU, down
-projections and batched expert prefill stay on the CPU. Unsupported layouts
-or budgets smaller than one pair keep the host path.
+the cache holds Q4_K gate/up pairs and their Q4_K/Q6_K down projection across
+all layers and sessions. Single-token decode batches the cached projections
+on CUDA while misses run on the CPU, and MTP verification passes reuse the
+same cached experts one token at a time. SwiGLU and batched expert prefill
+stay on the CPU. Unsupported layouts or budgets smaller than one slot fall
+back to gate/up-only slots, then to the host path. Set
+`JOSHUA_QWEN4_CUDA_DOWN=0` to keep gate/up-only slots on CUDA.
 
 `--vram-budget <MiB>` (or `JOSHUA_VRAM_BUDGET`) states the memory the model
 may use when there is no probe (Metal's unified memory, OpenCL, Vulkan) or
@@ -1257,6 +1260,7 @@ prints the dense/expert split of any GGUF to sanity-check a new model.
 | `JOSHUA_VRAM_BUDGET` | Same as `--vram-budget` (MiB of accelerator memory the model may use) |
 | `JOSHUA_DENSE_PLACEMENT` | Same as `--dense-placement` (`auto`, `device`, or `cpu`) |
 | `JOSHUA_VRAM_EXPERT_CACHE` | Same as `--vram-expert-cache` (`auto` by default, a fixed MiB budget, or `0` to disable) |
+| `JOSHUA_QWEN4_CUDA_DOWN` | `0` caches only Q4_K gate/up pairs for `qwen4exp` on CUDA; unset/`1` also caches the Q4_K/Q6_K down projection (the default, when a full slot fits) |
 | `JOSHUA_EXPERT_MISS` | `upload` makes the VRAM expert cache upload decode misses synchronously (measurement mode; default: host run + background upload) |
 | `JOSHUA_EXPERT_HOST_PAGES` | `keep` leaves an uploaded expert's host pages in the page cache; the default releases them so RAM and VRAM hold different experts |
 | `JOSHUA_EXPERT_STATS` | `1` probes host-miss page residency for the decode time split logged with the VRAM expert cache |
