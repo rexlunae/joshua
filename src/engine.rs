@@ -402,18 +402,10 @@ pub struct EngineOptions {
     /// subset of the routed experts onto the device and run them there,
     /// falling back to the host expert kernels for the rest.
     ///
-    /// [`VramExpertCache::Unset`] (the default) leaves the decision to the
-    /// engine: an `--expert-placement device` request on an architecture
-    /// whose device expert form *is* this cache (deepseek4 on OpenCL/SYCL)
-    /// implies it, and (#110) an `auto` placement that fell back to the host
-    /// engages it when the leftover device memory is worth a cache and the
-    /// device is not slower than CPU-BLAS on decode.
-    /// [`VramExpertCache::Auto`] (`--vram-expert-cache auto`) forces it sized
-    /// from the device's free memory, [`VramExpertCache::Bytes(n)`] fixes the
-    /// budget, and [`VramExpertCache::Disabled`] (`--vram-expert-cache 0`) is
-    /// the explicit opt-out (all routed experts stay on the host).
-    /// On CUDA, `qwen4exp` with host experts only opts in via `Auto` or
-    /// `Bytes`; the cache holds Q4_K gate/up pairs, not down projections.
+    /// [`VramExpertCache::Auto`] (the default) sizes supported accelerator
+    /// caches from the device memory left after dense weights and reserves.
+    /// This also applies to host-placed experts. [`VramExpertCache::Bytes`]
+    /// fixes the budget; [`VramExpertCache::Disabled`] opts out.
     pub device_expert_cache: VramExpertCache,
     /// Tier-3 NVMe/SSD staging slab over the routed experts (`--ssd-expert-cache`):
     /// a bounded host-RAM slab that `pread(2)`-streams a hot subset of the
@@ -2852,22 +2844,15 @@ impl Engine {
                 }
             }
         }
-        // Resolve the VRAM expert cache (#62, #110) to the concrete byte
-        // budget the loaders get.  An explicit setting wins: `Auto`
-        // (`--vram-expert-cache auto`, the `Some(0)` sentinel) sizes from the
-        // device's memory budget below, a fixed MiB budget passes through,
-        // and `0` is the opt-out.  With no setting, an `--expert-placement
-        // device` request on an architecture whose device expert form *is*
-        // this cache (deepseek4 on OpenCL/SYCL) implies `auto`, so the flag
-        // alone puts experts on the card; and an `auto` placement that fell
-        // back to the host engages the cache over the host pool when the
-        // leftover device memory is worth a cache and the device is not
-        // slower than CPU-BLAS on decode.
-        //
-        // The leftover is the same terms the `--vram-expert-cache auto`
-        // sizing below applies: device free − dense (only when the dense set
-        // is on the device) − placement headroom − scratch − KV reserve (only
-        // with the dense set on the device).
+        // Only budget a partial cache when a loader can run it on an actual
+        // accelerator. A CPU software pool or a second copy of fully uploaded
+        // experts would not accelerate decode and could crowd out a draft.
+        let can_cache = expert_bytes > 0
+            && ((cache_capable && (!dense_device.is_cpu() || !expert_device.is_cpu()))
+                || (arch == Some(Architecture::Qwen4Exp)
+                    && dense_device.is_cuda()
+                    && expert_device.is_cpu()
+                    && crate::quantized_qwen::supports_gate_up_cache(&raw)));
         let (mut dense_term, mut kv_reserve, mut scratch) = if dense_device.is_cpu() {
             (0, 0, DEVICE_SCRATCH_RESERVE_DENSE_ON_CPU)
         } else {
@@ -2905,7 +2890,7 @@ impl Engine {
                 None
             }
             crate::placement::VramExpertCache::Bytes(n) => Some(n),
-            crate::placement::VramExpertCache::Auto => Some(0),
+            crate::placement::VramExpertCache::Auto => can_cache.then_some(0),
             crate::placement::VramExpertCache::Unset if expert_cache_implied => {
                 tracing::info!(
                     "expert placement `device` on {device:?}: the routed experts run from a bounded VRAM cache; sizing it as --vram-expert-cache auto"
@@ -3007,11 +2992,12 @@ impl Engine {
             expert_device = Device::Cpu;
         }
         if device_expert_cache == Some(0) {
-            // `--vram-expert-cache auto` (an explicit request, implied by an
-            // expert-placement `device` on a cache-capable architecture, or
-            // engaged by #110): size from the leftover device memory computed
-            // above.
+            // Resolve the auto-size sentinel, including the legacy Unset policy.
             match vram_cache_leftover {
+                Some(0) => {
+                    tracing::info!("vram-expert-cache auto: no memory left after reserves; disabled");
+                    device_expert_cache = None;
+                }
                 Some(budget) => {
                     tracing::info!(
                         "vram-expert-cache auto: {:.2} GiB on {:?} ({:.2} GiB device memory − {:.2} GiB dense − {:.2} GiB headroom+scratch − {:.2} GiB KV reserve)",

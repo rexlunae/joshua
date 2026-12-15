@@ -350,9 +350,15 @@ Qwen-family MoE or `deepseek2` model live:
 
 | Value | Effect |
 |---|---|
-| `auto` (default) | `device` when `dense + experts + 1 GiB` fits the GPU's free memory (`cudaMemGetInfo` on CUDA, or `--vram-budget`), else `host`.  On OpenCL and Vulkan always `host` (the dense set is what an iGPU speeds up; the experts run on the CPU expert kernels).  With neither a probe nor a budget, `device`.  For `deepseek4` on OpenCL/SYCL, an `auto` fallback to `host` engages a bounded VRAM expert cache over the host pool when the leftover device memory holds at least 5% of the routed experts and the device decodes at least as fast as CPU-BLAS; when only the residency check fails, the dense set moves to CPU-BLAS if that frees enough to clear the floor and the probe does not show a decisive device GEMM win (#114); `--vram-expert-cache 0` opts out. |
-| `device` | Upload the experts too — the whole model must fit.  For `deepseek4` on OpenCL: run them from a bounded VRAM cache instead (sized as `--vram-expert-cache auto` unless a budget is given; see [`docs/accelerator-backends.md`](docs/accelerator-backends.md)). |
-| `host` | Keep the experts in host RAM, borrowed in place from the mapping and run on the CPU SIMD expert kernels (with the hot-expert cache and prefetch machinery active); only the dense set goes to the GPU.  Each MoE layer moves its activations across once in each direction. |
+| `auto` (default) | `device` when `dense + experts + 1 GiB` fits the GPU's free memory (`cudaMemGetInfo` on CUDA, or `--vram-budget`), else `host`. On OpenCL and Vulkan always `host`. With neither a probe nor a budget, `device`. |
+| `device` | Upload the experts too — the whole model must fit. DeepSeek-V4/V4.1 uses a bounded cache instead on supported accelerators. |
+| `host` | Keep the experts in host RAM, borrowed in place from the mapping. Supported loaders can still cache hot weights on the GPU. |
+
+`--vram-expert-cache auto` is the default for every model. Supported caches
+use the VRAM left after dense weights, headroom, scratch and KV reserves.
+Without a known budget, spare memory or a compatible accelerator path, no
+cache is created. Use `--vram-expert-cache 2048` for a fixed 2 GiB budget or
+`--vram-expert-cache 0` to disable caching without changing expert placement.
 
 On x86-64, Qwen-family models with Q4_K/Q6_K host experts run a token's
 selected experts together on the CPU matmul pool. The GPU still waits for
@@ -366,12 +372,10 @@ small decay vector goes through host `expf` to preserve host rounding. Allow
 saved prefix checkpoints; a verification pass also retains its starting state.
 
 For mmap-backed `qwen4exp` with CUDA dense layers and AVX-512 host experts,
-add `--expert-placement host --vram-expert-cache 2048` to cache up to 2 GiB of
-Q4_K gate/up pairs across all layers and sessions. This is opt-in; `auto`
-as the cache size uses the remaining VRAM budget. Single-token decode batches
+the cache holds Q4_K gate/up pairs across all layers and sessions. Single-token decode batches
 the cached projections on CUDA while misses run on the CPU. SwiGLU, down
 projections and batched expert prefill stay on the CPU. Unsupported layouts
-or budgets smaller than one pair keep the host path. Use `0` for a control.
+or budgets smaller than one pair keep the host path.
 
 `--vram-budget <MiB>` (or `JOSHUA_VRAM_BUDGET`) states the memory the model
 may use when there is no probe (Metal's unified memory, OpenCL, Vulkan) or
@@ -1206,7 +1210,7 @@ prints the dense/expert split of any GGUF to sanity-check a new model.
 | `JOSHUA_EXPERT_PLACEMENT` | Same as `--expert-placement` (`auto`, `device`, or `host`) |
 | `JOSHUA_VRAM_BUDGET` | Same as `--vram-budget` (MiB of accelerator memory the model may use) |
 | `JOSHUA_DENSE_PLACEMENT` | Same as `--dense-placement` (`auto`, `device`, or `cpu`) |
-| `JOSHUA_VRAM_EXPERT_CACHE` | Same as `--vram-expert-cache` (`auto` or MiB of device memory for the bounded expert cache; `0` opts out of the cache `--expert-placement auto` engages by default where it is worth it) |
+| `JOSHUA_VRAM_EXPERT_CACHE` | Same as `--vram-expert-cache` (`auto` by default, a fixed MiB budget, or `0` to disable) |
 | `JOSHUA_EXPERT_MISS` | `upload` makes the VRAM expert cache upload decode misses synchronously (measurement mode; default: host run + background upload) |
 | `JOSHUA_EXPERT_HOST_PAGES` | `keep` leaves an uploaded expert's host pages in the page cache; the default releases them so RAM and VRAM hold different experts |
 | `JOSHUA_EXPERT_STATS` | `1` probes host-miss page residency for the decode time split logged with the VRAM expert cache |

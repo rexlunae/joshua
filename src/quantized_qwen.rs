@@ -2325,6 +2325,29 @@ fn split_experts<R: Read + Seek>(
         .collect()
 }
 
+const MAX_CACHED_ROUTES: usize = 8;
+
+/// Check the merged header before assigning an automatic budget. The loader
+/// still validates the actual tensor shapes and slot size before uploading.
+pub(crate) fn supports_gate_up_cache(header: &crate::gguf_ext::GgufHeader) -> bool {
+    use candle_core::quantized::GgmlDType;
+    let meta = Meta::new(&header.metadata, "qwen4exp");
+    let routes = meta.u32_or("expert_used_count", 0) as usize;
+    (2..=MAX_CACHED_ROUTES).contains(&routes)
+        && crate::simd::simd_level() == crate::simd::SimdLevel::Avx512
+        && crate::simd::pool_threads() > 1
+        && header.tensors.iter().all(|(name, tensor)| {
+            if !crate::moe::is_routed_expert(name) {
+                return true;
+            }
+            match crate::gguf_ext::ggml_dtype_from_id(tensor.dtype) {
+                Some(GgmlDType::Q4K) => true,
+                Some(GgmlDType::Q6K) => name.contains(".ffn_down_exps"),
+                _ => false,
+            }
+        })
+}
+
 fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result<Moe> {
     let gate_t = rd
         .f32_tensor(&format!("{p}.ffn_gate_inp.weight"))? // [n_expert, n_embd]

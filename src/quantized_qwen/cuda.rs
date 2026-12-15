@@ -1,4 +1,6 @@
-use super::{DeltaInputs, FeedForward, KeyHeadShare, Layer, Moe, SsmConfig, Weight};
+use super::{
+    DeltaInputs, FeedForward, KeyHeadShare, Layer, Moe, SsmConfig, Weight, MAX_CACHED_ROUTES,
+};
 use crate::residency::{
     CompositeResidency, CpuResidency, DeviceCacheReport, DeviceExpertSlot, DeviceResidency,
     ExpertResidency, ExpertUploader,
@@ -143,10 +145,8 @@ pub(super) struct GateUpCache {
     hidden: usize,
 }
 
-const MAX_ROUTES: usize = 8;
-
 #[repr(C)]
-struct Pairs([u64; 2 * MAX_ROUTES]);
+struct Pairs([u64; 2 * MAX_CACHED_ROUTES]);
 // SAFETY: matches the by-value array of device pointers in q4k_pairs.
 unsafe impl DeviceRepr for Pairs {}
 
@@ -188,7 +188,7 @@ impl GateUpCache {
                 projections.push(Vec::new());
                 continue;
             };
-            if !m.parallel_decode || m.n_expert_used > MAX_ROUTES {
+            if !m.parallel_decode || m.n_expert_used > MAX_CACHED_ROUTES {
                 return None;
             }
             let mut pairs = Vec::with_capacity(m.experts.len());
@@ -321,7 +321,7 @@ impl GateUpCache {
 
     fn project(&self, hits: &[(usize, Arc<GateUp>)], x: &Tensor) -> Result<Vec<f32>> {
         if hits.is_empty()
-            || hits.len() > MAX_ROUTES
+            || hits.len() > MAX_CACHED_ROUTES
             || x.dims() != [1, self.hidden]
             || !x.is_contiguous()
         {
@@ -329,7 +329,7 @@ impl GateUpCache {
         }
         let dev = x.device().as_cuda_device()?;
         let stream = dev.cuda_stream();
-        let mut pairs = Pairs([0; 2 * MAX_ROUTES]);
+        let mut pairs = Pairs([0; 2 * MAX_CACHED_ROUTES]);
         let mut guards = Vec::with_capacity(2 * hits.len());
         for (_, hit) in hits {
             for w in &hit.weights {

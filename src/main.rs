@@ -165,37 +165,14 @@ impl std::str::FromStr for ExpertCacheArg {
     }
 }
 
-/// `--vram-expert-cache` value: `auto` (size the device-expert cache from the
-/// accelerator's free memory at load) or a fixed MiB budget.
+/// VRAM and SSD expert caches both accept `auto` or a MiB budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VramExpertCacheArg {
+enum ExpertCacheSizeArg {
     Auto,
     MiB(usize),
 }
 
-impl std::str::FromStr for VramExpertCacheArg {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.eq_ignore_ascii_case("auto") {
-            Ok(Self::Auto)
-        } else {
-            s.parse::<usize>()
-                .map(Self::MiB)
-                .map_err(|_| "expected `auto` or a MiB byte budget".to_string())
-        }
-    }
-}
-
-/// `--ssd-expert-cache` value: `auto` (size the Tier-3 NVMe/SSD staging slab
-/// from the host's available RAM at load) or a fixed MiB budget.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SsdExpertCacheArg {
-    Auto,
-    MiB(usize),
-}
-
-impl std::str::FromStr for SsdExpertCacheArg {
+impl std::str::FromStr for ExpertCacheSizeArg {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -334,24 +311,19 @@ struct ModelLoadArgs {
     /// fixed expert count.  Overrides --pin-hot-experts when given a count.
     #[arg(long, env = "JOSHUA_EXPERT_CACHE", value_parser = clap::value_parser!(ExpertCacheArg))]
     expert_cache: Option<ExpertCacheArg>,
-    /// Size the bounded VRAM expert cache (#62): upload a hot subset of the
-    /// routed experts to the accelerator.  `auto` derives the device byte
-    /// budget at load (device free − dense − headroom − KV); a number is a
-    /// fixed MiB budget; `0` disables (all experts stay on the host).
-    /// Unset (the default), `--expert-placement auto` engages the cache
-    /// itself where the leftover device memory is worth it (#110).
-    /// For mmap qwen4exp on CUDA with AVX-512 host experts, explicitly set
-    /// `auto` or MiB to cache Q4_K gate/up projections during decode.
-    #[arg(long, env = "JOSHUA_VRAM_EXPERT_CACHE", value_parser = clap::value_parser!(VramExpertCacheArg))]
-    vram_expert_cache: Option<VramExpertCacheArg>,
+    /// Size the VRAM expert cache. `auto` uses the memory left after dense
+    /// weights, headroom, scratch and KV reserves on supported accelerators.
+    /// A number sets a fixed MiB budget; `0` disables the cache.
+    #[arg(long, env = "JOSHUA_VRAM_EXPERT_CACHE", default_value = "auto")]
+    vram_expert_cache: ExpertCacheSizeArg,
     /// Size the Tier-3 NVMe/SSD expert staging slab (`--ssd-expert-cache`):
     /// a bounded host-RAM slab that `pread(2)`-streams a hot subset of the
     /// routed experts off the SSD (see `NvmeResidency`).  `auto` derives the
     /// host-RAM byte budget from the machine's available RAM at load; a
     /// number is a fixed MiB budget; `0` disables (experts keep their
     /// ordinary host page-cache residency).
-    #[arg(long, env = "JOSHUA_SSD_EXPERT_CACHE", value_parser = clap::value_parser!(SsdExpertCacheArg))]
-    ssd_expert_cache: Option<SsdExpertCacheArg>,
+    #[arg(long, env = "JOSHUA_SSD_EXPERT_CACHE")]
+    ssd_expert_cache: Option<ExpertCacheSizeArg>,
     /// Tokens per prefill chunk (default 512).  Bounds the per-layer
     /// prefill workspace and sets how many prompt rows each routed expert
     /// sees per matmul; the joshua-native MoE loaders read each layer's
@@ -431,14 +403,10 @@ struct ModelLoadArgs {
         value_parser = clap::value_parser!(u64).range(1..=u64::MAX / (1024 * 1024)))]
     mlock_weight_budget: Option<u64>,
     /// Where a MoE model's routed experts live on a GPU: `device` uploads
-    /// them (the whole model must fit), `host` keeps them in RAM borrowed
-    /// from the mapping with only the dense set on the GPU (runs models
-    /// larger than VRAM), `auto` picks `device` only when the model fits
-    /// the GPU's free memory with headroom.  Ignored on the CPU.  When
-    /// `auto` falls back to `host` on an architecture that can run routed
-    /// experts from a bounded VRAM cache (deepseek4 on OpenCL/SYCL), that
-    /// cache is engaged by default where the leftover device memory is
-    /// worth it (#110); `--vram-expert-cache 0` opts out.
+    /// them, `host` keeps them in RAM borrowed from the mapping, `auto`
+    /// picks `device` only when the model fits with headroom. Host experts
+    /// can still use the VRAM cache; `--vram-expert-cache 0` opts out.
+    /// Ignored on the CPU.
     #[arg(long, env = "JOSHUA_EXPERT_PLACEMENT", default_value = "auto", value_parser = clap::value_parser!(ExpertPlacement))]
     expert_placement: ExpertPlacement,
     /// GPU memory the model may use, in MiB.  Overrides the probe for the
@@ -500,13 +468,13 @@ impl ModelLoadArgs {
             None => (self.pin_hot_experts, false),
         };
         let vram_cache = match self.vram_expert_cache {
-            Some(VramExpertCacheArg::Auto) => VramExpertCache::Auto, // engine sizes at load
-            Some(VramExpertCacheArg::MiB(n)) => VramExpertCache::Bytes(mib_to_bytes(n as u64)),
-            None => VramExpertCache::Unset, // the engine may engage a partial cache (#110)
+            ExpertCacheSizeArg::Auto => VramExpertCache::Auto,
+            ExpertCacheSizeArg::MiB(0) => VramExpertCache::Disabled,
+            ExpertCacheSizeArg::MiB(n) => VramExpertCache::Bytes(mib_to_bytes(n as u64)),
         };
         let ssd_cache = match self.ssd_expert_cache {
-            Some(SsdExpertCacheArg::Auto) => SsdExpertCache::Auto, // engine sizes at load
-            Some(SsdExpertCacheArg::MiB(n)) => SsdExpertCache::Bytes(mib_to_bytes(n as u64)),
+            Some(ExpertCacheSizeArg::Auto) => SsdExpertCache::Auto, // engine sizes at load
+            Some(ExpertCacheSizeArg::MiB(n)) => SsdExpertCache::Bytes(mib_to_bytes(n as u64)),
             None => SsdExpertCache::Unset, // the engine decides
         };
         let opts = EngineOptions::with_n_ctx(self.n_ctx)
@@ -2043,6 +2011,25 @@ mod tests {
             assert_eq!(load.prefill_chunk, 64, "{command:?}");
             let opts = load.engine_options(None);
             assert_eq!(opts.n_ctx, 512, "{command:?}");
+            assert_eq!(opts.device_expert_cache, VramExpertCache::Auto, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn vram_cache_overrides_leave_ssd_cache_independent() {
+        for (value, expected) in [
+            ("auto", VramExpertCache::Auto),
+            ("0", VramExpertCache::Disabled),
+            ("2048", VramExpertCache::Bytes(2 << 30)),
+        ] {
+            let cli = Cli::try_parse_from([
+                "joshua", "bench", "--model", "m.gguf", "--vram-expert-cache", value,
+                "--ssd-expert-cache", "128",
+            ]).unwrap();
+            let Commands::Bench { load, .. } = cli.command else { unreachable!() };
+            let opts = load.engine_options(None);
+            assert_eq!(opts.device_expert_cache, expected);
+            assert_eq!(opts.ssd_expert_cache, SsdExpertCache::Bytes(128 << 20));
         }
     }
 

@@ -598,9 +598,7 @@ fn engine_shares_one_weight_set_across_sessions() {
 /// The `--vram-expert-cache` setting reaches the loader through the engine:
 /// a fixed budget builds the device expert pool (on the CPU "device" a slot
 /// shares the host tensors), an explicit `0` — the documented opt-out — does
-/// not, and the default (`Unset`) engages nothing on a CPU build: the #110
-/// engagement needs an accelerator with a device memory probe and a
-/// placement probe.
+/// not, and automatic sizing needs an accelerator even with a manual budget.
 #[test]
 fn vram_expert_cache_settings_reach_the_loader() {
     let _routing = routing_shared();
@@ -636,13 +634,15 @@ fn vram_expert_cache_settings_reach_the_loader() {
         "--vram-expert-cache 0 stays the opt-out"
     );
 
-    let unset = Engine::with_options(
+    let automatic = Engine::with_options(
         &dir,
-        EngineOptions::with_n_ctx(64).backend(joshua::ComputeBackend::Cpu),
+        EngineOptions::with_n_ctx(64)
+            .backend(joshua::ComputeBackend::Cpu)
+            .device_memory_budget(Some(8 << 30)),
     )
     .expect("engine with the default setting");
     assert_eq!(
-        unset.device_expert_cache(),
+        automatic.device_expert_cache(),
         None,
         "auto engages nothing on the CPU device (no accelerator to cache on)"
     );
