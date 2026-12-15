@@ -119,6 +119,15 @@ impl HyperMix {
     pub(super) fn mix(&self, res: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
         let (b, t, wide) = res.dims3()?;
         let n = wide / self.hc;
+        #[cfg(feature = "cuda")]
+        if super::hc_cuda_ready(res)
+            && super::hc_cuda_ready(&self.norm)
+            && self.norm.dims() == [self.hc, n]
+        {
+            if let Some(paired) = self.mix_cuda(res)? {
+                return Ok(paired);
+            }
+        }
         let xn = grouped_rms(&res.reshape((b, t, self.hc, n))?, &self.norm, self.eps)?
             .reshape((b, t, wide))?;
         let hc_f = self.hc as f64;
@@ -150,9 +159,57 @@ impl HyperMix {
     /// `1/hc` in [`Self::mix`]) — a zero injection is a plain residual add.
     pub(super) fn combine(&self, res: &Tensor, out: &Tensor, inject: &Tensor) -> Result<Tensor> {
         let (b, t, wide) = res.dims3()?;
+        let n = wide / self.hc;
+        #[cfg(feature = "cuda")]
+        if super::hc_cuda_ready(res)
+            && super::hc_cuda_ready(out)
+            && super::hc_cuda_ready(inject)
+            && inject.dims() == [b, t, self.hc]
+        {
+            let res2 = res.reshape((b * t, self.hc, n))?;
+            let out2 = out.reshape((b * t, n))?;
+            let inj2 = inject.reshape((b * t, self.hc))?;
+            return super::hc_cuda::combine(&res2, &out2, &inj2, b * t, self.hc, n)
+                .and_then(|y| y.reshape((b, t, wide)));
+        }
         let w = (sigmoid(inject)? * 2.0)?; // [b, t, hc]
         let add = out.unsqueeze(2)?.broadcast_mul(&w.unsqueeze(3)?)?; // [b, t, hc, n]
         res + add.reshape((b, t, wide))?
+    }
+
+    /// The fused CUDA `mix` (see `hc_cuda`): returns `None` when the split
+    /// `down`/`inject` variant needs the generic path (the merged projection is
+    /// the one shipped tensors use).
+    #[cfg(feature = "cuda")]
+    fn mix_cuda(&self, res: &Tensor) -> Result<Option<(Tensor, Option<Tensor>)>> {
+        let (b, t, wide) = res.dims3()?;
+        let (hc, n) = (self.hc, wide / self.hc);
+        let rows = b * t * hc;
+        let inv_hc = (1.0f64 / hc as f64) as f32;
+        let norm = self.norm.contiguous()?;
+        let xn = super::hc_cuda::rms_w(&res.reshape((rows, n))?, &norm, hc, self.eps as f32)?;
+        let (lo, inject) = match &self.down {
+            HyperDown::Merged { w, low_rank } => {
+                let both = w.forward(&xn.reshape((b, t, wide))?)?; // [b, t, low_rank + hc]
+                let (_, _, cols) = both.dims3()?;
+                let both2 = both.reshape((b * t, cols))?;
+                let lo = super::hc_cuda::silu_scale(&both2, *low_rank, inv_hc)?; // [b*t, low_rank]
+                let inject = super::hc_cuda::inject(&both2, *low_rank, hc, inv_hc)?; // [b*t, hc]
+                (
+                    lo.reshape((b, t, *low_rank))?,
+                    Some(inject.reshape((b, t, hc))?),
+                )
+            }
+            HyperDown::Split { .. } => return Ok(None),
+        };
+        let gate = self.up.forward(&lo)?; // [b, t, wide]
+        let mixed = super::hc_cuda::gate_mean(
+            &xn.reshape((b * t, hc, n))?,
+            &gate.reshape((b * t, hc, n))?,
+            hc,
+            n,
+        )?; // [b*t, n]
+        Ok(Some((mixed.reshape((b, t, n))?, inject)))
     }
 }
 
@@ -1148,6 +1205,90 @@ mod tests {
             for (x, y) in a.iter().zip(b) {
                 assert!((x - y).abs() < 1e-5, "pooled parity {x} vs {y}");
             }
+        }
+        Ok(())
+    }
+
+    /// The fused CUDA hyper-connection kernels (rms_w, silu_scale, inject,
+    /// gate_mean, combine) are bit-identical to the candle op sequences they
+    /// replace, over shapes that exercise the block-reduction sizes (n below,
+    /// at and above the 1024-thread block, and hc = 4 streams).
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn fused_cuda_hyper_mixers_match_unfused_bitwise() -> Result<()> {
+        use super::super::hc_cuda;
+        let dev = Device::new_cuda(0)?;
+        let hc = 4usize;
+        for n in [8usize, 256, 2048, 3000] {
+            let t = 3usize;
+            let x = Tensor::randn(0f32, 1f32, (t, hc, n), &dev)?;
+            let w = Tensor::randn(0f32, 1f32, (hc, n), &dev)?;
+            let eps = 1e-5f64;
+            // rms_w vs grouped_rms (rows = t * hc).
+            let want = grouped_rms(&x, &w, eps)?;
+            let got = hc_cuda::rms_w(&x.reshape((t * hc, n))?, &w, hc, eps as f32)?
+                .reshape((t, hc, n))?;
+            let (gv, wv) = (
+                got.flatten_all()?.to_vec1::<f32>()?,
+                want.flatten_all()?.to_vec1::<f32>()?,
+            );
+            let bad: Vec<(usize, f32, f32)> = gv
+                .iter()
+                .zip(&wv)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(i, (a, b))| (i, *a, *b))
+                .collect();
+            assert!(
+                bad.is_empty(),
+                "rms_w n={n}: {} of {} differ, first {:?}",
+                bad.len(),
+                gv.len(),
+                &bad[..bad.len().min(4)]
+            );
+            // silu_scale + inject vs both / hc, silu, narrow.
+            let low_rank = 6usize;
+            let cols = low_rank + hc;
+            let both = Tensor::randn(0f32, 1f32, (t, cols), &dev)?;
+            let inv = (1.0f64 / hc as f64) as f32;
+            let scaled = (&both / hc as f64)?;
+            let want_lo = silu(&scaled.narrow(1, 0, low_rank)?.contiguous()?)?;
+            let want_inj = scaled.narrow(1, low_rank, hc)?.contiguous()?;
+            let got_lo = hc_cuda::silu_scale(&both, low_rank, inv)?;
+            let got_inj = hc_cuda::inject(&both, low_rank, hc, inv)?;
+            assert_eq!(
+                got_lo.flatten_all()?.to_vec1::<f32>()?,
+                want_lo.flatten_all()?.to_vec1::<f32>()?,
+                "silu_scale n={n}"
+            );
+            assert_eq!(
+                got_inj.flatten_all()?.to_vec1::<f32>()?,
+                want_inj.flatten_all()?.to_vec1::<f32>()?,
+                "inject n={n}"
+            );
+            // gate_mean vs (xn * sigmoid(gate)).reshape(b,t,hc,n).mean(2).
+            let xn = Tensor::randn(0f32, 1f32, (t, hc, n), &dev)?;
+            let gate = Tensor::randn(0f32, 1f32, (t, hc, n), &dev)?;
+            let want_m = (&xn * sigmoid(&gate)?)?.mean(1)?;
+            let got_m = hc_cuda::gate_mean(&xn, &gate, hc, n)?;
+            assert_eq!(
+                got_m.flatten_all()?.to_vec1::<f32>()?,
+                want_m.flatten_all()?.to_vec1::<f32>()?,
+                "gate_mean n={n}"
+            );
+            // combine vs res + out * (2 * sigmoid(inject)).
+            let res = Tensor::randn(0f32, 1f32, (t, hc, n), &dev)?;
+            let out = Tensor::randn(0f32, 1f32, (t, n), &dev)?;
+            let inject = Tensor::randn(0f32, 1f32, (t, hc), &dev)?;
+            let w2 = (sigmoid(&inject)? * 2.0)?;
+            let add = out.unsqueeze(1)?.broadcast_mul(&w2.unsqueeze(2)?)?;
+            let want_c = (&res + add)?;
+            let got_c = hc_cuda::combine(&res, &out, &inject, t, hc, n)?;
+            assert_eq!(
+                got_c.flatten_all()?.to_vec1::<f32>()?,
+                want_c.flatten_all()?.to_vec1::<f32>()?,
+                "combine n={n}"
+            );
         }
         Ok(())
     }
