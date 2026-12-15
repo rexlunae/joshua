@@ -162,7 +162,7 @@ Flags (all also environment variables, `JOSHUA_…`):
 | Flag | Effect |
 |---|---|
 | `--expert-placement device` | On OpenCL, SYCL, Vulkan or CUDA for DeepSeek-V4/V4.1: run routed experts from the VRAM cache rather than uploading the whole pool. |
-| `--vram-expert-cache auto` / `<MiB>` / `0` | `auto` (default) uses device memory minus device-resident dense weights, 1 GiB headroom, scratch (512 MiB with CPU dense layers, 1 GiB otherwise) and a 1 GiB KV reserve when dense layers run on-device. This applies even with host experts. No compatible accelerator cache, no known budget or no spare memory means no automatic cache. A number fixes the budget in MiB; `0` disables it. |
+| `--vram-expert-cache auto` / `<MiB>` / `0` | `auto` (default) uses device memory minus device-resident dense weights, 1 GiB headroom, scratch (512 MiB with CPU dense layers, 1 GiB otherwise) and a 1 GiB KV reserve when dense layers run on-device. This applies even with host experts. No compatible accelerator cache, no known budget or no spare memory means no automatic cache. A number fixes the budget in MiB and is rejected if it exceeds a known cache allowance; `0` disables it. |
 | `--dense-placement cpu` | Keep the dense set on the CPU and use the card for the expert cache alone (the largest budget: ~14.5 GiB → ~2,200 slots on a 16 GB card). |
 | `--prefill-chunk <tokens>` | Tokens per prefill chunk (default 512).  The MoE loaders stream a prefill layer by layer, so each layer's weights are read once per prefill whatever the chunk; the chunk sets how many prompt rows each resident expert batches per launch and the per-layer workspace. |
 

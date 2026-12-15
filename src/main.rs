@@ -313,7 +313,8 @@ struct ModelLoadArgs {
     expert_cache: Option<ExpertCacheArg>,
     /// Size the VRAM expert cache. `auto` uses the memory left after dense
     /// weights, headroom, scratch and KV reserves on supported accelerators.
-    /// A number sets a fixed MiB budget; `0` disables the cache.
+    /// A number sets a fixed MiB budget and, when known, is rejected if it
+    /// exceeds the available cache allowance; `0` disables the cache.
     #[arg(long, env = "JOSHUA_VRAM_EXPERT_CACHE", default_value = "auto")]
     vram_expert_cache: ExpertCacheSizeArg,
     /// Size the Tier-3 NVMe/SSD expert staging slab (`--ssd-expert-cache`):

@@ -185,7 +185,7 @@ Options:
           [env: JOSHUA_EXPERT_CACHE=]
 
       --vram-expert-cache <VRAM_EXPERT_CACHE>
-          Size the VRAM expert cache. `auto` uses the memory left after dense weights, headroom, scratch and KV reserves on supported accelerators. A number sets a fixed MiB budget; `0` disables the cache
+          Size the VRAM expert cache. `auto` uses the memory left after dense weights, headroom, scratch and KV reserves on supported accelerators. A number sets a fixed MiB budget and, when the allowance is known, is rejected if it exceeds it; `0` disables the cache
           
           [env: JOSHUA_VRAM_EXPERT_CACHE=]
           [default: auto]
@@ -616,7 +616,7 @@ Options:
           [env: JOSHUA_EXPERT_CACHE=]
 
       --vram-expert-cache <VRAM_EXPERT_CACHE>
-          Size the VRAM expert cache. `auto` uses the memory left after dense weights, headroom, scratch and KV reserves on supported accelerators. A number sets a fixed MiB budget; `0` disables the cache
+          Size the VRAM expert cache. `auto` uses the memory left after dense weights, headroom, scratch and KV reserves on supported accelerators. A number sets a fixed MiB budget and, when the allowance is known, is rejected if it exceeds it; `0` disables the cache
           
           [env: JOSHUA_VRAM_EXPERT_CACHE=]
           [default: auto]
@@ -807,7 +807,7 @@ Options:
           [env: JOSHUA_EXPERT_CACHE=]
 
       --vram-expert-cache <VRAM_EXPERT_CACHE>
-          Size the VRAM expert cache. `auto` uses the memory left after dense weights, headroom, scratch and KV reserves on supported accelerators. A number sets a fixed MiB budget; `0` disables the cache
+          Size the VRAM expert cache. `auto` uses the memory left after dense weights, headroom, scratch and KV reserves on supported accelerators. A number sets a fixed MiB budget and, when the allowance is known, is rejected if it exceeds it; `0` disables the cache
           
           [env: JOSHUA_VRAM_EXPERT_CACHE=]
           [default: auto]
@@ -989,7 +989,7 @@ Options:
           [env: JOSHUA_EXPERT_CACHE=]
 
       --vram-expert-cache <VRAM_EXPERT_CACHE>
-          Size the VRAM expert cache. `auto` uses the memory left after dense weights, headroom, scratch and KV reserves on supported accelerators. A number sets a fixed MiB budget; `0` disables the cache
+          Size the VRAM expert cache. `auto` uses the memory left after dense weights, headroom, scratch and KV reserves on supported accelerators. A number sets a fixed MiB budget and, when the allowance is known, is rejected if it exceeds it; `0` disables the cache
           
           [env: JOSHUA_VRAM_EXPERT_CACHE=]
           [default: auto]
