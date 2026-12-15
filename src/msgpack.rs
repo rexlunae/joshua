@@ -1,13 +1,16 @@
 //! MessagePack as an alternative wire format to JSON on every HTTP API.
 //!
-//! One middleware ([`negotiate`]) sits outside all routes, so the OpenAI,
-//! Anthropic, Ollama, llama.cpp-native and Responses handlers keep speaking
-//! JSON and need no per-API code:
+//! Two middlewares wrap the routes, so the OpenAI, Anthropic, Ollama,
+//! llama.cpp-native and Responses handlers keep speaking JSON and need no
+//! per-API code: [`decode_request`] inside the API-key check and job
+//! admission, and [`negotiate`] outside everything:
 //!
 //! - **Requests.**  A body sent as `Content-Type: application/msgpack` (also
 //!   `application/x-msgpack` or `application/vnd.msgpack`) is decoded and
 //!   handed to the route as the equivalent JSON.  A body that is not one
 //!   well-formed MessagePack value with string map keys is refused with 400.
+//!   An empty body passes through (bodyless GETs from clients that set
+//!   `Content-Type` on every request).
 //! - **Responses.**  A JSON response is re-encoded as MessagePack when the
 //!   client's `Accept` ranks MessagePack above JSON (q-values, with an
 //!   explicit type outranking a wildcard at equal q).  JSON stays the
@@ -96,10 +99,7 @@ pub fn preferred_msgpack(accept: &str, native: &str) -> Option<&'static str> {
     for t in MSGPACK_TYPES {
         if let Some((tq, ts)) = accept_rank(accept, t) {
             if tq > q || (tq == q && ts > s) {
-                (q, s) = (tq, ts);
-                if ts == 2 {
-                    chosen = t;
-                }
+                (q, s, chosen) = (tq, ts, t);
             }
         }
     }
@@ -257,44 +257,61 @@ fn bad_body(path: &str, message: String) -> Response {
     (StatusCode::BAD_REQUEST, axum::Json(body)).into_response()
 }
 
-/// The middleware: decode MessagePack requests, and answer in MessagePack
-/// when `Accept` asks for it.  See the module documentation.
-pub async fn negotiate(req: Request, next: Next) -> Response {
-    let accept = req
-        .headers()
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let path = req.uri().path().to_string();
+/// Request middleware: hand a MessagePack body to the route as JSON.
+///
+/// Layer it inside the API-key check and job admission, so an
+/// unauthenticated or over-budget request is refused before its body is
+/// read.  An empty body (a bodyless GET from a client that sets
+/// `Content-Type` on every request) passes through untouched.
+pub async fn decode_request(req: Request, next: Next) -> Response {
     let msgpack_body = req
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(is_msgpack);
-    let response = if msgpack_body {
-        let (mut parts, body) = req.into_parts();
-        let decoded = match axum::body::to_bytes(body, MAX_REQUEST_BYTES).await {
-            Ok(bytes) => decode(&bytes),
-            Err(e) => Err(e.to_string()),
-        };
-        match decoded {
-            Ok(value) => {
-                let json = serde_json::to_vec(&value).expect("JSON value serializes");
-                parts.headers.insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                );
-                parts
-                    .headers
-                    .insert(header::CONTENT_LENGTH, HeaderValue::from(json.len()));
-                next.run(Request::from_parts(parts, Body::from(json))).await
-            }
-            Err(message) => bad_body(&path, message),
-        }
-    } else {
-        next.run(req).await
+    if !msgpack_body {
+        return next.run(req).await;
+    }
+    let path = req.uri().path().to_string();
+    let (mut parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, MAX_REQUEST_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(e) => return bad_body(&path, e.to_string()),
     };
-    respond(accept.as_deref(), response).await
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if bytes.is_empty() {
+        return next.run(Request::from_parts(parts, Body::empty())).await;
+    }
+    match decode(&bytes) {
+        Ok(value) => {
+            let json = serde_json::to_vec(&value).expect("JSON value serializes");
+            parts
+                .headers
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(json.len()));
+            next.run(Request::from_parts(parts, Body::from(json))).await
+        }
+        Err(message) => bad_body(&path, message),
+    }
+}
+
+/// Response middleware: answer in MessagePack when `Accept` asks for it.
+/// Layer it outside every route, so errors from the API-key check and
+/// [`decode_request`] are negotiated too.
+pub async fn negotiate(req: Request, next: Next) -> Response {
+    // `Accept` is list-valued: repeated fields mean the same as one joined
+    // with commas.
+    let accept = req
+        .headers()
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let response = next.run(req).await;
+    respond((!accept.is_empty()).then_some(accept.as_str()), response).await
 }
 
 /// Re-encode a response for the client's `Accept`.
@@ -324,7 +341,21 @@ async fn respond(accept: Option<&str>, response: Response) -> Response {
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
             };
-            Body::from(text_frame(&bytes))
+            // Job admission counts a job until its response body is gone;
+            // the re-encoded body carries the lease on in place of the one
+            // just drained.
+            let lease = parts
+                .extensions
+                .remove::<std::sync::Arc<crate::job_admission::JobLease>>();
+            let frame = text_frame(&bytes);
+            Body::from_stream(
+                futures_util::stream::iter([Ok::<_, axum::Error>(Bytes::from(frame))]).map(
+                    move |chunk| {
+                        let _held = &lease;
+                        chunk
+                    },
+                ),
+            )
         }
         Native::Sse | Native::Ndjson => {
             let framer = if native == Native::Sse {
@@ -431,6 +462,7 @@ mod tests {
                 "/api/show",
                 post(|axum::Json(v): axum::Json<Value>| async move { axum::Json(v) }),
             )
+            .layer(axum::middleware::from_fn(decode_request))
             .layer(axum::middleware::from_fn(negotiate))
     }
 
@@ -503,6 +535,14 @@ mod tests {
             None
         );
         assert_eq!(preferred_msgpack("application/msgpack;q=0", native), None);
+        // An alias that wins through a wildcard is the one answered with.
+        assert_eq!(
+            preferred_msgpack(
+                "application/*, application/msgpack;q=0",
+                "text/event-stream"
+            ),
+            Some("application/x-msgpack")
+        );
         // Streams compare MessagePack with the stream's own type.
         assert_eq!(
             preferred_msgpack(
@@ -591,6 +631,40 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(ct(&headers), "application/msgpack");
         assert!(decode(&bytes).unwrap()["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn repeated_accept_fields_are_ranked_together() {
+        let req = Request::post("/echo")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json;q=0.5")
+            .header(header::ACCEPT, "application/msgpack")
+            .body(Body::from("{\"a\":1}"))
+            .unwrap();
+        let res = app().oneshot(req).await.unwrap();
+        assert_eq!(ct(res.headers()), "application/msgpack");
+    }
+
+    #[tokio::test]
+    async fn an_empty_msgpack_body_passes_through() {
+        let app = Router::new()
+            .route(
+                "/models",
+                axum::routing::get(|| async { axum::Json(json!({"data": []})) }),
+            )
+            .layer(axum::middleware::from_fn(decode_request))
+            .layer(axum::middleware::from_fn(negotiate));
+        let req = Request::get("/models")
+            .header(header::CONTENT_TYPE, "application/msgpack")
+            .header(header::ACCEPT, "application/msgpack")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(decode(&bytes).unwrap(), json!({"data": []}));
     }
 
     #[tokio::test]

@@ -1586,6 +1586,10 @@ pub fn create_router(state: AppState) -> Router {
         .route("/metrics/json", get(metrics_json))
         .route("/props", get(props))
         .route("/slots", get(slots))
+        // MessagePack request bodies (src/msgpack.rs) are decoded inside
+        // job admission and the API-key check, so a refused request is
+        // never read.
+        .layer(middleware::from_fn(crate::msgpack::decode_request))
         .layer(middleware::from_fn_with_state(
             crate::job_admission::Admission::default(),
             crate::job_admission::admit,
@@ -1596,6 +1600,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/v1/detokenize", post(detokenize))
         .route("/api/tokens", post(tokenize))
         .route("/load", get(server_load))
+        .layer(middleware::from_fn(crate::msgpack::decode_request))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             require_api_key,
@@ -1624,6 +1629,7 @@ pub fn create_router(state: AppState) -> Router {
                 .post(crate::ollama_pull::upload_blob)
                 .layer(axum::extract::DefaultBodyLimit::disable()),
         )
+        .layer(middleware::from_fn(crate::msgpack::decode_request))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             require_api_key,
@@ -1641,6 +1647,7 @@ pub fn create_router(state: AppState) -> Router {
         )
         .route("/v1/load_lora_adapter", post(crate::lora_api::vllm_load))
         .route("/v1/unload_lora_adapter", post(crate::lora_api::vllm_unload))
+        .layer(middleware::from_fn(crate::msgpack::decode_request))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             require_api_key,
@@ -1658,8 +1665,8 @@ pub fn create_router(state: AppState) -> Router {
         .layer(cors)
         .merge(manage)
         .merge(lora)
-        // MessagePack bodies and responses, negotiated for every route
-        // (src/msgpack.rs); the routes themselves speak JSON.
+        // MessagePack responses, negotiated for every route (src/msgpack.rs);
+        // the routes themselves speak JSON.
         .layer(middleware::from_fn(crate::msgpack::negotiate))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),

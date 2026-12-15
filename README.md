@@ -432,8 +432,10 @@ maps instead of JSON objects.
 - **Requests:** send the body with `Content-Type: application/msgpack`
   (`application/x-msgpack` and `application/vnd.msgpack` are accepted too).
   A body that is not one well-formed MessagePack value with string map keys
-  is refused with 400.
-- **Responses:** send `Accept: application/msgpack`.  MessagePack is chosen
+  is refused with 400; an empty body passes through, so bodyless GETs work
+  with the same headers.  Bodies are decoded after the API-key check.
+- **Responses:** send `Accept: application/msgpack` (repeated `Accept`
+  fields count as one list).  MessagePack is chosen
   only when `Accept` ranks it above JSON (by q-value, an explicit type
   beating a wildcard at the same q), so `*/*`, no `Accept`, or
   `application/json, application/msgpack` all still answer JSON.  The reply
@@ -462,7 +464,7 @@ print(msgpack.unpackb(urllib.request.urlopen(req).read()))
 PY
 ```
 
-The conversion happens in one middleware in front of every route
+The conversion happens in middleware around every route
 (`src/msgpack.rs`), and `joshua route` applies it at the router too, so the
 handlers themselves (and the router's traffic to its workers) stay JSON.
 

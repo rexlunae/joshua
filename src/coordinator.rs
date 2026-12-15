@@ -1959,6 +1959,9 @@ pub fn create_router(coordinator: Arc<Coordinator>) -> Router {
             ),
         );
     }
+    // MessagePack request bodies are decoded inside job admission and the
+    // API-key check (src/msgpack.rs).
+    let api = api.layer(middleware::from_fn(crate::msgpack::decode_request));
     let api = api.layer(middleware::from_fn_with_state(
         crate::job_admission::Admission::default(),
         crate::job_admission::admit,
