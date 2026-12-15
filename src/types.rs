@@ -2009,6 +2009,17 @@ pub struct ModelCard {
     /// report it (e.g. the Whisper model).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
+    /// Whether the model reasons before it answers (the field OpenAI-
+    /// compatible catalogs such as LiteLLM's use).  Known once the model is
+    /// loaded, since it comes from its chat template and vocabulary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<bool>,
+    /// The `reasoning_effort` values that change what the model does,
+    /// least first; see [`crate::reasoning::ReasoningSupport`].  Empty (and
+    /// omitted) for a model that is not loaded, does not reason or always
+    /// reasons the same way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_reasoning_efforts: Vec<ReasoningEffort>,
     /// vLLM: the model's file, or its id when it has none.
     #[serde(default)]
     pub root: Option<String>,
@@ -2123,6 +2134,10 @@ pub struct JoshuaModelExtras {
     /// Where a loaded model runs.
     #[serde(default, flatten, skip_serializing_if = "Option::is_none")]
     pub placement: Option<crate::model_info::Placement>,
+    /// Whether a loaded model's reasoning budget (`thinking_token_budget`)
+    /// is enforced, ending its reasoning at the budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_budget: Option<bool>,
 }
 
 // ─── Error response ───────────────────────────────────────────────────────────
@@ -2846,6 +2861,36 @@ mod model_info_tests {
         // Existing OpenAI fields must not move or disappear.
         assert_eq!(value["id"], "Qwen3-14B-Q4_K_M");
         assert_eq!(value["owned_by"], "joshua");
+    }
+
+    #[test]
+    fn model_entry_reports_reasoning_controls_once_known() {
+        use crate::reasoning::ReasoningSupport;
+        let mut entry = ModelInfo::new("Qwen3-14B-Q4_K_M", 0);
+        let value = serde_json::to_value(entry.card()).unwrap();
+        assert!(value.get("supports_reasoning").is_none());
+        assert!(value.get("supported_reasoning_efforts").is_none());
+        assert!(value["joshua"].get("reasoning_budget").is_none());
+
+        entry.reasoning = Some(ReasoningSupport {
+            reasons: true,
+            efforts: vec![ReasoningEffort::None, ReasoningEffort::High],
+            budget: true,
+        });
+        let value = serde_json::to_value(entry.card()).unwrap();
+        assert_eq!(value["supports_reasoning"], true);
+        assert_eq!(
+            value["supported_reasoning_efforts"],
+            serde_json::json!(["none", "high"])
+        );
+        assert_eq!(value["joshua"]["reasoning_budget"], true);
+
+        // An unloaded entry (an adapter copying its base) reports none.
+        entry.loaded = false;
+        let value = serde_json::to_value(entry.card()).unwrap();
+        assert!(value.get("supports_reasoning").is_none());
+        assert!(value.get("supported_reasoning_efforts").is_none());
+        assert!(value["joshua"].get("reasoning_budget").is_none());
     }
 
     #[test]

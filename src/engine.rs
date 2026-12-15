@@ -4664,6 +4664,24 @@ impl Engine {
         self.chat_template.is_some()
     }
 
+    /// What this model's reasoning controls do (see
+    /// [`crate::reasoning::ReasoningSupport::of`]): each `reasoning_effort`
+    /// rendered through its chat template the way a request's would be.
+    pub fn reasoning_support(&self) -> crate::reasoning::ReasoningSupport {
+        use crate::reasoning::ReasoningSupport;
+        let messages = [ChatMessage::text("user", "Hi")];
+        // Without a usable template a prompt is ChatML, which has no
+        // switches: nothing to choose (and no fallback warning per probe).
+        ReasoningSupport::of(&self.reasoning_format, |effort| {
+            let options = ReasoningSupport::probe(effort);
+            let render = crate::template::RenderOptions::for_request(&options, false);
+            self.chat_template
+                .as_ref()?
+                .render_with_options(&messages, None, &options.chat_template_kwargs, render)
+                .ok()
+        })
+    }
+
     /// The source of the chat template the model renders prompts with,
     /// when it has one (the GGUF's own or `--chat-template`).
     pub fn chat_template_source(&self) -> Option<&str> {
@@ -4805,23 +4823,7 @@ impl Engine {
     ) -> Result<RenderedChat> {
         self.check_request_template(options)?;
         let continues = Self::continues_final_message(messages, options);
-        let reasoning = if options.reasoning_effort.is_some()
-            || options.enable_thinking.is_some()
-            || options.reasoning_effort_explicit
-        {
-            Some(crate::template::RenderReasoning {
-                effort: options.reasoning_effort,
-                enabled: options.enable_thinking,
-                explicit_effort: options.reasoning_effort_explicit,
-            })
-        } else {
-            None
-        };
-        let render = crate::template::RenderOptions {
-            add_generation_prompt: options.add_generation_prompt && !continues,
-            continue_final_message: continues,
-            reasoning,
-        };
+        let render = crate::template::RenderOptions::for_request(options, continues);
         let vars = &options.chat_template_kwargs;
         // A rendered chat template already contains every special token
         // (including BOS), so the tokenizer must not add them again.
