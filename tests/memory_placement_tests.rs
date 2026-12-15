@@ -525,6 +525,29 @@ fn placed_load_rejects_foreign_expert_device() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn whole_model_prefetch_preserves_expert_readahead() {
+    let dir = common::model_dir("expert-readahead");
+    let model = dir.join("model.gguf");
+    common::write_tiny_qwen3moe_quantized_gguf(&model);
+    let path = model.canonicalize().unwrap();
+    for pin in [false, true] {
+        let opts = EngineOptions::with_n_ctx(64)
+            .backend(joshua::ComputeBackend::Cpu)
+            .prefetch_whole_model(!pin)
+            .pin_hot_weights(pin);
+        let _engine = Engine::with_options(&model, opts).unwrap();
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut flags = smaps.split(path.to_str().unwrap()).skip(1).map(|region| {
+            region.lines().find_map(|line| line.strip_prefix("VmFlags:")).unwrap()
+        }).peekable();
+        assert!(flags.peek().is_some(), "missing model mapping");
+        assert_eq!(flags.any(|f| f.split_whitespace().any(|v| v == "rr")), pin);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The engine loads a weight-sharing model once and derives every session
 /// from that template: two conversations in flight leave the template
 /// shared by their pooled sessions, and the expert device follows the

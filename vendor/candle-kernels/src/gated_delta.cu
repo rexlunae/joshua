@@ -1,0 +1,40 @@
+#include <cuda_runtime.h>
+
+static __device__ float delta_madd(float x, float y, float z, bool fused) {
+    return fused ? fmaf(x, y, z) : __fadd_rn(__fmul_rn(x, y), z);
+}
+
+// Each thread owns one column of S. Adjacent threads access adjacent
+// elements; the two dot products follow the host kernels' key-row order.
+extern "C" __global__ void gated_delta_f32(
+    const float *q, const float *k, const float *v, const float *decays,
+    const float *beta, const float *prev, float *next, float *out,
+    size_t tokens, size_t nk, size_t nv, size_t dk, size_t dv,
+    size_t v_stride, size_t fused_cols, unsigned tiled, float scale) {
+    const size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col >= nv * dv) return;
+    const size_t h = col / dv;
+    const size_t kh = tiled ? h % nk : h / (nv / nk);
+    const size_t base = h * dk * dv + col % dv;
+    const bool fused = col % dv < fused_cols;
+    for (size_t t = 0; t < tokens; ++t) {
+        const size_t key = (t * nk + kh) * dk;
+        const size_t gate = t * nv + h;
+        const float decay = decays[gate];
+        float dot = 0.f;
+        for (size_t i = 0; i < dk; ++i) {
+            const float s = __fmul_rn(prev[base + i * dv], decay);
+            dot = delta_madd(s, k[key + i], dot, fused);
+        }
+        const float u = beta[gate] * (v[t * v_stride + col] - dot);
+        float y = 0.f;
+        for (size_t i = 0; i < dk; ++i) {
+            const size_t idx = base + i * dv;
+            const float s = delta_madd(k[key + i], u, __fmul_rn(prev[idx], decay), fused);
+            next[idx] = s;
+            y = delta_madd(s, __fmul_rn(q[key + i], scale), y, fused);
+        }
+        out[t * nv * dv + col] = y;
+        prev = next;
+    }
+}

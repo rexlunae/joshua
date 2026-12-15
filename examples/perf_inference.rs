@@ -1,7 +1,7 @@
-//! End-to-end CPU inference timing and full-logit capture on real GGUFs.
-//! Usage: perf_inference MODEL TOKENIZER PROMPT TOKENS DECODE REPEATS OUTPUT THREADS
-//! Timings exclude tokenization and logit file I/O. Each repeat starts with
-//! an empty cache; decode uses the model's greedy tokens, never fixed routes.
+//! End-to-end inference timing and full-logit capture on real GGUFs.
+//! Usage: perf_inference MODEL TOKENIZER PROMPT TOKENS DECODE REPEATS OUTPUT THREADS [cuda [CACHE_MIB]]
+//! Timings exclude tokenization and logit file I/O. Repeats clear KV and
+//! recurrent state but keep the expert cache warm. Decode uses greedy tokens.
 
 use std::io::{Cursor, Write};
 use std::sync::Arc;
@@ -13,8 +13,8 @@ use joshua::model::QuantizedModel;
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     anyhow::ensure!(
-        args.len() == 8,
-        "usage: perf_inference MODEL TOKENIZER PROMPT TOKENS DECODE REPEATS OUTPUT THREADS"
+        args.len() == 8 || ((9..=10).contains(&args.len()) && args[8] == "cuda"),
+        "usage: perf_inference MODEL TOKENIZER PROMPT TOKENS DECODE REPEATS OUTPUT THREADS [cuda [CACHE_MIB]]"
     );
     let tokens: usize = args[3].parse()?;
     let decode: usize = args[4].parse()?;
@@ -45,16 +45,41 @@ fn main() -> anyhow::Result<()> {
     let mmap = Arc::new(unsafe { memmap2::Mmap::map(&file)? });
     let mut cursor = Cursor::new(&mmap[..]);
     let content = joshua::gguf_ext::read_header(&mut cursor)?.to_candle_content()?;
-    let dev = Device::Cpu;
+    let dev = if args.len() > 8 {
+        Device::new_cuda(0)?
+    } else {
+        Device::Cpu
+    };
+    let cache = args
+        .get(9)
+        .map(|s| s.parse::<u64>())
+        .transpose()?
+        .map(|n| {
+            n.checked_mul(1 << 20)
+                .ok_or_else(|| anyhow::anyhow!("cache size overflow"))
+        })
+        .transpose()?;
     let start = Instant::now();
-    let mut model = QuantizedModel::from_gguf_mmap(
+    let mut model = QuantizedModel::from_gguf_mmap_placed(
         content,
         &mut cursor,
         &dev,
+        &Device::Cpu,
         Some(Arc::clone(&mmap)),
         None,
         tokens + decode + 16,
+        cache,
+        joshua::placement::EngramTier::Auto,
     )?;
+    if let Some(report) = model.device_expert_cache() {
+        let (num, den) = joshua::residency::HOT_SET_SHARE;
+        model.set_pin_hot_experts(report.slots * num / den);
+    } else {
+        anyhow::ensure!(
+            cache.unwrap_or(0) == 0,
+            "requested VRAM expert cache is unavailable"
+        );
+    }
     println!(
         "load_s={:.6} threads={threads} prefill={tokens} decode={decode}",
         start.elapsed().as_secs_f64()
@@ -65,6 +90,7 @@ fn main() -> anyhow::Result<()> {
         anyhow::ensure!(model.clear_kv_cache(), "model cannot clear its cache");
         let start = Instant::now();
         let mut logits = model.forward(&input, 0)?;
+        dev.synchronize()?;
         let prefill_s = start.elapsed().as_secs_f64();
         let mut captures = vec![logits.flatten_all()?.to_vec1::<f32>()?];
         let mut generated = Vec::with_capacity(decode);
@@ -78,11 +104,15 @@ fn main() -> anyhow::Result<()> {
             generated.push(next);
             let input = Tensor::new(&[next], &dev)?.reshape((1, 1))?;
             logits = model.forward(&input, tokens + step)?;
+            dev.synchronize()?;
             decode_s += start.elapsed().as_secs_f64();
             captures.push(logits.flatten_all()?.to_vec1::<f32>()?);
         }
         println!("repeat={repeat} prefill_s={prefill_s:.6} decode_s={decode_s:.6} prefill_tps={:.3} decode_tps={:.3} ids={generated:?}",
             tokens as f64 / prefill_s, decode as f64 / decode_s);
+        if let Some(report) = model.device_expert_cache() {
+            println!("cumulative_cache={report:?}");
+        }
         for capture in captures {
             for value in capture {
                 output.write_all(&value.to_le_bytes())?;

@@ -200,6 +200,49 @@ fn qwen_recurrent_verify_rollback_matches_incremental_decode() {
     }
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_delta_verify_and_snapshot_continue_like_plain_decode() -> anyhow::Result<()> {
+    let dev = Device::new_cuda(0)?;
+    for &(arch, recurrent) in ARCHES {
+        if !recurrent {
+            continue;
+        }
+        let dir = common::model_dir(&format!("cuda-delta-{arch}"));
+        let path = dir.join("model.gguf");
+        common::write_tiny_qwen_gguf(&path, arch);
+        let mut file = std::fs::File::open(&path)?;
+        let ct = joshua::gguf_ext::read_header(&mut file)?.to_candle_content()?;
+        let mut model = joshua::model::QuantizedModel::from_gguf_mmap_placed(
+            ct, &mut file, &dev, &Device::Cpu, None, None, 16, None, joshua::EngramTier::Auto,
+        )?;
+        let mut reference = load(&path);
+        let tokens = [1u32, 4, 2, 7, 5, 9];
+        common::logits_dev(&mut model, &tokens[..2], 0, &dev)?;
+        let bytes = model.state_bytes();
+        let parked = model.snapshot(2, 2, &Device::Cpu)?.unwrap();
+        assert_eq!(parked.bytes(), bytes);
+        let input = Tensor::new(&tokens[2..], &dev)?.unsqueeze(0)?;
+        let all = model.forward_all_logits(&input, 2)?;
+        assert_eq!(all.dims(), [1, 4, 16]);
+        let rows = all.squeeze(0)?.to_vec2::<f32>()?;
+        for (i, &token) in tokens.iter().enumerate() {
+            let want = logits(&mut reference, &[token], i);
+            if i >= 2 {
+                assert_close(&rows[i - 2], &want, 1e-4, arch);
+            }
+        }
+        assert!(model.truncate_kv_cache(4)?);
+        let got = common::logits_dev(&mut model, &[6], 4, &dev)?;
+        assert!(model.restore_snapshot(parked)?);
+        common::logits_dev(&mut model, &tokens[2..4], 2, &dev)?;
+        let want = common::logits_dev(&mut model, &[6], 4, &dev)?;
+        assert_close(&got, &want, 1e-4, arch);
+        std::fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
 /// reuse, speculative rollback); recurrent models report that they cannot
 /// and refuse rather than silently keeping stale state.
 ///

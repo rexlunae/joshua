@@ -15,10 +15,9 @@
 //! How much of the model is resident up front is a choice:
 //!
 //! * [`EngineOptions::prefetch_whole_model`] issues a best-effort
-//!   `MADV_WILLNEED` over the whole mapping at load, so a model that fits in
-//!   RAM is fully resident in the page cache before the first request and
-//!   inference never re-reads weights from disk.  This is the CLI default
-//!   whenever the model file fits in RAM.
+//!   `MADV_WILLNEED` over the whole mapping at load. The kernel may warm
+//!   only part of it, so normal readahead stays enabled. This is the CLI
+//!   default whenever the model file fits in RAM.
 //! * Without it, nothing is read until inference touches a weight: pages
 //!   fault in on first use and the kernel evicts them under memory pressure
 //!   like any clean file-backed page.  The mapping is never hinted
@@ -308,11 +307,9 @@ pub struct EngineOptions {
     /// Prefetch the whole model file into the OS page cache at load.
     ///
     /// Issues a best-effort `MADV_WILLNEED` over the entire mapping right
-    /// after it is created, so a model that fits in RAM is fully resident
-    /// before the first request: inference never re-reads weights from disk,
-    /// and engine clones all share the same cached pages.  The prefetch is
-    /// advisory — under memory pressure the kernel evicts clean pages and the
-    /// next access re-faults them, exactly as if nothing had been prefetched.
+    /// after it is created. The OS can limit the amount it reads ahead or
+    /// evict clean pages under memory pressure. Engine clones share the
+    /// same cached pages.
     ///
     /// Right for models whose file fits comfortably in RAM; wasteful for
     /// models far larger than RAM, where the whole file could never be
@@ -415,6 +412,8 @@ pub struct EngineOptions {
     /// from the device's free memory, [`VramExpertCache::Bytes(n)`] fixes the
     /// budget, and [`VramExpertCache::Disabled`] (`--vram-expert-cache 0`) is
     /// the explicit opt-out (all routed experts stay on the host).
+    /// On CUDA, `qwen4exp` with host experts only opts in via `Auto` or
+    /// `Bytes`; the cache holds Q4_K gate/up pairs, not down projections.
     pub device_expert_cache: VramExpertCache,
     /// Tier-3 NVMe/SSD staging slab over the routed experts (`--ssd-expert-cache`):
     /// a bounded host-RAM slab that `pread(2)`-streams a hot subset of the
@@ -2355,14 +2354,9 @@ impl Engine {
         let byte_level_decode = tokenizer_is_byte_level(&tokenizer_path)?;
         // Map the GGUF file into memory using the configured backing.
         //
-        // Hot-weight pinning applies per-range advice after the header is
-        // parsed below, and whole-model prefetch replaces the blanket hint
-        // entirely, so both ask map_model to skip the blanket random/sequential
-        // hint (which would otherwise keep "free after use" semantics on the
-        // very ranges we want to keep resident).
-        let hot_pinning = options.pin_hot_weights
-            || options.mlock_hot_weights != MlockMode::Off
-            || options.prefetch_whole_model;
+        // Whole-model prefetch alone must not also set MADV_RANDOM on
+        // experts: the kernel can cap WILLNEED at its readahead window.
+        let hot_pinning = options.pin_hot_weights || options.mlock_hot_weights != MlockMode::Off;
         let (mmap, model_file) = map_model(
             &gguf_path,
             options.huge_pages,
@@ -2529,14 +2523,14 @@ impl Engine {
 
         // Prefetch and/or lock the always-touched weights, and advise random
         // access on routed experts, when requested.
-        if hot_pinning {
+        if hot_pinning || options.prefetch_whole_model {
             if matches!(options.huge_pages, HugePages::Explicit(_)) {
                 tracing::warn!(
                     "ignoring hot-weight pinning and whole-model prefetch: explicit huge pages \
                      already copy the whole model into anonymous RAM, so every range is \
                      resident. Use --huge-pages transparent (or none) for either to matter."
                 );
-            } else {
+            } else if hot_pinning {
                 // Collect all non-PLE shards so `--mlock-weight-budget` and
                 // `RLIMIT_MEMLOCK` are enforced across the whole model rather
                 // than per shard.
@@ -3139,12 +3133,9 @@ impl Engine {
                 // that cannot fit falls back to plain decoding instead of
                 // leaving the target unable to upload.
                 let draft_bytes = crate::draft_model::resident_bytes(path).unwrap_or(0);
-                // Where the target's experts really live: the Qwen and
-                // deepseek2 loaders upload the pool to a non-CPU expert
-                // device and build any cache there too (a CPU expert device
-                // keeps both on the host); deepseek4 keeps the pool mapped on
-                // the host and puts only a non-empty cache on an accelerator
-                // with its IQ2_XXS kernels.
+                // Qwen4 can cache gate/up on the dense CUDA device while
+                // keeping the expert pool on the host. Count the requested
+                // budget conservatively before the loader checks block types.
                 let accel = |d: &Device| d.is_opencl() || d.is_sycl() || d.is_vulkan() || d.is_cuda();
                 let ds4 = a.is_deepseek4();
                 let cache = device_expert_cache.filter(|&b| b > 0);
@@ -3152,7 +3143,8 @@ impl Engine {
                 let cache_on_device = if ds4 {
                     cache.filter(|_| accel(&expert_device) || accel(&dense_device))
                 } else {
-                    cache.filter(|_| !expert_device.is_cpu())
+                    cache.filter(|_| !expert_device.is_cpu()
+                        || (a == Architecture::Qwen4Exp && dense_device.is_cuda()))
                 };
                 let target_bytes = crate::placement::target_device_weight_bytes(
                     footprint.dense_upper,
@@ -8063,8 +8055,7 @@ fn load_image_bytes(source: &str) -> Result<Vec<u8>> {
 /// `per_range_advice` skips the blanket hint: the caller (hot-weight pinning)
 /// applies per-range advice after parsing the header.  `prefetch_whole` asks
 /// the kernel to pull the whole file into the page cache right after mapping
-/// (a single `MADV_WILLNEED`); it implies `per_range_advice` (the blanket
-/// hint is pointless once every page is being read in anyway).
+/// (a single `MADV_WILLNEED`); either option skips the blanket hint.
 fn map_model(
     path: &Path,
     huge: HugePages,
@@ -8221,10 +8212,7 @@ fn advise_transparent_huge_pages(mmap: &Mmap) {
         advise_transparent_huge_pages(&mmap);
     }
 
-    // Prefetch the whole model into the page cache so it is resident before
-    // the first request.  A single whole-mapping `MADV_WILLNEED`: the kernel
-    // streams the file in behind the load, and clean pages stay evictable
-    // under memory pressure, so this is advisory and never blocks for long.
+    // Request whole-file prefetch without forcing every page into RAM.
     #[cfg(unix)]
     if prefetch_whole {
         match mmap.advise(memmap2::Advice::WillNeed) {

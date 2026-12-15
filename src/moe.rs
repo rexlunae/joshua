@@ -544,18 +544,39 @@ pub fn dispatch_decode_with<E: Expert>(
     k: usize,
     forward_expert: ResidencyForward<'_>,
 ) -> Result<(Tensor, Vec<u32>)> {
-    let ids: Vec<u32> = topk_idx.flatten_all()?.to_vec1()?; // [k] — the one host sync
-    let out_device = x2.device().clone();
-    let x2 = on_device(x2, expert_device)?;
     let default_fwd = |e: usize, x: &Tensor| experts[e].forward(x);
     let fwd = forward_expert.unwrap_or(&default_fwd);
-    let mut outs = Vec::with_capacity(k);
+    dispatch_decode_rows(
+        arch, experts.len(), x2, topk_idx, weights, k,
+        |ids| {
+            let x = on_device(x2, expert_device)?;
+            let mut outs = Vec::with_capacity(k);
+            for &e in ids {
+                outs.push(fwd(e as usize, &x)?);
+            }
+            Ok(outs)
+        },
+    )
+}
+
+/// The row executor receives validated ids and must return one output per
+/// slot, in route order (including duplicates). Reduce on the original device.
+pub(crate) fn dispatch_decode_rows(
+    arch: &str,
+    n_experts: usize,
+    x2: &Tensor,
+    topk_idx: &Tensor,
+    weights: &Tensor,
+    k: usize,
+    rows: impl FnOnce(&[u32]) -> Result<Vec<Tensor>>,
+) -> Result<(Tensor, Vec<u32>)> {
+    let ids: Vec<u32> = topk_idx.flatten_all()?.to_vec1()?;
     for (s, &e) in ids.iter().enumerate() {
-        check_expert_id(arch, e as usize, experts.len(), 0, s)?;
-        outs.push(fwd(e as usize, &x2)?); // [1, h] each
+        check_expert_id(arch, e as usize, n_experts, 0, s)?;
     }
+    let outs = rows(&ids)?;
     let out = Tensor::stack(&outs, 0)?; // [k, 1, h]
-    let out = on_device(&out, &out_device)?;
+    let out = on_device(&out, x2.device())?;
     let w = weights.reshape((k, 1, 1))?; // [k, 1, 1]
     let y = out.broadcast_mul(&w)?.sum(0)?; // [1, h]
     Ok((y, ids))

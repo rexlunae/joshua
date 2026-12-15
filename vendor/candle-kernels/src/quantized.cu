@@ -931,6 +931,43 @@ static inline __device__ void get_scale_min_k4(int j, const uint8_t * q, uint8_t
         m = (q[j+4] >>  4) | ((q[j-0] >> 6) << 4);
     }
 }
+
+// Up to eight routed gate/up pairs, passed by value so a decode step needs
+// neither a pointer-table upload nor a separate launch for every projection.
+struct q4k_pairs {
+    const block_q4_K *weights[16];
+};
+
+extern "C" __global__ void q4k_pairs_f32(
+    q4k_pairs pairs, const float *x, float *out, size_t rows, size_t blocks) {
+    // Match the host AVX-512 dot: 16 independent f32 accumulators, then
+    // the same tree reduction. In particular, do not quantize x to Q8_1.
+    const int lane = threadIdx.x % 16;
+    const size_t row = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) / 16;
+    if (row >= rows) return;
+    const block_q4_K *w = pairs.weights[blockIdx.y] + row * blocks;
+    float acc = 0.f;
+    for (size_t b = 0; b < blocks; ++b) {
+        const float d = __low2half(w[b].dm);
+        const float dm = __high2half(w[b].dm);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            uint8_t sc, m;
+            get_scale_min_k4(j, w[b].scales, sc, m);
+            #pragma unroll
+            for (int i = 0; i < 32; i += 16) {
+                const uint8_t q = w[b].qs[(j / 2) * 32 + i + lane];
+                const float val = fmaf(float((q >> (4 * (j % 2))) & 15), d * sc, -(dm * m));
+                acc = fmaf(x[b * QK_K + j * 32 + i + lane], val, acc);
+            }
+        }
+    }
+    const unsigned mask = __activemask();
+    #pragma unroll
+    for (int step = 8; step > 0; step /= 2)
+        acc += __shfl_down_sync(mask, acc, step, 16);
+    if (!lane) out[blockIdx.y * rows + row] = acc;
+}
 #endif
 
 template<typename dst_t>

@@ -354,6 +354,25 @@ Qwen-family MoE or `deepseek2` model live:
 | `device` | Upload the experts too — the whole model must fit.  For `deepseek4` on OpenCL: run them from a bounded VRAM cache instead (sized as `--vram-expert-cache auto` unless a budget is given; see [`docs/accelerator-backends.md`](docs/accelerator-backends.md)). |
 | `host` | Keep the experts in host RAM, borrowed in place from the mapping and run on the CPU SIMD expert kernels (with the hot-expert cache and prefetch machinery active); only the dense set goes to the GPU.  Each MoE layer moves its activations across once in each direction. |
 
+On x86-64, Qwen-family models with Q4_K/Q6_K host experts run a token's
+selected experts together on the CPU matmul pool. The GPU still waits for
+their outputs at each layer. To distinguish cold page faults from steady
+decode, use `JOSHUA_PROFILE=1 joshua bench --model MODEL --device cuda
+--expert-placement host --runs 3` and compare the first run with the repeats.
+
+On CUDA, Qwen hybrid models keep the DeltaNet matrices on the GPU. Only the
+small decay vector goes through host `expf` to preserve host rounding. Allow
+60 MiB per live set of recurrent matrices on Qwen4-35B-A3B, including any
+saved prefix checkpoints; a verification pass also retains its starting state.
+
+For mmap-backed `qwen4exp` with CUDA dense layers and AVX-512 host experts,
+add `--expert-placement host --vram-expert-cache 2048` to cache up to 2 GiB of
+Q4_K gate/up pairs across all layers and sessions. This is opt-in; `auto`
+as the cache size uses the remaining VRAM budget. Single-token decode batches
+the cached projections on CUDA while misses run on the CPU. SwiGLU, down
+projections and batched expert prefill stay on the CPU. Unsupported layouts
+or budgets smaller than one pair keep the host path. Use `0` for a control.
+
 `--vram-budget <MiB>` (or `JOSHUA_VRAM_BUDGET`) states the memory the model
 may use when there is no probe (Metal's unified memory, OpenCL, Vulkan) or
 when the card is shared.  Placement can only move the routed experts: the
@@ -1118,7 +1137,7 @@ the model into dense and expert ranges that are treated differently:
 
 | Flag | Effect |
 |---|---|
-| `--prefetch-model` | Prefetches the **whole file** into the page cache at load (`MADV_WILLNEED`), so a model that fits in RAM is fully resident before the first request and inference never re-reads weights from disk.  **Auto-on when the model file fits in RAM**; `--prefetch-model=false` forces it off. |
+| `--prefetch-model` | Requests whole-file prefetch at load (`MADV_WILLNEED`). The OS may warm only part of the file, so this option alone leaves normal readahead enabled for expert weights. **Auto-on when the model file fits in RAM**; `--prefetch-model=false` forces it off. |
 | `--pin-hot-weights` | For models larger than RAM: prefetches only the dense ranges (`MADV_WILLNEED`) at load and advises `MADV_RANDOM` on expert ranges, so the per-token working set is resident before the first request while experts page in on demand.  **Auto-on when the model file is larger than RAM**; `--pin-hot-weights=false` forces it off. |
 | `--mlock-hot-weights` | Additionally `mlock(2)`s the dense ranges for a hard residency guarantee.  `=required` fails the load when the memlock limit is too low; the default (`on`) warns once and degrades to advisory pinning. |
 | `--lazy-weights` | The blanket random-access hint for the whole mapping — no readahead at all.  Mostly superseded by `--pin-hot-weights`, kept for the truly-RAM-starved case. |

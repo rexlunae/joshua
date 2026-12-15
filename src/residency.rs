@@ -356,9 +356,17 @@ mod tests {
 /// gate/up/down]` or deepseek4's IQ2/Q2_K device experts).  The slot pool
 /// treats it as an opaque, byte-sized payload.
 pub trait DeviceExpertSlot: Send + Sync + 'static {
-
     /// Bytes this slot occupies on the device (for LRU byte accounting).
     fn device_bytes(&self) -> u64;
+
+    /// Whether dispatch holds the lookup handle through a blocking readback.
+    /// These slots can be freed on eviction, but not while still borrowed.
+    fn held_through_readback() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
 }
 
 /// Largest share of a [`DeviceResidency`] pool's slots the protected hot set
@@ -413,7 +421,9 @@ pub struct DeviceResidencyStats {
 /// dispatch parks its own payload handles the same way with
 /// [`DeviceResidency::retire`].  The list is bounded: past
 /// [`RETIRED_MAX`] entries the oldest are freed regardless (by then their
-/// commands are long done on any runtime).
+/// commands are long done on any runtime). A dispatch that holds its lookup
+/// handle through readback instead keeps the slot charged until it is idle
+/// and needs no retire list.
 ///
 /// Best-effort like every residency backend: an upload or slot-allocation
 /// failure degrades that expert to the host path (the caller falls back when
@@ -459,6 +469,12 @@ struct Slot<T> {
     /// new generation, so a deferred action taken against the old one
     /// (the host-page release) can tell it is stale.
     generation: u64,
+}
+
+impl<T: DeviceExpertSlot> Slot<T> {
+    fn reading_back(&self) -> bool {
+        T::held_through_readback() && Arc::strong_count(&self.payload) > 1
+    }
 }
 
 impl<T: DeviceExpertSlot> DeviceResidency<T> {
@@ -522,6 +538,7 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
             .slots
             .iter()
             .filter(|(k, _)| !st.hot.contains(k) && !st.leased.contains(k))
+            .filter(|(_, s)| !s.reading_back())
             .map(|(k, s)| (*k, s.last_used, s.bytes))
             .collect();
         victims.sort_unstable_by_key(|(_, last_used, _)| *last_used);
@@ -617,6 +634,9 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
     /// hands over the handles it looked up once its launches are enqueued,
     /// so a concurrent eviction can never free a buffer those launches read.
     pub fn retire(&self, payload: Arc<T>) {
+        if T::held_through_readback() {
+            return;
+        }
         // Same as `retire_all` for one payload, without the per-call
         // single-element `Vec`.
         let mut r = self.retired.lock().unwrap_or_else(|p| p.into_inner());
@@ -630,7 +650,7 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
     }
 
     fn retire_all(&self, payloads: Vec<Arc<T>>) {
-        if payloads.is_empty() {
+        if payloads.is_empty() || T::held_through_readback() {
             return;
         }
         let overflow = {
@@ -790,17 +810,18 @@ impl<T: DeviceExpertSlot> ExpertResidency for DeviceResidency<T> {
     fn release(&self, layer: u32, expert: u32) {
         let removed = {
             let mut st = self.lock();
-            if st.leased.contains(&(layer, expert)) {
-                // Under a `with_lease` callback: it goes at the next churn.
+            let key = (layer, expert);
+            if st.leased.contains(&key) || st.slots.get(&key).is_some_and(Slot::reading_back) {
+                // A lease or readback still needs it; retry at the next eviction.
                 return;
             }
-            let s = st.slots.remove(&(layer, expert));
+            let s = st.slots.remove(&key);
             if let Some(s) = &s {
                 st.used_bytes = st.used_bytes.saturating_sub(s.bytes);
             }
             s
         };
-        // Freed at the next `reclaim`, outside the lock (see the type docs).
+        // Retire or free outside the lock.
         if let Some(s) = removed {
             self.retire(s.payload);
         }
@@ -2224,6 +2245,29 @@ mod device_pool_tests {
             r.acquire(0, e);
         }
         assert!(r.retired_len() <= RETIRED_MAX, "bounded: {}", r.retired_len());
+    }
+
+    #[test]
+    fn blocking_readback_keeps_in_use_slots_charged_until_drop() {
+        struct Blocking;
+        impl DeviceExpertSlot for Blocking {
+            fn device_bytes(&self) -> u64 {
+                10
+            }
+            fn held_through_readback() -> bool {
+                true
+            }
+        }
+        let r = DeviceResidency::new(10, 10, Arc::new(|_, _| Some(Arc::new(Blocking))));
+        r.acquire(0, 0);
+        let held = r.lookup(0, 0).unwrap();
+        r.release(0, 0);
+        r.acquire(1, 0);
+        assert!(r.contains(0, 0) && !r.contains(1, 0));
+        drop(held);
+        r.acquire(1, 0);
+        assert!(r.contains(1, 0) && !r.contains(0, 0));
+        assert_eq!(r.retired_len(), 0);
     }
 
     /// A payload larger than its reservation is settled at its real size and

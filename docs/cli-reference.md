@@ -162,7 +162,7 @@ Options:
           [env: JOSHUA_LAZY_WEIGHTS=]
 
       --prefetch-model [<PREFETCH_MODEL>]
-          Prefetch the whole model file into the OS page cache at load (MADV_WILLNEED), so a model that fits in RAM is fully resident before the first request and inference never re-reads weights from disk.  Defaults to on when the model file fits in RAM; pass `--prefetch-model=false` to force it off
+          Request whole-file prefetch at load (MADV_WILLNEED). The OS may read only part of the file; this does not guarantee residency. Defaults to on when the model file fits in RAM; pass `--prefetch-model=false` to force it off
           
           [env: JOSHUA_PREFETCH_MODEL=]
           [possible values: true, false]
@@ -185,7 +185,7 @@ Options:
           [env: JOSHUA_EXPERT_CACHE=]
 
       --vram-expert-cache <VRAM_EXPERT_CACHE>
-          Size the bounded VRAM expert cache (#62): upload a hot subset of the routed experts to the accelerator.  `auto` derives the device byte budget at load (device free − dense − headroom − KV); a number is a fixed MiB budget; `0` disables (all experts stay on the host). Unset (the default), `--expert-placement auto` engages the cache itself where the leftover device memory is worth it (#110)
+          Size the bounded VRAM expert cache (#62): upload a hot subset of the routed experts to the accelerator.  `auto` derives the device byte budget at load (device free − dense − headroom − KV); a number is a fixed MiB budget; `0` disables (all experts stay on the host). Unset (the default), `--expert-placement auto` engages the cache itself where the leftover device memory is worth it (#110). For mmap qwen4exp on CUDA with AVX-512 host experts, explicitly set `auto` or MiB to cache Q4_K gate/up projections during decode
           
           [env: JOSHUA_VRAM_EXPERT_CACHE=]
 
@@ -592,7 +592,7 @@ Options:
           [env: JOSHUA_LAZY_WEIGHTS=]
 
       --prefetch-model [<PREFETCH_MODEL>]
-          Prefetch the whole model file into the OS page cache at load (MADV_WILLNEED), so a model that fits in RAM is fully resident before the first request and inference never re-reads weights from disk.  Defaults to on when the model file fits in RAM; pass `--prefetch-model=false` to force it off
+          Request whole-file prefetch at load (MADV_WILLNEED). The OS may read only part of the file; this does not guarantee residency. Defaults to on when the model file fits in RAM; pass `--prefetch-model=false` to force it off
           
           [env: JOSHUA_PREFETCH_MODEL=]
           [possible values: true, false]
@@ -615,7 +615,7 @@ Options:
           [env: JOSHUA_EXPERT_CACHE=]
 
       --vram-expert-cache <VRAM_EXPERT_CACHE>
-          Size the bounded VRAM expert cache (#62): upload a hot subset of the routed experts to the accelerator.  `auto` derives the device byte budget at load (device free − dense − headroom − KV); a number is a fixed MiB budget; `0` disables (all experts stay on the host). Unset (the default), `--expert-placement auto` engages the cache itself where the leftover device memory is worth it (#110)
+          Size the bounded VRAM expert cache (#62): upload a hot subset of the routed experts to the accelerator.  `auto` derives the device byte budget at load (device free − dense − headroom − KV); a number is a fixed MiB budget; `0` disables (all experts stay on the host). Unset (the default), `--expert-placement auto` engages the cache itself where the leftover device memory is worth it (#110). For mmap qwen4exp on CUDA with AVX-512 host experts, explicitly set `auto` or MiB to cache Q4_K gate/up projections during decode
           
           [env: JOSHUA_VRAM_EXPERT_CACHE=]
 
@@ -782,7 +782,7 @@ Options:
           [env: JOSHUA_LAZY_WEIGHTS=]
 
       --prefetch-model [<PREFETCH_MODEL>]
-          Prefetch the whole model file into the OS page cache at load (MADV_WILLNEED), so a model that fits in RAM is fully resident before the first request and inference never re-reads weights from disk.  Defaults to on when the model file fits in RAM; pass `--prefetch-model=false` to force it off
+          Request whole-file prefetch at load (MADV_WILLNEED). The OS may read only part of the file; this does not guarantee residency. Defaults to on when the model file fits in RAM; pass `--prefetch-model=false` to force it off
           
           [env: JOSHUA_PREFETCH_MODEL=]
           [possible values: true, false]
@@ -805,7 +805,7 @@ Options:
           [env: JOSHUA_EXPERT_CACHE=]
 
       --vram-expert-cache <VRAM_EXPERT_CACHE>
-          Size the bounded VRAM expert cache (#62): upload a hot subset of the routed experts to the accelerator.  `auto` derives the device byte budget at load (device free − dense − headroom − KV); a number is a fixed MiB budget; `0` disables (all experts stay on the host). Unset (the default), `--expert-placement auto` engages the cache itself where the leftover device memory is worth it (#110)
+          Size the bounded VRAM expert cache (#62): upload a hot subset of the routed experts to the accelerator.  `auto` derives the device byte budget at load (device free − dense − headroom − KV); a number is a fixed MiB budget; `0` disables (all experts stay on the host). Unset (the default), `--expert-placement auto` engages the cache itself where the leftover device memory is worth it (#110). For mmap qwen4exp on CUDA with AVX-512 host experts, explicitly set `auto` or MiB to cache Q4_K gate/up projections during decode
           
           [env: JOSHUA_VRAM_EXPERT_CACHE=]
 
@@ -963,7 +963,7 @@ Options:
           [env: JOSHUA_LAZY_WEIGHTS=]
 
       --prefetch-model [<PREFETCH_MODEL>]
-          Prefetch the whole model file into the OS page cache at load (MADV_WILLNEED), so a model that fits in RAM is fully resident before the first request and inference never re-reads weights from disk.  Defaults to on when the model file fits in RAM; pass `--prefetch-model=false` to force it off
+          Request whole-file prefetch at load (MADV_WILLNEED). The OS may read only part of the file; this does not guarantee residency. Defaults to on when the model file fits in RAM; pass `--prefetch-model=false` to force it off
           
           [env: JOSHUA_PREFETCH_MODEL=]
           [possible values: true, false]
@@ -986,7 +986,7 @@ Options:
           [env: JOSHUA_EXPERT_CACHE=]
 
       --vram-expert-cache <VRAM_EXPERT_CACHE>
-          Size the bounded VRAM expert cache (#62): upload a hot subset of the routed experts to the accelerator.  `auto` derives the device byte budget at load (device free − dense − headroom − KV); a number is a fixed MiB budget; `0` disables (all experts stay on the host). Unset (the default), `--expert-placement auto` engages the cache itself where the leftover device memory is worth it (#110)
+          Size the bounded VRAM expert cache (#62): upload a hot subset of the routed experts to the accelerator.  `auto` derives the device byte budget at load (device free − dense − headroom − KV); a number is a fixed MiB budget; `0` disables (all experts stay on the host). Unset (the default), `--expert-placement auto` engages the cache itself where the leftover device memory is worth it (#110). For mmap qwen4exp on CUDA with AVX-512 host experts, explicitly set `auto` or MiB to cache Q4_K gate/up projections during decode
           
           [env: JOSHUA_VRAM_EXPERT_CACHE=]
 

@@ -312,10 +312,9 @@ struct ModelLoadArgs {
     /// so pages fault in only as weights are genuinely touched.
     #[arg(long, env = "JOSHUA_LAZY_WEIGHTS", default_value_t = false)]
     lazy_weights: bool,
-    /// Prefetch the whole model file into the OS page cache at load
-    /// (MADV_WILLNEED), so a model that fits in RAM is fully resident
-    /// before the first request and inference never re-reads weights from
-    /// disk.  Defaults to on when the model file fits in RAM; pass
+    /// Request whole-file prefetch at load (MADV_WILLNEED). The OS may
+    /// read only part of the file; this does not guarantee residency.
+    /// Defaults to on when the model file fits in RAM; pass
     /// `--prefetch-model=false` to force it off.
     #[arg(long, env = "JOSHUA_PREFETCH_MODEL", num_args = 0..=1, default_missing_value = "true")]
     prefetch_model: Option<bool>,
@@ -341,6 +340,8 @@ struct ModelLoadArgs {
     /// fixed MiB budget; `0` disables (all experts stay on the host).
     /// Unset (the default), `--expert-placement auto` engages the cache
     /// itself where the leftover device memory is worth it (#110).
+    /// For mmap qwen4exp on CUDA with AVX-512 host experts, explicitly set
+    /// `auto` or MiB to cache Q4_K gate/up projections during decode.
     #[arg(long, env = "JOSHUA_VRAM_EXPERT_CACHE", value_parser = clap::value_parser!(VramExpertCacheArg))]
     vram_expert_cache: Option<VramExpertCacheArg>,
     /// Size the Tier-3 NVMe/SSD expert staging slab (`--ssd-expert-cache`):
