@@ -2991,6 +2991,26 @@ impl Engine {
             }
             expert_device = Device::Cpu;
         }
+        if can_cache {
+            if let (Some(requested), Some(available)) =
+                (device_expert_cache, vram_cache_leftover)
+            {
+                if requested > available {
+                    return Err(JoshuaError::ModelLoad(format!(
+                        "--vram-expert-cache requests {:.2} GiB, but only {:.2} GiB is available \
+                         after dense weights and device reserves ({}); reduce the cache budget, \
+                         use `auto`, or adjust --vram-budget",
+                        requested as f64 / 2f64.powi(30),
+                        available as f64 / 2f64.powi(30),
+                        if options.device_memory_budget.is_some() {
+                            "--vram-budget"
+                        } else {
+                            "probed free memory"
+                        },
+                    )));
+                }
+            }
+        }
         if device_expert_cache == Some(0) {
             // Resolve the auto-size sentinel, including the legacy Unset policy.
             match vram_cache_leftover {

@@ -45,12 +45,30 @@ fn automatic_cache_requires_a_device_consumer_and_spare_memory() {
         None
     );
     assert_eq!(
+        budget(options.clone().vram_expert_cache(VramExpertCache::Bytes(512 << 20))),
+        Some(512 << 20),
+        "a fixed cache within the available allowance is preserved"
+    );
+    assert_eq!(
         budget(options.clone().device_memory_budget(Some(2 << 30))),
         None
     );
     assert_eq!(
         budget(options.clone().dense_placement(DensePlacement::Cpu)),
         None
+    );
+    let oversized = match Engine::with_options(
+        &dir,
+        options
+            .clone()
+            .vram_expert_cache(VramExpertCache::Bytes(2 << 30)),
+    ) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("a fixed cache larger than the available allowance must be rejected"),
+    };
+    assert!(
+        oversized.contains("only 1.00 GiB is available"),
+        "expected the error to report the remaining cache allowance, got: {oversized}"
     );
 
     common::write_tiny_qwen_gguf(&path, "qwen4exp");
