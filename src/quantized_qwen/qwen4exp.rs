@@ -495,6 +495,132 @@ pub(super) struct Qsa {
     top_k: usize,
 }
 
+/// Rows the raw indexer keys are appended in, so appending a token copies at
+/// most one slab instead of the whole key history (which grew quadratically
+/// over a generation).  Rewinds, forks and row ranges work across slabs.
+const KEY_SLAB_ROWS: usize = 256;
+
+/// The raw indexer keys appended so far, in slabs of up to `KEY_SLAB_ROWS`
+/// rows `[rows, d]`.  `len` is the total number of rows (positions).
+#[derive(Default, Clone)]
+struct KeySlabs {
+    slabs: Vec<Tensor>,
+    len: usize,
+}
+
+impl KeySlabs {
+    fn rows(&self) -> usize {
+        self.len
+    }
+
+    /// Append `new` (`[t, d]`), merging into the last slab when it has room.
+    fn append(&mut self, new: Tensor) -> Result<()> {
+        let t = new.dim(0)?;
+        self.len += t;
+        match self.slabs.last_mut() {
+            Some(last)
+                if t > 0
+                    && last.dim(0)? + t <= KEY_SLAB_ROWS
+                    && last.device().same_device(new.device()) =>
+            {
+                *last = Tensor::cat(&[&*last, &new], 0)?;
+            }
+            _ if t > 0 => self.slabs.push(new),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Rows `[start, start + n)` as one tensor; spans at most two slabs when
+    /// `n <= KEY_SLAB_ROWS`.
+    fn range(&self, start: usize, n: usize) -> Result<Tensor> {
+        if n == 0 || start + n > self.len {
+            candle_core::bail!("key range {start}..{} past the cache ({})", start + n, self.len);
+        }
+        let mut parts = Vec::new();
+        let mut left = n;
+        let mut from = start;
+        for slab in &self.slabs {
+            let rows = slab.dim(0)?;
+            if from >= rows {
+                from -= rows;
+                continue;
+            }
+            let take = left.min(rows - from);
+            parts.push(slab.narrow(0, from, take)?);
+            left -= take;
+            if left == 0 {
+                break;
+            }
+            from = 0;
+        }
+        match parts.len() {
+            0 => candle_core::bail!("empty key range"),
+            1 => Ok(parts.pop().unwrap()),
+            _ => Ok(Tensor::cat(&parts, 0)?),
+        }
+    }
+
+    /// Keep the first `keep` rows in place, compacting a cut boundary slab.
+    fn truncate(&mut self, keep: usize) -> Result<()> {
+        if keep >= self.len {
+            return Ok(());
+        }
+        self.len = keep;
+        let mut at = 0;
+        let mut n_keep = 0;
+        for slab in &self.slabs {
+            let rows = slab.dim(0)?;
+            if at + rows <= keep {
+                n_keep += 1;
+                at += rows;
+            } else {
+                break;
+            }
+        }
+        let rest = keep - at;
+        if rest == 0 {
+            self.slabs.truncate(n_keep);
+        } else {
+            let cut = crate::attention::compact_copy(&self.slabs[n_keep].narrow(0, 0, rest)?)?;
+            self.slabs.truncate(n_keep);
+            self.slabs.push(cut);
+        }
+        Ok(())
+    }
+
+    /// Rows `[0, min(keep, len))` on `device` as a fresh cache (cut rows get
+    /// buffers of their own, see [`crate::attention::rows_on`]).
+    fn fork(&self, keep: usize, device: &Device) -> Result<Self> {
+        use crate::attention::{compact_copy, rows_on};
+        let mut slabs = Vec::new();
+        let mut len = 0;
+        for slab in &self.slabs {
+            if len >= keep {
+                break;
+            }
+            let rows = slab.dim(0)?;
+            let take = rows.min(keep - len);
+            if take == rows {
+                slabs.push(rows_on(slab, rows, device)?);
+            } else {
+                let cut = compact_copy(&slab.narrow(0, 0, take)?)?;
+                slabs.push(if cut.device().same_device(device) {
+                    cut
+                } else {
+                    cut.to_device(device)?
+                });
+            }
+            len += take;
+        }
+        Ok(Self { slabs, len })
+    }
+
+    fn bytes(&self) -> u64 {
+        self.slabs.iter().map(crate::attention::tensor_bytes).sum()
+    }
+}
+
 /// Per-session indexer state of one QSA layer: the raw indexer keys
 /// appended so far, and the pooled block keys of every complete block.
 ///
@@ -507,9 +633,12 @@ pub(super) struct Qsa {
 pub(super) struct QsaCache {
     /// Raw indexer keys `[0, len)`, `len` = positions appended so far.
     /// Rewinds keep the rows beyond the new end, as before.
-    keys: Option<Tensor>,
+    keys: KeySlabs,
     /// Pooled keys of complete blocks `[len / r, d]` (post-norm, post-RoPE).
     pooled: Option<Tensor>,
+    /// `pooled` transposed `[d, blocks]`, built on first use after `pooled`
+    /// changes so a token does not copy the whole pooled table.
+    pooled_t: Option<Tensor>,
     /// Raw-key position the pooled blocks were built from: exactly
     /// `pooled / r` complete blocks, covering positions `[0, pooled_to)`.
     ///
@@ -530,10 +659,7 @@ impl QsaCache {
     pub(super) fn fork(&self, keep: usize, device: &Device) -> Result<Self> {
         use crate::attention::rows_on;
         // Cut rows get buffers of their own (a view keeps the whole tensor).
-        let keys = match &self.keys {
-            Some(k) => Some(rows_on(k, keep, device)?),
-            None => None,
-        };
+        let keys = self.keys.fork(keep, device)?;
         // `pooled_to` is exactly `blocks * ratio` (see `mask`), so the ratio
         // is recovered from the two.
         let (pooled, pooled_to) = match &self.pooled {
@@ -552,6 +678,7 @@ impl QsaCache {
         Ok(Self {
             keys,
             pooled,
+            pooled_t: None,
             pooled_to,
         })
     }
@@ -563,11 +690,7 @@ impl QsaCache {
             *self = Self::default();
             return Ok(());
         }
-        if let Some(k) = self.keys.as_mut() {
-            if k.dim(0)? > keep {
-                *k = k.narrow(0, 0, keep)?;
-            }
-        }
+        self.keys.truncate(keep)?;
         if let Some(p) = self.pooled.as_mut() {
             let blocks = p.dim(0)?;
             if blocks > 0 {
@@ -575,9 +698,11 @@ impl QsaCache {
                 let n = (self.pooled_to.min(keep) / r.max(1)).min(blocks);
                 if n == 0 {
                     self.pooled = None;
+                    self.pooled_t = None;
                     self.pooled_to = 0;
                 } else if n < blocks {
                     *p = p.narrow(0, 0, n)?;
+                    self.pooled_t = None;
                     self.pooled_to = n * r;
                 }
             }
@@ -588,7 +713,9 @@ impl QsaCache {
     /// Bytes the cached keys hold.
     pub(super) fn bytes(&self) -> u64 {
         use crate::attention::tensor_bytes;
-        self.keys.as_ref().map_or(0, tensor_bytes) + self.pooled.as_ref().map_or(0, tensor_bytes)
+        self.keys.bytes()
+            + self.pooled.as_ref().map_or(0, tensor_bytes)
+            + self.pooled_t.as_ref().map_or(0, tensor_bytes)
     }
 }
 
@@ -642,21 +769,14 @@ impl Qsa {
         let (_, t, _) = xs.dims3()?;
         let (r, d, dev) = (self.ratio, self.dim, xs.device());
         let new = self.k_proj.forward(xs)?.reshape((t, d))?;
-        let keys = cache.keys.take();
-        let pooled_prev = cache.pooled.take();
         // A rollback (speculative rejection) rewinds the position but the raw
         // keys are append-only, so rows for the rejected tail are still there.
         // Keep only the `offset` rows the current position implies; without
         // this the block pooling below would mix rejected positions back in.
-        let keys = match keys {
-            Some(k) if k.dim(0)? > offset => Some(k.narrow(0, 0, offset)?),
-            other => other,
-        };
-        let all = match keys {
-            Some(k) => Tensor::cat(&[&k, &new], 0)?,
-            None => new,
-        };
-
+        if cache.keys.rows() > offset {
+            cache.keys.truncate(offset)?;
+        }
+        cache.keys.append(new)?;
         let len = offset + t;
         // A rewind (positions moving backward) leaves the pooled blocks that
         // reach into the rewound range stale — their raw keys have just been
@@ -666,50 +786,57 @@ impl Qsa {
         // blocks were actually built from: everything from `offset` on is
         // rewritten, so only `min(pooled_to, offset) / r` blocks stand.
         let pooled_to = cache.pooled_to.min(offset);
-        let pooled_prev = match pooled_prev {
-            Some(p) if p.dim(0)? > pooled_to / r => Some(p.narrow(0, 0, pooled_to / r)?),
-            other => other,
-        };
+        let n_prev = pooled_to / r;
+        if cache
+            .pooled
+            .as_ref()
+            .is_some_and(|p| p.dim(0).is_ok_and(|n| n > n_prev))
+        {
+            if let Some(p) = cache.pooled.take() {
+                cache.pooled = Some(p.narrow(0, 0, n_prev)?);
+            }
+            cache.pooled_t = None;
+        }
         // Pool, RMS-norm and RoPE only the blocks this chunk completed; the
         // earlier blocks were finished by earlier forwards (see QsaCache).
         let n_blocks = len / r;
-        let have = match pooled_prev.as_ref() {
+        let have = match cache.pooled.as_ref() {
             Some(p) => p.dim(0)?,
             None => 0,
         };
-        let pooled = if n_blocks > have {
+        if n_blocks > have {
             let n = n_blocks - have;
-            let pooled_new = all
-                .narrow(0, have * r, n * r)?
-                .reshape((n, r, d))?
-                .mean(1)?;
+            let fresh = cache.keys.range(have * r, n * r)?;
+            let pooled_new = fresh.reshape((n, r, d))?.mean(1)?;
             let pooled_new = self.k_norm.forward(&pooled_new)?;
             let starts: Vec<u32> = (have..n_blocks).map(|b| (b * r) as u32).collect();
-            let pooled_new =
-                self.rope.apply_at(&pooled_new, &Tensor::new(starts, dev)?)?; // [n, d]
-            Some(match pooled_prev {
+            let pooled_new = self
+                .rope
+                .apply_at(&pooled_new, &Tensor::new(starts, dev)?)?; // [n, d]
+            cache.pooled = Some(match cache.pooled.take() {
                 Some(p) => Tensor::cat(&[&p, &pooled_new], 0)?,
                 None => pooled_new,
-            })
-        } else {
-            pooled_prev
-        };
-        cache.keys = Some(all);
+            });
+            cache.pooled_t = None;
+        }
         cache.pooled_to = n_blocks * r;
-        cache.pooled = pooled;
 
         let width = self.top_k + r - 1;
         if len <= width {
             return Ok(None);
         }
-        let pooled = cache.pooled.as_ref().expect("pooled block keys"); // [blocks, d]
+        if cache.pooled_t.is_none() {
+            let pooled = cache.pooled.as_ref().expect("pooled block keys"); // [blocks, d]
+            cache.pooled_t = Some(pooled.t()?.contiguous()?); // [d, blocks]
+        }
+        let pooled_t = cache.pooled_t.as_ref().expect("pooled transpose"); // [d, blocks]
 
         // Indexer queries at their own positions.
         let q = self.q_proj.forward(xs)?.reshape((1, t, self.n_heads, d))?;
         let q = self.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?; // [1, heads, t, d]
         let q = self.rope.apply_leading(&q, offset)?.squeeze(0)?; // [heads, t, d]
         let scores = q
-            .broadcast_matmul(&pooled.t()?.contiguous()?)? // [heads, t, blocks]
+            .broadcast_matmul(pooled_t)? // [heads, t, blocks]
             .relu()?
             .sum(0)?
             .to_vec2::<f32>()?;
@@ -725,26 +852,40 @@ impl Qsa {
             }
             let tail = (q_pos + 1) / r * r;
             row[tail..=q_pos].fill(0.0);
-            let mut budget = width - (q_pos + 1 - tail);
+            let budget = width - (q_pos + 1 - tail);
             order.clear();
             order.extend(0..tail / r);
             // Only the best `ceil(budget / r)` blocks can matter: select
-            // them, then order just those (the comparator is total, so the
-            // result equals a full sort's prefix).
+            // them (the comparator is total, so the select keeps the same
+            // prefix a full sort would) and fill the selected blocks in that
+            // order — the first `need - 1` whole, the last with the rest.
             let cmp = |a: &usize, b: &usize| score[*b].total_cmp(&score[*a]).then(a.cmp(b));
             let need = budget.div_ceil(r).min(order.len());
             if need > 0 && need < order.len() {
                 order.select_nth_unstable_by(need - 1, cmp);
                 order.truncate(need);
-            }
-            order.sort_by(cmp);
-            for &b in &order {
-                if budget == 0 {
-                    break;
+                // The element at `need - 1` is the last (lowest-scoring) of
+                // the selected blocks; fill the others whole, it with the rest.
+                let last = order[need - 1];
+                let rest = budget - (need - 1) * r;
+                for &b in &order[..need - 1] {
+                    row[b * r..b * r + r].fill(0.0);
                 }
-                let take = budget.min(r);
-                row[b * r..b * r + take].fill(0.0);
-                budget -= take;
+                row[last * r..last * r + rest.min(r)].fill(0.0);
+            } else {
+                // Either nothing to select or every block is a candidate:
+                // keep the sorted fill order so a partial last block matches
+                // the full sort.
+                order.sort_by(cmp);
+                let mut left = budget;
+                for &b in &order {
+                    if left == 0 {
+                        break;
+                    }
+                    let take = left.min(r);
+                    row[b * r..b * r + take].fill(0.0);
+                    left -= take;
+                }
             }
         }
         Ok(Some(Tensor::from_vec(mask, (1, 1, t, len), dev)?))
@@ -753,6 +894,11 @@ impl Qsa {
 
 #[cfg(test)]
 pub(super) fn tiny_qsa_for_test(dev: &Device) -> Result<Qsa> {
+    tiny_qsa_with_rope(dev, 64)
+}
+
+#[cfg(test)]
+pub(super) fn tiny_qsa_with_rope(dev: &Device, max_seq: usize) -> Result<Qsa> {
     use candle_core::quantized::QMatMul;
     let lcg = |seed: &mut u64| {
         *seed = seed
@@ -783,7 +929,7 @@ pub(super) fn tiny_qsa_for_test(dev: &Device) -> Result<Qsa> {
         rope: Arc::new(Rope::new(
             4,
             10000.0,
-            64,
+            max_seq,
             crate::attention::RopeStyle::Neox,
             dev,
         )?),
@@ -878,7 +1024,7 @@ mod tests {
             rows.push(row);
         }
         // Raw keys keep growing; pooled holds complete blocks only.
-        assert_eq!(inc.keys.as_ref().unwrap().dim(0)?, 9);
+        assert_eq!(inc.keys.rows(), 9);
         let pooled_inc = inc.pooled.as_ref().unwrap().to_vec2::<f32>()?;
         for (a, b) in pooled_one.iter().zip(&pooled_inc) {
             assert!(approx_eq(a, b), "pooled parity {a:?} vs {b:?}");
@@ -923,7 +1069,7 @@ mod tests {
         // matching `fork` and keeping subsequent forwards identical to fresh.
         let mut trunc = inc.clone();
         trunc.truncate(5)?;
-        assert_eq!(trunc.keys.as_ref().unwrap().dim(0)?, 5);
+        assert_eq!(trunc.keys.rows(), 5);
         assert_eq!(trunc.pooled.as_ref().unwrap().dim(0)?, 1);
         assert_eq!(trunc.pooled_to, 4);
         let mt = qsa
@@ -933,7 +1079,76 @@ mod tests {
             .to_vec1::<f32>()?;
         assert_eq!(mt, mf[5 * 6..6 * 6], "truncated mask row");
         trunc.truncate(0)?;
-        assert!(trunc.keys.is_none() && trunc.pooled.is_none() && trunc.pooled_to == 0);
+        assert!(trunc.keys.rows() == 0 && trunc.pooled.is_none() && trunc.pooled_to == 0);
+        Ok(())
+    }
+
+    /// The raw-key slabs split across `KEY_SLAB_ROWS`, and a rewind into an
+    /// earlier slab still pools and masks exactly like a fresh run: token by
+    /// token through more than one slab, then rewind across a slab boundary.
+    #[test]
+    fn qsa_key_slabs_match_one_shot_across_boundaries_and_rewinds() -> Result<()> {
+        let dev = Device::Cpu;
+        let qsa = tiny_qsa_with_rope(&dev, 512)?;
+        let lcg = |seed: &mut u64| {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((*seed >> 33) as f32 - 8_388_608.0) / 8_388_608.0
+        };
+        let mut seed = 7;
+        let n = KEY_SLAB_ROWS + 37;
+        let xs: Vec<f32> = (0..n * 8).map(|_| lcg(&mut seed)).collect();
+        let xs = Tensor::from_vec(xs, (1, n, 8), &dev)?;
+
+        // Incremental token by token across the slab boundary; every row
+        // must equal the one-shot mask over the same prefix.
+        let mut inc = QsaCache::default();
+        for i in 0..n {
+            let m = qsa.mask(&mut inc, &xs.narrow(1, i, 1)?, i)?;
+            if i + 1 <= 5 {
+                assert!(m.is_none(), "dense while len <= width");
+                continue;
+            }
+            let m = m.unwrap().flatten_all()?.to_vec1::<f32>()?;
+            let mut one = QsaCache::default();
+            let want = qsa
+                .mask(&mut one, &xs.narrow(1, 0, i + 1)?, 0)?
+                .expect("one-shot mask")
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(m, &want[i * (i + 1)..(i + 1) * (i + 1)], "row {i}");
+        }
+        assert_eq!(inc.keys.rows(), n);
+        assert!(inc.keys.slabs.len() > 1, "keys should span slabs");
+
+        // Rewind to a position before the last slab and continue with new
+        // rows: the pooled blocks and mask rows must match a fresh run.
+        let cut = KEY_SLAB_ROWS - 9;
+        let replacement = Tensor::randn(0f32, 1f32, (1, 6, 8), &dev)?;
+        inc.truncate(cut)?;
+        assert_eq!(inc.keys.rows(), cut);
+        let m = qsa
+            .mask(&mut inc, &replacement, cut)?
+            .expect("rewound mask")
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let mut fresh = QsaCache::default();
+        let prefix = Tensor::cat(&[&xs.narrow(1, 0, cut)?, &replacement], 1)?;
+        let want = qsa
+            .mask(&mut fresh, &prefix, 0)?
+            .expect("fresh mask")
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let len = cut + 6;
+        assert_eq!(m, &want[cut * len..(cut + 6) * len], "rewound mask rows");
+        let pr = inc.pooled.as_ref().unwrap().to_vec2::<f32>()?;
+        let pf = fresh.pooled.as_ref().unwrap().to_vec2::<f32>()?;
+        for (a, b) in pf.iter().zip(&pr) {
+            for (x, y) in a.iter().zip(b) {
+                assert!((x - y).abs() < 1e-5, "pooled parity {x} vs {y}");
+            }
+        }
         Ok(())
     }
 }
