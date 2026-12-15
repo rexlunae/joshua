@@ -336,15 +336,15 @@ pub trait Expert {
 pub type ResidencyForward<'a> = Option<&'a dyn Fn(usize, &Tensor) -> Result<Tensor>>;
 
 /// Router output for one MoE block, drained to the host once.
-struct Routing {
+pub(crate) struct Routing {
     /// Selected expert ids, `[n_tokens * k]`, token-major.
-    ids: Vec<u32>,
+    pub(crate) ids: Vec<u32>,
     /// Matching routing weights.
-    weights: Vec<f32>,
+    pub(crate) weights: Vec<f32>,
 }
 
 impl Routing {
-    fn read(topk_idx: &Tensor, weights: &Tensor) -> Result<Self> {
+    pub(crate) fn read(topk_idx: &Tensor, weights: &Tensor) -> Result<Self> {
         Ok(Self {
             ids: topk_idx.flatten_all()?.to_vec1()?,
             weights: weights.flatten_all()?.to_vec1()?,
