@@ -744,11 +744,10 @@ impl<W: LayerStack> Session<W> {
         // prefetch has a full step of compute to stream in behind.
         let step = self.hot_experts.begin_step(decode);
         if self.hot_experts.refresh_due(decode) {
-            for (l, e) in self.hot_experts.refresh() {
-                // Protect the routing-frequency hot set from LRU eviction in a
-                // device slot pool (#62), then make it resident.  No-op on
-                // CPU/host residency backends.
-                w.residency().mark_hot(l, e);
+            let hot = self.hot_experts.refresh();
+            // Members that left the frequency window must become evictable.
+            w.residency().replace_hot_set(&hot);
+            for (l, e) in hot {
                 w.residency().acquire(l, e);
             }
         }

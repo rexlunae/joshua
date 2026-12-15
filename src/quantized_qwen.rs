@@ -33,9 +33,9 @@
 //!   causal depthwise conv over the fused Q/K/V stream, L2-normalised Q/K,
 //!   and a per-head `d_k × d_v` state updated by the gated delta rule; the
 //!   output is RMS-normalised, gated by `silu(z)` and projected back.  The
-//!   state is recurrent, so these models cannot rewind their cache to an
-//!   arbitrary prefix (edited-context reuse and speculative rollback fall
-//!   back to a fresh prefill).
+//!   state is recurrent: rewinding requires a checkpoint or replaying the
+//!   accepted prefix of a verification pass. CUDA keeps the matrices and
+//!   verification inputs on the device.
 //!
 //! * **FFN.**  Dense SwiGLU, or a fine-grained softmax-routed MoE with
 //!   optional top-k normalisation / scaling and an optional shared expert
@@ -71,6 +71,8 @@ use crate::attention::{KvCache, Rope, RopeStyle};
 use crate::lora::{LayerLora, Proj, SlotDelta};
 use crate::moe::Gating;
 
+#[cfg(feature = "cuda")]
+mod cuda;
 mod qwen4exp;
 use qwen4exp::{HyperMix, Ple, PleConfig, Qsa, QsaCache, QsaConfig};
 use crate::gguf_meta::Meta;
@@ -862,8 +864,49 @@ struct DeltaState {
     /// The last `d_conv - 1` conv inputs, `[conv_dim, d_conv - 1]`.
     conv: Tensor,
     /// Per value head `h`, the `head_k_dim × head_v_dim` state `S[h][i][j]`
-    /// (row-major, host f32).
-    ssm: Vec<f32>,
+    /// (row-major f32).
+    ssm: DeltaMatrix,
+}
+
+#[derive(Clone)]
+enum DeltaMatrix {
+    Host(Vec<f32>),
+    #[cfg(feature = "cuda")]
+    Cuda(Tensor),
+}
+
+impl DeltaMatrix {
+    fn zeros(len: usize, _device: &Device) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        if _device.is_cuda() {
+            return Ok(Self::Cuda(Tensor::zeros(len, DType::F32, _device)?));
+        }
+        Ok(Self::Host(vec![0.0; len]))
+    }
+
+    fn fork(&self, _device: &Device) -> Result<Self> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(s) if _device.is_cuda() => {
+                Ok(Self::Cuda(crate::native_session::tensor_on(s, _device)?))
+            }
+            #[cfg(feature = "cuda")]
+            Self::Cuda(s) => Ok(Self::Host(s.to_vec1()?)),
+            #[cfg(feature = "cuda")]
+            Self::Host(s) if _device.is_cuda() => {
+                Ok(Self::Cuda(Tensor::from_slice(s, s.len(), _device)?))
+            }
+            Self::Host(s) => Ok(Self::Host(s.clone())),
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Host(s) => std::mem::size_of_val(s.as_slice()) as u64,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(s) => crate::attention::tensor_bytes(s),
+        }
+    }
 }
 
 /// A per-layer snapshot of the recurrent state taken before a
@@ -904,18 +947,32 @@ pub struct RecurrentSnapshot {
 /// per-token `q`, `k`, `v`, decay `g` and write gate `beta` the rule consumed,
 /// exactly as [`gated_delta_rule`] read them, plus the conv's own inputs so the
 /// conv tail can be rewound too.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct DeltaInputs {
-    q: Vec<f32>,
-    k: Vec<f32>,
-    v: Vec<f32>,
-    g: Vec<f32>,
-    beta: Vec<f32>,
-    /// The pass's pre-conv qkv rows, `[conv_dim, t]` (already time-major), so a
-    /// rollback can rebuild the causal conv's tail without recomputing it.
-    qkv_t: Vec<f32>,
-    /// Tokens the pass fed.
-    t: usize,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    g: Tensor,
+    beta: Tensor,
+    /// Pre-conv inputs `[t, conv_dim]`, for rebuilding the causal tail.
+    qkv: Tensor,
+}
+
+impl DeltaInputs {
+    fn run(&self, c: &SsmConfig, state: &mut DeltaMatrix, t: usize) -> Result<Tensor> {
+        match state {
+            #[cfg(feature = "cuda")]
+            DeltaMatrix::Cuda(s) => cuda::delta_rule(c, self, s, t),
+            DeltaMatrix::Host(s) => {
+                let host = |x: &Tensor| x.narrow(0, 0, t)?.flatten_all()?.to_vec1::<f32>();
+                let o = gated_delta_rule(
+                    c, &host(&self.q)?, &host(&self.k)?, &host(&self.v)?,
+                    &host(&self.g)?, &host(&self.beta)?, s, t,
+                );
+                Tensor::from_vec(o, (t, c.n_v_heads, c.head_v_dim), self.q.device())
+            }
+        }
+    }
 }
 
 impl RecurrentSnapshot {
@@ -933,36 +990,18 @@ impl RecurrentSnapshot {
         if retained == 0 {
             return Ok(());
         }
-        let kept = retained.min(inputs.t);
+        let kept = retained.min(inputs.qkv.dim(0)?);
         // The conv tail is the last `d_conv - 1` time steps of the pass's qkv
         // window, so it is the pre-pass tail continued by the kept rows.
-        // `qkv_t` is token-major `[t, conv_dim]`, so the first `kept` tokens are
-        // a contiguous prefix and transpose to the `[conv_dim, kept]` the
-        // window expects.
         let k1 = cfg.d_conv.saturating_sub(1);
         if k1 > 0 {
-            let (cd, dev) = (pre.conv.dim(0)?, pre.conv.device());
-            let qkv = Tensor::from_vec(
-                inputs.qkv_t[..cd * kept].to_vec(),
-                (kept, cd),
-                dev,
-            )?
-            .t()?;
+            let qkv = inputs.qkv.narrow(0, 0, kept)?.t()?;
             let window = Tensor::cat(&[&pre.conv, &qkv], 1)?; // [conv_dim, k1 + kept]
             slot.conv = window.narrow(1, kept, k1)?.contiguous()?;
         }
         // Replay the accepted prefix through the same rule, in the same order,
         // so the restored state is bit-identical to plain decoding.
-        gated_delta_rule(
-            cfg,
-            &inputs.q,
-            &inputs.k,
-            &inputs.v,
-            &inputs.g,
-            &inputs.beta,
-            &mut slot.ssm,
-            kept,
-        );
+        inputs.run(cfg, &mut slot.ssm, kept)?;
         Ok(())
     }
 
@@ -1117,7 +1156,7 @@ impl GatedDeltaNet {
         let c = &self.ssm;
         Ok(DeltaState {
             conv: Tensor::zeros((c.conv_dim(), c.d_conv - 1), DType::F32, dev)?,
-            ssm: vec![0.0; c.n_v_heads * c.head_k_dim * c.head_v_dim],
+            ssm: DeltaMatrix::zeros(c.n_v_heads * c.head_k_dim * c.head_v_dim, dev)?,
         })
     }
 
@@ -1153,45 +1192,14 @@ impl GatedDeltaNet {
         let k = l2_norm(&mixed.narrow(1, kd, kd)?.reshape((t, c.n_k_heads, c.head_k_dim))?, self.eps)?;
         let v = mixed.narrow(1, 2 * kd, vd)?;
 
-        let host = |x: &Tensor| -> Result<Vec<f32>> { x.flatten_all()?.to_vec1::<f32>() };
-        let (q, k, v, g, beta) = (host(&q)?, host(&k)?, host(&v)?, host(&g)?, host(&beta)?);
+        let inputs = DeltaInputs { q, k, v, g, beta, qkv };
+        let o = inputs.run(c, &mut state.ssm, t)?;
         if let (Some(pre), Some(cap)) = (pre, cap.as_mut()) {
-            // A PLE block runs *before* this mixer and has already recorded its
-            // own conv window into the same capture; carrying those fields over
-            // keeps a combined snapshot instead of discarding them here.
-            let (ple_pre, ple_normalized) = (cap.ple_pre.clone(), cap.ple_normalized.clone());
-            let inputs = DeltaInputs {
-                q: q.clone(),
-                k: k.clone(),
-                v: v.clone(),
-                g: g.clone(),
-                beta: beta.clone(),
-                // Token-major `[t, conv_dim]`: the first `kept` floats are then
-                // exactly the accepted prefix of each channel once reshaped.
-                // Storing channel-major would stride every channel by the full
-                // pass length, so a flat prefix would mix in rejected tokens.
-                qkv_t: qkv.contiguous()?.flatten_all()?.to_vec1::<f32>()?,
-                t,
-            };
-            *cap = RecurrentSnapshot {
-                pre: Some(pre),
-                inputs: Some(inputs),
-                cfg: Some(c.clone()),
-                ple_pre,
-                ple_normalized,
-            };
+            // Leave the preceding PLE block's capture intact.
+            cap.pre = Some(pre);
+            cap.inputs = Some(inputs);
+            cap.cfg = Some(c.clone());
         }
-        let o = gated_delta_rule(
-            c,
-            &q,
-            &k,
-            &v,
-            &g,
-            &beta,
-            &mut state.ssm,
-            t,
-        );
-        let o = Tensor::from_vec(o, (t, c.n_v_heads, c.head_v_dim), xs.device())?;
 
         // Gated RMSNorm over each head: norm(o) · silu(z).
         let z = z.reshape((t, c.n_v_heads, c.head_v_dim))?;
@@ -1443,6 +1451,9 @@ struct Moe {
     gate_bias: Option<Tensor>,
     gating: Gating,
     experts: Vec<Mlp>,
+    parallel_decode: bool,
+    #[cfg(feature = "cuda")]
+    gate_up_cache: Option<Arc<cuda::GateUpCache>>,
     shared: Option<SharedExpert>,
     n_expert_used: usize,
     weights_norm: bool,
@@ -1532,6 +1543,31 @@ impl Moe {
             None => None,
         };
         if n_tokens == 1 {
+            // One handoff per layer instead of three per expert. Indexed
+            // collection keeps route order; traces need the caller's TLS.
+            if self.parallel_decode && !crate::activation_trace::enabled() {
+                use rayon::prelude::*;
+                return crate::moe::dispatch_decode_rows(
+                    self.arch,
+                    self.experts.len(),
+                    x2,
+                    topk_idx,
+                    weights,
+                    self.n_expert_used,
+                    |ids| {
+                        #[cfg(feature = "cuda")]
+                        if let Some(cache) = &self.gate_up_cache {
+                            return cache.decode(self, ids, x2);
+                        }
+                        let x = crate::moe::on_device(x2, &self.expert_device)?;
+                        crate::simd::in_matmul_pool(|| {
+                            ids.par_iter()
+                                .map(|&e| self.experts[e as usize].forward(&x))
+                                .collect()
+                        })
+                    },
+                );
+            }
             crate::moe::dispatch_decode_with(
                 self.arch,
                 &self.experts,
@@ -2140,7 +2176,7 @@ impl crate::native_session::LayerStack for Weights {
         let delta = match &state.delta {
             Some(d) => Some(DeltaState {
                 conv: tensor_on(&d.conv, device)?,
-                ssm: d.ssm.clone(),
+                ssm: d.ssm.fork(device)?,
             }),
             None => None,
         };
@@ -2157,7 +2193,7 @@ impl crate::native_session::LayerStack for Weights {
         use crate::attention::tensor_bytes;
         crate::attention::kv_bytes(&state.kv)
             + state.delta.as_ref().map_or(0, |d| {
-                tensor_bytes(&d.conv) + (d.ssm.len() * std::mem::size_of::<f32>()) as u64
+                tensor_bytes(&d.conv) + d.ssm.bytes()
             })
             + state.index.bytes()
             + state.ple_conv.as_ref().map_or(0, tensor_bytes)
@@ -2289,6 +2325,29 @@ fn split_experts<R: Read + Seek>(
         .collect()
 }
 
+const MAX_CACHED_ROUTES: usize = 8;
+
+/// Check the merged header before assigning an automatic budget. The loader
+/// still validates the actual tensor shapes and slot size before uploading.
+pub(crate) fn supports_gate_up_cache(header: &crate::gguf_ext::GgufHeader) -> bool {
+    use candle_core::quantized::GgmlDType;
+    let meta = Meta::new(&header.metadata, "qwen4exp");
+    let routes = meta.u32_or("expert_used_count", 0) as usize;
+    (2..=MAX_CACHED_ROUTES).contains(&routes)
+        && crate::simd::simd_level() == crate::simd::SimdLevel::Avx512
+        && crate::simd::pool_threads() > 1
+        && header.tensors.iter().all(|(name, tensor)| {
+            if !crate::moe::is_routed_expert(name) {
+                return true;
+            }
+            match crate::gguf_ext::ggml_dtype_from_id(tensor.dtype) {
+                Some(GgmlDType::Q4K) => true,
+                Some(GgmlDType::Q6K) => name.contains(".ffn_down_exps"),
+                _ => false,
+            }
+        })
+}
+
 fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result<Moe> {
     let gate_t = rd
         .f32_tensor(&format!("{p}.ffn_gate_inp.weight"))? // [n_expert, n_embd]
@@ -2323,14 +2382,9 @@ fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result
         .and_then(|id| id.parse::<u32>().ok())
         .unwrap_or(0);
 
-    // Build the bounded VRAM expert cache (#62) when a byte budget is supplied.
-    // The upload closure makes an expert's device form resident on demand.  On
-    // the CPU (the only backend this box can run) it wraps the already-loaded
-    // host weights — identical numbers, so a hit is numerically the host path,
-    // which the mixed-residency parity test asserts.  On a real accelerator the
-    // device branch uploads the expert's bytes (see `cuda_io`) — that is the
-    // GPU-validated follow-up; until then the same code path runs and a hit is a
-    // no-op device copy we cannot benchmark without hardware.
+    // The whole-expert cache follows the expert device. Qwen4 with CUDA
+    // dense layers and host experts instead attaches a shared gate/up cache
+    // after all layers have loaded.
     let residency = match rd.device_expert_cache_bytes {
         Some(cap_bytes) if cap_bytes > 0 => {
             let host = experts.clone(); // fallback / CPU-parity source
@@ -2371,11 +2425,30 @@ fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result
         None
     };
 
+    // Q4_K_M's three stacked projections use Joshua's row pool on x86.
+    // Keep Candle fallbacks, device work and residency callbacks serial.
+    let pooled = |w: &Weight| {
+        use candle_core::quantized::GgmlDType;
+        matches!(w, Weight::Candle(QMatMul::QTensor(q))
+            if matches!(q.dtype(), GgmlDType::Q4K | GgmlDType::Q6K))
+    };
+    let parallel_decode = cfg!(target_arch = "x86_64")
+        && rd.expert_device.is_cpu()
+        && residency.is_none()
+        && cfg.n_expert_used > 1
+        && experts.first().is_some_and(|m| {
+            m.gate.as_ref().is_some_and(pooled) && pooled(&m.up) && pooled(&m.down)
+        })
+        && crate::simd::pool_threads() > 1;
+
     Ok(Moe {
         gate_t,
         gate_bias: rd.f32_opt(&format!("{p}.exp_probs_b.bias"))?,
         gating: cfg.gating,
         experts,
+        parallel_decode,
+        #[cfg(feature = "cuda")]
+        gate_up_cache: None,
         shared,
         n_expert_used: cfg.n_expert_used,
         weights_norm: cfg.expert_weights_norm,
@@ -2708,6 +2781,14 @@ impl ModelWeights {
         ))
     }
 
+    #[cfg(feature = "cuda")]
+    pub(crate) fn device_expert_cache(&self) -> Option<crate::residency::DeviceCacheReport> {
+        self.weights().layers.iter().find_map(|l| match &l.ffn {
+            FeedForward::Moe(moe) => moe.gate_up_cache.as_ref().map(|cache| cache.report()),
+            FeedForward::Dense(_) => None,
+        })
+    }
+
     /// PLE n-gram table residency for `qwen4exp` models (`None` when the model
     /// has no PLE layer).
     pub fn engram_residency(&self) -> Option<crate::placement::EngramResidencyReport> {
@@ -2876,6 +2957,12 @@ fn load_parts<R: Read + Seek>(
             }
             _ => None,
         };
+        // CUDA host experts use one model-wide budget, not a pool per layer.
+        let cuda_budget = if cfg.arch == "qwen4exp" && device.is_cuda() && expert_device.is_cpu() {
+            device_expert_cache_bytes.filter(|&bytes| bytes > 0)
+        } else {
+            None
+        };
         // The Content owns metadata; move it into our reader together with the
         // underlying file handle (borrowed for the lifetime of the load).
         let mut rd = Reader {
@@ -2889,7 +2976,7 @@ fn load_parts<R: Read + Seek>(
                 extra: extra_shards,
             },
             expert_device: expert_device.clone(),
-            device_expert_cache_bytes,
+            device_expert_cache_bytes: device_expert_cache_bytes.filter(|_| cuda_budget.is_none()),
             zc,
             zc_extra,
             gpu_cache,
@@ -2954,16 +3041,20 @@ fn load_parts<R: Read + Seek>(
         }
         let mtp = if range.is_none() { Mtp::load(&mut rd, &cfg, n_embd, &rope)? } else { None };
 
-        let residency: std::sync::Arc<dyn crate::residency::ExpertResidency> =
-            std::sync::Arc::new(crate::residency::CpuResidency::new(
-                layers
-                    .iter()
-                    .map(|layer| match &layer.ffn {
-                        FeedForward::Moe(moe) => moe.experts.iter().map(|m| m.prefetch.clone()).collect(),
-                        FeedForward::Dense(_) => Vec::new(),
-                    })
-                    .collect(),
-            ));
+        let cpu = crate::residency::CpuResidency::new(
+            layers
+                .iter()
+                .map(|layer| match &layer.ffn {
+                    FeedForward::Moe(moe) => moe.experts.iter().map(|m| m.prefetch.clone()).collect(),
+                    FeedForward::Dense(_) => Vec::new(),
+                })
+                .collect(),
+        );
+        let residency: Arc<dyn crate::residency::ExpertResidency> = match cuda_budget {
+            #[cfg(feature = "cuda")]
+            Some(budget) if rd.src.mmap.is_some() => cuda::attach(&mut layers, device, budget, cpu),
+            _ => Arc::new(cpu),
+        };
         Ok(LoadedParts {
             arch: cfg.arch,
             tok_embeddings,
@@ -3136,6 +3227,9 @@ mod tests {
             gate_bias: None,
             gating: Gating::Softmax,
             experts,
+            parallel_decode: false,
+            #[cfg(feature = "cuda")]
+            gate_up_cache: None,
             shared: None,
             n_expert_used: 2,
             weights_norm,
@@ -3186,6 +3280,9 @@ mod tests {
             gate_bias: None,
             gating: moe.gating,
             experts: moe.experts.clone(),
+            parallel_decode: false,
+            #[cfg(feature = "cuda")]
+            gate_up_cache: None,
             shared: None,
             n_expert_used: moe.n_expert_used,
             weights_norm: moe.weights_norm,
@@ -3257,6 +3354,82 @@ mod tests {
         for s in sums {
             assert!((s - 1.0).abs() < 1e-4, "routing weights must sum to 1, got {s}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_decode_keeps_duplicate_routes_in_slot_order() -> Result<()> {
+        let dev = Device::Cpu;
+        let mut moe = tiny_moe(&dev, true)?;
+        moe.n_expert_used = 4;
+        let x = Tensor::randn(0f32, 1f32, (1, 8), &dev)?;
+        let ids = Tensor::new(&[[3u32, 1, 3, 0]], &dev)?;
+        let weights = Tensor::new(&[[0.5f32, 0.3, 0.15, 0.05]], &dev)?;
+        let (serial, expected) = moe.dispatch(&x, &ids, &weights, 1)?;
+        moe.parallel_decode = true;
+        let (parallel, routed) = moe.dispatch(&x, &ids, &weights, 1)?;
+        assert_eq!(routed, expected);
+        assert_eq!(parallel.to_vec2::<f32>()?, serial.to_vec2::<f32>()?);
+        let bad = Tensor::new(&[[3u32, 1, 4, 0]], &dev)?;
+        let err = moe.dispatch(&x, &bad, &weights, 1).unwrap_err();
+        assert!(err.to_string().contains("expert 4 out of 4 (token 0, slot 2)"));
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_q4k_cache_mixes_hits_and_misses_in_route_order() -> Result<()> {
+        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
+            return Ok(());
+        }
+        let dev = Device::new_cuda(0)?;
+        let weight = |dtype| -> Result<Weight> {
+            let t = Tensor::randn(0f32, 0.05, (256, 256), &Device::Cpu)?;
+            Ok(Weight::Candle(QMatMul::from_qtensor(QTensor::quantize(&t, dtype)?)?))
+        };
+        let mut moe = tiny_moe(&Device::Cpu, true)?;
+        moe.parallel_decode = true;
+        moe.n_expert_used = 4;
+        for expert in &mut moe.experts {
+            expert.gate = Some(weight(GgmlDType::Q4K)?);
+            expert.up = weight(GgmlDType::Q4K)?;
+            expert.down = weight(GgmlDType::Q6K)?;
+        }
+        let x = Tensor::randn(0f32, 1f32, (2, 256), &Device::Cpu)?
+            .to_device(&dev)?.narrow(0, 1, 1)?;
+        let ids = Tensor::new(&[[3u32, 1, 3, 0]], &dev)?;
+        let w = Tensor::new(&[[0.5f32, 0.3, 0.15, 0.05]], &dev)?;
+        let (expected, routes) = moe.dispatch(&x, &ids, &w, 1)?;
+        let same = Tensor::new(&[[1u32; 4]], &dev)?;
+        let (all_hits, _) = moe.dispatch(&x, &same, &w, 1)?;
+        let norm = || rms_from_f32(&[1.0; 8], 8, &Device::Cpu);
+        let mut layers = [Layer {
+            mixer: Mixer::Attention(tiny_attention(&Device::Cpu, false, false)?),
+            residual: Residual::PreNorm { attn_norm: norm()?, ffn_norm: norm()? },
+            ffn: FeedForward::Moe(moe),
+        }];
+        let cpu = crate::residency::CpuResidency::new(Vec::new());
+        let residency = cuda::attach(&mut layers, &dev, 80 * 1024, cpu);
+        let FeedForward::Moe(m) = &layers[0].ffn else { unreachable!() };
+        let cache = m.gate_up_cache.as_ref().unwrap();
+        assert_eq!(cache.report().slots, 1);
+        for id in [3, 1] {
+            residency.acquire(0, id);
+            cache.wait_idle();
+            let (actual, got) = m.dispatch(&x, &ids, &w, 1)?;
+            assert_eq!(got, routes);
+            assert_eq!(actual.to_vec2::<f32>()?, expected.to_vec2::<f32>()?);
+        }
+        let report = cache.report();
+        assert!(report.resident_bytes <= report.budget_bytes);
+        assert_eq!(report.stats.hits, 3);
+        assert_eq!(report.stats.misses, 5);
+        assert_eq!(report.stats.evictions, 1);
+
+        // Every route can now use the same resident pair without a host input.
+        let (actual, _) = m.dispatch(&x, &same, &w, 1)?;
+        assert_eq!(actual.to_vec2::<f32>()?, all_hits.to_vec2::<f32>()?);
+        assert_eq!(cache.report().stats.hits, 7);
         Ok(())
     }
 
@@ -3482,6 +3655,45 @@ mod tests {
         for (x, y) in [(a.0, b.0), (a.1, b.1)] {
             let d = (x - y)?.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
             assert!(d < 1e-6, "legacy regrouping diverges: {d}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_delta_matches_host_state_and_output_with_strided_v_and_scalar_tail() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let (t, nk, nv, dk, dv) = (5, 2, 4, 3, 19);
+        let data = |shape| Tensor::randn(0f32, 0.3, shape, &Device::Cpu)?.to_device(&dev);
+        let qkv = data((t, 2 * nk * dk + nv * dv))?;
+        let inputs = DeltaInputs {
+            q: data((t, nk * dk))?.reshape((t, nk, dk))?,
+            k: data((t, nk * dk))?.reshape((t, nk, dk))?,
+            v: qkv.narrow(1, 2 * nk * dk, nv * dv)?,
+            g: data((t, nv))?,
+            beta: data((t, nv))?,
+            qkv,
+        };
+        for share in [KeyHeadShare::Grouped, KeyHeadShare::Tiled] {
+            let c = SsmConfig {
+                d_conv: 4,
+                n_k_heads: nk,
+                n_v_heads: nv,
+                head_k_dim: dk,
+                head_v_dim: dv,
+                share,
+            };
+            let mut host = DeltaMatrix::zeros(nv * dk * dv, &Device::Cpu)?;
+            let mut gpu = DeltaMatrix::zeros(nv * dk * dv, &dev)?;
+            for tokens in [t, 2] {
+                let expected = inputs.run(&c, &mut host, tokens)?;
+                let actual = inputs.run(&c, &mut gpu, tokens)?;
+                assert_eq!(actual.to_vec3::<f32>()?, expected.to_vec3::<f32>()?);
+                let (DeltaMatrix::Cuda(s), DeltaMatrix::Host(h)) = (&gpu, &host) else {
+                    unreachable!()
+                };
+                assert_eq!(&s.to_vec1::<f32>()?, h);
+            }
         }
         Ok(())
     }

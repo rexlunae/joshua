@@ -162,7 +162,7 @@ Options:
           [env: JOSHUA_LAZY_WEIGHTS=]
 
       --prefetch-model [<PREFETCH_MODEL>]
-          Prefetch the whole model file into the OS page cache at load (MADV_WILLNEED), so a model that fits in RAM is fully resident before the first request and inference never re-reads weights from disk.  Defaults to on when the model file fits in RAM; pass `--prefetch-model=false` to force it off
+          Request whole-file prefetch at load (MADV_WILLNEED). The OS may read only part of the file; this does not guarantee residency. Defaults to on when the model file fits in RAM; pass `--prefetch-model=false` to force it off
           
           [env: JOSHUA_PREFETCH_MODEL=]
           [possible values: true, false]
@@ -185,9 +185,10 @@ Options:
           [env: JOSHUA_EXPERT_CACHE=]
 
       --vram-expert-cache <VRAM_EXPERT_CACHE>
-          Size the bounded VRAM expert cache (#62): upload a hot subset of the routed experts to the accelerator.  `auto` derives the device byte budget at load (device free − dense − headroom − KV); a number is a fixed MiB budget; `0` disables (all experts stay on the host). Unset (the default), `--expert-placement auto` engages the cache itself where the leftover device memory is worth it (#110)
+          Size the VRAM expert cache. `auto` uses the memory left after dense weights, headroom, scratch and KV reserves on supported accelerators. A number sets a fixed MiB budget; `0` disables the cache
           
           [env: JOSHUA_VRAM_EXPERT_CACHE=]
+          [default: auto]
 
       --ssd-expert-cache <SSD_EXPERT_CACHE>
           Size the Tier-3 NVMe/SSD expert staging slab (`--ssd-expert-cache`): a bounded host-RAM slab that `pread(2)`-streams a hot subset of the routed experts off the SSD (see `NvmeResidency`).  `auto` derives the host-RAM byte budget from the machine's available RAM at load; a number is a fixed MiB budget; `0` disables (experts keep their ordinary host page-cache residency)
@@ -238,7 +239,7 @@ Options:
           Cap locked weight pages in MiB when the full dense set exceeds RAM. Requires --mlock-hot-weights; skips untied input embeddings and routed experts. Leave RAM for KV state and disk staging
 
       --expert-placement <EXPERT_PLACEMENT>
-          Where a MoE model's routed experts live on a GPU: `device` uploads them (the whole model must fit), `host` keeps them in RAM borrowed from the mapping with only the dense set on the GPU (runs models larger than VRAM), `auto` picks `device` only when the model fits the GPU's free memory with headroom.  Ignored on the CPU.  When `auto` falls back to `host` on an architecture that can run routed experts from a bounded VRAM cache (deepseek4 on OpenCL/SYCL), that cache is engaged by default where the leftover device memory is worth it (#110); `--vram-expert-cache 0` opts out
+          Where a MoE model's routed experts live on a GPU: `device` uploads them, `host` keeps them in RAM borrowed from the mapping, `auto` picks `device` only when the model fits with headroom. Host experts can still use the VRAM cache; `--vram-expert-cache 0` opts out. Ignored on the CPU
           
           [env: JOSHUA_EXPERT_PLACEMENT=]
           [default: auto]
@@ -592,7 +593,7 @@ Options:
           [env: JOSHUA_LAZY_WEIGHTS=]
 
       --prefetch-model [<PREFETCH_MODEL>]
-          Prefetch the whole model file into the OS page cache at load (MADV_WILLNEED), so a model that fits in RAM is fully resident before the first request and inference never re-reads weights from disk.  Defaults to on when the model file fits in RAM; pass `--prefetch-model=false` to force it off
+          Request whole-file prefetch at load (MADV_WILLNEED). The OS may read only part of the file; this does not guarantee residency. Defaults to on when the model file fits in RAM; pass `--prefetch-model=false` to force it off
           
           [env: JOSHUA_PREFETCH_MODEL=]
           [possible values: true, false]
@@ -615,9 +616,10 @@ Options:
           [env: JOSHUA_EXPERT_CACHE=]
 
       --vram-expert-cache <VRAM_EXPERT_CACHE>
-          Size the bounded VRAM expert cache (#62): upload a hot subset of the routed experts to the accelerator.  `auto` derives the device byte budget at load (device free − dense − headroom − KV); a number is a fixed MiB budget; `0` disables (all experts stay on the host). Unset (the default), `--expert-placement auto` engages the cache itself where the leftover device memory is worth it (#110)
+          Size the VRAM expert cache. `auto` uses the memory left after dense weights, headroom, scratch and KV reserves on supported accelerators. A number sets a fixed MiB budget; `0` disables the cache
           
           [env: JOSHUA_VRAM_EXPERT_CACHE=]
+          [default: auto]
 
       --ssd-expert-cache <SSD_EXPERT_CACHE>
           Size the Tier-3 NVMe/SSD expert staging slab (`--ssd-expert-cache`): a bounded host-RAM slab that `pread(2)`-streams a hot subset of the routed experts off the SSD (see `NvmeResidency`).  `auto` derives the host-RAM byte budget from the machine's available RAM at load; a number is a fixed MiB budget; `0` disables (experts keep their ordinary host page-cache residency)
@@ -668,7 +670,7 @@ Options:
           Cap locked weight pages in MiB when the full dense set exceeds RAM. Requires --mlock-hot-weights; skips untied input embeddings and routed experts. Leave RAM for KV state and disk staging
 
       --expert-placement <EXPERT_PLACEMENT>
-          Where a MoE model's routed experts live on a GPU: `device` uploads them (the whole model must fit), `host` keeps them in RAM borrowed from the mapping with only the dense set on the GPU (runs models larger than VRAM), `auto` picks `device` only when the model fits the GPU's free memory with headroom.  Ignored on the CPU.  When `auto` falls back to `host` on an architecture that can run routed experts from a bounded VRAM cache (deepseek4 on OpenCL/SYCL), that cache is engaged by default where the leftover device memory is worth it (#110); `--vram-expert-cache 0` opts out
+          Where a MoE model's routed experts live on a GPU: `device` uploads them, `host` keeps them in RAM borrowed from the mapping, `auto` picks `device` only when the model fits with headroom. Host experts can still use the VRAM cache; `--vram-expert-cache 0` opts out. Ignored on the CPU
           
           [env: JOSHUA_EXPERT_PLACEMENT=]
           [default: auto]
@@ -782,7 +784,7 @@ Options:
           [env: JOSHUA_LAZY_WEIGHTS=]
 
       --prefetch-model [<PREFETCH_MODEL>]
-          Prefetch the whole model file into the OS page cache at load (MADV_WILLNEED), so a model that fits in RAM is fully resident before the first request and inference never re-reads weights from disk.  Defaults to on when the model file fits in RAM; pass `--prefetch-model=false` to force it off
+          Request whole-file prefetch at load (MADV_WILLNEED). The OS may read only part of the file; this does not guarantee residency. Defaults to on when the model file fits in RAM; pass `--prefetch-model=false` to force it off
           
           [env: JOSHUA_PREFETCH_MODEL=]
           [possible values: true, false]
@@ -805,9 +807,10 @@ Options:
           [env: JOSHUA_EXPERT_CACHE=]
 
       --vram-expert-cache <VRAM_EXPERT_CACHE>
-          Size the bounded VRAM expert cache (#62): upload a hot subset of the routed experts to the accelerator.  `auto` derives the device byte budget at load (device free − dense − headroom − KV); a number is a fixed MiB budget; `0` disables (all experts stay on the host). Unset (the default), `--expert-placement auto` engages the cache itself where the leftover device memory is worth it (#110)
+          Size the VRAM expert cache. `auto` uses the memory left after dense weights, headroom, scratch and KV reserves on supported accelerators. A number sets a fixed MiB budget; `0` disables the cache
           
           [env: JOSHUA_VRAM_EXPERT_CACHE=]
+          [default: auto]
 
       --ssd-expert-cache <SSD_EXPERT_CACHE>
           Size the Tier-3 NVMe/SSD expert staging slab (`--ssd-expert-cache`): a bounded host-RAM slab that `pread(2)`-streams a hot subset of the routed experts off the SSD (see `NvmeResidency`).  `auto` derives the host-RAM byte budget from the machine's available RAM at load; a number is a fixed MiB budget; `0` disables (experts keep their ordinary host page-cache residency)
@@ -858,7 +861,7 @@ Options:
           Cap locked weight pages in MiB when the full dense set exceeds RAM. Requires --mlock-hot-weights; skips untied input embeddings and routed experts. Leave RAM for KV state and disk staging
 
       --expert-placement <EXPERT_PLACEMENT>
-          Where a MoE model's routed experts live on a GPU: `device` uploads them (the whole model must fit), `host` keeps them in RAM borrowed from the mapping with only the dense set on the GPU (runs models larger than VRAM), `auto` picks `device` only when the model fits the GPU's free memory with headroom.  Ignored on the CPU.  When `auto` falls back to `host` on an architecture that can run routed experts from a bounded VRAM cache (deepseek4 on OpenCL/SYCL), that cache is engaged by default where the leftover device memory is worth it (#110); `--vram-expert-cache 0` opts out
+          Where a MoE model's routed experts live on a GPU: `device` uploads them, `host` keeps them in RAM borrowed from the mapping, `auto` picks `device` only when the model fits with headroom. Host experts can still use the VRAM cache; `--vram-expert-cache 0` opts out. Ignored on the CPU
           
           [env: JOSHUA_EXPERT_PLACEMENT=]
           [default: auto]
@@ -963,7 +966,7 @@ Options:
           [env: JOSHUA_LAZY_WEIGHTS=]
 
       --prefetch-model [<PREFETCH_MODEL>]
-          Prefetch the whole model file into the OS page cache at load (MADV_WILLNEED), so a model that fits in RAM is fully resident before the first request and inference never re-reads weights from disk.  Defaults to on when the model file fits in RAM; pass `--prefetch-model=false` to force it off
+          Request whole-file prefetch at load (MADV_WILLNEED). The OS may read only part of the file; this does not guarantee residency. Defaults to on when the model file fits in RAM; pass `--prefetch-model=false` to force it off
           
           [env: JOSHUA_PREFETCH_MODEL=]
           [possible values: true, false]
@@ -986,9 +989,10 @@ Options:
           [env: JOSHUA_EXPERT_CACHE=]
 
       --vram-expert-cache <VRAM_EXPERT_CACHE>
-          Size the bounded VRAM expert cache (#62): upload a hot subset of the routed experts to the accelerator.  `auto` derives the device byte budget at load (device free − dense − headroom − KV); a number is a fixed MiB budget; `0` disables (all experts stay on the host). Unset (the default), `--expert-placement auto` engages the cache itself where the leftover device memory is worth it (#110)
+          Size the VRAM expert cache. `auto` uses the memory left after dense weights, headroom, scratch and KV reserves on supported accelerators. A number sets a fixed MiB budget; `0` disables the cache
           
           [env: JOSHUA_VRAM_EXPERT_CACHE=]
+          [default: auto]
 
       --ssd-expert-cache <SSD_EXPERT_CACHE>
           Size the Tier-3 NVMe/SSD expert staging slab (`--ssd-expert-cache`): a bounded host-RAM slab that `pread(2)`-streams a hot subset of the routed experts off the SSD (see `NvmeResidency`).  `auto` derives the host-RAM byte budget from the machine's available RAM at load; a number is a fixed MiB budget; `0` disables (experts keep their ordinary host page-cache residency)
@@ -1039,7 +1043,7 @@ Options:
           Cap locked weight pages in MiB when the full dense set exceeds RAM. Requires --mlock-hot-weights; skips untied input embeddings and routed experts. Leave RAM for KV state and disk staging
 
       --expert-placement <EXPERT_PLACEMENT>
-          Where a MoE model's routed experts live on a GPU: `device` uploads them (the whole model must fit), `host` keeps them in RAM borrowed from the mapping with only the dense set on the GPU (runs models larger than VRAM), `auto` picks `device` only when the model fits the GPU's free memory with headroom.  Ignored on the CPU.  When `auto` falls back to `host` on an architecture that can run routed experts from a bounded VRAM cache (deepseek4 on OpenCL/SYCL), that cache is engaged by default where the leftover device memory is worth it (#110); `--vram-expert-cache 0` opts out
+          Where a MoE model's routed experts live on a GPU: `device` uploads them, `host` keeps them in RAM borrowed from the mapping, `auto` picks `device` only when the model fits with headroom. Host experts can still use the VRAM cache; `--vram-expert-cache 0` opts out. Ignored on the CPU
           
           [env: JOSHUA_EXPERT_PLACEMENT=]
           [default: auto]

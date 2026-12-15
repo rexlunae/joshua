@@ -398,23 +398,17 @@ pub fn resolve_expert_placement(
 
 /// The operator's `--vram-expert-cache` setting.
 ///
-/// The CLI parses `auto` (size the cache from the device's free memory at
-/// load), a fixed MiB budget, and `0`; no flag is its own state.  Unset and
-/// `0` must stay distinct now that `--expert-placement auto` may engage a
-/// partial cache by itself (#110): `0` is the explicit opt-out, while unset
-/// lets the engine decide.
+/// Both the CLI and the engine default to `Auto`. An explicit `0` opts out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VramExpertCache {
-    /// No `--vram-expert-cache` flag: `--expert-placement auto` may engage a
-    /// bounded VRAM expert cache over the host pool when the routed experts
-    /// do not fit the device and the leftover memory is worth a cache
-    /// ([`auto_vram_expert_cache`]).
-    #[default]
+    /// Legacy placement-driven policy for callers that explicitly request
+    /// the probe and residency gates in [`auto_vram_expert_cache`].
     Unset,
     /// `--vram-expert-cache 0`: never build a device expert pool.
     Disabled,
-    /// `--vram-expert-cache auto`: size the cache from the device's free
-    /// memory at load (device free − dense − headroom − scratch − KV).
+    /// `--vram-expert-cache auto`: size a supported accelerator cache from
+    /// free memory at load (device free − dense − headroom − scratch − KV).
+    #[default]
     Auto,
     /// `--vram-expert-cache <MiB>`: a fixed byte budget.
     Bytes(u64),

@@ -649,6 +649,8 @@ impl QuantizedModel {
     /// run through the CPU expert kernels, with each layer's MoE activations
     /// hopping across the bus — which is what runs a model larger than the
     /// device's memory (see [`crate::placement::ExpertPlacement`]).
+    /// With CUDA dense layers and AVX-512 host experts, `qwen4exp` can use
+    /// `device_expert_cache_bytes` for a shared Q4_K gate/up decode cache.
     /// `deepseek4` always keeps a mapped model's experts borrowed on the
     /// CPU; with a `device_expert_cache_bytes` budget on an OpenCL or SYCL
     /// device it
@@ -951,10 +953,12 @@ impl QuantizedModel {
     }
 
     /// The model-wide device expert pool's budget, occupancy and counters,
-    /// for the loaders that build one from a VRAM cache budget (`deepseek4`).
+    /// for the loaders that build one from a VRAM cache budget.
     pub fn device_expert_cache(&self) -> Option<crate::residency::DeviceCacheReport> {
         match self {
             Self::DeepSeek4(m) => m.device_expert_cache(),
+            #[cfg(feature = "cuda")]
+            Self::Qwen(m) => m.device_expert_cache(),
             _ => None,
         }
     }

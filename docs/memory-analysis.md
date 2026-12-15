@@ -96,15 +96,13 @@ budget the historical layout is kept, so nothing changes on machines that
 fit.  Placement moves only the routed experts: a budget the dense set does
 not fit with headroom is refused at load, naming both numbers, rather than
 deferred to an out-of-memory upload.  `deepseek4` keeps its IQ2_XXS
-experts borrowed on the CPU on every backend; on OpenCL/SYCL `device` (or a
-`--vram-expert-cache` budget) adds a bounded device cache over them — see
-`docs/accelerator-backends.md` — whose footprint is the budget, not the
-pool, so its per-session device footprint is the dense set alone.  Since
-#110 an `auto` placement that fell back to the host engages that cache
-itself when the leftover device memory holds at least 5% of the routed
-experts on a device that decodes at least as fast as CPU-BLAS (#114
-softened #110's 10% floor — the hot set is protected and churn experts
-keep their host pages, so a small cache converges on the working set);
+experts borrowed on the CPU on every backend and can cache a subset on
+OpenCL, SYCL, Vulkan or CUDA. `qwen4exp` can cache Q4_K gate/up pairs on
+CUDA with AVX-512 host experts. `--vram-expert-cache auto` is the default:
+supported caches share a model-wide budget sized from spare device memory,
+even with `--expert-placement host`. Set `--vram-expert-cache 0` to disable
+the cache. See [accelerator backends](accelerator-backends.md) for sizing.
+
 The device accounting follows what each loader leaves resident rather
 than the on-disk bytes.  Only two kinds of tensor stay quantized on the
 device: the routed experts and the weight matrices every loader wraps in a

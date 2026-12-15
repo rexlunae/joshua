@@ -5,6 +5,9 @@ mod common;
 use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
 use candle_core::{Device, Module, Tensor};
 use joshua::model::QuantizedModel;
+use joshua::{
+    ComputeBackend, DensePlacement, Engine, EngineOptions, ExpertPlacement, VramExpertCache,
+};
 use std::borrow::Cow;
 use std::io::Cursor;
 use std::path::Path;
@@ -14,6 +17,47 @@ const SLOT_BYTES: u64 = 2 * 128 * 66 + 1024 * 34;
 
 fn cuda() -> Device {
     Device::new_cuda(0).expect("CUDA tests require a working CUDA device")
+}
+
+#[test]
+fn automatic_cache_requires_a_device_consumer_and_spare_memory() {
+    let dir = common::model_dir("cuda-auto-cache");
+    let path = dir.join("model.gguf");
+    common::write_tiny_deepseek4_gguf(&path);
+    let options = EngineOptions::with_n_ctx(64)
+        .backend(ComputeBackend::Cuda)
+        .dense_placement(DensePlacement::Device)
+        .expert_placement(ExpertPlacement::Host)
+        .device_memory_budget(Some(4 << 30));
+    let budget = |opts| {
+        Engine::with_options(&dir, opts)
+            .unwrap()
+            .device_expert_cache()
+    };
+    let automatic = budget(options.clone()).expect("default should size a CUDA cache");
+    assert!(automatic > 0 && automatic < 1 << 30);
+    assert_eq!(
+        budget(options.clone().vram_expert_cache(VramExpertCache::Auto)),
+        Some(automatic)
+    );
+    assert_eq!(
+        budget(options.clone().vram_expert_cache(VramExpertCache::Disabled)),
+        None
+    );
+    assert_eq!(
+        budget(options.clone().device_memory_budget(Some(2 << 30))),
+        None
+    );
+    assert_eq!(
+        budget(options.clone().dense_placement(DensePlacement::Cpu)),
+        None
+    );
+
+    common::write_tiny_qwen_gguf(&path, "qwen4exp");
+    assert_eq!(budget(options.clone()), None, "not Q4_K gate/up weights");
+    common::write_tiny_qwen_gguf(&path, "qwen3");
+    assert_eq!(budget(options), None, "dense models have no routed experts");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn load(path: &Path, device: &Device, budget: Option<u64>) -> QuantizedModel {

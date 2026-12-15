@@ -525,6 +525,29 @@ fn placed_load_rejects_foreign_expert_device() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn whole_model_prefetch_preserves_expert_readahead() {
+    let dir = common::model_dir("expert-readahead");
+    let model = dir.join("model.gguf");
+    common::write_tiny_qwen3moe_quantized_gguf(&model);
+    let path = model.canonicalize().unwrap();
+    for pin in [false, true] {
+        let opts = EngineOptions::with_n_ctx(64)
+            .backend(joshua::ComputeBackend::Cpu)
+            .prefetch_whole_model(!pin)
+            .pin_hot_weights(pin);
+        let _engine = Engine::with_options(&model, opts).unwrap();
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut flags = smaps.split(path.to_str().unwrap()).skip(1).map(|region| {
+            region.lines().find_map(|line| line.strip_prefix("VmFlags:")).unwrap()
+        }).peekable();
+        assert!(flags.peek().is_some(), "missing model mapping");
+        assert_eq!(flags.any(|f| f.split_whitespace().any(|v| v == "rr")), pin);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The engine loads a weight-sharing model once and derives every session
 /// from that template: two conversations in flight leave the template
 /// shared by their pooled sessions, and the expert device follows the
@@ -575,9 +598,7 @@ fn engine_shares_one_weight_set_across_sessions() {
 /// The `--vram-expert-cache` setting reaches the loader through the engine:
 /// a fixed budget builds the device expert pool (on the CPU "device" a slot
 /// shares the host tensors), an explicit `0` — the documented opt-out — does
-/// not, and the default (`Unset`) engages nothing on a CPU build: the #110
-/// engagement needs an accelerator with a device memory probe and a
-/// placement probe.
+/// not, and automatic sizing needs an accelerator even with a manual budget.
 #[test]
 fn vram_expert_cache_settings_reach_the_loader() {
     let _routing = routing_shared();
@@ -613,13 +634,15 @@ fn vram_expert_cache_settings_reach_the_loader() {
         "--vram-expert-cache 0 stays the opt-out"
     );
 
-    let unset = Engine::with_options(
+    let automatic = Engine::with_options(
         &dir,
-        EngineOptions::with_n_ctx(64).backend(joshua::ComputeBackend::Cpu),
+        EngineOptions::with_n_ctx(64)
+            .backend(joshua::ComputeBackend::Cpu)
+            .device_memory_budget(Some(8 << 30)),
     )
     .expect("engine with the default setting");
     assert_eq!(
-        unset.device_expert_cache(),
+        automatic.device_expert_cache(),
         None,
         "auto engages nothing on the CPU device (no accelerator to cache on)"
     );

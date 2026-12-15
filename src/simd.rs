@@ -243,6 +243,11 @@ pub fn pool_threads() -> usize {
     POOL.current_num_threads()
 }
 
+/// Let independent projections share the same workers as their row kernels.
+pub(crate) fn in_matmul_pool<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    POOL.install(f)
+}
+
 /// Run `f(row)` for every row in `0..n`, in parallel across the global pool
 /// when there is enough work to amortize the dispatch cost.
 pub fn for_each_row(n: usize, f: impl Fn(usize) + Send + Sync) {
