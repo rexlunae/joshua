@@ -554,7 +554,7 @@ enum FirstOutput {
     /// An SSE stream whose first whole events have arrived.
     Stream {
         body: Incoming,
-        framer: SseFramer,
+        framer: crate::msgpack::EventFramer,
         first: Bytes,
         done: bool,
         conn: AbortOnDrop,
@@ -1487,7 +1487,7 @@ impl Coordinator {
         // Streaming: hold the response until the first whole event arrives,
         // so a worker lost before any output can still be retried.
         let mut body = response.into_body();
-        let mut framer = SseFramer::default();
+        let mut framer = crate::msgpack::EventFramer::sse();
         loop {
             match body.frame().await {
                 Some(Ok(frame)) => {
@@ -1751,7 +1751,7 @@ impl RequestLog {
 /// and frees the slot.
 struct StreamState {
     body: Option<Incoming>,
-    framer: SseFramer,
+    framer: crate::msgpack::EventFramer,
     first: Option<Bytes>,
     /// The worker's terminal `[DONE]` event has been forwarded.
     done: bool,
@@ -1829,24 +1829,6 @@ impl Drop for StreamState {
 /// SSE event sent when a worker is lost (or its stream ends without
 /// `[DONE]`) after output started.
 const MID_STREAM_ERROR: &[u8] = b"data: {\"error\":{\"message\":\"the worker serving this request was lost after output started; the response is incomplete\",\"type\":\"server_error\",\"param\":null,\"code\":\"worker_lost\"}}\n\n";
-
-/// Splits a byte stream into whole SSE events (terminated by a blank line),
-/// so a client never sees half an event — in particular not when a worker
-/// is lost mid-event.
-#[derive(Default)]
-struct SseFramer {
-    buf: Vec<u8>,
-}
-
-impl SseFramer {
-    /// Add bytes; return every event completed so far.
-    fn push(&mut self, data: &[u8]) -> Option<Bytes> {
-        self.buf.extend_from_slice(data);
-        let end = self.buf.windows(2).rposition(|w| w == b"\n\n")? + 2;
-        let rest = self.buf.split_off(end);
-        Some(Bytes::from(std::mem::replace(&mut self.buf, rest)))
-    }
-}
 
 /// Whether whole SSE events include the stream's terminal `data: [DONE]`.
 fn has_done_event(events: &[u8]) -> bool {
@@ -1977,6 +1959,9 @@ pub fn create_router(coordinator: Arc<Coordinator>) -> Router {
             ),
         );
     }
+    // MessagePack request bodies are decoded inside job admission and the
+    // API-key check (src/msgpack.rs).
+    let api = api.layer(middleware::from_fn(crate::msgpack::decode_request));
     let api = api.layer(middleware::from_fn_with_state(
         crate::job_admission::Admission::default(),
         crate::job_admission::admit,
@@ -1991,7 +1976,8 @@ pub fn create_router(coordinator: Arc<Coordinator>) -> Router {
     } else {
         app
     };
-    app.with_state(coordinator)
+    app.layer(middleware::from_fn(crate::msgpack::negotiate))
+        .with_state(coordinator)
 }
 
 async fn require_api_key(State(c): State<Arc<Coordinator>>, req: Request, next: Next) -> Response {
@@ -2347,21 +2333,6 @@ mod tests {
         assert!(admitted.is_ok());
         assert_eq!(coordinator.queued.load(Ordering::Acquire), 0);
         assert!(coordinator.audio_refresh.try_lock().is_ok());
-    }
-
-    #[test]
-    fn sse_framer_only_releases_whole_events() {
-        let mut f = SseFramer::default();
-        assert_eq!(f.push(b"data: a"), None);
-        assert_eq!(
-            f.push(b"bc\n\ndata: d").as_deref(),
-            Some(&b"data: abc\n\n"[..])
-        );
-        assert_eq!(
-            f.push(b"\n\ndata: e\n\ndata").as_deref(),
-            Some(&b"data: d\n\ndata: e\n\n"[..])
-        );
-        assert_eq!(f.buf, b"data");
     }
 
     #[test]

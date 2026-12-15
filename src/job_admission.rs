@@ -103,7 +103,10 @@ pub(crate) async fn admit(
     };
     DefaultBodyLimit::max(limit).apply(&mut request);
     let response = next.run(request).await;
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
+    // Also on the response, for a layer outside this one that replaces the
+    // body (MessagePack re-encoding) and must keep the job counted.
+    parts.extensions.insert(lease.clone());
     let stream = futures_util::stream::unfold(
         (body.into_data_stream(), lease),
         |(mut body, lease)| async move { body.next().await.map(|chunk| (chunk, (body, lease))) },
@@ -201,5 +204,34 @@ mod tests {
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         drop(response);
         assert_eq!(admission.audio.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_msgpack_response_keeps_its_lease_until_dropped() {
+        let admission = Admission::default();
+        let app = Router::new()
+            .route(
+                "/v1/embeddings",
+                post(|| async { axum::Json(serde_json::json!({"data": [1, 2]})) }),
+            )
+            .layer(middleware::from_fn(crate::msgpack::decode_request))
+            .layer(middleware::from_fn_with_state(admission.clone(), admit))
+            .layer(middleware::from_fn(crate::msgpack::negotiate));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/embeddings")
+                    .header("content-type", "application/msgpack")
+                    .header("accept", "application/msgpack")
+                    .body(Body::from(crate::msgpack::encode(&serde_json::json!({}))))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["content-type"], "application/msgpack");
+        assert_eq!(admission.embeddings.available_permits(), 31);
+        drop(response);
+        assert_eq!(admission.embeddings.available_permits(), 32);
     }
 }

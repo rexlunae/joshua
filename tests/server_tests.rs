@@ -615,6 +615,63 @@ async fn anthropic_messages_supports_text_and_streaming() {
     assert!(body.contains("event: message_stop"), "{body}");
 }
 
+/// MessagePack in and out (src/msgpack.rs): the same chat answered as JSON,
+/// as one MessagePack map, and as a stream of MessagePack values.
+#[tokio::test]
+async fn chat_negotiates_msgpack_bodies_and_streams() {
+    let app = create_router(tiny_state("server-msgpack", None));
+    let request = serde_json::json!({
+        "model": "model",
+        "messages": [{"role": "user", "content": "a b"}],
+        "max_tokens": 6,
+        "temperature": 0.0,
+    });
+    let (status, body) = chat(app.clone(), request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let expected: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let expected_text = expected["choices"][0]["message"]["content"].clone();
+
+    let msgpack = |body: &serde_json::Value| {
+        Request::post("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/msgpack")
+            .header(header::ACCEPT, "application/msgpack")
+            .body(Body::from(joshua::msgpack::encode(body)))
+            .unwrap()
+    };
+    let res = app.clone().oneshot(msgpack(&request)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_TYPE], "application/msgpack");
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let response = joshua::msgpack::decode(&bytes).unwrap();
+    assert_eq!(response["object"], "chat.completion");
+    assert_eq!(response["choices"][0]["message"]["content"], expected_text);
+
+    let mut streaming = request;
+    streaming["stream"] = serde_json::json!(true);
+    let res = app.oneshot(msgpack(&streaming)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_TYPE], "application/msgpack");
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let mut rest = &bytes[..];
+    let mut text = String::new();
+    let mut last = serde_json::Value::Null;
+    while !rest.is_empty() {
+        let mut de = rmp_serde::Deserializer::new(rest);
+        let value: serde_json::Value = serde::Deserialize::deserialize(&mut de).unwrap();
+        rest = de.into_inner();
+        if let Some(content) = value["choices"][0]["delta"]["content"].as_str() {
+            text.push_str(content);
+        }
+        last = value;
+    }
+    assert_eq!(last, "[DONE]");
+    assert_eq!(serde_json::Value::String(text), expected_text);
+}
+
 // ─── Engine-core API semantics (#254) ────────────────────────────────────────
 
 /// A reasoning model: the tiny llama with `<think>`/`</think>` tokens and a
