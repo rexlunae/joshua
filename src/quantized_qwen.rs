@@ -73,6 +73,13 @@ use crate::moe::Gating;
 
 #[cfg(feature = "cuda")]
 mod cuda;
+#[cfg(feature = "cuda")]
+mod hc_cuda;
+/// Whether the fused CUDA hyper-connection kernels can take this tensor.
+#[cfg(feature = "cuda")]
+fn hc_cuda_ready(t: &Tensor) -> bool {
+    t.device().is_cuda() && t.dtype() == DType::F32 && t.is_contiguous()
+}
 mod qwen4exp;
 use qwen4exp::{HyperMix, Ple, PleConfig, Qsa, QsaCache, QsaConfig};
 use crate::gguf_meta::Meta;
