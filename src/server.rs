@@ -1658,6 +1658,9 @@ pub fn create_router(state: AppState) -> Router {
         .layer(cors)
         .merge(manage)
         .merge(lora)
+        // MessagePack bodies and responses, negotiated for every route
+        // (src/msgpack.rs); the routes themselves speak JSON.
+        .layer(middleware::from_fn(crate::msgpack::negotiate))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             count_requests,

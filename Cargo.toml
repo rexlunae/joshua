@@ -194,6 +194,9 @@ hyper = { version = "1", features = ["client", "http1"] }
 ureq = { version = "2.12", optional = true }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
+# MessagePack request/response bodies, negotiated by Content-Type/Accept
+# next to the default JSON (src/msgpack.rs).
+rmp-serde = "1"
 
 # HTTPS support (the optional `tls` feature). axum-server is built without
 # a crypto provider so we can pick ring (needs only a C compiler) over the

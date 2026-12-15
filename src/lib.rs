@@ -58,6 +58,7 @@ pub mod megakernel;
 pub mod mmap_tensor;
 pub mod mhc;
 pub mod moe;
+pub mod msgpack;
 pub mod mxfp4;
 pub mod nvfp4_gemv;
 pub mod iquants;

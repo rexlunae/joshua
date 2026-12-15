@@ -422,6 +422,50 @@ registry:
 each route supports and what it does not (for example Ollama's Modelfile
 settings).  The sections below cover the OpenAI and Anthropic routes in detail.
 
+### MessagePack bodies
+
+Every route that takes or returns JSON also speaks
+[MessagePack](https://msgpack.org), negotiated per request; JSON stays the
+default.  The same request and response shapes apply, encoded as MessagePack
+maps instead of JSON objects.
+
+- **Requests:** send the body with `Content-Type: application/msgpack`
+  (`application/x-msgpack` and `application/vnd.msgpack` are accepted too).
+  A body that is not one well-formed MessagePack value with string map keys
+  is refused with 400.
+- **Responses:** send `Accept: application/msgpack`.  MessagePack is chosen
+  only when `Accept` ranks it above JSON (by q-value, an explicit type
+  beating a wildcard at the same q), so `*/*`, no `Accept`, or
+  `application/json, application/msgpack` all still answer JSON.  The reply
+  carries the MessagePack type the client named, and `Vary: Accept`.
+  Errors follow the same rule.
+- **Streams** (`"stream": true`): instead of SSE (or Ollama's NDJSON), the
+  body is a sequence of MessagePack values, one per event, with no extra
+  framing: MessagePack values are self-delimiting, so any library's
+  streaming unpacker reads them as they arrive (Python
+  `msgpack.Unpacker`, JavaScript msgpackr's `unpackMultiple`/`UnpackrStream`,
+  Rust `rmp_serde::Deserializer` over a reader).  Each value is the event's
+  JSON `data` payload; OpenAI's terminal `[DONE]` arrives as the string
+  `"[DONE]"`.  SSE event names are not sent separately because every named
+  event (Anthropic, Responses) repeats its name in the payload's `type`.
+  Keep-alive comments are dropped.  A client that ranks `text/event-stream`
+  at least as high as MessagePack keeps SSE.
+
+```sh
+# Python: msgpack in, msgpack out.
+python - <<'PY'
+import msgpack, urllib.request
+body = msgpack.packb({"model": "model", "messages": [{"role": "user", "content": "hi"}]})
+req = urllib.request.Request("http://localhost:8080/v1/chat/completions", body,
+    {"Content-Type": "application/msgpack", "Accept": "application/msgpack"})
+print(msgpack.unpackb(urllib.request.urlopen(req).read()))
+PY
+```
+
+The conversion happens in one middleware in front of every route
+(`src/msgpack.rs`), and `joshua route` applies it at the router too, so the
+handlers themselves (and the router's traffic to its workers) stay JSON.
+
 ### `POST /v1/chat/completions`
 
 ```bash
