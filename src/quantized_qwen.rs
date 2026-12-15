@@ -1480,7 +1480,7 @@ struct Moe {
 impl Moe {
     /// Routed experts plus the shared expert; LoRA deltas reach only the
     /// shared expert (an adapter on the experts or router fails its load).
-    fn forward(&self, xs: &Tensor, lora: Option<&LayerLora>) -> Result<(Tensor, Vec<u32>)> {
+    fn forward(&self, xs: &Tensor, lora: Option<&LayerLora>, verify: bool) -> Result<(Tensor, Vec<u32>)> {
         let _p = prof::Phase::start(&prof::MOE);
         let (b, seq_len, h) = xs.dims3()?;
         let n_tokens = b * seq_len;
@@ -1490,7 +1490,7 @@ impl Moe {
         // bucketing; reuse them for the hot-expert cache instead of a second
         // device-to-host sync (which would cost a synchronization per layer
         // even when the cache is disabled).
-        let (mut out, ids) = self.dispatch(&x2, &topk_idx, &weights, n_tokens)?;
+        let (mut out, ids) = self.dispatch(&x2, &topk_idx, &weights, n_tokens, verify)?;
         if let Some(shared) = &self.shared {
             out = (out + shared.forward(&x2, lora)?)?;
         }
@@ -1524,8 +1524,17 @@ impl Moe {
         topk_idx: &Tensor,
         weights: &Tensor,
         n_tokens: usize,
+        _verify: bool,
     ) -> Result<(Tensor, Vec<u32>)> {
         let _p = prof::Phase::start(&prof::EXPERTS);
+        #[cfg(feature = "cuda")]
+        if _verify && (2..=crate::speculative::MAX_MTP_DRAFT + 1).contains(&n_tokens)
+            && !crate::activation_trace::enabled()
+        {
+            if let Some(cache) = self.gate_up_cache.as_ref().filter(|c| c.full) {
+                return cache.verify(self, x2, topk_idx, weights);
+            }
+        }
         // Residency-aware per-expert forward: on a `DeviceResidency` hit run the
         // device-resident (uploaded) weights, moving the activation to that
         // expert's device; on a miss run the host form. `None` residency keeps
@@ -1604,7 +1613,7 @@ enum FeedForward {
 impl FeedForward {
     /// The block's output plus the routed-expert ids this input used (empty
     /// for dense blocks) — the routing-frequency cache's input.
-    fn forward(&self, xs: &Tensor, lora: Option<&LayerLora>) -> Result<(Tensor, Vec<u32>)> {
+    fn forward(&self, xs: &Tensor, lora: Option<&LayerLora>, verify: bool) -> Result<(Tensor, Vec<u32>)> {
         match self {
             Self::Dense(m) => {
                 let names = [Proj::FfnGate, Proj::FfnUp, Proj::FfnDown];
@@ -1613,7 +1622,7 @@ impl FeedForward {
                     Vec::new(),
                 ))
             }
-            Self::Moe(m) => m.forward(xs, lora),
+            Self::Moe(m) => m.forward(xs, lora, verify),
         }
     }
 }
@@ -1692,7 +1701,7 @@ impl Layer {
                 let (h, routed) = {
                     let norm = ffn_norm.forward(&xs)?;
                     crate::activation_trace::record("qwen-ffn-norm", &norm)?;
-                    self.ffn.forward(&norm, lora)?
+                    self.ffn.forward(&norm, lora, input.verify)?
                 };
                 crate::activation_trace::record("qwen-ffn-out", &h)?;
                 let out = (xs + h)?;
@@ -1702,7 +1711,7 @@ impl Layer {
             Residual::Sandwich { attn_norm, attn_post_norm, ffn_norm, ffn_post_norm } => {
                 let h = self.mixer_forward(state, &attn_norm.forward(xs)?, mask, offset, lora)?;
                 let xs = (xs + attn_post_norm.forward(&h)?)?;
-                let (h, routed) = self.ffn.forward(&ffn_norm.forward(&xs)?, lora)?;
+                let (h, routed) = self.ffn.forward(&ffn_norm.forward(&xs)?, lora, input.verify)?;
                 Ok(((xs + ffn_post_norm.forward(&h)?)?, routed))
             }
             Residual::Hyper { attn, ffn, ple } => {
@@ -1719,7 +1728,7 @@ impl Layer {
                 let h = self.mixer_forward(state, &h, mask, offset, lora)?;
                 let res = attn.combine(&res, &h, &inject.expect("layer mixers inject"))?;
                 let (h, inject) = ffn.mix(&res)?;
-                let (h, routed) = self.ffn.forward(&h, lora)?;
+                let (h, routed) = self.ffn.forward(&h, lora, input.verify)?;
                 Ok((ffn.combine(&res, &h, &inject.expect("layer mixers inject"))?, routed))
             }
         }
@@ -3295,8 +3304,8 @@ mod tests {
         let _ = &res;
 
         let xs = Tensor::randn(0f32, 1f32, (1, 4, 8), &dev)?; // [b, seq, h]
-        let (a, _) = moe.forward(&xs, None)?;
-        let (b, _) = mixed.forward(&xs, None)?;
+        let (a, _) = moe.forward(&xs, None, false)?;
+        let (b, _) = mixed.forward(&xs, None, false)?;
         let av = a.flatten_all()?.to_vec1::<f32>()?;
         let bv = b.flatten_all()?.to_vec1::<f32>()?;
         assert_eq!(av.len(), bv.len());
@@ -3365,13 +3374,13 @@ mod tests {
         let x = Tensor::randn(0f32, 1f32, (1, 8), &dev)?;
         let ids = Tensor::new(&[[3u32, 1, 3, 0]], &dev)?;
         let weights = Tensor::new(&[[0.5f32, 0.3, 0.15, 0.05]], &dev)?;
-        let (serial, expected) = moe.dispatch(&x, &ids, &weights, 1)?;
+        let (serial, expected) = moe.dispatch(&x, &ids, &weights, 1, false)?;
         moe.parallel_decode = true;
-        let (parallel, routed) = moe.dispatch(&x, &ids, &weights, 1)?;
+        let (parallel, routed) = moe.dispatch(&x, &ids, &weights, 1, false)?;
         assert_eq!(routed, expected);
         assert_eq!(parallel.to_vec2::<f32>()?, serial.to_vec2::<f32>()?);
         let bad = Tensor::new(&[[3u32, 1, 4, 0]], &dev)?;
-        let err = moe.dispatch(&x, &bad, &weights, 1).unwrap_err();
+        let err = moe.dispatch(&x, &bad, &weights, 1, false).unwrap_err();
         assert!(err.to_string().contains("expert 4 out of 4 (token 0, slot 2)"));
         Ok(())
     }
@@ -3379,44 +3388,52 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_q4k_cache_mixes_hits_and_misses_in_route_order() -> Result<()> {
+        check_cuda_cache(GgmlDType::Q6K, false, 256, 256)?;
+        check_cuda_cache(GgmlDType::Q4K, true, 512, 256)?;
+        check_cuda_cache(GgmlDType::Q6K, true, 512, 256)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn check_cuda_cache(dtype: GgmlDType, full: bool, rows: usize, hidden: usize) -> Result<()> {
         if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
             return Ok(());
         }
         let dev = Device::new_cuda(0)?;
-        let weight = |dtype| -> Result<Weight> {
-            let t = Tensor::randn(0f32, 0.05, (256, 256), &Device::Cpu)?;
+        let weight = |dtype, shape: (usize, usize)| -> Result<Weight> {
+            let t = Tensor::randn(0f32, 0.05, shape, &Device::Cpu)?;
             Ok(Weight::Candle(QMatMul::from_qtensor(QTensor::quantize(&t, dtype)?)?))
         };
         let mut moe = tiny_moe(&Device::Cpu, true)?;
         moe.parallel_decode = true;
         moe.n_expert_used = 4;
         for expert in &mut moe.experts {
-            expert.gate = Some(weight(GgmlDType::Q4K)?);
-            expert.up = weight(GgmlDType::Q4K)?;
-            expert.down = weight(GgmlDType::Q6K)?;
+            expert.gate = Some(weight(GgmlDType::Q4K, (rows, hidden))?);
+            expert.up = weight(GgmlDType::Q4K, (rows, hidden))?;
+            expert.down = weight(dtype, (hidden, rows))?;
         }
-        let x = Tensor::randn(0f32, 1f32, (2, 256), &Device::Cpu)?
+        let x = Tensor::randn(0f32, 1f32, (2, hidden), &Device::Cpu)?
             .to_device(&dev)?.narrow(0, 1, 1)?;
         let ids = Tensor::new(&[[3u32, 1, 3, 0]], &dev)?;
         let w = Tensor::new(&[[0.5f32, 0.3, 0.15, 0.05]], &dev)?;
-        let (expected, routes) = moe.dispatch(&x, &ids, &w, 1)?;
+        let (expected, routes) = moe.dispatch(&x, &ids, &w, 1, false)?;
         let same = Tensor::new(&[[1u32; 4]], &dev)?;
-        let (all_hits, _) = moe.dispatch(&x, &same, &w, 1)?;
+        let (all_hits, _) = moe.dispatch(&x, &same, &w, 1, false)?;
         let norm = || rms_from_f32(&[1.0; 8], 8, &Device::Cpu);
         let mut layers = [Layer {
             mixer: Mixer::Attention(tiny_attention(&Device::Cpu, false, false)?),
             residual: Residual::PreNorm { attn_norm: norm()?, ffn_norm: norm()? },
             ffn: FeedForward::Moe(moe),
         }];
-        let cpu = crate::residency::CpuResidency::new(Vec::new());
-        let residency = cuda::attach(&mut layers, &dev, 80 * 1024, cpu);
-        let FeedForward::Moe(m) = &layers[0].ffn else { unreachable!() };
-        let cache = m.gate_up_cache.as_ref().unwrap();
+        let slot = ((rows * hidden + 512) / 256 *
+            (2 * GgmlDType::Q4K.type_size() + if full { dtype.type_size() } else { 0 })) as u64;
+        assert!(cuda::GateUpCache::new(&layers, &dev, slot - 1, full).is_none());
+        let cache = Arc::new(cuda::GateUpCache::new(&layers, &dev, slot, full).unwrap());
+        let FeedForward::Moe(m) = &mut layers[0].ffn else { unreachable!() };
+        m.gate_up_cache = Some(cache.clone());
         assert_eq!(cache.report().slots, 1);
         for id in [3, 1] {
-            residency.acquire(0, id);
-            cache.wait_idle();
-            let (actual, got) = m.dispatch(&x, &ids, &w, 1)?;
+            cache.acquire(0, id);
+            let (actual, got) = m.dispatch(&x, &ids, &w, 1, false)?;
             assert_eq!(got, routes);
             assert_eq!(actual.to_vec2::<f32>()?, expected.to_vec2::<f32>()?);
         }
@@ -3427,9 +3444,17 @@ mod tests {
         assert_eq!(report.stats.evictions, 1);
 
         // Every route can now use the same resident pair without a host input.
-        let (actual, _) = m.dispatch(&x, &same, &w, 1)?;
+        let (actual, _) = m.dispatch(&x, &same, &w, 1, false)?;
         assert_eq!(actual.to_vec2::<f32>()?, all_hits.to_vec2::<f32>()?);
         assert_eq!(cache.report().stats.hits, 7);
+        let batch = Tensor::cat(&[&x, &x.neg()?], 0)?;
+        let ids = Tensor::cat(&[&ids, &same], 0)?;
+        let weights = Tensor::cat(&[&w, &w], 0)?;
+        let (plain, expected) = m.dispatch(&batch, &ids, &weights, 2, false)?;
+        let (verified, got) = m.dispatch(&batch, &ids, &weights, 2, true)?;
+        assert_eq!(got, expected);
+        assert_eq!(plain.to_vec2::<f32>()?, verified.to_vec2::<f32>()?);
+        assert_eq!(cache.report().stats.hits, if full { 12 } else { 7 });
         Ok(())
     }
 
@@ -3441,8 +3466,8 @@ mod tests {
         let moe = tiny_moe(&dev, true)?;
         let row = Tensor::randn(0f32, 1f32, (1, 1, 8), &dev)?;
         let two = Tensor::cat(&[&row, &row], 1)?; // [1, 2, 8], identical rows
-        let (out2, _) = moe.forward(&two, None)?; // prefill path (n_tokens = 2)
-        let (out1, _) = moe.forward(&row, None)?; // decode path (n_tokens = 1)
+        let (out2, _) = moe.forward(&two, None, false)?; // prefill path (n_tokens = 2)
+        let (out1, _) = moe.forward(&row, None, false)?; // decode path (n_tokens = 1)
         let a: Vec<f32> = out2.narrow(1, 1, 1)?.flatten_all()?.to_vec1()?;
         let b: Vec<f32> = out1.flatten_all()?.to_vec1()?;
         for (x, y) in a.iter().zip(&b) {

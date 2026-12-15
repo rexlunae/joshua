@@ -934,18 +934,27 @@ static inline __device__ void get_scale_min_k4(int j, const uint8_t * q, uint8_t
 
 // Up to eight routed gate/up pairs, passed by value so a decode step needs
 // neither a pointer-table upload nor a separate launch for every projection.
-struct q4k_pairs {
-    const block_q4_K *weights[16];
+struct routed_weights {
+    const void *weights[16];
 };
 
-extern "C" __global__ void q4k_pairs_f32(
-    q4k_pairs pairs, const float *x, float *out, size_t rows, size_t blocks) {
+static __device__ __forceinline__ void store_routed(float acc, float *out, size_t index) {
+    const unsigned mask = __activemask();
+    #pragma unroll
+    for (int step = 8; step > 0; step /= 2)
+        acc += __shfl_down_sync(mask, acc, step, 16);
+    if (!(threadIdx.x % 16)) out[index] = acc;
+}
+
+extern "C" __global__ void routed_q4k_f32(
+    routed_weights pairs, const float *x, float *out, size_t rows, size_t blocks, size_t stride) {
     // Match the host AVX-512 dot: 16 independent f32 accumulators, then
     // the same tree reduction. In particular, do not quantize x to Q8_1.
     const int lane = threadIdx.x % 16;
     const size_t row = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) / 16;
     if (row >= rows) return;
-    const block_q4_K *w = pairs.weights[blockIdx.y] + row * blocks;
+    x += blockIdx.y * stride;
+    const auto *w = static_cast<const block_q4_K *>(pairs.weights[blockIdx.y]) + row * blocks;
     float acc = 0.f;
     for (size_t b = 0; b < blocks; ++b) {
         const float d = __low2half(w[b].dm);
@@ -962,11 +971,31 @@ extern "C" __global__ void q4k_pairs_f32(
             }
         }
     }
-    const unsigned mask = __activemask();
-    #pragma unroll
-    for (int step = 8; step > 0; step /= 2)
-        acc += __shfl_down_sync(mask, acc, step, 16);
-    if (!lane) out[blockIdx.y * rows + row] = acc;
+    store_routed(acc, out, blockIdx.y * rows + row);
+}
+
+extern "C" __global__ void routed_q6k_f32(
+    routed_weights pairs, const float *x, float *out, size_t rows, size_t blocks, size_t stride) {
+    const int lane = threadIdx.x % 16;
+    const size_t row = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) / 16;
+    if (row >= rows) return;
+    x += blockIdx.y * stride;
+    const auto *w = static_cast<const block_q6_K *>(pairs.weights[blockIdx.y]) + row * blocks;
+    float acc = 0.f;
+    for (size_t b = 0; b < blocks; ++b) {
+        const float d = w[b].d;
+        // Same group order and two rounded products as fused_decode_q6k_avx512.
+        #pragma unroll
+        for (int g = 0; g < 16; ++g) {
+            const int i = (g % 2) * 16 + lane;
+            const int lo = w[b].ql[(g / 8) * 64 + ((g / 2) % 2) * 32 + i];
+            const int hi = w[b].qh[(g / 8) * 32 + i];
+            const int q = ((lo >> ((g / 4 % 2) * 4)) & 15) | (((hi >> (g & 6)) & 3) << 4);
+            const float val = (d * w[b].scales[g]) * (q - 32);
+            acc = fmaf(x[b * QK_K + g * 16 + lane], val, acc);
+        }
+    }
+    store_routed(acc, out, blockIdx.y * rows + row);
 }
 #endif
 

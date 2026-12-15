@@ -122,10 +122,10 @@ pub(super) fn delta_rule(
     Ok(output)
 }
 
-// Keep SwiGLU (including host expf) and the mixed Q4_K/Q6_K down projection
-// on the CPU. Only the two uniform Q4_K matrices occupy a device slot.
+// SwiGLU stays on the host for exact expf rounding.
 struct GateUp {
     weights: [QStorage; 2],
+    down: Option<(GgmlDType, QStorage)>,
     bytes: u64,
 }
 
@@ -143,11 +143,12 @@ pub(super) struct GateUpCache {
     uploader: Arc<ExpertUploader<GateUp>>,
     rows: usize,
     hidden: usize,
+    pub(super) full: bool,
 }
 
 #[repr(C)]
 struct Pairs([u64; 2 * MAX_CACHED_ROUTES]);
-// SAFETY: matches the by-value array of device pointers in q4k_pairs.
+// SAFETY: matches the by-value array of device pointers in routed_weights.
 unsafe impl DeviceRepr for Pairs {}
 
 pub(super) fn attach(
@@ -156,7 +157,15 @@ pub(super) fn attach(
     budget: u64,
     cpu: CpuResidency,
 ) -> Arc<dyn ExpertResidency> {
-    let Some(cache) = GateUpCache::new(layers, device, budget) else {
+    let full = std::env::var_os("JOSHUA_QWEN4_CUDA_DOWN").is_some_and(|v| v == "1");
+    let cache = GateUpCache::new(layers, device, budget, full);
+    let cache = if full && cache.is_none() {
+        tracing::warn!("qwen4exp: full CUDA slots unavailable; trying gate/up only");
+        GateUpCache::new(layers, device, budget, false)
+    } else {
+        cache
+    };
+    let Some(cache) = cache else {
         tracing::warn!("qwen4exp: CUDA cache needs AVX-512 host decode, up to 8 routes, matching Q4_K gate/up weights and at least one slot; using host experts");
         return Arc::new(cpu);
     };
@@ -177,21 +186,25 @@ pub(super) fn attach(
 }
 
 impl GateUpCache {
-    fn new(layers: &[Layer], device: &Device, budget: u64) -> Option<Self> {
+    pub(super) fn new(layers: &[Layer], device: &Device, budget: u64, full: bool) -> Option<Self> {
         if simd_level() != SimdLevel::Avx512 {
             return None;
         }
         let mut shape = None;
+        let mut max_down = 0;
         let mut projections = Vec::with_capacity(layers.len());
         for layer in layers {
             let FeedForward::Moe(m) = &layer.ffn else {
                 projections.push(Vec::new());
                 continue;
             };
-            if !m.parallel_decode || m.n_expert_used > MAX_CACHED_ROUTES {
+            if !m.parallel_decode || m.n_expert_used > MAX_CACHED_ROUTES
+                || m.layer as usize != projections.len()
+            {
                 return None;
             }
             let mut pairs = Vec::with_capacity(m.experts.len());
+            let mut layer_dtype = None;
             for expert in &m.experts {
                 let mut weight = |w: &Weight| {
                     let Weight::Candle(QMatMul::QTensor(q)) = w else {
@@ -209,33 +222,59 @@ impl GateUpCache {
                     }
                     Some(q.clone())
                 };
-                pairs.push([weight(expert.gate.as_ref()?)?, weight(&expert.up)?]);
+                let pair = [weight(expert.gate.as_ref()?)?, weight(&expert.up)?];
+                let down = if full {
+                    let Weight::Candle(QMatMul::QTensor(q)) = &expert.down else {
+                        return None;
+                    };
+                    let (rows, hidden) = pair[0].shape().dims2().ok()?;
+                    if !q.device().is_cpu()
+                        || !matches!(q.dtype(), GgmlDType::Q4K | GgmlDType::Q6K)
+                        || *layer_dtype.get_or_insert(q.dtype()) != q.dtype()
+                        || !rows.is_multiple_of(256)
+                        || q.shape().dims2().ok()? != (hidden, rows)
+                    {
+                        return None;
+                    }
+                    max_down = max_down.max(q.dtype().type_size());
+                    Some(q.clone())
+                } else {
+                    None
+                };
+                pairs.push((pair, down));
             }
             projections.push(pairs);
         }
         let (rows, hidden) = shape?;
         let dtype = GgmlDType::Q4K;
         let elements = rows.checked_mul(hidden)?;
-        let raw = elements / dtype.block_size() * dtype.type_size();
-        let padding = candle_core::quantized::cuda::MATRIX_ROW_PADDING / dtype.block_size()
-            * dtype.type_size();
-        let bytes = raw.checked_add(padding)?.checked_mul(2)? as u64;
+        let blocks = elements / dtype.block_size();
+        let padded = blocks.checked_add(candle_core::quantized::cuda::MATRIX_ROW_PADDING / dtype.block_size())?;
+        // Reserve the largest layer's slot before upload, settle actual bytes afterwards.
+        let pair_size = 2 * dtype.type_size();
+        let bytes = padded.checked_mul(pair_size + max_down)? as u64;
         if bytes > budget {
             return None;
         }
         let device = device.clone();
         let upload = move |l: u32, e: u32| {
-            let [gate, up] = projections.get(l as usize)?.get(e as usize)?;
+            let ([gate, up], down) = projections.get(l as usize)?.get(e as usize)?;
             let transfer = |q: &QTensor| {
                 let data = q.data()?;
+                let raw = blocks * q.dtype().type_size();
                 if data.len() != raw {
-                    candle_core::bail!("Q4_K projection has {} bytes, expected {raw}", data.len());
+                    candle_core::bail!("projection has {} bytes, expected {raw}", data.len());
                 }
-                QStorage::from_data_transfer(data, &device, dtype)
+                QStorage::from_data_transfer(data, &device, q.dtype())
             };
-            let pair = || -> Result<_> { Ok([transfer(gate)?, transfer(up)?]) };
-            match pair() {
-                Ok(weights) => Some(Arc::new(GateUp { weights, bytes })),
+            let upload_slot = || -> Result<GateUp> {
+                let weights = [transfer(gate)?, transfer(up)?];
+                let down = down.as_ref().map(|q| transfer(q).map(|w| (q.dtype(), w))).transpose()?;
+                let size = pair_size + down.as_ref().map_or(0, |(dt, _)| dt.type_size());
+                Ok(GateUp { weights, down, bytes: (padded * size) as u64 })
+            };
+            match upload_slot() {
+                Ok(slot) => Some(Arc::new(slot)),
                 Err(err) => {
                     tracing::warn!("qwen4exp: CUDA gate/up upload ({l}, {e}) failed: {err}");
                     None
@@ -247,6 +286,7 @@ impl GateUpCache {
             uploader: Arc::new(ExpertUploader::spawn(pool)),
             rows,
             hidden,
+            full,
         })
     }
 
@@ -255,8 +295,42 @@ impl GateUpCache {
     }
 
     #[cfg(test)]
-    pub(super) fn wait_idle(&self) {
+    pub(super) fn acquire(&self, layer: u32, id: u32) {
+        self.uploader.pool().acquire(layer, id);
         self.uploader.wait_idle();
+    }
+
+    pub(super) fn verify(
+        &self,
+        moe: &Moe,
+        x: &Tensor,
+        indices: &Tensor,
+        weights: &Tensor,
+    ) -> Result<(Tensor, Vec<u32>)> {
+        let (tokens, h) = x.dims2()?;
+        let k = moe.n_expert_used;
+        let routes = crate::moe::Routing::read(indices, weights)?;
+        if k == 0 || k > MAX_CACHED_ROUTES || routes.ids.len() != tokens * k
+            || routes.weights.len() != tokens * k
+        {
+            candle_core::bail!("invalid CUDA verification routes");
+        }
+        let mut y = vec![0f32; tokens * h];
+        for (t, ids) in routes.ids.chunks_exact(k).enumerate() {
+            for (s, &id) in ids.iter().enumerate() {
+                crate::moe::check_expert_id(moe.arch, id as usize, moe.experts.len(), t, s)?;
+            }
+            let outputs = self.decode(moe, ids, &x.narrow(0, t, 1)?)?;
+            // Match prefill's expert-major reduction, including duplicate routes.
+            let mut order: [usize; MAX_CACHED_ROUTES] = std::array::from_fn(|s| s);
+            order[..k].sort_unstable_by_key(|&s| (ids[s], s));
+            for &s in &order[..k] {
+                crate::moe::accumulate_cpu_expert(
+                    &outputs[s], h, std::iter::once((t as u32, routes.weights[t * k + s])), &mut y,
+                )?;
+            }
+        }
+        Ok((Tensor::from_vec(y, (tokens, h), x.device())?, routes.ids))
     }
 
     pub(super) fn decode(&self, moe: &Moe, ids: &[u32], x: &Tensor) -> Result<Vec<Tensor>> {
@@ -282,7 +356,20 @@ impl GateUpCache {
                     if hits.is_empty() {
                         return Ok(Vec::new());
                     }
-                    let pairs = self.project(&hits, x)?;
+                    let pairs = self.project(&hits, x, false)?;
+                    if self.full {
+                        let mut acts = Vec::with_capacity(hits.len() * self.rows);
+                        for pair in pairs.chunks_exact(2 * self.rows) {
+                            let (gate, up) = pair.split_at(self.rows);
+                            acts.extend(crate::simd::fused_swiglu_f32(gate, up));
+                        }
+                        let acts = Tensor::from_vec(acts, (hits.len(), self.rows), x.device())?;
+                        let ys = self.project(&hits, &acts, true)?;
+                        let ys = Tensor::from_vec(ys, (hits.len(), self.hidden), &Device::Cpu)?;
+                        return hits.iter().enumerate()
+                            .map(|(i, (slot, _))| Ok((*slot, ys.narrow(0, i, 1)?)))
+                            .collect();
+                    }
                     hits.par_iter()
                         .zip(pairs.par_chunks_exact(2 * self.rows))
                         .map(|(&(slot, _), pair)| {
@@ -319,10 +406,15 @@ impl GateUpCache {
             .collect())
     }
 
-    fn project(&self, hits: &[(usize, Arc<GateUp>)], x: &Tensor) -> Result<Vec<f32>> {
+    fn project(&self, hits: &[(usize, Arc<GateUp>)], x: &Tensor, down: bool) -> Result<Vec<f32>> {
+        let (rows, cols, inputs, stride) = if down {
+            (self.hidden, self.rows, hits.len(), self.rows)
+        } else {
+            (self.rows, self.hidden, 1, 0)
+        };
         if hits.is_empty()
             || hits.len() > MAX_CACHED_ROUTES
-            || x.dims() != [1, self.hidden]
+            || x.dims() != [inputs, cols]
             || !x.is_contiguous()
         {
             candle_core::bail!("invalid CUDA gate/up decode layout");
@@ -331,8 +423,18 @@ impl GateUpCache {
         let stream = dev.cuda_stream();
         let mut pairs = Pairs([0; 2 * MAX_CACHED_ROUTES]);
         let mut guards = Vec::with_capacity(2 * hits.len());
+        let mut kernel = "routed_q4k_f32";
         for (_, hit) in hits {
-            for w in &hit.weights {
+            let weights = if down {
+                let (dtype, w) = hit.down.as_ref().expect("validated full slot");
+                if *dtype == GgmlDType::Q6K {
+                    kernel = "routed_q6k_f32";
+                }
+                std::slice::from_ref(w)
+            } else {
+                hit.weights.as_slice()
+            };
+            for w in weights {
                 let (ptr, guard) = w.device_ptr_with_guard(&stream)?;
                 pairs.0[guards.len()] = ptr as u64;
                 guards.push(guard);
@@ -340,26 +442,27 @@ impl GateUpCache {
         }
         let (s, l) = x.storage_and_layout();
         let x = view(&s, l)?;
-        let blocks = self.hidden / 256;
+        let blocks = cols / 256;
         let cfg = LaunchConfig {
             grid_dim: (
-                u32::try_from(self.rows.div_ceil(8)).map_err(candle_core::Error::wrap)?,
+                u32::try_from(rows.div_ceil(8)).map_err(candle_core::Error::wrap)?,
                 guards.len() as u32,
                 1,
             ),
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
-        let func = dev.get_or_load_func("q4k_pairs_f32", &kernels::QUANTIZED)?;
+        let func = dev.get_or_load_func(kernel, &kernels::QUANTIZED)?;
         // SAFETY: every half warp writes one row, all weights have the same
-        // checked Q4_K shape and the slots stay live through the readback.
-        let mut out = unsafe { dev.alloc::<f32>(guards.len() * self.rows)? };
+        // checked shape and dtype per layer and stay live through the readback.
+        let mut out = unsafe { dev.alloc::<f32>(guards.len() * rows)? };
         let mut args = func.builder();
         args.arg(&pairs)
             .arg(&x)
             .arg(&mut out)
-            .arg(&self.rows)
-            .arg(&blocks);
+            .arg(&rows)
+            .arg(&blocks)
+            .arg(&stride);
         unsafe { args.launch(cfg) }.w()?;
         dev.clone_dtoh(&out)
     }
