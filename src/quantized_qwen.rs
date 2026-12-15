@@ -74,6 +74,8 @@ use crate::moe::Gating;
 #[cfg(feature = "cuda")]
 mod cuda;
 #[cfg(feature = "cuda")]
+mod delta_cuda;
+#[cfg(feature = "cuda")]
 mod hc_cuda;
 /// Whether the fused CUDA hyper-connection kernels can take this tensor.
 #[cfg(feature = "cuda")]
@@ -1123,6 +1125,20 @@ impl GatedDeltaNet {
     fn gates(&self, xs: &Tensor) -> Result<(Tensor, Tensor)> {
         let c = &self.ssm;
         let t = xs.dim(0)?;
+        #[cfg(feature = "cuda")]
+        if let BetaAlpha::Cat(w) = &self.ba {
+            if hc_cuda_ready(xs)
+                && hc_cuda_ready(&self.dt_bias)
+                && hc_cuda_ready(&self.a)
+                && self.dt_bias.dims() == [c.n_v_heads]
+                && self.a.dims() == [c.n_v_heads]
+            {
+                let y = w.forward(xs)?.reshape((t, 2 * c.n_v_heads))?;
+                if hc_cuda_ready(&y) {
+                    return delta_cuda::gates(&y, &self.dt_bias, &self.a, t, c.n_v_heads);
+                }
+            }
+        }
         let (b, alpha) = match &self.ba {
             BetaAlpha::Fused(w) => {
                 let r = c.n_v_heads / c.n_k_heads;
@@ -1150,6 +1166,13 @@ impl GatedDeltaNet {
     fn conv(&self, state: &mut DeltaState, qkv: &Tensor) -> Result<Tensor> {
         let t = qkv.dim(0)?;
         let k = self.ssm.d_conv;
+        #[cfg(feature = "cuda")]
+        if hc_cuda_ready(qkv) && hc_cuda_ready(&self.conv_w) && hc_cuda_ready(&state.conv) {
+            let dim = self.ssm.conv_dim();
+            if qkv.dims() == [t, dim] && self.conv_w.dims() == [dim, k] && state.conv.dims() == [dim, k - 1] {
+                return delta_cuda::conv(qkv, &self.conv_w, &mut state.conv, t, dim, k);
+            }
+        }
         let inp = Tensor::cat(&[&state.conv, &qkv.t()?], 1)?; // [conv_dim, k - 1 + t]
         let mut acc = inp.narrow(1, 0, t)?.broadcast_mul(&self.conv_w.narrow(1, 0, 1)?)?;
         for j in 1..k {
@@ -1195,8 +1218,24 @@ impl GatedDeltaNet {
         let (beta, g) = self.gates(&x2)?;
         let mixed = self.conv(state, &qkv)?; // [t, conv_dim]
         let (kd, vd) = (c.key_dim(), c.value_dim());
-        let q = l2_norm(&mixed.narrow(1, 0, kd)?.reshape((t, c.n_k_heads, c.head_k_dim))?, self.eps)?;
-        let k = l2_norm(&mixed.narrow(1, kd, kd)?.reshape((t, c.n_k_heads, c.head_k_dim))?, self.eps)?;
+        #[cfg(feature = "cuda")]
+        let (q, k) = if hc_cuda_ready(&mixed) && mixed.dims() == [t, c.conv_dim()] {
+            let l2 = |offset: usize| -> Result<Tensor> {
+                delta_cuda::l2(&mixed, t, c.n_k_heads, c.head_k_dim, c.conv_dim(), offset, self.eps as f32)?
+                    .reshape((t, c.n_k_heads, c.head_k_dim))
+            };
+            (l2(0)?, l2(kd)?)
+        } else {
+            (
+                l2_norm(&mixed.narrow(1, 0, kd)?.reshape((t, c.n_k_heads, c.head_k_dim))?, self.eps)?,
+                l2_norm(&mixed.narrow(1, kd, kd)?.reshape((t, c.n_k_heads, c.head_k_dim))?, self.eps)?,
+            )
+        };
+        #[cfg(not(feature = "cuda"))]
+        let (q, k) = (
+            l2_norm(&mixed.narrow(1, 0, kd)?.reshape((t, c.n_k_heads, c.head_k_dim))?, self.eps)?,
+            l2_norm(&mixed.narrow(1, kd, kd)?.reshape((t, c.n_k_heads, c.head_k_dim))?, self.eps)?,
+        );
         let v = mixed.narrow(1, 2 * kd, vd)?;
 
         let inputs = DeltaInputs { q, k, v, g, beta, qkv };
@@ -3925,6 +3964,81 @@ mod tests {
                         "{dtype:?} row {row}"
                     );
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// The fused DeltaNet CUDA kernels (gates, conv, l2) are bit-identical to
+    /// the candle op sequences they replace.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn fused_cuda_delta_kernels_match_unfused_bitwise() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        for (t, nv) in [(1usize, 16usize), (5, 16), (3, 4)] {
+            // gates: BetaAlpha::Cat layout [t, 2 * nv].
+            let y = Tensor::randn(0f32, 1f32, (t, 2 * nv), &dev)?;
+            let dt_bias = Tensor::randn(0f32, 1f32, nv, &dev)?;
+            let a = Tensor::randn(0f32, 1f32, nv, &dev)?;
+            let (b, alpha) = (y.narrow(1, 0, nv)?, y.narrow(1, nv, nv)?.contiguous()?);
+            let want_g =
+                crate::moe::softplus(&alpha.broadcast_add(&dt_bias)?)?.broadcast_mul(&a)?;
+            let want_b = candle_nn::ops::sigmoid(&b)?;
+            let (got_b, got_g) = super::delta_cuda::gates(&y, &dt_bias, &a, t, nv)?;
+            assert_eq!(
+                got_b.flatten_all()?.to_vec1::<f32>()?,
+                want_b.flatten_all()?.to_vec1::<f32>()?,
+                "delta gates beta t={t} nv={nv}"
+            );
+            assert_eq!(
+                got_g.flatten_all()?.to_vec1::<f32>()?,
+                want_g.flatten_all()?.to_vec1::<f32>()?,
+                "delta gates g t={t} nv={nv}"
+            );
+        }
+        // conv with several lengths, kernels and channels.
+        for (t, dim, k) in [(1usize, 64usize, 4usize), (3, 32, 4), (1, 16, 2)] {
+            let qkv = Tensor::randn(0f32, 1f32, (t, dim), &dev)?;
+            let w = Tensor::randn(0f32, 1f32, (dim, k), &dev)?;
+            let state0 = Tensor::randn(0f32, 1f32, (dim, k - 1), &dev)?;
+            // unfused reference
+            let inp = Tensor::cat(&[&state0, &qkv.t()?], 1)?;
+            let mut acc = inp.narrow(1, 0, t)?.broadcast_mul(&w.narrow(1, 0, 1)?)?;
+            for j in 1..k {
+                acc = (acc + inp.narrow(1, j, t)?.broadcast_mul(&w.narrow(1, j, 1)?)?)?;
+            }
+            let want_out = candle_nn::ops::silu(&acc.t()?.contiguous()?)?;
+            let want_state = inp.narrow(1, t, k - 1)?.contiguous()?;
+            let mut state = state0.clone();
+            let got = super::delta_cuda::conv(&qkv, &w, &mut state, t, dim, k)?;
+            assert_eq!(
+                got.flatten_all()?.to_vec1::<f32>()?,
+                want_out.flatten_all()?.to_vec1::<f32>()?,
+                "delta conv out t={t} dim={dim} k={k}"
+            );
+            assert_eq!(
+                state.flatten_all()?.to_vec1::<f32>()?,
+                want_state.flatten_all()?.to_vec1::<f32>()?,
+                "delta conv state t={t} dim={dim} k={k}"
+            );
+        }
+        // l2 norm over the head dims of a wider row.
+        for (t, nk, dk) in [(1usize, 4usize, 128usize), (3, 4, 128), (2, 2, 32)] {
+            let dim = 2 * nk * dk + 4;
+            let mixed = Tensor::randn(0f32, 1f32, (t, dim), &dev)?;
+            let eps = 1e-6f64;
+            for (offset, name) in [(0usize, "q"), (nk * dk, "k")] {
+                let want = l2_norm(
+                    &mixed.narrow(1, offset, dk * nk)?.reshape((t, nk, dk))?,
+                    eps,
+                )?;
+                let got = super::delta_cuda::l2(&mixed, t, nk, dk, dim, offset, eps as f32)?
+                    .reshape((t, nk, dk))?;
+                assert_eq!(
+                    got.flatten_all()?.to_vec1::<f32>()?,
+                    want.flatten_all()?.to_vec1::<f32>()?,
+                    "delta l2 {name} t={t} nk={nk} dk={dk}"
+                );
             }
         }
         Ok(())
