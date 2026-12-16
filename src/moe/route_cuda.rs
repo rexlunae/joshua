@@ -1,10 +1,10 @@
 //! Fused CUDA routing weights: gather the selected scores, optionally
 //! renormalise and scale them, in one launch (see `routing_weights.cu`).
 
-use candle_core::cuda_backend::cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
+use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
 use candle_core::cuda_backend::{kernels, CudaStorageSlice, WrapErr};
 use candle_core::op::BackpropOp;
-use candle_core::{CudaStorage, Device, DType, Layout, Result, Storage, Tensor};
+use candle_core::{CudaStorage, DType, Result, Storage, Tensor};
 
 fn reduce_block(n: usize) -> u32 {
     n.clamp(1, 1024).next_power_of_two() as u32
@@ -51,7 +51,11 @@ pub(super) fn routing_weights(
     let mut out = unsafe { dev.alloc::<f32>(n_tokens * k)? };
     // The gather of the routing weights used to obtain a device pointer for
     // `idx` (a stream sync); this launch needs none.
-    let scale_f = if scale != 0.0 && scale != 1.0 { scale as f32 } else { 1.0f32 };
+    let scale_f = if scale != 0.0 && scale != 1.0 {
+        scale as f32
+    } else {
+        1.0f32
+    };
     let norm_u: u32 = norm.into();
     let cfg = LaunchConfig {
         grid_dim: (n_tokens as u32, 1, 1),
