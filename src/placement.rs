@@ -949,6 +949,116 @@ fn cuda_memory_info(dev: &candle_core::CudaDevice) -> Option<(u64, u64)> {
     Some((free as u64, total as u64))
 }
 
+/// Geometry the VRAM expert-cache auto sizing needs from a model's header to
+/// leave a live session's context state and prefill workspace on the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SessionDeviceGeometry {
+    /// Full-attention layers (each owns a KV cache).
+    pub attention_layers: u64,
+    /// Key + value elements per cached token per attention layer
+    /// (`2 * n_kv_head * head_dim`).
+    pub kv_elements_per_token: u64,
+    /// QSA indexer layers whose raw keys the session stores per token.
+    pub indexer_layers: u64,
+    /// Indexer key elements stored per token per indexer layer.
+    pub indexer_elements_per_token: u64,
+    /// Query heads per token (`n_head`): one row per query head per chunk
+    /// token in the dense attention score workspace.
+    pub query_heads_per_token: u64,
+}
+
+impl SessionDeviceGeometry {
+    /// Device bytes one session's context state holds at full context (KV rows
+    /// for every attention layer plus the QSA indexer's raw keys).
+    pub fn context_state_bytes(&self, n_ctx: u64) -> u64 {
+        let per_token = self
+            .attention_layers
+            .saturating_mul(self.kv_elements_per_token)
+            .saturating_add(
+                self.indexer_layers
+                    .saturating_mul(self.indexer_elements_per_token),
+            );
+        per_token.saturating_mul(4).saturating_mul(n_ctx)
+    }
+
+    /// Device bytes one prefill chunk's dense attention workspace needs.
+    ///
+    /// `crate::attention::cached_attention` materialises a
+    /// `[1, n_kv_head, rep * chunk, seq_total]` f32 score tensor and keeps up
+    /// to five live copies of it (scores, the scaled copy, the mask sum, the
+    /// softmax probabilities and the transposed probabilities for the
+    /// accelerator gemm).
+    pub fn prefill_workspace_bytes(&self, chunk: u64, n_ctx: u64) -> u64 {
+        let one_score = self
+            .query_heads_per_token
+            .saturating_mul(chunk)
+            .saturating_mul(n_ctx)
+            .saturating_mul(4);
+        one_score.saturating_mul(5)
+    }
+}
+
+/// Derive [`SessionDeviceGeometry`] from a GGUF header.  `None` unless the
+/// architecture is served by the `quantized_qwen` loader (whose layers use
+/// the dense `cached_attention` KV layout this geometry describes) and the
+/// header carries the attention keys, so callers keep the fixed reserve
+/// floor for other architectures (deepseek4's MLA latent rows, candle
+/// loaders).
+pub fn session_device_geometry(header: &crate::gguf_ext::GgufHeader) -> Option<SessionDeviceGeometry> {
+    let arch = crate::model::Architecture::arch_name(&header.metadata)?;
+    if !crate::quantized_qwen::ARCHES.contains(&arch.as_str()) {
+        return None;
+    }
+    let m = crate::gguf_meta::Meta::new(&header.metadata, &arch);
+    let n_layer = m.u32("block_count").ok()? as usize;
+    if n_layer == 0 {
+        return None;
+    }
+    let n_head = m.u32("attention.head_count").ok()? as u64;
+    if n_head == 0 {
+        return None;
+    }
+    let n_kv = m.u32_or("attention.head_count_kv", n_head as u32) as u64;
+    let n_embd = m.u32("embedding_length").ok()? as u64;
+    let head_dim = m
+        .u32_or("attention.key_length", 0)
+        .max(m.u32_or("attention.value_length", 0)) as u64;
+    let head_dim = if head_dim > 0 { head_dim } else { n_embd / n_head };
+    let recurrent = m.array_bool("attention.recurrent_layers", n_layer);
+    let attention_layers = match recurrent {
+        Some(flags) => flags.iter().filter(|&&r| !r).count() as u64,
+        None => n_layer as u64,
+    };
+    let ratios = m.array_u32("attention.compress_ratios", n_layer);
+    let indexer_layers = ratios.iter().filter(|&&r| r > 0).count() as u64;
+    let indexer_dim = m.u32_or("attention.indexer.key_length", 0) as u64;
+    Some(SessionDeviceGeometry {
+        attention_layers,
+        kv_elements_per_token: 2 * n_kv * head_dim,
+        indexer_layers,
+        indexer_elements_per_token: indexer_dim,
+        query_heads_per_token: n_head,
+    })
+}
+
+/// Device bytes the VRAM expert-cache auto sizing must leave clear for a live
+/// session: the full-context KV/indexer state, one prefill chunk's attention
+/// workspace, and never less than `floor_bytes` (the fixed KV reserve).
+pub fn session_device_reserve_bytes(
+    geometry: Option<SessionDeviceGeometry>,
+    prefill_chunk: u64,
+    n_ctx: u64,
+    floor_bytes: u64,
+) -> u64 {
+    let Some(g) = geometry else {
+        return floor_bytes;
+    };
+    let reserve = g
+        .context_state_bytes(n_ctx)
+        .saturating_add(g.prefill_workspace_bytes(prefill_chunk, n_ctx));
+    reserve.max(floor_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::target_device_weight_bytes;
@@ -1485,5 +1595,101 @@ mod tests {
                 "disk always pins to storage regardless of {ram:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod session_device_reserve_tests {
+    use super::*;
+    use candle_core::quantized::gguf_file::Value;
+    use std::collections::HashMap;
+
+    fn header(md: Vec<(&str, Value)>) -> crate::gguf_ext::GgufHeader {
+        crate::gguf_ext::GgufHeader {
+            version: 3,
+            metadata: md.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+            tensors: HashMap::new(),
+            tensor_data_offset: 0,
+        }
+    }
+
+    fn u(n: u64) -> Value {
+        Value::U64(n)
+    }
+
+    #[test]
+    fn qwen4_geometry_matches_the_35b_header() {
+        // Qwen4-35B-A3B: 41 blocks, full attention every 4th layer + MTP,
+        // 16 query heads, 2 KV heads, 256-dim heads, 4 indexer heads x 128.
+        let recurrent: Vec<Value> = (0..41)
+            .map(|i| Value::Bool(!(i % 4 == 3 || i == 40)))
+            .collect();
+        let ratios: Vec<Value> = (0..41)
+            .map(|i| Value::U32(if i % 4 == 3 || i == 40 { 4 } else { 0 }))
+            .collect();
+        let h = header(vec![
+            ("general.architecture", Value::String("qwen4exp".into())),
+            ("qwen4exp.block_count", u(41)),
+            ("qwen4exp.attention.head_count", u(16)),
+            ("qwen4exp.attention.head_count_kv", u(2)),
+            ("qwen4exp.attention.key_length", u(256)),
+            ("qwen4exp.embedding_length", u(2048)),
+            ("qwen4exp.attention.indexer.key_length", u(128)),
+            ("qwen4exp.attention.recurrent_layers", Value::Array(recurrent)),
+            ("qwen4exp.attention.compress_ratios", Value::Array(ratios)),
+        ]);
+        let g = session_device_geometry(&h).expect("qwen4 geometry");
+        assert_eq!(g.attention_layers, 11);
+        assert_eq!(g.kv_elements_per_token, 2 * 2 * 256);
+        assert_eq!(g.indexer_layers, 11);
+        assert_eq!(g.indexer_elements_per_token, 128);
+        assert_eq!(g.query_heads_per_token, 16);
+        // Full 16k context: 11·1024·4·16384 (KV) + 11·128·4·16384 (indexer).
+        assert_eq!(g.context_state_bytes(16384), 11 * (1024 + 128) * 4 * 16384);
+        // A 1024-token chunk over 4096 cached rows = five 256 MiB score tensors.
+        assert_eq!(
+            g.prefill_workspace_bytes(1024, 4096),
+            16 * 1024 * 4096 * 4 * 5
+        );
+        // 4k context, 1024 chunk: 1.25 GiB workspace far above the old floor.
+        let r = session_device_reserve_bytes(Some(g), 1024, 4096, 1 << 30);
+        assert!(r > 1 << 30);
+        assert_eq!(r, g.context_state_bytes(4096) + g.prefill_workspace_bytes(1024, 4096));
+    }
+
+    #[test]
+    fn missing_geometry_keeps_the_floor() {
+        let h = header(vec![("general.architecture", Value::String("llama".into()))]);
+        assert_eq!(session_device_geometry(&h), None);
+        assert_eq!(session_device_reserve_bytes(None, 1024, 16384, 1 << 30), 1 << 30);
+    }
+
+    #[test]
+    fn non_qwen_architectures_keep_the_floor() {
+        // deepseek4's KV is an MLA latent row, not the dense 2*n_kv*hd layout.
+        let h = header(vec![
+            ("general.architecture", Value::String("deepseek4".into())),
+            ("deepseek4.block_count", u(4)),
+            ("deepseek4.attention.head_count", u(8)),
+            ("deepseek4.embedding_length", u(512)),
+            ("deepseek4.attention.key_length", u(64)),
+        ]);
+        assert_eq!(session_device_geometry(&h), None);
+    }
+
+    #[test]
+    fn non_hybrid_qwen_has_no_recurrent_layers() {
+        let h = header(vec![
+            ("general.architecture", Value::String("qwen3moe".into())),
+            ("qwen3moe.block_count", u(4)),
+            ("qwen3moe.attention.head_count", u(8)),
+            ("qwen3moe.attention.head_count_kv", u(2)),
+            ("qwen3moe.embedding_length", u(512)),
+        ]);
+        let g = session_device_geometry(&h).unwrap();
+        assert_eq!(g.attention_layers, 4);
+        assert_eq!(g.kv_elements_per_token, 2 * 2 * 64);
+        assert_eq!(g.indexer_layers, 0);
+        assert_eq!(g.query_heads_per_token, 8);
     }
 }

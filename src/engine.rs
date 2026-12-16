@@ -2855,12 +2855,25 @@ impl Engine {
                     && dense_device.is_cuda()
                     && expert_device.is_cpu()
                     && crate::quantized_qwen::supports_gate_up_cache(&raw)));
+        // The KV reserve must cover a live session at the configured context:
+        // the full-context KV/indexer state plus one prefill chunk's dense
+        // attention workspace, which scales with prefill_chunk x n_ctx and is
+        // what the auto cache used to squeeze out of the card (a 1024-token
+        // chunk at a 4k context needs ~1.25 GiB on Qwen4, against the 1 GiB
+        // floor the cache left).  Non-Qwen headers keep the floor.
+        let geometry = crate::placement::session_device_geometry(&raw);
+        let session_reserve = crate::placement::session_device_reserve_bytes(
+            geometry,
+            prefill_chunk as u64,
+            n_ctx as u64,
+            DEVICE_KV_RESERVE_BYTES,
+        );
         let (mut dense_term, mut kv_reserve, mut scratch) = if dense_device.is_cpu() {
             (0, 0, DEVICE_SCRATCH_RESERVE_DENSE_ON_CPU)
         } else {
             (
                 footprint.dense_upper,
-                DEVICE_KV_RESERVE_BYTES,
+                session_reserve,
                 DEVICE_SCRATCH_RESERVE_DENSE_ON_DEVICE,
             )
         };
@@ -2981,14 +2994,14 @@ impl Engine {
             // placement, then size the cache from the new leftover below.
             dense_device = Device::Cpu;
             dense_term = 0;
-            kv_reserve = 0;
+            kv_reserve = session_reserve;
             scratch = DEVICE_SCRATCH_RESERVE_DENSE_ON_CPU;
             if let Some(free) = device_budget {
                 vram_cache_leftover = Some(crate::placement::device_expert_cache_bytes(
                     free,
                     0,
                     crate::placement::DEVICE_PLACEMENT_HEADROOM + scratch,
-                    0,
+                    session_reserve,
                 ));
             }
             expert_device = Device::Cpu;
