@@ -590,7 +590,7 @@ impl ModelLoadArgs {
     }
 
     /// The NPU backend `--npu-plugin` names, if any.
-    pub fn npu_backend(&self) -> anyhow::Result<Option<Arc<dyn crate::npu::NpuBackend>>> {
+    pub fn npu_backend(&self) -> Result<Option<Arc<dyn crate::npu::NpuBackend>>, ServeError> {
         self.npu_plugin
             .as_deref()
             .map(|plugin| npu_backend(plugin, self.npu_in_process))
@@ -603,6 +603,71 @@ impl ModelLoadArgs {
 pub fn mib_to_bytes(mib: u64) -> u64 {
     mib.saturating_mul(1024 * 1024)
 }
+
+/// Why a server could not be set up from its flags.
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    #[error("this build has no TLS support — rebuild with `cargo build --features tls`")]
+    TlsNotBuilt,
+    #[error("NPU plugin {path}: {message}")]
+    Npu { path: PathBuf, message: String },
+    #[error(
+        "--model {model} is a directory of models, which is what --model-dir {dir} names; give it once"
+    )]
+    TwoModelDirectories { model: PathBuf, dir: PathBuf },
+    #[error("--model {0} is a directory with no loadable GGUF or SLLM model in it")]
+    NoModelInDirectory(PathBuf),
+    #[error("--chat-template-file {path}")]
+    ChatTemplateFile {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("--chat-template {value}")]
+    ChatTemplateUnreadable {
+        value: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(
+        "--chat-template {value}: not a Jinja template, and not a readable file; built-in template names are not supported"
+    )]
+    ChatTemplateNotJinja {
+        value: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("--lora and --lora-scaled apply to the startup model: give --model")]
+    LoraNeedsModel,
+    #[error("--lora-scaled {path} {scale}: the scale is not a number")]
+    LoraScale {
+        path: String,
+        scale: String,
+        #[source]
+        source: std::num::ParseFloatError,
+    },
+    #[error("LoRA adapter {path}")]
+    Lora {
+        path: PathBuf,
+        #[source]
+        source: crate::JoshuaError,
+    },
+    #[error("could not resolve the model path")]
+    ModelPath(#[source] std::io::Error),
+    #[error("--worker needs JOSHUA_CLUSTER_KEY (64 hex characters)")]
+    ClusterKeyMissing,
+    #[error(transparent)]
+    ClusterKey(#[from] ClusterKeyError),
+    #[error("could not load the model")]
+    Engine(#[from] crate::JoshuaError),
+    #[error("could not serve")]
+    Serve(#[source] std::io::Error),
+}
+
+/// A `JOSHUA_CLUSTER_KEY` that is not 64 hexadecimal characters.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("JOSHUA_CLUSTER_KEY must contain exactly 64 hexadecimal characters")]
+pub struct ClusterKeyError;
 
 /// `joshua serve`'s flags: the OpenAI-compatible HTTP API server.
 #[derive(clap::Args, Debug, Clone)]
@@ -823,7 +888,7 @@ pub struct PreparedServer {
 impl ServeArgs {
     /// Load the startup model (if any) and build the server state these
     /// flags describe.  Blocking: a startup model is loaded here.
-    pub fn prepare(self) -> anyhow::Result<PreparedServer> {
+    pub fn prepare(self) -> Result<PreparedServer, ServeError> {
         let ServeArgs {
             model,
             model_dir,
@@ -860,9 +925,7 @@ impl ServeArgs {
         // flags are passed to a build compiled without TLS support.
         #[cfg(not(feature = "tls"))]
         if tls_cert.is_some() || tls_key.is_some() {
-            anyhow::bail!(
-                "this build has no TLS support — rebuild with `cargo build --features tls`"
-            );
+            return Err(ServeError::TlsNotBuilt);
         }
 
         // One backend serves the startup model and any loaded later.
@@ -893,7 +956,7 @@ impl ServeArgs {
         // the registry then names it by the id the inventory lists its file
         // by, which needs the manager.
         if model.is_none() && !(lora.is_empty() && lora_scaled.is_empty()) {
-            anyhow::bail!("--lora and --lora-scaled apply to the startup model: give --model");
+            return Err(ServeError::LoraNeedsModel);
         }
         let engine = match &model {
             Some(model) => {
@@ -916,24 +979,29 @@ impl ServeArgs {
                 }
                 let scaled = lora_scaled
                     .chunks(2)
-                    .map(|pair| -> anyhow::Result<(PathBuf, f32)> {
-                        let scale = pair[1].parse::<f32>().map_err(|e| {
-                            anyhow::anyhow!("--lora-scaled {} {}: {e}", pair[0], pair[1])
-                        })?;
+                    .map(|pair| {
+                        let scale =
+                            pair[1]
+                                .parse::<f32>()
+                                .map_err(|source| ServeError::LoraScale {
+                                    path: pair[0].clone(),
+                                    scale: pair[1].clone(),
+                                    source,
+                                })?;
                         Ok((PathBuf::from(&pair[0]), scale))
                     })
-                    .collect::<anyhow::Result<Vec<_>>>()?;
+                    .collect::<Result<Vec<_>, ServeError>>()?;
                 for (path, scale) in lora.iter().map(|p| (p.clone(), 1.0)).chain(scaled) {
                     let scale = if lora_init_without_apply { 0.0 } else { scale };
-                    engine
-                        .load_lora(&path, None, scale)
-                        .map_err(|e| anyhow::anyhow!("LoRA adapter {}: {e}", path.display()))?;
+                    if let Err(source) = engine.load_lora(&path, None, scale) {
+                        return Err(ServeError::Lora { path, source });
+                    }
                 }
                 Some(Arc::new(engine))
             }
             None => None,
         };
-        let manager = model_dir.map(|model_dir| -> anyhow::Result<_> {
+        let manager = model_dir.map(|model_dir| -> Result<_, ServeError> {
             Ok(server::ModelManager {
                 model_dir,
                 // Size-based cache defaults are per model; explicit
@@ -949,9 +1017,7 @@ impl ServeArgs {
                 cluster_key: if workers.is_empty() {
                     None
                 } else {
-                    Some(cluster_key()?.ok_or_else(|| {
-                        anyhow::anyhow!("--worker needs JOSHUA_CLUSTER_KEY (64 hex characters)")
-                    })?)
+                    Some(cluster_key()?.ok_or(ServeError::ClusterKeyMissing)?)
                 },
                 #[cfg(feature = "distributed")]
                 workers,
@@ -996,26 +1062,30 @@ impl ServeArgs {
     }
 
     /// Serve until the listener stops, as `joshua serve` does.
-    pub async fn run(self) -> anyhow::Result<()> {
+    pub async fn run(self) -> Result<(), ServeError> {
         let PreparedServer { state, addr, tls } = self.prepare()?;
         match tls {
             Some((cert, key)) => {
                 #[cfg(feature = "tls")]
-                server::serve_with_state_tls(state, &addr, &cert, &key).await?;
+                server::serve_with_state_tls(state, &addr, &cert, &key)
+                    .await
+                    .map_err(ServeError::Serve)?;
                 #[cfg(not(feature = "tls"))]
                 {
                     let _ = (cert, key, state);
                     unreachable!("rejected in prepare before the model load");
                 }
             }
-            None => server::serve_with_state(state, &addr).await?,
+            None => server::serve_with_state(state, &addr)
+                .await
+                .map_err(ServeError::Serve)?,
         }
         Ok(())
     }
 }
 
 /// Load `model` with the shared model-load flags, attaching NPU only to GGUFs.
-pub fn load_engine(model: &Path, load: &ModelLoadArgs) -> anyhow::Result<Engine> {
+pub fn load_engine(model: &Path, load: &ModelLoadArgs) -> Result<Engine, ServeError> {
     let mut engine = Engine::with_options(model, load.engine_options(Some(model)))?;
     if !engine.is_sllm() {
         if let Some(backend) = load.npu_backend()? {
@@ -1044,11 +1114,11 @@ pub fn mmap_mode(explicit: bool) -> MmapMode {
 pub fn chat_template_source(
     template: Option<String>,
     file: Option<PathBuf>,
-) -> anyhow::Result<Option<String>> {
+) -> Result<Option<String>, ServeError> {
     if let Some(path) = file {
         return std::fs::read_to_string(&path)
             .map(Some)
-            .map_err(|e| anyhow::anyhow!("--chat-template-file {}: {e}", path.display()));
+            .map_err(|source| ServeError::ChatTemplateFile { path, source });
     }
     let Some(value) = template else {
         return Ok(None);
@@ -1057,12 +1127,11 @@ pub fn chat_template_source(
         Ok(source) => Ok(Some(source)),
         // Something is at the path but cannot be read (a directory, no
         // permission): report it rather than render the path as a template.
-        Err(e) if Path::new(&value).exists() => anyhow::bail!("--chat-template {value}: {e}"),
+        Err(source) if Path::new(&value).exists() => {
+            Err(ServeError::ChatTemplateUnreadable { value, source })
+        }
         Err(_) if value.contains(['{', '}', '\n']) => Ok(Some(value)),
-        Err(e) => anyhow::bail!(
-            "--chat-template {value}: not a Jinja template, and not a readable file ({e}); \
-             built-in template names are not supported"
-        ),
+        Err(source) => Err(ServeError::ChatTemplateNotJinja { value, source }),
     }
 }
 
@@ -1158,36 +1227,28 @@ pub fn cache_plan_for(file: Option<u64>, ram: Option<u64>) -> (bool, bool) {
 pub fn serve_targets(
     model: Option<PathBuf>,
     model_dir: Option<PathBuf>,
-) -> anyhow::Result<(Option<PathBuf>, Option<PathBuf>)> {
+) -> Result<(Option<PathBuf>, Option<PathBuf>), ServeError> {
     match (model, model_dir) {
         (Some(path), given) if path.is_dir() => {
-            if let Some(dir) = &given {
-                anyhow::ensure!(
-                    dir.canonicalize().ok() == path.canonicalize().ok(),
-                    "--model {} is a directory of models, which is what --model-dir {} names; \
-                     give it once",
-                    path.display(),
-                    dir.display()
-                );
+            if let Some(dir) = given {
+                if dir.canonicalize().ok() != path.canonicalize().ok() {
+                    return Err(ServeError::TwoModelDirectories { model: path, dir });
+                }
             }
-            let startup = crate::model_info::first_model(&path).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "--model {} is a directory with no loadable GGUF or SLLM model in it",
-                    path.display()
-                )
-            })?;
+            let startup = crate::model_info::first_model(&path)
+                .ok_or_else(|| ServeError::NoModelInDirectory(path.clone()))?;
             Ok((Some(startup), Some(path)))
         }
         (model, dir) => Ok((model, dir)),
     }
 }
 
-pub fn startup_model_is_managed(sllm: bool, model: &Path, root: &Path) -> anyhow::Result<bool> {
+pub fn startup_model_is_managed(sllm: bool, model: &Path, root: &Path) -> Result<bool, ServeError> {
     if !sllm {
         return Ok(false);
     }
-    let root = root.canonicalize()?;
-    let model = model.canonicalize()?;
+    let root = root.canonicalize().map_err(ServeError::ModelPath)?;
+    let model = model.canonicalize().map_err(ServeError::ModelPath)?;
     Ok(model.starts_with(root))
 }
 
@@ -1230,33 +1291,31 @@ pub fn cache_plan(model: &Path, exclude: Option<&Path>) -> (bool, bool) {
 pub fn npu_backend(
     plugin: &std::path::Path,
     in_process: bool,
-) -> anyhow::Result<Arc<dyn crate::npu::NpuBackend>> {
-    if in_process {
-        Ok(Arc::new(
-            crate::npu::InProcessBackend::load(plugin).map_err(anyhow::Error::msg)?,
-        ))
+) -> Result<Arc<dyn crate::npu::NpuBackend>, ServeError> {
+    let failed = |message: String| ServeError::Npu {
+        path: plugin.to_path_buf(),
+        message,
+    };
+    Ok(if in_process {
+        Arc::new(crate::npu::InProcessBackend::load(plugin).map_err(failed)?)
     } else {
-        Ok(Arc::new(
-            crate::npu::ShimBackend::locate(plugin).map_err(anyhow::Error::msg)?,
-        ))
-    }
+        Arc::new(crate::npu::ShimBackend::locate(plugin).map_err(failed)?)
+    })
 }
 
 /// A `JOSHUA_CLUSTER_KEY` value decoded: exactly 64 hexadecimal characters.
-pub fn decode_cluster_key(key: &str) -> anyhow::Result<Vec<u8>> {
-    use anyhow::{ensure, Context};
-    ensure!(
-        key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
-        "JOSHUA_CLUSTER_KEY must contain exactly 64 hexadecimal characters"
-    );
+pub fn decode_cluster_key(key: &str) -> Result<Vec<u8>, ClusterKeyError> {
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ClusterKeyError);
+    }
     (0..64)
         .step_by(2)
-        .map(|i| u8::from_str_radix(&key[i..i + 2], 16).context("invalid cluster key encoding"))
+        .map(|i| u8::from_str_radix(&key[i..i + 2], 16).map_err(|_| ClusterKeyError))
         .collect()
 }
 
 /// `JOSHUA_CLUSTER_KEY`, decoded, when set.
-pub fn cluster_key() -> anyhow::Result<Option<Vec<u8>>> {
+pub fn cluster_key() -> Result<Option<Vec<u8>>, ClusterKeyError> {
     match std::env::var("JOSHUA_CLUSTER_KEY") {
         Ok(key) => decode_cluster_key(&key).map(Some),
         Err(_) => Ok(None),
