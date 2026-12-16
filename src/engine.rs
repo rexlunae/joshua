@@ -1114,10 +1114,12 @@ const LOW_MEM_FLOOR: u64 = 1536 * 1024 * 1024; // 1.5 GiB
 
 /// Default tokens per prefill chunk ([`EngineOptions::prefill_chunk`]),
 /// bounding the transient activation tensor for a long prompt (finding #4).
-/// 512 keeps memory flat for a huge prompt without re-reading expert weights
-/// so often that it dominates on the architectures without a layer-streaming
-/// prefill.
-pub const DEFAULT_PREFILL_CHUNK: usize = 512;
+/// 1024 keeps memory flat for a huge prompt while giving each routed expert
+/// enough prompt rows per matmul to amortise its weight read: on a 6.4k-token
+/// Qwen4 prompt with `--expert-placement host` (RTX 5060 Ti, AVX-512 host
+/// experts) prefill measured 271 tok/s at 512, 285 at 1024, 271 at 2048 and
+/// 288 at 4096 (512: 270.8 / 270.6, 1024: 281.7 / 289.1 in a paired rerun).
+pub const DEFAULT_PREFILL_CHUNK: usize = 1024;
 
 /// Context window ([`EngineOptions::n_ctx`]) when none is given.
 pub const DEFAULT_N_CTX: u32 = 4096;
