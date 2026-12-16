@@ -93,3 +93,53 @@ extern "C" __global__ void qwen4delta_l2(
     for (size_t j = tid; j < dk; j += blockDim.x)
         yr[j] = xr[j] / rms;
 }
+
+// Gated RMS norm over each head of `o` (`[rows, ncols]`):
+//   r = rsqrtf(mean_j(o[row, j]^2) + eps)
+//   y[row, j] = ((r * o[row, j]) * alpha[j]) * gate(z[row, j])
+// with gate = sigmoid (candle sigmoid_fwd) or silu (candle silu_fwd), fused
+// with the multiply so the delta layer's norm, gate and product are one
+// launch.  The sum order, the warp shuffle reduction, the division, `rsqrtf`
+// and the rounded multiplies reproduce candle's REDUCE `rmsnorm` kernel and
+// the sigmoid/silu/mul kernels it is followed by.  One block per row,
+// blockDim.x = 32 when ncols < 1024 else 1024 (candle's block_size).
+extern "C" __global__ void qwen4delta_norm_gate(
+    const float *o, const float *alpha, const float *z, float *y,
+    int ncols, float eps, unsigned silu_gate) {
+    __shared__ float s_sum[32];
+    const size_t row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int block_size = blockDim.x;
+    const float *x = o + row * (size_t)ncols;
+    float *dst = y + row * (size_t)ncols;
+    float tmp = 0.0f;
+    for (int col = tid; col < ncols; col += block_size) {
+        const float xi = x[col];
+        tmp += xi * xi;
+    }
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1)
+        tmp += __shfl_xor_sync(0xffffffffu, tmp, mask, 32);
+    if (block_size > 32) {
+        const int warp_id = tid / 32;
+        const int lane_id = tid % 32;
+        if (lane_id == 0)
+            s_sum[warp_id] = tmp;
+        __syncthreads();
+        tmp = s_sum[lane_id];
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1)
+            tmp += __shfl_xor_sync(0xffffffffu, tmp, mask, 32);
+    }
+    const float mean = tmp / (float)ncols;
+    const float scale = rsqrtf(mean + eps);
+    const float *zg = z + row * (size_t)ncols;
+    for (int col = tid; col < ncols; col += block_size) {
+        const float a = alpha[col];
+        const float v = (scale * x[col]) * a;
+        const float zv = zg[col];
+        const float g = silu_gate ? (zv / (1.0f + expf(-zv)))
+                                  : (float)(1.0 / (double)(1.0f + expf(-zv)));
+        dst[col] = __fmul_rn(v, g);
+    }
+}

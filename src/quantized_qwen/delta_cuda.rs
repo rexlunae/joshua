@@ -9,7 +9,7 @@
 use candle_core::cuda_backend::cudarc::driver::{CudaSlice, CudaView, LaunchConfig, PushKernelArg};
 use candle_core::cuda_backend::{kernels, WrapErr};
 use candle_core::op::BackpropOp;
-use candle_core::{CudaStorage, Device, Layout, Result, Storage, Tensor};
+use candle_core::{CudaStorage, DType, Device, Layout, Result, Storage, Tensor};
 
 fn reduce_block(n: usize) -> u32 {
     n.clamp(1, 1024).next_power_of_two() as u32
@@ -178,4 +178,58 @@ pub(super) fn l2(
     // SAFETY: one block per row; sizes checked above.
     unsafe { args.launch(cfg) }.w()?;
     wrap(out, (rows, dk), mixed.device())
+}
+
+/// Gated RMS norm over each head of `o` and `z` (`[rows, ncols]` f32
+/// contiguous CUDA), with the norm weight `alpha` (`[ncols]`):
+/// `y = rms_norm(o, alpha, eps) * gate(z)` in one kernel.  `None` unless the
+/// tensors are CUDA f32 contiguous with matching shapes.
+pub(super) fn norm_gate(
+    o: &Tensor,
+    alpha: &Tensor,
+    z: &Tensor,
+    rows: usize,
+    ncols: usize,
+    eps: f32,
+    silu_gate: bool,
+) -> Result<Option<Tensor>> {
+    if ![o, alpha, z].iter().all(|t| t.is_contiguous())
+        || !o.device().is_cuda()
+        || o.dtype() != DType::F32
+        || alpha.dtype() != DType::F32
+        || z.dtype() != DType::F32
+        || o.dims() != [rows, ncols]
+        || z.dims() != [rows, ncols]
+        || alpha.dims() != [ncols]
+    {
+        return Ok(None);
+    }
+    let dev = o.device().as_cuda_device()?;
+    let func = dev.get_or_load_func("qwen4delta_norm_gate", &kernels::QWEN4DELTA)?;
+    let (os, ol) = o.storage_and_layout();
+    let (as_, al) = alpha.storage_and_layout();
+    let (zs, zl) = z.storage_and_layout();
+    let ov = view(&os, &ol)?;
+    let av = view(&as_, &al)?;
+    let zv = view(&zs, &zl)?;
+    let mut out = unsafe { dev.alloc::<f32>(rows * ncols)? };
+    let block_size: u32 = if ncols < 1024 { 32 } else { 1024 };
+    let silu: u32 = silu_gate.into();
+    let ncols_i = ncols as i32;
+    let cfg = LaunchConfig {
+        grid_dim: (rows as u32, 1, 1),
+        block_dim: (block_size, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut args = func.builder();
+    args.arg(&ov)
+        .arg(&av)
+        .arg(&zv)
+        .arg(&mut out)
+        .arg(&ncols_i)
+        .arg(&eps)
+        .arg(&silu);
+    // SAFETY: one block per row; shapes and dtypes checked above.
+    unsafe { args.launch(cfg) }.w()?;
+    Ok(Some(wrap(out, (rows, ncols), o.device())?))
 }
