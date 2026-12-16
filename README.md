@@ -1265,7 +1265,7 @@ prints the dense/expert split of any GGUF to sanity-check a new model.
 | `JOSHUA_EXPERT_HOST_PAGES` | `keep` leaves an uploaded expert's host pages in the page cache; the default releases them so RAM and VRAM hold different experts |
 | `JOSHUA_EXPERT_STATS` | `1` probes host-miss page residency for the decode time split logged with the VRAM expert cache |
 | `JOSHUA_ROUTE_TRACE` | Path of a routing-trace CSV to write, for `cargo run --example cache_sim` |
-| `JOSHUA_PREFILL_CHUNK` | Tokens per prefill chunk (default 512; also `--prefill-chunk`) |
+| `JOSHUA_PREFILL_CHUNK` | Tokens per prefill chunk (default 1024; also `--prefill-chunk`) |
 | `JOSHUA_PREFILL_BUDGET_MS` | Target wall time per prefill chunk (same as `--prefill-budget-ms`; 0 = fixed chunks) |
 | `JOSHUA_PREFIX_CHECKPOINTS` / `JOSHUA_PREFIX_CACHE_MIB` / `JOSHUA_PREFIX_CACHE_ROOT_MIN` | Same as `--prefix-checkpoints`, `--prefix-cache-mib`, `--prefix-cache-root-min` (server prefix reuse) |
 | `JOSHUA_ENV_TO_USER` | Same as `--env-to-user` (move an `<env>` block out of the system prompt so the prefix cache keeps covering it) |

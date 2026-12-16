@@ -380,7 +380,7 @@ impl Weight {
                     xs.clone()
                 };
                 let rows = flat.dim(0)?;
-                // A prefill chunk is up to `--prefill-chunk` tokens (512 by
+                // A prefill chunk is up to `--prefill-chunk` tokens (1024 by
                 // default), far past the op's row limit, so the rows are
                 // processed in batches and concatenated in token order.  The
                 // split is on the *token* axis, so every output row still

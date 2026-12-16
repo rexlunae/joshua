@@ -196,7 +196,7 @@ Options:
           [env: JOSHUA_SSD_EXPERT_CACHE=]
 
       --prefill-chunk <PREFILL_CHUNK>
-          Tokens per prefill chunk (default 512).  Bounds the per-layer prefill workspace and sets how many prompt rows each routed expert sees per matmul; the joshua-native MoE loaders read each layer's weights once per prefill whatever the chunk
+          Tokens per prefill chunk (default 1024).  Bounds the per-layer prefill workspace and sets how many prompt rows each routed expert sees per matmul; the joshua-native MoE loaders read each layer's weights once per prefill whatever the chunk
           
           [env: JOSHUA_PREFILL_CHUNK=]
 
@@ -627,7 +627,7 @@ Options:
           [env: JOSHUA_SSD_EXPERT_CACHE=]
 
       --prefill-chunk <PREFILL_CHUNK>
-          Tokens per prefill chunk (default 512).  Bounds the per-layer prefill workspace and sets how many prompt rows each routed expert sees per matmul; the joshua-native MoE loaders read each layer's weights once per prefill whatever the chunk
+          Tokens per prefill chunk (default 1024).  Bounds the per-layer prefill workspace and sets how many prompt rows each routed expert sees per matmul; the joshua-native MoE loaders read each layer's weights once per prefill whatever the chunk
           
           [env: JOSHUA_PREFILL_CHUNK=]
 
@@ -818,7 +818,7 @@ Options:
           [env: JOSHUA_SSD_EXPERT_CACHE=]
 
       --prefill-chunk <PREFILL_CHUNK>
-          Tokens per prefill chunk (default 512).  Bounds the per-layer prefill workspace and sets how many prompt rows each routed expert sees per matmul; the joshua-native MoE loaders read each layer's weights once per prefill whatever the chunk
+          Tokens per prefill chunk (default 1024).  Bounds the per-layer prefill workspace and sets how many prompt rows each routed expert sees per matmul; the joshua-native MoE loaders read each layer's weights once per prefill whatever the chunk
           
           [env: JOSHUA_PREFILL_CHUNK=]
 
@@ -1000,7 +1000,7 @@ Options:
           [env: JOSHUA_SSD_EXPERT_CACHE=]
 
       --prefill-chunk <PREFILL_CHUNK>
-          Tokens per prefill chunk (default 512).  Bounds the per-layer prefill workspace and sets how many prompt rows each routed expert sees per matmul; the joshua-native MoE loaders read each layer's weights once per prefill whatever the chunk
+          Tokens per prefill chunk (default 1024).  Bounds the per-layer prefill workspace and sets how many prompt rows each routed expert sees per matmul; the joshua-native MoE loaders read each layer's weights once per prefill whatever the chunk
           
           [env: JOSHUA_PREFILL_CHUNK=]
 

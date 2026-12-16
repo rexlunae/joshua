@@ -325,7 +325,7 @@ struct ModelLoadArgs {
     /// ordinary host page-cache residency).
     #[arg(long, env = "JOSHUA_SSD_EXPERT_CACHE")]
     ssd_expert_cache: Option<ExpertCacheSizeArg>,
-    /// Tokens per prefill chunk (default 512).  Bounds the per-layer
+    /// Tokens per prefill chunk (default 1024).  Bounds the per-layer
     /// prefill workspace and sets how many prompt rows each routed expert
     /// sees per matmul; the joshua-native MoE loaders read each layer's
     /// weights once per prefill whatever the chunk.
