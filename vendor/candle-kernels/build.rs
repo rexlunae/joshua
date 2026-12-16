@@ -10,6 +10,7 @@ fn main() -> Result<()> {
     println!("cargo::rerun-if-changed=src/gated_delta.cu");
     println!("cargo::rerun-if-changed=src/qwen4hc.cu");
     println!("cargo::rerun-if-changed=src/qwen4delta.cu");
+    println!("cargo::rerun-if-changed=src/routing_weights.cu");
 
     // Build for PTX
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
