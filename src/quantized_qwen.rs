@@ -1248,6 +1248,21 @@ impl GatedDeltaNet {
         }
 
         // Gated RMSNorm over each head: norm(o) · silu(z).
+        #[cfg(feature = "cuda")]
+        {
+            let zo = z.reshape((t, c.n_v_heads, c.head_v_dim))?;
+            if let Some(y) = delta_cuda::norm_gate(
+                &o.reshape((t * c.n_v_heads, c.head_v_dim))?,
+                self.norm.weight(),
+                &zo.reshape((t * c.n_v_heads, c.head_v_dim))?,
+                t * c.n_v_heads,
+                c.head_v_dim,
+                self.eps as f32,
+                !self.sigmoid_gate,
+            )? {
+                return self.out.forward(&y.reshape((1, t, vd))?);
+            }
+        }
         let z = z.reshape((t, c.n_v_heads, c.head_v_dim))?;
         let z = if self.sigmoid_gate { sigmoid(&z)? } else { silu(&z)? };
         let o = (self.norm.forward(&o)? * z)?.reshape((1, t, vd))?;
@@ -4058,6 +4073,36 @@ mod tests {
                     got.flatten_all()?.to_vec1::<f32>()?,
                     want.flatten_all()?.to_vec1::<f32>()?,
                     "delta l2 {name} t={t} nk={nk} dk={dk}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The fused DeltaNet gated-RMSNorm kernel matches candle's rms_norm
+    /// kernel followed by the sigmoid/silu and multiply kernels bit-for-bit.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn fused_cuda_delta_norm_gate_matches_unfused_bitwise() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        for (rows, ncols) in [(1usize, 128usize), (5, 128), (3, 512), (1, 1024)] {
+            let o = Tensor::randn(0f32, 1f32, (rows, ncols), &dev)?;
+            let alpha = Tensor::randn(0f32, 1f32, ncols, &dev)?;
+            let z = Tensor::randn(0f32, 1f32, (rows, ncols), &dev)?;
+            let eps = 1e-6f32;
+            for silu_gate in [false, true] {
+                let g = if silu_gate {
+                    candle_nn::ops::silu(&z)?
+                } else {
+                    candle_nn::ops::sigmoid(&z)?
+                };
+                let want = (candle_nn::ops::rms_norm(&o, &alpha, eps)? * g)?;
+                let got = super::delta_cuda::norm_gate(&o, &alpha, &z, rows, ncols, eps, silu_gate)?
+                    .expect("fused norm_gate");
+                assert_eq!(
+                    got.flatten_all()?.to_vec1::<f32>()?,
+                    want.flatten_all()?.to_vec1::<f32>()?,
+                    "delta norm_gate rows={rows} ncols={ncols} silu={silu_gate}"
                 );
             }
         }
