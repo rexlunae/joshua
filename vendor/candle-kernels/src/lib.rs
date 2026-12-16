@@ -12,6 +12,7 @@ pub enum Id {
     Fill,
     GatedDelta,
     Indexing,
+    MlpOps,
     RoutingWeights,
     Quantized,
     Qwen4Delta,
@@ -22,7 +23,7 @@ pub enum Id {
     Unary,
 }
 
-pub const ALL_IDS: [Id; 15] = [
+pub const ALL_IDS: [Id; 16] = [
     Id::Affine,
     Id::Binary,
     Id::Cast,
@@ -30,6 +31,7 @@ pub const ALL_IDS: [Id; 15] = [
     Id::Fill,
     Id::GatedDelta,
     Id::Indexing,
+    Id::MlpOps,
     Id::RoutingWeights,
     Id::Quantized,
     Id::Qwen4Delta,
@@ -82,6 +84,7 @@ mdl!(CONV, Conv);
 mdl!(FILL, Fill);
 mdl!(GATED_DELTA, GatedDelta);
 mdl!(INDEXING, Indexing);
+mdl!(MLP_OPS, MlpOps);
 mdl!(ROUTING_WEIGHTS, RoutingWeights);
 mdl!(QUANTIZED, Quantized);
 mdl!(QWEN4DELTA, Qwen4Delta);
