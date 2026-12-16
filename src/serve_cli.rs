@@ -11,6 +11,7 @@
 //! build has, so a settings UI can show every option without a copy of it.
 //! `joshua options --json` prints both for a built binary.
 
+use std::str::FromStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -480,7 +481,7 @@ pub struct ModelLoadArgs {
     /// picks `device` only when the model fits with headroom. Host experts
     /// can still use the VRAM cache; `--vram-expert-cache 0` opts out.
     /// Ignored on the CPU.
-    #[arg(help_heading = "Placement and caches", long, env = "JOSHUA_EXPERT_PLACEMENT", default_value = "auto", value_parser = clap::value_parser!(ExpertPlacement))]
+    #[arg(help_heading = "Placement and caches", long, env = "JOSHUA_EXPERT_PLACEMENT", default_value = "auto", value_parser = Named::new(["auto", "device", "host"], ExpertPlacement::from_str))]
     pub expert_placement: ExpertPlacement,
     /// GPU memory the model may use, in MiB.  Overrides the probe for the
     /// `--expert-placement auto` decision and the per-GPU session cap;
@@ -506,7 +507,7 @@ pub struct ModelLoadArgs {
     /// always promotes the working subset into RAM, `disk` always pins
     /// them to storage.  The tables never consume a Tier-1 VRAM or Tier-2
     /// host-slot budget under any tier.
-    #[arg(help_heading = "Placement and caches", long, env = "JOSHUA_ENGRAM_TIER", default_value = "auto", value_parser = clap::value_parser!(EngramTier))]
+    #[arg(help_heading = "Placement and caches", long, env = "JOSHUA_ENGRAM_TIER", default_value = "auto", value_parser = Named::new(["auto", "ram", "disk"], EngramTier::from_str))]
     pub engram_tier: EngramTier,
     /// Optional standalone PLE / engram GGUF sidecar (e.g.
     /// `Qwen4-35B-A3B-engram-Q8_0.gguf_file`), overriding any
@@ -519,12 +520,14 @@ pub struct ModelLoadArgs {
     /// (right when the accelerator is a weak iGPU / software OpenCL-Vulkan
     /// path that is slower than the CPU), `auto` runs a quick startup probe
     /// and picks by measured throughput.  Ignored on the CPU.
-    #[arg(help_heading = "Placement and caches", long, env = "JOSHUA_DENSE_PLACEMENT", default_value = "auto", value_parser = clap::value_parser!(DensePlacement))]
+    #[arg(help_heading = "Placement and caches", long, env = "JOSHUA_DENSE_PLACEMENT", default_value = "auto", value_parser = Named::new(["auto", "device", "cpu"], DensePlacement::from_str))]
     pub dense_placement: DensePlacement,
     /// Skip the `--dense auto` startup probe (fast launch).  `auto` then keeps
     /// its historical on-device default, still gated on the dense set fitting
     /// the device memory budget (#176).
-    #[arg(help_heading = "Placement and caches", long, env = "JOSHUA_SKIP_PLACEMENT_BENCH", num_args = 0..=1, default_missing_value = "true")]
+    /// Also takes `1`/`0`, `yes`/`no` and `on`/`off`, as the environment
+    /// variable always has.
+    #[arg(help_heading = "Placement and caches", long, env = "JOSHUA_SKIP_PLACEMENT_BENCH", num_args = 0..=1, default_missing_value = "true", default_value = "false", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new())]
     pub skip_placement_bench: bool,
 }
 
@@ -830,7 +833,7 @@ pub struct ServeArgs {
         long,
         env = "JOSHUA_TOOL_CALL_PARSER",
         default_value = "auto",
-        value_parser = crate::tools::ToolCallFormat::parse_override
+        value_parser = Named::new(tool_call_parser_names(), crate::tools::ToolCallFormat::parse_override)
     )]
     pub tool_call_parser: ::std::option::Option<crate::tools::ToolCallFormat>,
     /// How chat answers report the model's reasoning when a request does
@@ -841,7 +844,7 @@ pub struct ServeArgs {
         long,
         env = "JOSHUA_REASONING_FORMAT",
         default_value = "auto",
-        value_parser = crate::reasoning::ReasoningOutput::parse
+        value_parser = Named::new(["auto", "deepseek", "none", "deepseek-legacy"], crate::reasoning::ReasoningOutput::parse)
     )]
     pub reasoning_format: crate::reasoning::ReasoningOutput,
     /// Require this API key on /v1 routes (Authorization: Bearer <key>
@@ -1510,6 +1513,57 @@ pub fn build_features() -> Vec<String> {
         .collect()
 }
 
+/// A value parser that keeps a type's own parsing (aliases, error text)
+/// and tells clap the canonical names, so help and [`catalog`] list them.
+#[derive(Clone)]
+struct Named<F> {
+    names: Vec<&'static str>,
+    parse: F,
+}
+
+impl<F> Named<F> {
+    fn new(names: impl IntoIterator<Item = &'static str>, parse: F) -> Self {
+        Self { names: names.into_iter().collect(), parse }
+    }
+}
+
+impl<T, E, F> clap::builder::TypedValueParser for Named<F>
+where
+    T: Clone + Send + Sync + 'static,
+    E: std::fmt::Display,
+    F: Fn(&str) -> Result<T, E> + Clone + Send + Sync + 'static,
+{
+    type Value = T;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<T, clap::Error> {
+        let text = clap::builder::StringValueParser::new().parse_ref(cmd, arg, value)?;
+        (self.parse)(&text).map_err(|reason| {
+            let flag = arg.map_or_else(|| "value".to_owned(), |a| a.to_string());
+            clap::Error::raw(
+                clap::error::ErrorKind::InvalidValue,
+                format!("invalid value '{text}' for '{flag}': {reason}\n"),
+            )
+            .with_cmd(cmd)
+        })
+    }
+
+    fn possible_values(
+        &self,
+    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
+        Some(Box::new(self.names.iter().map(|&name| clap::builder::PossibleValue::new(name))))
+    }
+}
+
+/// `--tool-call-parser` names: `auto` and every format's canonical name.
+fn tool_call_parser_names() -> Vec<&'static str> {
+    std::iter::once("auto").chain(crate::tools::ToolCallFormat::names()).collect()
+}
+
 /// The cargo feature a flag needs, beyond those every build has.
 fn option_feature(name: &str) -> Option<&'static str> {
     match name {
@@ -1548,8 +1602,10 @@ pub fn catalog() -> Catalog {
             if name == "help" {
                 return None;
             }
-            let takes_values = arg.get_action().takes_values();
+            // A `bool` flag with an optional value (`--x` or `--x=false`)
+            // counts as taking one: only a pure switch cannot say `false`.
             let range = arg.get_num_args().unwrap_or_default();
+            let takes_values = arg.get_action().takes_values() && range.max_values() > 0;
             let kind = if !takes_values {
                 ValueKind::Switch
             } else if range.min_values() == 0 {
@@ -1669,6 +1725,21 @@ mod tests {
         let prefetch = find("prefetch-model");
         assert_eq!(prefetch.kind, ValueKind::OptionalValue);
         assert!(prefetch.choices.iter().any(|c| c.name == "false"));
+        // A `bool` flag that can say `false` is not a bare switch.
+        let skip = find("skip-placement-bench");
+        assert_eq!(skip.kind, ValueKind::OptionalValue);
+        assert!(skip.choices.iter().any(|c| c.name == "false"));
+        // Flags whose own parsers take a fixed set list it.
+        let names = |name: &str| -> Vec<String> {
+            find(name).choices.iter().map(|c| c.name.clone()).collect()
+        };
+        assert_eq!(names("expert-placement"), ["auto", "device", "host"]);
+        assert_eq!(names("dense-placement"), ["auto", "device", "cpu"]);
+        assert_eq!(names("engram-tier"), ["auto", "ram", "disk"]);
+        assert!(names("reasoning-format").contains(&"none".to_owned()));
+        let parsers = names("tool-call-parser");
+        assert_eq!(parsers[0], "auto");
+        assert!(parsers.contains(&"hermes".to_owned()));
         let scaled = find("lora-scaled");
         assert_eq!((scaled.kind, scaled.values_per_use), (ValueKind::Values, 2));
         assert!(scaled.repeatable);
@@ -1710,6 +1781,25 @@ mod tests {
                 .map(|f| f.name.clone())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn the_placement_bench_switch_takes_the_values_its_variable_always_did() {
+        let parse = |flag: &str| {
+            parse_flags(["--model-dir", "/m", flag], false)
+                .unwrap_or_else(|e| panic!("{flag}: {e}"))
+                .load
+                .skip_placement_bench
+        };
+        assert!(parse("--skip-placement-bench"));
+        assert!(parse("--skip-placement-bench=1"));
+        assert!(parse("--skip-placement-bench=true"));
+        assert!(!parse("--skip-placement-bench=0"));
+        assert!(!parse("--skip-placement-bench=false"));
+        // Aliases the types' own parsers accept still parse.
+        let args = parse_flags(["--model-dir", "/m", "--expert-placement=gpu"], false).unwrap();
+        assert_eq!(args.load.expert_placement, ExpertPlacement::Device);
+        assert!(parse_flags(["--model-dir", "/m", "--engram-tier=nope"], false).is_err());
     }
 
     #[test]

@@ -587,16 +587,17 @@ pub struct EngineOptions {
     /// the architecture (see [`Engine::tool_call_format`]).
     pub tool_call_parser: Option<crate::tools::ToolCallFormat>,
     /// Skip the dense/expert placement throughput probe at load
-    /// (`--skip-placement-bench`); `JOSHUA_SKIP_PLACEMENT_BENCH` still skips
-    /// it too.  See [`crate::auto_placement::probe_enabled`].
-    pub skip_placement_bench: bool,
+    /// (`--skip-placement-bench`).  `None` leaves it to the legacy
+    /// `JOSHUA_SKIP_PLACEMENT_BENCH` variable; a set value, `false`
+    /// included, wins over it.  See [`crate::auto_placement::probe_enabled`].
+    pub skip_placement_bench: Option<bool>,
 }
 
 impl EngineOptions {
     /// Skip the placement throughput probe at load.  See
     /// [`EngineOptions::skip_placement_bench`].
     pub fn skip_placement_bench(mut self, skip: bool) -> Self {
-        self.skip_placement_bench = skip;
+        self.skip_placement_bench = Some(skip);
         self
     }
 

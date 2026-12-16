@@ -225,6 +225,7 @@ Placement and caches:
           
           [env: JOSHUA_EXPERT_PLACEMENT=]
           [default: auto]
+          [possible values: auto, device, host]
 
       --vram-budget <VRAM_BUDGET>
           GPU memory the model may use, in MiB.  Overrides the probe for the `--expert-placement auto` decision and the per-GPU session cap; the way to state the budget on backends without a probe (Metal, OpenCL) or when sharing the card
@@ -236,6 +237,7 @@ Placement and caches:
           
           [env: JOSHUA_ENGRAM_TIER=]
           [default: auto]
+          [possible values: auto, ram, disk]
 
       --ple <PLE>
           Optional standalone PLE / engram GGUF sidecar (e.g. `Qwen4-35B-A3B-engram-Q8_0.gguf_file`), overriding any `per_layer_token_embd` table from the primary or split GGUF files
@@ -247,9 +249,10 @@ Placement and caches:
           
           [env: JOSHUA_DENSE_PLACEMENT=]
           [default: auto]
+          [possible values: auto, device, cpu]
 
       --skip-placement-bench [<SKIP_PLACEMENT_BENCH>]
-          Skip the `--dense auto` startup probe (fast launch).  `auto` then keeps its historical on-device default, still gated on the dense set fitting the device memory budget (#176)
+          Skip the `--dense auto` startup probe (fast launch).  `auto` then keeps its historical on-device default, still gated on the dense set fitting the device memory budget (#176). Also takes `1`/`0`, `yes`/`no` and `on`/`off`, as the environment variable always has
           
           [env: JOSHUA_SKIP_PLACEMENT_BENCH=]
           [default: false]
@@ -471,12 +474,14 @@ Chat format:
           
           [env: JOSHUA_TOOL_CALL_PARSER=]
           [default: auto]
+          [possible values: auto, hermes, qwen3_json, qwen3_coder, qwen3_xml, mistral, llama3_json, llama4_json, pythonic, llama4_pythonic, lfm2, nemotron_v2, phi4_mini_json, deepseek_v3, deepseek_v31, deepseek_v4, deepseek_v32, deepseek_v41, kimi_k2, kimi_k3, glm45, glm47, openai, functiongemma]
 
       --reasoning-format <REASONING_FORMAT>
           How chat answers report the model's reasoning when a request does not say (llama-server's flag): `auto` / `deepseek` in a separate `reasoning_content` field, `none` inline in `content`, or `deepseek-legacy` (separate unless streaming)
           
           [env: JOSHUA_REASONING_FORMAT=]
           [default: auto]
+          [possible values: auto, deepseek, none, deepseek-legacy]
 ```
 
 ## `joshua options`
