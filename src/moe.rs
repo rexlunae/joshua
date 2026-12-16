@@ -19,6 +19,8 @@ use candle_core::{DType, Device, Result, Tensor, D};
 use memmap2::Mmap;
 
 use crate::mmap_tensor::MmapPrefetch;
+#[cfg(feature = "cuda")]
+mod route_cuda;
 
 // ─── Tensor naming ───────────────────────────────────────────────────────────
 
@@ -242,6 +244,10 @@ pub(crate) fn center_selection_bias(bias: &Tensor) -> Result<Tensor> {
 /// epsilon, as llama.cpp does, so a degenerate routing never divides by
 /// zero) and scaled (`0` / `1`: no scaling).
 pub fn routing_weights(scores: &Tensor, idx: &Tensor, norm: bool, scale: f64) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if let Some(w) = route_cuda::routing_weights(scores, idx, norm, scale)? {
+        return Ok(w);
+    }
     let mut weights = scores.gather(idx, D::Minus1)?;
     if norm {
         let denom = crate::precise::sum_keepdim(&weights,D::Minus1)?.clamp(6.103_515_6e-5, f32::INFINITY)?;
@@ -1184,6 +1190,41 @@ mod tests {
             et.read_and_split(&ct, &mut cursor, "t", &Device::Cpu)?,
             "read_and_split",
         )?;
+        Ok(())
+    }
+
+    /// The fused CUDA routing weights match the gather + clamp + divide +
+    /// scale op sequence bit-for-bit (norm on/off, scaled and unscaled, k
+    /// values on both sides of a power of two).
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn fused_cuda_routing_weights_match_unfused_bitwise() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        for (n_tokens, n_expert) in [(1usize, 256usize), (3, 64)] {
+            let scores = Tensor::randn(0f32, 1f32, (n_tokens, n_expert), &dev)?;
+            for k in [1usize, 2, 4, 6, 8] {
+                let idx = crate::moe::topk_indices(&scores, k)?;
+                for norm in [true, false] {
+                    for scale in [0.0f64, 1.0, 0.7] {
+                        let mut want = scores.gather(&idx, D::Minus1)?;
+                        if norm {
+                            let denom = crate::precise::sum_keepdim(&want, D::Minus1)?
+                                .clamp(6.103_515_6e-5, f32::INFINITY)?;
+                            want = want.broadcast_div(&denom)?;
+                        }
+                        if scale != 0.0 && scale != 1.0 {
+                            want = (want * scale)?;
+                        }
+                        let got = super::routing_weights(&scores, &idx, norm, scale)?;
+                        assert_eq!(
+                            got.flatten_all()?.to_vec1::<f32>()?,
+                            want.flatten_all()?.to_vec1::<f32>()?,
+                            "routing_weights t={n_tokens} e={n_expert} k={k} norm={norm} scale={scale}"
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
