@@ -20,6 +20,7 @@ use joshua::{
     template::ChatTemplate,
     ChatMessage,
 };
+use joshua::serve_cli::decode_cluster_key as decode_key;
 use tokenizers::Tokenizer;
 use uuid::Uuid;
 
@@ -78,25 +79,6 @@ pub struct ClusterRun {
     /// Chat message (or preformatted text with --raw-prompt), identical on all ranks.
     #[arg(required_unless_present = "tokens")]
     prompt: Option<String>,
-}
-
-fn decode_key(key: &str) -> Result<Vec<u8>> {
-    ensure!(
-        key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
-        "JOSHUA_CLUSTER_KEY must contain exactly 64 hexadecimal characters"
-    );
-    (0..64)
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&key[i..i + 2], 16).context("invalid cluster key encoding"))
-        .collect()
-}
-
-/// `JOSHUA_CLUSTER_KEY`, decoded, when set.
-pub fn cluster_key() -> Result<Option<Vec<u8>>> {
-    match std::env::var("JOSHUA_CLUSTER_KEY") {
-        Ok(key) => decode_key(&key).map(Some),
-        Err(_) => Ok(None),
-    }
 }
 
 fn greedy(logits: &[f32]) -> Result<u32> {

@@ -356,11 +356,12 @@ pub fn resolve_dense_without_probe(
 /// below.)
 pub const MIN_DEVICE_SPEEDUP: f64 = 1.5;
 
-/// Whether to run the probe at startup.  Set `JOSHUA_SKIP_PLACEMENT_BENCH=1` to
-/// skip it for fast startup; `Auto` then falls back to the historical default
-/// (dense on the device) without measuring.
-pub fn probe_enabled() -> bool {
-    !matches!(
+/// Whether to run the probe at startup.  `skip` (the engine option
+/// `--skip-placement-bench` sets) or `JOSHUA_SKIP_PLACEMENT_BENCH=1` skips it
+/// for fast startup; `Auto` then falls back to the historical default (dense
+/// on the device) without measuring.
+pub fn probe_enabled(skip: bool) -> bool {
+    !skip && !matches!(
         std::env::var("JOSHUA_SKIP_PLACEMENT_BENCH"),
         Ok(s) if !s.is_empty() && s != "0"
     )
