@@ -20,7 +20,21 @@ use memmap2::Mmap;
 
 use crate::mmap_tensor::MmapPrefetch;
 #[cfg(feature = "cuda")]
+mod mlp_cuda;
+#[cfg(feature = "cuda")]
 mod route_cuda;
+
+/// Fused CUDA `silu(gate) * up` (see [`mlp_cuda::silu_mul`]).
+#[cfg(feature = "cuda")]
+pub(crate) fn mlp_cuda_silu_mul(gate: &Tensor, up: &Tensor) -> Result<Option<Tensor>> {
+    mlp_cuda::silu_mul(gate, up)
+}
+
+/// Fused CUDA `out * sigmoid(gate)` (see [`mlp_cuda::mul_sigmoid`]).
+#[cfg(feature = "cuda")]
+pub(crate) fn mlp_cuda_mul_sigmoid(out: &Tensor, gate: &Tensor) -> Result<Option<Tensor>> {
+    mlp_cuda::mul_sigmoid(out, gate)
+}
 
 // ─── Tensor naming ───────────────────────────────────────────────────────────
 
@@ -1224,6 +1238,35 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The fused CUDA MLP elementwise kernels (silu*up, out*sigmoid(gate)) are
+    /// bit-identical to the candle ops they replace.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn fused_cuda_mlp_ops_match_unfused_bitwise() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        for (t, n) in [(1usize, 512usize), (3, 512), (2, 37)] {
+            let w1 = Tensor::randn(0f32, 1f32, (t, n), &dev)?;
+            let w3 = Tensor::randn(0f32, 1f32, (t, n), &dev)?;
+            let want = (candle_nn::ops::silu(&w1)? * &w3)?;
+            let got = super::mlp_cuda_silu_mul(&w1, &w3)?.expect("fused silu_mul");
+            assert_eq!(
+                got.flatten_all()?.to_vec1::<f32>()?,
+                want.flatten_all()?.to_vec1::<f32>()?,
+                "silu_mul t={t} n={n}"
+            );
+            let out = Tensor::randn(0f32, 1f32, (t, n), &dev)?;
+            let logit = Tensor::randn(0f32, 1f32, (t, 1), &dev)?;
+            let want = out.broadcast_mul(&candle_nn::ops::sigmoid(&logit)?)?;
+            let got = super::mlp_cuda_mul_sigmoid(&out, &logit)?.expect("fused mul_sigmoid");
+            assert_eq!(
+                got.flatten_all()?.to_vec1::<f32>()?,
+                want.flatten_all()?.to_vec1::<f32>()?,
+                "mul_sigmoid t={t} n={n}"
+            );
         }
         Ok(())
     }

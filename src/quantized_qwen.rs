@@ -1421,9 +1421,22 @@ impl Mlp {
                 None => (silu(&w1)? * w3)?,
             }
         } else {
-            let act = silu(&w1)?;
-            crate::activation_trace::record("qwen-ffn-silu", &act)?;
-            (act * w3)?
+            #[cfg(feature = "cuda")]
+            let fused = if crate::activation_trace::enabled() {
+                None
+            } else {
+                crate::moe::mlp_cuda_silu_mul(&w1, &w3)?
+            };
+            #[cfg(not(feature = "cuda"))]
+            let fused: Option<Tensor> = None;
+            match fused {
+                Some(act) => act,
+                None => {
+                    let act = silu(&w1)?;
+                    crate::activation_trace::record("qwen-ffn-silu", &act)?;
+                    (act * w3)?
+                }
+            }
         };
         crate::activation_trace::record("qwen-ffn-product", &act)?;
         self.down.forward_lora(&act, d_down)
@@ -1485,7 +1498,14 @@ impl SharedExpert {
         let names = [Proj::FfnGateShexp, Proj::FfnUpShexp, Proj::FfnDownShexp];
         let out = self.mlp.forward_lora(x2, Mlp::lora_deltas(lora, names))?;
         match &self.gate {
-            Some(g) => out.broadcast_mul(&sigmoid(&x2.matmul(g)?)?),
+            Some(g) => {
+                let logit = x2.matmul(g)?;
+                #[cfg(feature = "cuda")]
+                if let Some(y) = crate::moe::mlp_cuda_mul_sigmoid(&out, &logit)? {
+                    return Ok(y);
+                }
+                out.broadcast_mul(&sigmoid(&logit)?)
+            }
             None => Ok(out),
         }
     }
