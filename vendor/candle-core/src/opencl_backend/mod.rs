@@ -43,76 +43,8 @@ mod cl {
     pub const CL_DEVICE_HOST_UNIFIED_MEMORY: u32 = 0x1035;
 }
 
-#[link(name = "OpenCL")]
-extern "C" {
-    fn clGetPlatformIDs(num_entries: u32, platforms: *mut usize, num_platforms: *mut u32) -> i32;
-    fn clGetDeviceIDs(
-        platform: usize,
-        device_type: u64,
-        num_entries: u32,
-        devices: *mut usize,
-        num_devices: *mut u32,
-    ) -> i32;
-    fn clGetDeviceInfo(device: usize, param: u32, size: usize, value: *mut std::ffi::c_void, ret: *mut usize) -> i32;
-    fn clCreateContext(
-        properties: *const std::ffi::c_void,
-        num_devices: u32,
-        devices: *const usize,
-        pfn_notify: Option<unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void, usize, *mut std::ffi::c_void)>,
-        user_data: *mut std::ffi::c_void,
-        errcode_ret: *mut i32,
-    ) -> usize;
-    fn clCreateCommandQueue(
-        context: usize,
-        device: usize,
-        properties: u64,
-        errcode_ret: *mut i32,
-    ) -> usize;
-    fn clCreateBuffer(
-        context: usize,
-        flags: u64,
-        size: usize,
-        host_ptr: *mut std::ffi::c_void,
-        errcode_ret: *mut i32,
-    ) -> usize;
-    fn clEnqueueWriteBuffer(
-        command_queue: usize,
-        buffer: usize,
-        blocking_write: u8,
-        offset: usize,
-        size: usize,
-        ptr: *const std::ffi::c_void,
-        num_events_in_wait_list: u32,
-        event_wait_list: *const usize,
-        event: *mut usize,
-    ) -> i32;
-    fn clEnqueueReadBuffer(
-        command_queue: usize,
-        buffer: usize,
-        blocking_read: u8,
-        offset: usize,
-        size: usize,
-        ptr: *mut std::ffi::c_void,
-        num_events_in_wait_list: u32,
-        event_wait_list: *const usize,
-        event: *mut usize,
-    ) -> i32;
-    fn clEnqueueCopyBuffer(
-        command_queue: usize,
-        src: usize,
-        dst: usize,
-        src_offset: usize,
-        dst_offset: usize,
-        size: usize,
-        num_events_in_wait_list: u32,
-        event_wait_list: *const usize,
-        event: *mut usize,
-    ) -> i32;
-    fn clFinish(command_queue: usize) -> i32;
-    fn clReleaseMemObject(memobj: usize) -> i32;
-    fn clReleaseCommandQueue(command_queue: usize) -> i32;
-    fn clReleaseContext(context: usize) -> i32;
-}
+mod ffi;
+use ffi::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DeviceId(usize);
@@ -246,6 +178,10 @@ fn device_info_u32(device: usize, param: u32) -> Option<u32> {
 /// Enumerate every device of `device_type` across all platforms, in
 /// platform order.
 fn devices_of_type(device_type: u64) -> Vec<(usize, usize)> {
+    // No OpenCL library on this host means no OpenCL devices.
+    if ffi::load().is_err() {
+        return Vec::new();
+    }
     let mut num_platforms: u32 = 0;
     let mut platforms = [0usize; 8];
     let rc = unsafe { clGetPlatformIDs(8, platforms.as_mut_ptr(), &mut num_platforms) };

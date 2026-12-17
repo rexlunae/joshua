@@ -19,17 +19,7 @@
 use crate::{Error, Layout, Result};
 use std::ffi::c_void;
 
-extern "C" {
-    fn clCreateProgramWithSource(context: usize, count: u32, strings: *const *const c_void, lengths: *const usize, err: *mut i32) -> usize;
-    fn clBuildProgram(program: usize, ndev: u32, devices: *const usize, opts: *const c_void, cb: *const c_void, ud: *const c_void) -> i32;
-    fn clGetProgramBuildInfo(program: usize, device: usize, param: u32, size: usize, value: *mut c_void, ret: *mut usize) -> i32;
-    fn clCreateKernel(program: usize, name: *const c_void, err: *mut i32) -> usize;
-    fn clSetKernelArg(kernel: usize, index: u32, size: usize, value: *const c_void) -> i32;
-    fn clEnqueueNDRangeKernel(q: usize, kernel: usize, dim: u32, off: *const usize, gsz: *const usize, lsz: *const usize, nev: u32, ev: *const usize, e: *mut usize) -> i32;
-    fn clReleaseProgram(program: usize) -> i32;
-    fn clReleaseKernel(kernel: usize) -> i32;
-    fn clGetDeviceInfo(device: usize, param: u32, size: usize, value: *mut c_void, ret: *mut usize) -> i32;
-}
+use super::ffi::*;
 
 const CL_SUCCESS: i32 = 0;
 const CL_PROGRAM_BUILD_LOG: u32 = 0x1183;

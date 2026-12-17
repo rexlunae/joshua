@@ -330,6 +330,12 @@ impl CudaDevice {
         let mut buf = vec![];
         candle_ug::cuda::code_gen::gen(&mut buf, func_name, &kernel)?;
         let cuda_code = String::from_utf8(buf)?;
+        // NVRTC is needed only here, not by the precompiled kernels, so a
+        // device does not require it; compiling without it is an error.
+        // SAFETY: the probe only tries to open the library by its names.
+        if !unsafe { cudarc::nvrtc::sys::is_culib_present() } {
+            crate::bail!("CUDA kernel compilation is unavailable: cannot open the NVRTC library");
+        }
         let opts = cudarc::nvrtc::CompileOptions {
             use_fast_math: Some(true),
             ..Default::default()
@@ -411,7 +417,6 @@ fn require_libraries() -> Result<()> {
             ("cuBLAS", cudarc::cublas::sys::is_culib_present()),
             ("cuBLASLt", cudarc::cublaslt::sys::is_culib_present()),
             ("cuRAND", cudarc::curand::sys::is_culib_present()),
-            ("NVRTC", cudarc::nvrtc::sys::is_culib_present()),
         ]
     };
     let missing: Vec<&str> = present
