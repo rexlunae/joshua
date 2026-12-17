@@ -43,7 +43,7 @@ mod cl {
     pub const CL_DEVICE_HOST_UNIFIED_MEMORY: u32 = 0x1035;
 }
 
-mod ffi;
+pub mod ffi;
 use ffi::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

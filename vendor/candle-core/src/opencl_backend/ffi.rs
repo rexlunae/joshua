@@ -8,9 +8,11 @@
 //! Each entry point keeps its C name and signature as an `unsafe fn` here,
 //! so callers read as they did against the linked library. They may only
 //! be called after [`load`] succeeded, which every caller reaches through
-//! device discovery.
+//! device discovery. Code outside the backend that compiles its own
+//! programs (joshua's conv1d and NVFP4 kernels) calls these too, so no part
+//! of a build links the OpenCL library.
 
-#![allow(non_snake_case)]
+#![allow(non_snake_case, clippy::too_many_arguments)]
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -56,7 +58,12 @@ macro_rules! opencl_api {
         }
 
         $(
-            pub(crate) unsafe fn $name($($arg: $ty),*) -> $ret {
+            /// The OpenCL entry point of this name; see the module docs.
+            ///
+            /// # Safety
+            ///
+            /// As for the C function, and only after [`load`] succeeded.
+            pub unsafe fn $name($($arg: $ty),*) -> $ret {
                 (api().$name)($($arg),*)
             }
         )*
@@ -90,7 +97,7 @@ opencl_api! {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
 /// Open the OpenCL library once; the reason it could not be, if not.
-pub(crate) fn load() -> Result<(), String> {
+pub fn load() -> Result<(), String> {
     API.get_or_init(open).as_ref().map(|_| ()).map_err(Clone::clone)
 }
 
