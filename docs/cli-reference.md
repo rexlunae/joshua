@@ -102,8 +102,12 @@ Start the OpenAI-compatible HTTP API server
 Usage: joshua serve [OPTIONS]
 
 Options:
+  -h, --help
+          Print help (see a summary with '-h')
+
+Server:
   -m, --model <MODEL>
-          Path to the GGUF model file, or to a directory of models.  A directory is served as --model-dir serves it — every model in it is listed and selectable by name — and the server starts on the model it finds there.  Optional with --model-dir, where every model is loaded by the first request that names it
+          Path to a GGUF file or SLLM descriptor, or to a directory of models. A directory is served as --model-dir serves it — every model in it is listed and selectable by name — and the server starts on the model it finds there.  Optional with --model-dir, where every model is loaded by the first request that names it
           
           [env: JOSHUA_MODEL_PATH=]
 
@@ -120,6 +124,7 @@ Options:
           
           [default: 127.0.0.1:8080]
 
+Model:
       --n-ctx <N_CTX>
           Context window size in tokens (prompt + generated) for a model loaded without its own, fixed at load: it sizes the KV cache and RoPE tables. With `serve --model-dir`, `POST /v1/models/load` may set each model's `n_ctx` instead, overriding this default; a request may ask for a smaller window with `context_window` (or `num_ctx`), never a larger one than the model was loaded with
           
@@ -141,6 +146,12 @@ Options:
           [env: JOSHUA_DEVICE=]
           [default: auto]
 
+      --whisper-model <WHISPER_MODEL>
+          Whisper model directory to mount at /v1/audio/transcriptions
+          
+          [env: JOSHUA_WHISPER_MODEL=]
+
+Memory:
       --huge-pages <HUGE_PAGES>
           Physical-memory backing for the model: off, transparent, huge, 2mb, or 1gb (Linux only for the huge-page modes).  Defaults to transparent on Linux (best-effort 2 MiB pages), off elsewhere
 
@@ -173,6 +184,20 @@ Options:
           [env: JOSHUA_PIN_HOT_WEIGHTS=]
           [possible values: true, false]
 
+      --mlock-hot-weights [<MLOCK_HOT_WEIGHTS>]
+          Lock the always-touched weights into RAM (mlock).  Needs the process memlock limit to cover the hot set: `LimitMEMLOCK=infinity` (systemd), `ulimit -l unlimited`, or /etc/security/limits.conf. On a systemd *user* session the hard limit is inherited from the login session, so a unit's LimitMEMLOCK alone is silently capped — apply `sudo prlimit --pid <user manager pid> --memlock=-1:-1` for a live fix, or re-login.  `=required` fails the load instead of degrading when the limit is too low; the limit is checked before any mlock attempt, with one warning naming limit vs required size
+
+          Possible values:
+          - on:       Lock the hot set; degrade to advisory pinning (with a warning) when the memlock limit is too low
+          - required: Lock the hot set; fail the load when the memlock limit is too low
+          - off:      Do not lock (explicitly disable, overriding an env var)
+          
+          [env: JOSHUA_MLOCK_HOT_WEIGHTS=]
+
+      --mlock-weight-budget <MiB>
+          Cap locked weight pages in MiB when the full dense set exceeds RAM. Requires --mlock-hot-weights; skips untied input embeddings and routed experts. Leave RAM for KV state and disk staging
+
+Placement and caches:
       --pin-hot-experts <PIN_HOT_EXPERTS>
           Keep the N most frequently routed experts resident (routing- frequency LRU; recency as the tie-break).  0 disables.  Wired for the joshua-native MoE loaders (deepseek2, deepseek4, qwen3moe)
           
@@ -185,7 +210,7 @@ Options:
           [env: JOSHUA_EXPERT_CACHE=]
 
       --vram-expert-cache <VRAM_EXPERT_CACHE>
-          Size the VRAM expert cache. `auto` uses the memory left after dense weights, headroom, scratch and KV reserves on supported accelerators. A number sets a fixed MiB budget and, when the allowance is known, is rejected if it exceeds it; `0` disables the cache
+          Size the VRAM expert cache. `auto` uses the memory left after dense weights, headroom, scratch and KV reserves on supported accelerators. A number sets a fixed MiB budget and, when known, is rejected if it exceeds the available cache allowance; `0` disables the cache
           
           [env: JOSHUA_VRAM_EXPERT_CACHE=]
           [default: auto]
@@ -195,6 +220,45 @@ Options:
           
           [env: JOSHUA_SSD_EXPERT_CACHE=]
 
+      --expert-placement <EXPERT_PLACEMENT>
+          Where a MoE model's routed experts live on a GPU: `device` uploads them, `host` keeps them in RAM borrowed from the mapping, `auto` picks `device` only when the model fits with headroom. Host experts can still use the VRAM cache; `--vram-expert-cache 0` opts out. Ignored on the CPU
+          
+          [env: JOSHUA_EXPERT_PLACEMENT=]
+          [default: auto]
+          [possible values: auto, device, host]
+
+      --vram-budget <VRAM_BUDGET>
+          GPU memory the model may use, in MiB.  Overrides the probe for the `--expert-placement auto` decision and the per-GPU session cap; the way to state the budget on backends without a probe (Metal, OpenCL) or when sharing the card
+          
+          [env: JOSHUA_VRAM_BUDGET=]
+
+      --engram-tier <ENGRAM_TIER>
+          Where a DeepSeek-V4.1 model's Engram n-gram tables are resident (a separate policy from the routed experts): `auto` resolves them straight from the mmap mapping (disk-pinned) and promotes a working subset into RAM only when free RAM is ample (>~192 GiB), `ram` always promotes the working subset into RAM, `disk` always pins them to storage.  The tables never consume a Tier-1 VRAM or Tier-2 host-slot budget under any tier
+          
+          [env: JOSHUA_ENGRAM_TIER=]
+          [default: auto]
+          [possible values: auto, ram, disk]
+
+      --ple <PLE>
+          Optional standalone PLE / engram GGUF sidecar (e.g. `Qwen4-35B-A3B-engram-Q8_0.gguf_file`), overriding any `per_layer_token_embd` table from the primary or split GGUF files
+          
+          [env: JOSHUA_PLE_PATH=]
+
+      --dense-placement <DENSE_PLACEMENT>
+          Where the dense set (embeddings, norms, attention, routers, shared experts, output) runs on a GPU: `device` offloads it (right for a real GPU whose GEMM beats CPU-BLAS), `cpu` keeps it on CPU-BLAS (right when the accelerator is a weak iGPU / software OpenCL-Vulkan path that is slower than the CPU), `auto` runs a quick startup probe and picks by measured throughput.  Ignored on the CPU
+          
+          [env: JOSHUA_DENSE_PLACEMENT=]
+          [default: auto]
+          [possible values: auto, device, cpu]
+
+      --skip-placement-bench [<SKIP_PLACEMENT_BENCH>]
+          Skip the `--dense auto` startup probe (fast launch).  `auto` then keeps its historical on-device default, still gated on the dense set fitting the device memory budget (#176). Also takes `1`/`0`, `yes`/`no` and `on`/`off`, as the environment variable always has
+          
+          [env: JOSHUA_SKIP_PLACEMENT_BENCH=]
+          [default: false]
+          [possible values: true, false]
+
+Prefill:
       --prefill-chunk <PREFILL_CHUNK>
           Tokens per prefill chunk (default 1024).  Bounds the per-layer prefill workspace and sets how many prompt rows each routed expert sees per matmul; the joshua-native MoE loaders read each layer's weights once per prefill whatever the chunk
           
@@ -205,6 +269,7 @@ Options:
           
           [env: JOSHUA_PREFILL_BUDGET_MS=]
 
+Speculative decoding:
       --speculative <SPECULATIVE>
           Speculative token generation: draft up to N tokens per step by prompt lookup (the continuation of the latest earlier occurrence of the output's trailing n-gram) and verify them in one forward pass.  Output is unchanged; repetitive output (code edits, quoted context, tool-call arguments) decodes in fewer weight sweeps. `0` (the default) disables it.  Applies to the loaders that can score every position and roll their KV cache back: the plain- attention qwen family (qwen, qwen2moe, qwen2vl, qwen3, qwen3moe, qwen3vl, qwen3vlmoe, chatglm, glm4, glm4moe), the deepseek2 family (deepseek, deepseek2, glm-dsa — incl. V3 / Kimi-K2 / GLM-5), and deepseek4 / deepseek41.  Models with recurrent DeltaNet or KDA layers (qwen3next, qwen3.5, qwen4exp, glm5next, kimi-linear, kimi-k3) and candle's stock loaders cannot roll their KV cache back; there the flag is ignored with a warning
           
@@ -225,30 +290,7 @@ Options:
           
           [env: JOSHUA_DRAFT_MAX=]
 
-      --mlock-hot-weights [<MLOCK_HOT_WEIGHTS>]
-          Lock the always-touched weights into RAM (mlock).  Needs the process memlock limit to cover the hot set: `LimitMEMLOCK=infinity` (systemd), `ulimit -l unlimited`, or /etc/security/limits.conf. On a systemd *user* session the hard limit is inherited from the login session, so a unit's LimitMEMLOCK alone is silently capped — apply `sudo prlimit --pid <user manager pid> --memlock=-1:-1` for a live fix, or re-login.  `=required` fails the load instead of degrading when the limit is too low; the limit is checked before any mlock attempt, with one warning naming limit vs required size
-
-          Possible values:
-          - on:       Lock the hot set; degrade to advisory pinning (with a warning) when the memlock limit is too low
-          - required: Lock the hot set; fail the load when the memlock limit is too low
-          - off:      Do not lock (explicitly disable, overriding an env var)
-          
-          [env: JOSHUA_MLOCK_HOT_WEIGHTS=]
-
-      --mlock-weight-budget <MiB>
-          Cap locked weight pages in MiB when the full dense set exceeds RAM. Requires --mlock-hot-weights; skips untied input embeddings and routed experts. Leave RAM for KV state and disk staging
-
-      --expert-placement <EXPERT_PLACEMENT>
-          Where a MoE model's routed experts live on a GPU: `device` uploads them, `host` keeps them in RAM borrowed from the mapping, `auto` picks `device` only when the model fits with headroom. Host experts can still use the VRAM cache; `--vram-expert-cache 0` opts out. Ignored on the CPU
-          
-          [env: JOSHUA_EXPERT_PLACEMENT=]
-          [default: auto]
-
-      --vram-budget <VRAM_BUDGET>
-          GPU memory the model may use, in MiB.  Overrides the probe for the `--expert-placement auto` decision and the per-GPU session cap; the way to state the budget on backends without a probe (Metal, OpenCL) or when sharing the card
-          
-          [env: JOSHUA_VRAM_BUDGET=]
-
+NPU:
       --npu-plugin <NPU_PLUGIN>
           NPU vendor plugin (a cdylib exporting the joshua_npu_* ABI)
           
@@ -257,25 +299,7 @@ Options:
       --npu-in-process
           Load the NPU plugin in-process instead of the isolated shim (lower overhead; a plugin crash takes the server down)
 
-      --engram-tier <ENGRAM_TIER>
-          Where a DeepSeek-V4.1 model's Engram n-gram tables are resident (a separate policy from the routed experts): `auto` resolves them straight from the mmap mapping (disk-pinned) and promotes a working subset into RAM only when free RAM is ample (>~192 GiB), `ram` always promotes the working subset into RAM, `disk` always pins them to storage.  The tables never consume a Tier-1 VRAM or Tier-2 host-slot budget under any tier
-          
-          [env: JOSHUA_ENGRAM_TIER=]
-          [default: auto]
-
-      --dense-placement <DENSE_PLACEMENT>
-          Where the dense set (embeddings, norms, attention, routers, shared experts, output) runs on a GPU: `device` offloads it (right for a real GPU whose GEMM beats CPU-BLAS), `cpu` keeps it on CPU-BLAS (right when the accelerator is a weak iGPU / software OpenCL-Vulkan path that is slower than the CPU), `auto` runs a quick startup probe and picks by measured throughput.  Ignored on the CPU
-          
-          [env: JOSHUA_DENSE_PLACEMENT=]
-          [default: auto]
-
-      --skip-placement-bench [<SKIP_PLACEMENT_BENCH>]
-          Skip the `--dense auto` startup probe (fast launch).  `auto` then keeps its historical on-device default, still gated on the dense set fitting the device memory budget (#176)
-          
-          [env: JOSHUA_SKIP_PLACEMENT_BENCH=]
-          [default: false]
-          [possible values: true, false]
-
+Prompt cache:
       --prefix-checkpoints <PREFIX_CHECKPOINTS>
           Prefix checkpoints kept per session of a model with recurrent layers (Qwen3-Next, Qwen3.5, Qwen3.8-Flash-Next, Kimi-Linear): copies of the running state at each prompt boundary, so an edited conversation resumes from the latest one instead of re-reading the whole prompt.  Each costs one copy of that state per pooled session; 0 turns them off (default 4)
           
@@ -296,11 +320,7 @@ Options:
           
           [env: JOSHUA_ENV_TO_USER=]
 
-      --whisper-model <WHISPER_MODEL>
-          Whisper model directory to mount at /v1/audio/transcriptions
-          
-          [env: JOSHUA_WHISPER_MODEL=]
-
+Limits:
       --max-concurrency <MAX_CONCURRENCY>
           Maximum concurrent generations/embeddings; excess requests get a 503.  Bounds peak memory from concurrent model instances. Defaults to the machine's parallelism
           
@@ -321,6 +341,48 @@ Options:
           
           [env: JOSHUA_MAX_OUTPUT_TOKENS=]
 
+Security:
+      --allow-private-pull
+          Let Ollama's `/api/pull` fetch from this host, private networks and link-local addresses (a registry of your own on the LAN). Without it a pull reaches public addresses only
+          
+          [env: JOSHUA_ALLOW_PRIVATE_PULL=]
+
+      --api-key <API_KEY>
+          Require this API key on /v1 routes (Authorization: Bearer <key> or x-api-key: <key>).  A comma-separated list accepts any key
+          
+          [env: JOSHUA_API_KEY=]
+
+      --cors-origin <CORS_ORIGIN>
+          Exact CORS origin(s) allowed to call the API, for example `https://app.example.com`.  Repeat the flag or comma-separate values.  Unset keeps the permissive localhost-development policy
+          
+          [env: JOSHUA_CORS_ORIGINS=]
+
+      --tls-cert <TLS_CERT>
+          Serve HTTPS with this PEM certificate chain (needs --tls-key and a build with the `tls` cargo feature)
+          
+          [env: JOSHUA_TLS_CERT=]
+
+      --tls-key <TLS_KEY>
+          PEM private key for --tls-cert
+          
+          [env: JOSHUA_TLS_KEY=]
+
+LoRA:
+      --lora <FNAME>
+          LoRA adapter (a GGUF from llama.cpp's convert_lora_to_gguf.py) to load for the startup model at scale 1, as llama-server's `--lora`.  Repeatable; ids follow the order given, `--lora` first
+
+      --lora-scaled <FNAME> <SCALE>
+          LoRA adapter at a scale of its own (`--lora-scaled FNAME SCALE`)
+
+      --lora-init-without-apply
+          Load the adapters at scale 0, to be turned on per request or with `POST /lora-adapters`
+
+      --allow-runtime-lora
+          Serve vLLM's `/v1/load_lora_adapter` and `/v1/unload_lora_adapter`, which load adapters from paths a request names (vLLM's `VLLM_ALLOW_RUNTIME_LORA_UPDATING`).  Off by default: a request could make the server read any file it can
+          
+          [env: JOSHUA_ALLOW_RUNTIME_LORA=]
+
+Sampling defaults:
       --temp <TEMP>
           Default temperature for requests that set none
           
@@ -391,6 +453,7 @@ Options:
           
           [env: JOSHUA_MIROSTAT_ENT=]
 
+Chat format:
       --chat-template <CHAT_TEMPLATE>
           Jinja chat template, or a file holding one, to render chats with instead of the GGUF's own (vLLM's `--chat-template`; llama-server's built-in template names are not supported)
           
@@ -411,29 +474,28 @@ Options:
           
           [env: JOSHUA_TOOL_CALL_PARSER=]
           [default: auto]
+          [possible values: auto, hermes, qwen3_json, qwen3_coder, qwen3_xml, mistral, llama3_json, llama4_json, pythonic, llama4_pythonic, lfm2, nemotron_v2, phi4_mini_json, deepseek_v3, deepseek_v31, deepseek_v4, deepseek_v32, deepseek_v41, kimi_k2, kimi_k3, glm45, glm47, openai, functiongemma]
 
-      --api-key <API_KEY>
-          Require this API key on /v1 routes (Authorization: Bearer <key> or x-api-key: <key>).  A comma-separated list accepts any key
+      --reasoning-format <REASONING_FORMAT>
+          How chat answers report the model's reasoning when a request does not say (llama-server's flag): `auto` / `deepseek` in a separate `reasoning_content` field, `none` inline in `content`, or `deepseek-legacy` (separate unless streaming)
           
-          [env: JOSHUA_API_KEY=]
+          [env: JOSHUA_REASONING_FORMAT=]
+          [default: auto]
+          [possible values: auto, deepseek, none, deepseek-legacy]
+```
 
-      --cors-origin <CORS_ORIGIN>
-          Exact CORS origin(s) allowed to call the API, for example `https://app.example.com`.  Repeat the flag or comma-separate values.  Unset keeps the permissive localhost-development policy
-          
-          [env: JOSHUA_CORS_ORIGINS=]
+## `joshua options`
 
-      --tls-cert <TLS_CERT>
-          Serve HTTPS with this PEM certificate chain (needs --tls-key and a build with the `tls` cargo feature)
-          
-          [env: JOSHUA_TLS_CERT=]
+Describes every `serve` flag (help, heading, kind, choices, defaults, environment variable, the cargo feature it needs) and every cargo feature of this build, from the same definition `serve` parses. `--json` prints it for programs that configure Joshua, such as a settings UI. The library exposes the same thing as `joshua::serve_cli::catalog()`, parses `serve` flags with `joshua::serve_cli::parse_flags` (optionally ignoring the `JOSHUA_*` environment) and builds the server state with `ServeArgs::prepare`, so an embedding program runs exactly what `joshua serve` would. `joshua::server::create_router_with` mounts only chosen API families (OpenAI, Anthropic, Ollama, llama.cpp, rerank, audio, ops, model management, LoRA).
 
-      --tls-key <TLS_KEY>
-          PEM private key for --tls-cert
-          
-          [env: JOSHUA_TLS_KEY=]
+```text
+Describe every `serve` flag and cargo feature of this build, for programs that configure Joshua (a settings UI)
 
-  -h, --help
-          Print help (see a summary with '-h')
+Usage: joshua options [OPTIONS]
+
+Options:
+      --json  Print the description as JSON
+  -h, --help  Print help
 ```
 
 ## `joshua route`

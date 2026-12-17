@@ -586,9 +586,21 @@ pub struct EngineOptions {
     /// `--tool-call-parser`).  `None` detects it from the chat template and
     /// the architecture (see [`Engine::tool_call_format`]).
     pub tool_call_parser: Option<crate::tools::ToolCallFormat>,
+    /// Skip the dense/expert placement throughput probe at load
+    /// (`--skip-placement-bench`).  `None` leaves it to the legacy
+    /// `JOSHUA_SKIP_PLACEMENT_BENCH` variable; a set value, `false`
+    /// included, wins over it.  See [`crate::auto_placement::probe_enabled`].
+    pub skip_placement_bench: Option<bool>,
 }
 
 impl EngineOptions {
+    /// Skip the placement throughput probe at load.  See
+    /// [`EngineOptions::skip_placement_bench`].
+    pub fn skip_placement_bench(mut self, skip: bool) -> Self {
+        self.skip_placement_bench = Some(skip);
+        self
+    }
+
     /// Set the server's sampling flags.  See
     /// [`Engine::with_sampling_overrides`].
     pub fn sampling(mut self, overrides: crate::sampling::SamplingOverrides) -> Self {
@@ -2650,7 +2662,7 @@ impl Engine {
             && profile_budget_fits
             && options.dense_placement != crate::placement::DensePlacement::Cpu
             && (options.dense_placement != crate::placement::DensePlacement::Auto
-                || crate::auto_placement::probe_enabled()) {
+                || crate::auto_placement::probe_enabled(options.skip_placement_bench)) {
             Self::prefer_validated_qwen_sycl(device)
         } else { device };
         #[cfg(feature = "sycl")]
@@ -2744,11 +2756,11 @@ impl Engine {
             && cache_capable;
         let validated_dense = validated_sycl_qwen && dense_fits
             && options.dense_placement == crate::placement::DensePlacement::Auto
-            && crate::auto_placement::probe_enabled();
+            && crate::auto_placement::probe_enabled(options.skip_placement_bench);
         let dense_probe = !validated_dense && !device.is_cpu()
             && options.dense_placement == crate::placement::DensePlacement::Auto
-            && crate::auto_placement::probe_enabled();
-        let bench = if dense_probe || (cache_candidate && crate::auto_placement::probe_enabled())
+            && crate::auto_placement::probe_enabled(options.skip_placement_bench);
+        let bench = if dense_probe || (cache_candidate && crate::auto_placement::probe_enabled(options.skip_placement_bench))
         {
             let bench = crate::auto_placement::benchmark(&device);
             tracing::info!(

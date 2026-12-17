@@ -95,6 +95,7 @@ pub mod prefix_key;
 pub mod prompt_stability;
 pub mod stream_prefill;
 pub mod server;
+pub mod serve_cli;
 pub mod sllm;
 mod job_admission;
 pub mod simd;

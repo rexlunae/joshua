@@ -3048,3 +3048,49 @@ async fn ollama_context_closes_the_earlier_answer() {
     let next = generate(serde_json::json!({"prompt": "c", "system": "d", "context": first})).await;
     assert_eq!(&next[first.len()..first.len() + 6], &[1, 7, 1, 6, 1, 2], "{next:?}");
 }
+
+#[tokio::test]
+async fn a_router_mounts_only_the_api_families_it_is_given() {
+    use joshua::server::{create_router_with, ApiFamily};
+    let state = tiny_state("server-families", Some("sekret"));
+    let app = create_router_with(state, &[ApiFamily::OpenAi, ApiFamily::Ollama]);
+    let status = |method: &str, uri: &str| {
+        let app = app.clone();
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, "Bearer sekret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        async move { app.oneshot(req).await.unwrap().status() }
+    };
+    // Mounted: OpenAI and Ollama's chat routes, and the liveness routes.
+    assert_eq!(status("GET", "/v1/models").await, StatusCode::OK);
+    assert_eq!(status("GET", "/api/tags").await, StatusCode::OK);
+    assert_eq!(status("GET", "/health").await, StatusCode::OK);
+    assert_ne!(status("POST", "/v1/chat/completions").await, StatusCode::NOT_FOUND);
+    // Left out: Anthropic, llama.cpp, ops, management and LoRA routes.
+    for (method, uri) in [
+        ("POST", "/v1/messages"),
+        ("POST", "/completion"),
+        ("POST", "/tokenize"),
+        ("GET", "/status"),
+        ("GET", "/metrics"),
+        ("POST", "/v1/models/load"),
+        ("POST", "/api/pull"),
+        ("POST", "/api/delete"),
+        ("GET", "/lora-adapters"),
+    ] {
+        // `/v1/models/{*id}` answers GET only, so a POST under it is a 405.
+        let refused = status(method, uri).await;
+        assert!(
+            matches!(refused, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
+            "{method} {uri}: {refused}"
+        );
+    }
+    // Every family mounted is what create_router serves.
+    let all = create_router_with(tiny_state("server-families-all", None), &ApiFamily::ALL);
+    let req = Request::get("/status").body(Body::empty()).unwrap();
+    assert_eq!(all.oneshot(req).await.unwrap().status(), StatusCode::OK);
+}

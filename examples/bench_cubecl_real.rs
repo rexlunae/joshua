@@ -926,7 +926,7 @@ fn main() -> Result<()> {
     summary["after_session_io_counters"] = serde_json::to_value(io_after)?;
     summary["explicit_dense_cpu"] = args.dense_cpu.into();
     summary["explicit_expert_cache_mib"] = serde_json::to_value(args.expert_cache_mib)?;
-    summary["placement_probe_skipped"] = (!joshua::auto_placement::probe_enabled()).into();
+    summary["placement_probe_skipped"] = (!joshua::auto_placement::probe_enabled(None)).into();
     summary["auto_dense_cpu"] = args.auto_dense_cpu.into();
     summary["auto_placement"] = args.auto_placement.into();
     summary["dense_device"] = device_name(&model_dev).into();

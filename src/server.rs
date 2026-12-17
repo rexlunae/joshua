@@ -1540,52 +1540,142 @@ pub(crate) async fn unload(state: &AppState, id: &str) -> Result<(), ApiError> {
 
 // ─── Router ───────────────────────────────────────────────────────────────────
 
+/// A group of routes [`create_router_with`] can mount, by the API it
+/// belongs to.  A program that serves Joshua's API to other tools can mount
+/// the compatible APIs and leave model management out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiFamily {
+    /// OpenAI: `/v1/models`, `/v1/chat/completions`, `/v1/completions`,
+    /// `/v1/embeddings`, `/v1/responses` (and llama-server's unprefixed
+    /// copies of the chat and responses routes).
+    OpenAi,
+    /// Anthropic: `/v1/messages` and `/v1/messages/count_tokens`.
+    Anthropic,
+    /// Ollama: `/api/chat`, `/api/generate`, `/api/embed(dings)`,
+    /// `/api/tags`, `/api/ps`, `/api/show`, `/api/version`, `/api/tokens`.
+    Ollama,
+    /// llama.cpp's server: `/completion`, `/infill`, `/embedding`,
+    /// `/apply-template`, `/tokenize`, `/detokenize`, `/props`, `/slots`,
+    /// `/load`.
+    LlamaCpp,
+    /// Reranking and scoring (vLLM, Jina, Cohere): `/v1/rerank`, `/v2/rerank`,
+    /// `/v1/score` and their aliases.
+    Rerank,
+    /// Whisper transcription: `/v1/audio/transcriptions` and `translations`.
+    Audio,
+    /// Operations: `/status`, `/metrics*` and the coordinator's worker info.
+    Ops,
+    /// Model management: `/v1/models/load`, `/v1/models/unload`, and
+    /// Ollama's `/api/pull`, `/api/create`, `/api/copy`, `/api/delete` and
+    /// blob upload.
+    Management,
+    /// Server-wide LoRA adapters: `/lora-adapters`, vLLM's
+    /// `/v1/load_lora_adapter` and `/v1/unload_lora_adapter`.
+    Lora,
+}
+
+impl ApiFamily {
+    pub const ALL: [Self; 9] = [
+        Self::OpenAi,
+        Self::Anthropic,
+        Self::Ollama,
+        Self::LlamaCpp,
+        Self::Rerank,
+        Self::Audio,
+        Self::Ops,
+        Self::Management,
+        Self::Lora,
+    ];
+}
+
 /// Build the Axum router with all API routes mounted.
 pub fn create_router(state: AppState) -> Router {
-    let api = Router::new()
-        .route("/v1/models", get(list_models))
-        .route("/models", get(list_models))
-        .route("/v1/models/{*id}", get(retrieve_model))
-        .route("/v1/chat/completions", post(chat_completions))
-        // llama-server also serves its OpenAI routes without the `/v1`.
-        .route("/chat/completions", post(chat_completions))
-        .route("/v1/messages", post(messages))
-        .route("/v1/responses", post(crate::responses::create))
-        .route("/responses", post(crate::responses::create))
-        .route(
-            "/v1/responses/{id}",
-            get(crate::responses::retrieve).delete(crate::responses::delete),
-        )
-        .route("/v1/responses/{id}/input_items", get(crate::responses::input_items))
-        .route("/v1/responses/{id}/cancel", post(crate::responses::cancel))
-        .route("/v1/messages/count_tokens", post(messages_count_tokens))
-        .route("/v1/completions", post(crate::completions::completions))
-        .route("/completion", post(crate::llama_server::completion))
-        .route("/completions", post(crate::llama_server::completion))
-        .route("/infill", post(crate::llama_server::infill))
-        .route("/embedding", post(crate::llama_server::embedding))
-        .route("/embeddings", post(crate::llama_server::embedding))
-        .route("/apply-template", post(crate::llama_server::apply_template))
-        .route("/v1/embeddings", post(embeddings))
-        .route("/v1/rerank", post(crate::rerank::rerank))
-        .route("/rerank", post(crate::rerank::rerank))
-        .route("/v2/rerank", post(crate::rerank::rerank))
-        .route("/reranking", post(crate::rerank::rerank))
-        .route("/v1/reranking", post(crate::rerank::rerank))
-        .route("/v1/score", post(crate::rerank::score))
-        .route("/score", post(crate::rerank::score))
-        .route("/v1/audio/transcriptions", post(transcriptions))
-        .route("/v1/audio/translations", post(translations))
-        .route(crate::coordinator::WORKER_INFO_PATH, get(worker_info))
+    create_router_with(state, &ApiFamily::ALL)
+}
+
+/// Build the Axum router with the routes of `families` mounted.  The
+/// liveness routes (`/health`, `/v1/health`, `/ping`, `/version` and Ollama's
+/// `/` heartbeat) are always mounted; every other route is mounted with the
+/// same layers (API key, admission, MessagePack, CORS) as in
+/// [`create_router`].
+pub fn create_router_with(state: AppState, families: &[ApiFamily]) -> Router {
+    let has = |family: ApiFamily| families.contains(&family);
+    let mut admitted = Router::new();
+    if has(ApiFamily::OpenAi) {
+        admitted = admitted
+            .route("/v1/models", get(list_models))
+            .route("/models", get(list_models))
+            .route("/v1/models/{*id}", get(retrieve_model))
+            .route("/v1/chat/completions", post(chat_completions))
+            // llama-server also serves its OpenAI routes without the `/v1`.
+            .route("/chat/completions", post(chat_completions))
+            .route("/v1/responses", post(crate::responses::create))
+            .route("/responses", post(crate::responses::create))
+            .route(
+                "/v1/responses/{id}",
+                get(crate::responses::retrieve).delete(crate::responses::delete),
+            )
+            .route("/v1/responses/{id}/input_items", get(crate::responses::input_items))
+            .route("/v1/responses/{id}/cancel", post(crate::responses::cancel))
+            .route("/v1/completions", post(crate::completions::completions))
+            .route("/v1/embeddings", post(embeddings));
+    }
+    if has(ApiFamily::Anthropic) {
+        admitted = admitted
+            .route("/v1/messages", post(messages))
+            .route("/v1/messages/count_tokens", post(messages_count_tokens));
+    }
+    if has(ApiFamily::LlamaCpp) {
+        admitted = admitted
+            .route("/completion", post(crate::llama_server::completion))
+            .route("/completions", post(crate::llama_server::completion))
+            .route("/infill", post(crate::llama_server::infill))
+            .route("/embedding", post(crate::llama_server::embedding))
+            .route("/embeddings", post(crate::llama_server::embedding))
+            .route("/apply-template", post(crate::llama_server::apply_template))
+            .route("/props", get(props))
+            .route("/slots", get(slots));
+    }
+    if has(ApiFamily::Rerank) {
+        admitted = admitted
+            .route("/v1/rerank", post(crate::rerank::rerank))
+            .route("/rerank", post(crate::rerank::rerank))
+            .route("/v2/rerank", post(crate::rerank::rerank))
+            .route("/reranking", post(crate::rerank::rerank))
+            .route("/v1/reranking", post(crate::rerank::rerank))
+            .route("/v1/score", post(crate::rerank::score))
+            .route("/score", post(crate::rerank::score));
+    }
+    if has(ApiFamily::Audio) {
+        admitted = admitted
+            .route("/v1/audio/transcriptions", post(transcriptions))
+            .route("/v1/audio/translations", post(translations));
+    }
+    if has(ApiFamily::Ops) {
         // Ops endpoints sit behind the API key when one is configured:
         // they expose model names and load figures, which are not useful to
         // an unauthenticated caller.  `/health` below stays open for probes.
-        .route("/status", get(server_status))
-        .route("/metrics", get(metrics_prometheus))
-        .route("/metrics/prometheus", get(metrics_prometheus))
-        .route("/metrics/json", get(metrics_json))
-        .route("/props", get(props))
-        .route("/slots", get(slots))
+        admitted = admitted
+            .route(crate::coordinator::WORKER_INFO_PATH, get(worker_info))
+            .route("/status", get(server_status))
+            .route("/metrics", get(metrics_prometheus))
+            .route("/metrics/prometheus", get(metrics_prometheus))
+            .route("/metrics/json", get(metrics_json));
+    }
+    let mut unadmitted = Router::new();
+    if has(ApiFamily::LlamaCpp) {
+        unadmitted = unadmitted
+            .route("/tokenize", post(tokenize))
+            .route("/v1/tokenize", post(tokenize))
+            .route("/detokenize", post(detokenize))
+            .route("/v1/detokenize", post(detokenize))
+            .route("/load", get(server_load));
+    }
+    if has(ApiFamily::Ollama) {
+        unadmitted = unadmitted.route("/api/tokens", post(tokenize));
+    }
+    let api = admitted
         // MessagePack request bodies (src/msgpack.rs) are decoded inside
         // job admission and the API-key check, so a refused request is
         // never read.
@@ -1594,12 +1684,7 @@ pub fn create_router(state: AppState) -> Router {
             crate::job_admission::Admission::default(),
             crate::job_admission::admit,
         ))
-        .route("/tokenize", post(tokenize))
-        .route("/v1/tokenize", post(tokenize))
-        .route("/detokenize", post(detokenize))
-        .route("/v1/detokenize", post(detokenize))
-        .route("/api/tokens", post(tokenize))
-        .route("/load", get(server_load))
+        .merge(unadmitted)
         .layer(middleware::from_fn(crate::msgpack::decode_request))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -1608,27 +1693,34 @@ pub fn create_router(state: AppState) -> Router {
     // Model management stays same-origin: without CORS headers a browser
     // will not send these JSON requests from another site's page, even to
     // a localhost server with no API key.
-    let manage = Router::new()
-        .route("/v1/models/load", post(load_model))
-        .route("/v1/models/unload", post(unload_model))
-        .route("/api/version", get(crate::ollama::version))
-        .route("/api/tags", get(crate::ollama::tags))
-        .route("/api/ps", get(crate::ollama::ps))
-        .route("/api/show", post(crate::ollama::show))
-        .route("/api/chat", post(crate::ollama::chat))
-        .route("/api/generate", post(crate::ollama::generate))
-        .route("/api/embed", post(crate::ollama::embed))
-        .route("/api/embeddings", post(crate::ollama::embeddings))
-        .route("/api/delete", delete(crate::ollama::delete))
-        .route("/api/copy", post(crate::ollama::copy))
-        .route("/api/create", post(crate::ollama::create))
-        .route("/api/pull", post(crate::ollama_pull::pull))
-        .route(
-            "/api/blobs/{digest}",
-            axum::routing::head(crate::ollama_pull::blob_exists)
-                .post(crate::ollama_pull::upload_blob)
-                .layer(axum::extract::DefaultBodyLimit::disable()),
-        )
+    let mut manage = Router::new();
+    if has(ApiFamily::Management) {
+        manage = manage
+            .route("/v1/models/load", post(load_model))
+            .route("/v1/models/unload", post(unload_model))
+            .route("/api/delete", delete(crate::ollama::delete))
+            .route("/api/copy", post(crate::ollama::copy))
+            .route("/api/create", post(crate::ollama::create))
+            .route("/api/pull", post(crate::ollama_pull::pull))
+            .route(
+                "/api/blobs/{digest}",
+                axum::routing::head(crate::ollama_pull::blob_exists)
+                    .post(crate::ollama_pull::upload_blob)
+                    .layer(axum::extract::DefaultBodyLimit::disable()),
+            );
+    }
+    if has(ApiFamily::Ollama) {
+        manage = manage
+            .route("/api/version", get(crate::ollama::version))
+            .route("/api/tags", get(crate::ollama::tags))
+            .route("/api/ps", get(crate::ollama::ps))
+            .route("/api/show", post(crate::ollama::show))
+            .route("/api/chat", post(crate::ollama::chat))
+            .route("/api/generate", post(crate::ollama::generate))
+            .route("/api/embed", post(crate::ollama::embed))
+            .route("/api/embeddings", post(crate::ollama::embeddings));
+    }
+    let manage = manage
         .layer(middleware::from_fn(crate::msgpack::decode_request))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -1640,13 +1732,17 @@ pub fn create_router(state: AppState) -> Router {
     // Setting the server-wide LoRA scales changes what every other client's
     // requests run, so it stays same-origin like model management (but
     // keeps llama-server's error shape).
-    let lora = Router::new()
-        .route(
-            "/lora-adapters",
-            get(crate::lora_api::list).post(crate::lora_api::set),
-        )
-        .route("/v1/load_lora_adapter", post(crate::lora_api::vllm_load))
-        .route("/v1/unload_lora_adapter", post(crate::lora_api::vllm_unload))
+    let mut lora = Router::new();
+    if has(ApiFamily::Lora) {
+        lora = lora
+            .route(
+                "/lora-adapters",
+                get(crate::lora_api::list).post(crate::lora_api::set),
+            )
+            .route("/v1/load_lora_adapter", post(crate::lora_api::vllm_load))
+            .route("/v1/unload_lora_adapter", post(crate::lora_api::vllm_unload));
+    }
+    let lora = lora
         .layer(middleware::from_fn(crate::msgpack::decode_request))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),

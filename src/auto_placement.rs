@@ -356,19 +356,32 @@ pub fn resolve_dense_without_probe(
 /// below.)
 pub const MIN_DEVICE_SPEEDUP: f64 = 1.5;
 
-/// Whether to run the probe at startup.  Set `JOSHUA_SKIP_PLACEMENT_BENCH=1` to
-/// skip it for fast startup; `Auto` then falls back to the historical default
+/// Whether to run the probe at startup.  `skip` (the engine option
+/// `--skip-placement-bench` sets) decides when it is set, `false` included;
+/// left unset, `JOSHUA_SKIP_PLACEMENT_BENCH=1` skips it, as it always has,
+/// for fast startup.  `Auto` then falls back to the historical default
 /// (dense on the device) without measuring.
-pub fn probe_enabled() -> bool {
-    !matches!(
-        std::env::var("JOSHUA_SKIP_PLACEMENT_BENCH"),
-        Ok(s) if !s.is_empty() && s != "0"
-    )
+pub fn probe_enabled(skip: Option<bool>) -> bool {
+    match skip {
+        Some(skip) => !skip,
+        None => !matches!(
+            std::env::var("JOSHUA_SKIP_PLACEMENT_BENCH"),
+            Ok(s) if !s.is_empty() && s != "0"
+        ),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_set_skip_value_wins_over_the_environment() {
+        // Whatever JOSHUA_SKIP_PLACEMENT_BENCH holds, a resolved setting
+        // decides.
+        assert!(probe_enabled(Some(false)));
+        assert!(!probe_enabled(Some(true)));
+    }
 
     #[test]
     fn full_model_profile_rejects_unmeasured_shapes_and_formats() {
