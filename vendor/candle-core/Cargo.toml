@@ -207,7 +207,10 @@ features = [
     "f16",
     "f8",
     "cuda-version-from-build-system",
-    "dynamic-linking",
+    # Opened at run time, not linked: a program built with CUDA then starts
+    # (and runs on a host without the toolkit's libraries) until it asks
+    # for a CUDA device.
+    "dynamic-loading",
 ]
 optional = true
 default-features = false
