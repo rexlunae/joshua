@@ -397,8 +397,40 @@ impl CudaDevice {
     }
 }
 
+/// The CUDA libraries a device opens, by the names cudarc looks for, and
+/// whether each can be opened. cudarc opens them at run time and panics on
+/// one it cannot open, so a device checks first and returns an error
+/// instead: automatic device selection then falls back to the CPU, and an
+/// explicit CUDA choice fails its model load with a reason.
+fn require_libraries() -> Result<()> {
+    // SAFETY: each probe only tries to open the library by its known names
+    // (running its initializers), as the first CUDA call would anyway.
+    let present = unsafe {
+        [
+            ("driver (libcuda)", cudarc::driver::sys::is_culib_present()),
+            ("cuBLAS", cudarc::cublas::sys::is_culib_present()),
+            ("cuBLASLt", cudarc::cublaslt::sys::is_culib_present()),
+            ("cuRAND", cudarc::curand::sys::is_culib_present()),
+            ("NVRTC", cudarc::nvrtc::sys::is_culib_present()),
+        ]
+    };
+    let missing: Vec<&str> = present
+        .iter()
+        .filter(|(_, found)| !found)
+        .map(|(name, _)| *name)
+        .collect();
+    if !missing.is_empty() {
+        crate::bail!(
+            "CUDA is unavailable: cannot open the {} library",
+            missing.join(", ")
+        );
+    }
+    Ok(())
+}
+
 impl CudaDevice {
     pub fn new_with_stream(ordinal: usize) -> Result<Self> {
+        require_libraries()?;
         let context = cudarc::driver::CudaContext::new(ordinal).w()?;
         let stream = context.new_stream().w()?;
         Self::from_context_and_stream(context, stream)
@@ -431,6 +463,7 @@ impl BackendDevice for CudaDevice {
     type Storage = CudaStorage;
 
     fn new(ordinal: usize) -> Result<Self> {
+        require_libraries()?;
         let context = cudarc::driver::CudaContext::new(ordinal).w()?;
         let stream = context.per_thread_stream();
         Self::from_context_and_stream(context, stream)
