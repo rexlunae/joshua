@@ -665,52 +665,17 @@ fn opencl_launch(
 
 /// The vendored OpenCL backend has no hook to launch a kernel outside its
 /// `kernels.cl` program, so this shim compiles [`OPENCL_SRC`] through the
-/// crate's own `opencl_backend` FFI declarations (which are already linked).
+/// backend's run-time loaded `opencl_backend::ffi` entry points.
 #[cfg(feature = "opencl")]
 mod opencl_backend {
     use super::{Nvfp4Matmul, OPENCL_SRC, OPENCL_WG};
     use candle_core::{Error, Result};
 
-    extern "C" {
-        fn clCreateProgramWithSource(
-            context: usize,
-            count: u32,
-            strings: *const *const std::ffi::c_void,
-            lengths: *const usize,
-            err: *mut i32,
-        ) -> usize;
-        fn clBuildProgram(
-            program: usize,
-            ndev: u32,
-            devices: *const usize,
-            opts: *const std::ffi::c_void,
-            cb: *const std::ffi::c_void,
-            ud: *const std::ffi::c_void,
-        ) -> i32;
-        fn clGetProgramBuildInfo(
-            program: usize,
-            device: usize,
-            param: u32,
-            size: usize,
-            value: *mut std::ffi::c_void,
-            ret: *mut usize,
-        ) -> i32;
-        fn clCreateKernel(program: usize, name: *const std::ffi::c_void, err: *mut i32) -> usize;
-        fn clSetKernelArg(kernel: usize, index: u32, size: usize, value: *const std::ffi::c_void) -> i32;
-        fn clEnqueueNDRangeKernel(
-            queue: usize,
-            kernel: usize,
-            dim: u32,
-            off: *const usize,
-            gsz: *const usize,
-            lsz: *const usize,
-            nev: u32,
-            ev: *const usize,
-            e: *mut usize,
-        ) -> i32;
-        fn clReleaseKernel(kernel: usize) -> i32;
-        fn clReleaseProgram(program: usize) -> i32;
-    }
+    // Run-time loaded, like the rest of the backend: nothing links libOpenCL.
+    use candle_core::opencl_backend::ffi::{
+        clBuildProgram, clCreateKernel, clCreateProgramWithSource, clEnqueueNDRangeKernel,
+        clGetProgramBuildInfo, clReleaseKernel, clReleaseProgram, clSetKernelArg,
+    };
 
     struct Prog(usize);
     impl Drop for Prog {

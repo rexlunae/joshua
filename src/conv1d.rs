@@ -708,58 +708,11 @@ mod opencl_kernel {
     const CL_PROGRAM_BUILD_LOG: u32 = 0x1183;
     const CL_DEVICE_MAX_WORK_GROUP_SIZE: u32 = 0x1004;
 
-    extern "C" {
-        fn clCreateProgramWithSource(
-            context: usize,
-            count: u32,
-            strings: *const *const std::ffi::c_void,
-            lengths: *const usize,
-            err: *mut i32,
-        ) -> usize;
-        fn clBuildProgram(
-            program: usize,
-            ndev: u32,
-            devices: *const usize,
-            opts: *const std::ffi::c_void,
-            cb: *const std::ffi::c_void,
-            ud: *const std::ffi::c_void,
-        ) -> i32;
-        fn clGetProgramBuildInfo(
-            program: usize,
-            device: usize,
-            param: u32,
-            size: usize,
-            value: *mut std::ffi::c_void,
-            ret: *mut usize,
-        ) -> i32;
-        fn clReleaseProgram(program: usize) -> i32;
-        fn clCreateKernel(program: usize, name: *const std::ffi::c_void, err: *mut i32) -> usize;
-        fn clReleaseKernel(kernel: usize) -> i32;
-        fn clSetKernelArg(
-            kernel: usize,
-            index: u32,
-            size: usize,
-            value: *const std::ffi::c_void,
-        ) -> i32;
-        fn clEnqueueNDRangeKernel(
-            queue: usize,
-            kernel: usize,
-            dim: u32,
-            offset: *const usize,
-            global: *const usize,
-            local: *const usize,
-            nev: u32,
-            events: *const usize,
-            event: *mut usize,
-        ) -> i32;
-        fn clGetDeviceInfo(
-            device: usize,
-            param: u32,
-            size: usize,
-            value: *mut std::ffi::c_void,
-            ret: *mut usize,
-        ) -> i32;
-    }
+    // Run-time loaded, like the rest of the backend: nothing links libOpenCL.
+    use candle_core::opencl_backend::ffi::{
+        clBuildProgram, clCreateKernel, clCreateProgramWithSource, clEnqueueNDRangeKernel,
+        clGetDeviceInfo, clGetProgramBuildInfo, clReleaseKernel, clReleaseProgram, clSetKernelArg,
+    };
 
     /// A compiled program: one per (context, `d_conv`), because `D_CONV` and
     /// the work-group size are baked in at build time.
