@@ -80,6 +80,13 @@ fn main() -> Result<()> {
     moe_builder.build_lib(out_dir.join("libmoe.a"))?;
     println!("cargo:rustc-link-search={}", out_dir.display());
     println!("cargo:rustc-link-lib=moe");
+    // cudarc opens its libraries at run time, so it no longer adds the
+    // toolkit's library directory to the link; the runtime needs it.
+    let toolkit = cudaforge::CudaToolkit::detect()?;
+    println!(
+        "cargo:rustc-link-search=native={}",
+        toolkit.lib_dir.display()
+    );
     if is_target_msvc {
         println!("cargo:rustc-link-lib=dylib=cudart");
     } else {
@@ -88,11 +95,6 @@ fn main() -> Result<()> {
         // its loader path: an app that runs copies of itself in a sandbox,
         // where only the system libraries are mounted, still starts. The
         // driver (libcuda) is opened at run time by cudarc either way.
-        let toolkit = cudaforge::CudaToolkit::detect()?;
-        println!(
-            "cargo:rustc-link-search=native={}",
-            toolkit.lib_dir.display()
-        );
         println!("cargo:rustc-link-lib=static=cudart_static");
         for system in ["dl", "rt", "pthread", "stdc++"] {
             println!("cargo:rustc-link-lib={system}");
