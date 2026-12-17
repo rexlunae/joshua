@@ -12,7 +12,7 @@
 //! programs (joshua's conv1d and NVFP4 kernels) calls these too, so no part
 //! of a build links the OpenCL library.
 
-#![allow(non_snake_case)]
+#![allow(non_snake_case, clippy::too_many_arguments)]
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
