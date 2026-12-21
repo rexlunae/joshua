@@ -322,6 +322,13 @@ impl QStorage {
         }
     }
 
+    fn ggml_type(&self) -> u32 {
+        match self {
+            QStorage::Cpu(storage) => storage.ggml_type(),
+            _ => self.dtype().to_u32(),
+        }
+    }
+
     fn size_in_bytes(&self) -> usize {
         match self {
             QStorage::Cpu(storage) => storage.storage_size_in_bytes(),
@@ -671,6 +678,13 @@ pub trait QuantizedType: Send + Sync {
         crate::bail!("selected-group CPU Q8 is unsupported by this storage")
     }
     fn dtype(&self) -> GgmlDType;
+    /// The GGUF type id of the stored block bytes.  A storage for a format
+    /// candle has no [`GgmlDType`] variant for reports a placeholder from
+    /// [`QuantizedType::dtype`] and its real id here, so code that hands the
+    /// bytes to another decoder (a device upload) can tell the two apart.
+    fn ggml_type(&self) -> u32 {
+        self.dtype().to_u32()
+    }
     fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> Result<()>;
     fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> Result<()>;
     fn embedding(&self, ids: &[u32], rows: usize, hidden: usize) -> Result<CpuStorage>;
@@ -930,6 +944,14 @@ impl QTensor {
 
     pub fn dtype(&self) -> GgmlDType {
         self.storage.dtype()
+    }
+
+    /// The GGUF type id of this tensor's block bytes (see
+    /// [`QuantizedType::ggml_type`]).  It differs from `dtype()` only for a
+    /// CPU storage whose format candle cannot name; such bytes must not be
+    /// handed to a decoder that trusts `dtype()`.
+    pub fn ggml_type(&self) -> u32 {
+        self.storage.ggml_type()
     }
 
     pub fn device(&self) -> Device {

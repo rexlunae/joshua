@@ -468,6 +468,10 @@ impl<B: RawBlock> QuantizedType for RawBlocks<B> {
         B::CANDLE_DTYPE
     }
 
+    fn ggml_type(&self) -> u32 {
+        B::GGML_TYPE
+    }
+
     fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> Result<()> {
         B::matmul_t(mkn, lhs, self.blocks(), dst)
     }

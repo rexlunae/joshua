@@ -1026,8 +1026,11 @@ inline void dequant_sub(int qt, __global const uchar* p, int j, float* out) {
         __global const uchar* scp = p + 96;
         float d = f16_at(p + 108);
         // Unpack the 16 6-bit scales.
-        uint aux[4];
-        for (int i = 0; i < 4; i++) aux[i] = (uint)scp[4 * i] | ((uint)scp[4 * i + 1] << 8) | ((uint)scp[4 * i + 2] << 16) | ((uint)scp[4 * i + 3] << 24);
+        // Only the 12 scale bytes: a fourth word would read d and two bytes
+        // past the block, which faults on the last block of a buffer that
+        // ends on a page boundary (no unpack below uses it).
+        uint aux[3];
+        for (int i = 0; i < 3; i++) aux[i] = (uint)scp[4 * i] | ((uint)scp[4 * i + 1] << 8) | ((uint)scp[4 * i + 2] << 16) | ((uint)scp[4 * i + 3] << 24);
         uint kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
         uint tmp = aux[2];
         uint as4[4];

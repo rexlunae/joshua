@@ -540,6 +540,10 @@ struct HostExpert {
     clamp: f64,
     prefetch: Option<crate::residency::ExpertHandles>,
     bytes: u64,
+    /// All three tensors are in a format a device backend decodes (see
+    /// [`crate::moe::device_decodable`]).  The released V4 GGUFs keep some
+    /// layers' experts in MXFP4, which only the host kernels decode.
+    device_ok: bool,
 }
 
 /// One routed expert staged in the Tier-3 NVMe slab: the expert's block bytes
@@ -763,6 +767,19 @@ struct Ds4DevicePool {
     /// later.  A count, not a set: two sessions missing the same expert
     /// must both finish before its pages may go.
     busy: Arc<BusyExperts>,
+    /// Per `(layer, expert)`: whether the expert may take a slot at all
+    /// (see `HostExpert::device_ok`).  The rest always run on the host.
+    cacheable: Arc<Vec<Vec<bool>>>,
+}
+
+impl Ds4DevicePool {
+    fn cacheable(&self, layer: u32, expert: u32) -> bool {
+        self.cacheable
+            .get(layer as usize)
+            .and_then(|row| row.get(expert as usize))
+            .copied()
+            .unwrap_or(false)
+    }
 }
 
 /// Reference counts of the experts under host kernels (see
@@ -869,6 +886,9 @@ fn collect_host_experts(layers: &[Layer]) -> Option<Vec<Vec<HostExpert>>> {
             let bytes = (gate.storage_size_in_bytes()
                 + up.storage_size_in_bytes()
                 + down.storage_size_in_bytes()) as u64;
+            let device_ok = [&gate, &up, &down]
+                .iter()
+                .all(|qt| crate::moe::device_decodable(qt));
             row.push(HostExpert {
                 gate,
                 up,
@@ -876,6 +896,7 @@ fn collect_host_experts(layers: &[Layer]) -> Option<Vec<Vec<HostExpert>>> {
                 clamp: m.clamp,
                 prefetch: m.prefetch.clone(),
                 bytes,
+                device_ok,
             });
         }
         host.push(row);
@@ -906,10 +927,45 @@ fn build_device_pool(
             return None;
         }
     };
-    let per_slot = host.first().and_then(|r| r.first()).map_or(0, |h| h.bytes);
+    let share_host = dev.is_cpu();
+    // A CPU "device" shares the host tensors, so every format is cacheable
+    // there; a real device only takes experts it can decode, and a slot is
+    // sized for the largest of those (layers may differ in format and size).
+    let cacheable: Vec<Vec<bool>> = host
+        .iter()
+        .map(|row| row.iter().map(|h| share_host || h.device_ok).collect())
+        .collect();
     let n_experts: usize = host.iter().map(Vec::len).sum();
-    if per_slot == 0 || n_experts == 0 {
+    let n_cacheable = cacheable.iter().flatten().filter(|&&ok| ok).count();
+    let per_slot = host
+        .iter()
+        .flatten()
+        .zip(cacheable.iter().flatten())
+        .filter(|(_, &ok)| ok)
+        .map(|(h, _)| h.bytes)
+        .max()
+        .unwrap_or(0);
+    if n_experts == 0 {
         return None;
+    }
+    if n_cacheable == 0 || per_slot == 0 {
+        tracing::warn!(
+            "deepseek4: no routed expert is in a format {dev:?} decodes; VRAM expert cache disabled"
+        );
+        return None;
+    }
+    if n_cacheable < n_experts {
+        let layers: Vec<usize> = cacheable
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.iter().any(|ok| !ok))
+            .map(|(l, _)| l)
+            .collect();
+        tracing::info!(
+            "deepseek4: {} of {n_experts} routed experts (layers {layers:?}) are in a format only the \
+             host decodes; they always run on the host and never take a VRAM slot",
+            n_experts - n_cacheable,
+        );
     }
     let slots = (budget / per_slot) as usize;
     if slots == 0 {
@@ -927,12 +983,18 @@ fn build_device_pool(
             .collect(),
     );
     let host = Arc::new(host);
-    let share_host = dev.is_cpu();
+    let cacheable = Arc::new(cacheable);
     let dev2 = dev.clone();
     let upload_one = move |l: u32, e: u32| -> Result<Option<Ds4DeviceExpert>> {
         let Some(ex) = host.get(l as usize).and_then(|row| row.get(e as usize)) else {
             return Ok(None);
         };
+        if !share_host && !ex.device_ok {
+            // Never uploaded (see `cacheable`): the bytes would be read
+            // as the placeholder dtype.  Dispatch does not ask for these;
+            // this covers a hot-set pin.
+            return Ok(None);
+        }
         if share_host {
             return Ok(Some(Ds4DeviceExpert {
                 gate: QMatMul::from_arc(Arc::clone(&ex.gate))?,
@@ -1030,7 +1092,7 @@ fn build_device_pool(
          host pages of uploaded experts are {}",
         budget as f64 / 2f64.powi(30),
         per_slot as f64 / 2f64.powi(20),
-        100.0 * slots.min(n_experts) as f64 / n_experts as f64,
+        100.0 * slots.min(n_cacheable) as f64 / n_experts as f64,
         match miss {
             MissPolicy::Host => "host and are uploaded in the background",
             MissPolicy::Upload => "device after a synchronous upload (JOSHUA_EXPERT_MISS=upload)",
@@ -1051,6 +1113,7 @@ fn build_device_pool(
         miss,
         host_pages,
         busy,
+        cacheable,
     }))
 }
 
@@ -1234,7 +1297,7 @@ fn stage_expert(
         let dtype = qt.dtype();
         // Formats Joshua decodes itself: reinterpret the bytes as their GGUF
         // blocks, exactly as the mapping-backed borrow does.
-        let raw = crate::with_raw_block!(crate::gguf_ext::ggml_id_from_dtype(dtype), B => {
+        let raw = crate::with_raw_block!(qt.ggml_type(), B => {
             crate::mmap_tensor::owned_qtensor_raw::<B>(&bytes, shape.clone())
         });
         if let Some(Ok(qt)) = raw {
@@ -3154,6 +3217,10 @@ impl Moe {
             if bucket.is_empty() {
                 continue;
             }
+            if !pool.cacheable(self.layer, e as u32) {
+                misses.push(e);
+                continue;
+            }
             if decode && pool.miss == MissPolicy::Upload {
                 let before = pool.pool.generation(self.layer, e as u32);
                 pool.pool.acquire(self.layer, e as u32);
@@ -3175,7 +3242,9 @@ impl Moe {
         }
         if !decode && ctx.seed_prefill {
             for &e in last_row_ids {
-                pool.uploader.request(self.layer, e);
+                if pool.cacheable(self.layer, e) {
+                    pool.uploader.request(self.layer, e);
+                }
             }
         }
 
