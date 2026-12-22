@@ -42,12 +42,10 @@ pub struct CacheAwareRouting {
     pub min_ratio: f32,
     /// The first `keep` picks are never swapped (at least 1).
     pub keep: usize,
-    /// Only rows of batches up to this many tokens are rerouted: decode,
-    /// batched decode and speculative verification (the default covers any
-    /// practical draft).  A prefill chunk keeps the exact routing (its
-    /// misses are amortised over many tokens, and reading its scores back
-    /// to the host would cost more than it saves).  A verification block
-    /// longer than this would also keep exact routing.
+    /// A cap on the rows of one rerouted batch (reading the scores back to
+    /// the host grows with it).  Callers pass a residency check only for
+    /// decode steps (and, where the loader can tell, verification), so a
+    /// prefill keeps exact routing however short the prompt.
     pub max_tokens: usize,
 }
 
