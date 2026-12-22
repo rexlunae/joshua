@@ -2933,7 +2933,7 @@ impl Engine {
         );
         let explicit_cache_device = match options.device_expert_cache_backend {
             Some(cb) => {
-                let candidate = if cb == options.backend && cb != ComputeBackend::Auto {
+                let candidate = if backend_matches_device(cb, &device) {
                     device.clone()
                 } else {
                     Self::resolve_device(cb)?
@@ -2943,7 +2943,7 @@ impl Engine {
                         "--expert-cache-device requires an accelerator GPU, not CPU".into(),
                     ));
                 }
-                if candidate.same_device(&dense_device) {
+                if same_physical_device(&candidate, &dense_device) {
                     None
                 } else {
                     Some(candidate)
@@ -2957,7 +2957,14 @@ impl Engine {
             device_expert_cache,
             cache_plan_log,
         ) = if let Some(cd) = &explicit_cache_device {
-            let cache_dev_budget = crate::placement::device_memory_info(cd).map(|(free, _)| free);
+            let shares_main_device = same_physical_device(cd, &device);
+            let cache_dev_budget = if shares_main_device {
+                device_budget
+            } else {
+                crate::placement::device_memory_info(cd).map(|(free, _)| free)
+            };
+            let free_memory_measured = (shares_main_device && options.device_memory_budget.is_some())
+                || crate::placement::device_reports_free_memory(cd);
             let qwen_host_cache_capable = expert_bytes > 0
                 && arch.is_some_and(|a| a.is_qwen_loader())
                 && expert_device.is_cpu()
@@ -2965,17 +2972,29 @@ impl Engine {
             let budget = resolve_secondary_cache_plan(
                 qwen_host_cache_capable,
                 cache_dev_budget,
+                free_memory_measured,
                 options.device_expert_cache,
             )?;
             if let Some(b) = budget {
                 tracing::info!(
-                    "vram-expert-cache on secondary device {cd:?}: {:.2} GiB (probed free {:?})",
+                    "vram-expert-cache on secondary device {cd:?}: {:.2} GiB (budget {:?}, free_measured={free_memory_measured})",
                     b as f64 / 2f64.powi(30),
                     cache_dev_budget.map(|v| format!("{:.2} GiB", v as f64 / 2f64.powi(30))),
                 );
             } else if !qwen_host_cache_capable {
                 tracing::warn!(
                     "--expert-cache-device {cd:?} requested, but this model has no uploadable whole-expert Qwen cache layers on {cd:?}; keeping experts on host"
+                );
+            } else if !free_memory_measured
+                && matches!(
+                    options.device_expert_cache,
+                    crate::placement::VramExpertCache::Auto
+                        | crate::placement::VramExpertCache::Unset
+                )
+            {
+                tracing::warn!(
+                    "--expert-cache-device {cd:?} cannot probe live free VRAM; pass an explicit \
+                     --vram-expert-cache <MiB> budget to enable it"
                 );
             }
             (false, false, budget, None)
@@ -8241,12 +8260,49 @@ struct VramCachePlacement {
     decline: Option<crate::placement::AutoVramCacheDecline>,
 }
 
+fn backend_matches_device(cb: ComputeBackend, dev: &Device) -> bool {
+    match cb {
+        ComputeBackend::Auto => !dev.is_cpu(),
+        ComputeBackend::Cpu => dev.is_cpu(),
+        ComputeBackend::Cuda => dev.is_cuda(),
+        ComputeBackend::Metal => dev.is_metal(),
+        ComputeBackend::OpenCl => dev.is_opencl(),
+        ComputeBackend::Vulkan => dev.is_vulkan(),
+        ComputeBackend::Sycl => dev.is_sycl(),
+    }
+}
+
+fn adapter_name(dev: &Device) -> Option<String> {
+    match dev {
+        #[cfg(feature = "opencl")]
+        Device::OpenCl(d) => Some(d.name().trim().to_ascii_lowercase()),
+        #[cfg(feature = "sycl")]
+        Device::Sycl(d) => Some(d.name().trim().to_ascii_lowercase()),
+        #[cfg(feature = "vulkan")]
+        Device::Vulkan(d) => Some(d.name().trim().to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+fn same_physical_device(a: &Device, b: &Device) -> bool {
+    if a.location() == b.location() {
+        return true;
+    }
+    matches!((adapter_name(a), adapter_name(b)), (Some(na), Some(nb)) if !na.is_empty() && na == nb)
+}
+
 /// Budget the VRAM expert cache when placed on a separate accelerator from
 /// `dense_device`. Neither dense weights nor the KV cache occupy the
 /// secondary card, so only headroom and CPU-dense scratch are reserved.
+///
+/// When `free_memory_measured` is `false` (SYCL/OpenCL without an explicit
+/// `--vram-budget`), `Auto`/`Unset` stays disabled rather than sizing from
+/// total capacity; explicit `Bytes` budgets are still capped against the
+/// reported allowance.
 fn resolve_secondary_cache_plan(
     qwen_host_cache_capable: bool,
     cache_device_budget: Option<u64>,
+    free_memory_measured: bool,
     setting: crate::placement::VramExpertCache,
 ) -> Result<Option<u64>, JoshuaError> {
     if !qwen_host_cache_capable {
@@ -8264,7 +8320,11 @@ fn resolve_secondary_cache_plan(
         crate::placement::VramExpertCache::Disabled
         | crate::placement::VramExpertCache::Bytes(0) => Ok(None),
         crate::placement::VramExpertCache::Auto | crate::placement::VramExpertCache::Unset => {
-            Ok(leftover.filter(|&b| b > 0))
+            if !free_memory_measured {
+                Ok(None)
+            } else {
+                Ok(leftover.filter(|&b| b > 0))
+            }
         }
         crate::placement::VramExpertCache::Bytes(requested) => {
             if let Some(available) = leftover {
@@ -13833,13 +13893,24 @@ mod tests {
         let auto = resolve_secondary_cache_plan(
             true,
             Some(16 * GIB),
+            true,
             crate::placement::VramExpertCache::Auto,
         )
         .unwrap();
         assert_eq!(auto, Some(14 * GIB + 512 * MIB));
+        // When the backend only reports total capacity (SYCL/OpenCL), Auto stays off.
+        let unmeasured_auto = resolve_secondary_cache_plan(
+            true,
+            Some(16 * GIB),
+            false,
+            crate::placement::VramExpertCache::Auto,
+        )
+        .unwrap();
+        assert_eq!(unmeasured_auto, None);
         let fixed = resolve_secondary_cache_plan(
             true,
             Some(16 * GIB),
+            false,
             crate::placement::VramExpertCache::Bytes(2 * GIB),
         )
         .unwrap();
@@ -13847,6 +13918,7 @@ mod tests {
         let err = resolve_secondary_cache_plan(
             true,
             Some(16 * GIB),
+            false,
             crate::placement::VramExpertCache::Bytes(15 * GIB),
         )
         .unwrap_err()
@@ -13856,11 +13928,15 @@ mod tests {
             resolve_secondary_cache_plan(
                 false,
                 Some(16 * GIB),
+                true,
                 crate::placement::VramExpertCache::Bytes(2 * GIB),
             )
             .unwrap(),
             None
         );
+        assert!(backend_matches_device(ComputeBackend::Cpu, &Device::Cpu));
+        assert!(!backend_matches_device(ComputeBackend::Auto, &Device::Cpu));
+        assert!(!backend_matches_device(ComputeBackend::Cuda, &Device::Cpu));
     }
 }
 

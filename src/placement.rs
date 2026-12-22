@@ -942,6 +942,13 @@ pub fn device_memory_info(device: &candle_core::Device) -> Option<(u64, u64)> {
     }
 }
 
+/// Whether [`device_memory_info`] reports *live free VRAM* rather than
+/// total capacity. Only CUDA currently exposes free bytes; SYCL and OpenCL
+/// return total device memory for both elements of the pair.
+pub fn device_reports_free_memory(device: &candle_core::Device) -> bool {
+    device.is_cuda()
+}
+
 #[cfg(feature = "cuda")]
 fn cuda_memory_info(dev: &candle_core::CudaDevice) -> Option<(u64, u64)> {
     use candle_core::cuda::cudarc;
