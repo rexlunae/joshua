@@ -185,6 +185,8 @@ template<> struct info_ret<info::device::max_work_item_sizes<3>> {
 struct device {
     static std::vector<device> get_devices() { return {device{}}; }
     bool is_gpu() const { return true; }
+    bool is_cpu() const { return false; }
+    bool operator==(const device&) const { return true; }
     bool has(aspect) const { return true; }
     template<class P> typename info_ret<P>::type get_info() const { return info_ret<P>::get(); }
 };

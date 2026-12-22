@@ -31,6 +31,15 @@ impl CudaDevice {
     pub fn id(&self) -> DeviceId {
         DeviceId(0)
     }
+    pub fn can_access_peer(&self, _peer: &CudaDevice) -> bool {
+        false
+    }
+    pub fn enable_peer_access(&self, _peer: &CudaDevice) -> bool {
+        false
+    }
+    pub fn dma_buf_supported(&self) -> bool {
+        false
+    }
 }
 
 impl crate::backend::BackendStorage for CudaStorage {

@@ -116,6 +116,73 @@ API uint32_t joshua_sycl_is_cpu(uintptr_t h) noexcept {
         return 0;
     }
 }
+// Optional ABI-1 query: 1 when `dst_h` can directly access `src_h` memory.
+API uint32_t joshua_sycl_can_access_peer(uintptr_t dst_h, uintptr_t src_h) noexcept {
+    try {
+        std::lock_guard lock(runtime_mutex);
+        auto dst_dev = context(dst_h).queue.get_device();
+        auto src_dev = context(src_h).queue.get_device();
+        if (dst_dev == src_dev) return 1;
+#if !defined(JOSHUA_SYCL_EMU_IMPL) && defined(SYCL_EXT_ONEAPI_PEER_ACCESS)
+        return dst_dev.ext_oneapi_can_access_peer(
+            src_dev, sycl::ext::oneapi::peer_access::access_supported) ? 1 : 0;
+#else
+        return 0;
+#endif
+    } catch (...) {
+        return 0;
+    }
+}
+// Optional ABI-1 peer-to-peer copy between two SYCL device contexts.
+API int joshua_sycl_copy_peer(
+    uintptr_t dst_h, uintptr_t dst_buf,
+    uintptr_t src_h, uintptr_t src_buf,
+    size_t dst_off, size_t src_off, size_t size) noexcept {
+    return guard([&] {
+        auto& dst_ctx = context(dst_h);
+        auto& src_ctx = context(src_h);
+        auto& dst_b = buffer(dst_buf);
+        auto& src_b = buffer(src_buf);
+        bounds(dst_b, dst_off, size);
+        bounds(src_b, src_off, size);
+        require(dst_b.owner.get() == &dst_ctx, "SYCL dst buffer belongs to another context");
+        require(src_b.owner.get() == &src_ctx, "SYCL src buffer belongs to another context");
+        if (size == 0) return;
+        if (&dst_ctx == &src_ctx) {
+            std::lock_guard lock(dst_ctx.mutex);
+            dst_ctx.queue.memcpy(
+                static_cast<char*>(dst_b.data) + dst_off,
+                static_cast<const char*>(src_b.data) + src_off,
+                size);
+            if (++dst_ctx.pending >= 256) dst_ctx.wait();
+            return;
+        }
+#if !defined(JOSHUA_SYCL_EMU_IMPL) && defined(SYCL_EXT_ONEAPI_PEER_ACCESS)
+        auto dst_dev = dst_ctx.queue.get_device();
+        auto src_dev = src_ctx.queue.get_device();
+        require(
+            dst_dev.ext_oneapi_can_access_peer(
+                src_dev, sycl::ext::oneapi::peer_access::access_supported),
+            "SYCL peer access not supported between devices");
+        // `guard` already holds `runtime_mutex`, serializing peer enablement.
+        static std::vector<std::pair<sycl::device, sycl::device>> enabled_peers;
+        auto pair = std::make_pair(dst_dev, src_dev);
+        if (std::find(enabled_peers.begin(), enabled_peers.end(), pair) == enabled_peers.end()) {
+            dst_dev.ext_oneapi_enable_peer_access(src_dev);
+            enabled_peers.push_back(pair);
+        }
+        std::scoped_lock lock(src_ctx.mutex, dst_ctx.mutex);
+        src_ctx.queue.wait_and_throw();
+        dst_ctx.queue.memcpy(
+            static_cast<char*>(dst_b.data) + dst_off,
+            static_cast<const char*>(src_b.data) + src_off,
+            size);
+        dst_ctx.queue.wait_and_throw();
+#else
+        throw std::runtime_error("SYCL peer access not supported");
+#endif
+    });
+}
 API const char* joshua_sycl_error() noexcept { return last_error.c_str(); }
 API int joshua_sycl_open(size_t ordinal, uintptr_t* out) noexcept {
     return guard([&] {
