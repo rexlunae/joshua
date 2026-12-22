@@ -338,6 +338,40 @@ mod tests {
 
     /// Upload failures degrade to `None` (host fallback) and never panic or
     /// exceed capacity.
+    /// An expert the pool does not admit costs an admitted one nothing: no
+    /// eviction, no upload attempt, no place in the capped hot set, on the
+    /// direct, background and hot-refresh paths alike.
+    #[test]
+    fn device_residency_unadmitted_experts_never_evict_or_take_hot_slots() {
+        let upload: Arc<dyn Fn(u32, u32) -> Option<Arc<FakeSlot>> + Send + Sync> =
+            Arc::new(|l, _| (l != 0).then(|| Arc::new(FakeSlot(10))));
+        let pool = Arc::new(DeviceResidency::new(40, 10, upload).with_admission(Arc::new(|l, _| l != 0)));
+        for e in 0..4 {
+            pool.acquire(1, e);
+        }
+        assert_eq!(pool.resident(), 4, "the pool is full");
+
+        pool.acquire(0, 7);
+        pool.mark_hot(0, 7);
+        assert!(!pool.is_hot(0, 7));
+
+        let uploader = Arc::new(ExpertUploader::spawn(Arc::clone(&pool)));
+        let tiers = CompositeResidency::with_device_pool(
+            CpuResidency::new(Vec::new()),
+            Arc::clone(&pool),
+            Arc::clone(&uploader),
+        );
+        // Cap is 3 of 4 slots: the host-only leaders must not use it up.
+        tiers.replace_hot_set(&[(0, 0), (0, 1), (0, 2), (1, 0), (1, 1)]);
+        uploader.wait_idle();
+        assert!(pool.is_hot(1, 0) && pool.is_hot(1, 1));
+        assert!((0..3).all(|e| !pool.is_hot(0, e)));
+        assert_eq!(pool.resident(), 4);
+        let stats = pool.stats();
+        assert_eq!((stats.evictions, stats.upload_failures), (0, 0), "{stats:?}");
+        assert_eq!(uploader.requested(), 0);
+    }
+
     #[test]
     fn device_residency_upload_failure_is_best_effort() {
         let r = device_residency(30, 30, 2, 30);
@@ -436,6 +470,9 @@ pub struct DeviceResidency<T: DeviceExpertSlot> {
     /// deepseek2 pool passes its largest).
     per_slot_bytes: u64,
     upload: Arc<dyn Fn(u32, u32) -> Option<Arc<T>> + Send + Sync>,
+    /// Which experts may take a slot at all (`None`: every one).  See
+    /// [`DeviceResidency::with_admission`].
+    admit: Option<Arc<dyn Fn(u32, u32) -> bool + Send + Sync>>,
     state: std::sync::Mutex<PoolState<T>>,
     /// Payloads evicted or released but not yet freed (see
     /// [`DeviceResidency::reclaim`]).
@@ -491,6 +528,7 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
             capacity_bytes,
             per_slot_bytes: per_slot_bytes.max(1),
             upload,
+            admit: None,
             state: std::sync::Mutex::new(PoolState {
                 slots: Default::default(),
                 in_flight: Default::default(),
@@ -507,6 +545,20 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
             upload_failures: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Restrict the pool to the experts `admit` accepts (a loader whose
+    /// device cannot decode every expert's format).  The others are turned
+    /// away before anything is reserved, evicted or protected for them, so
+    /// they never cost an admitted expert its slot.
+    pub fn with_admission(mut self, admit: Arc<dyn Fn(u32, u32) -> bool + Send + Sync>) -> Self {
+        self.admit = Some(admit);
+        self
+    }
+
+    /// Whether `(layer, expert)` may take a slot.
+    pub fn admits(&self, layer: u32, expert: u32) -> bool {
+        self.admit.as_ref().is_none_or(|admit| admit(layer, expert))
     }
 
     /// The byte budget this pool was built with.
@@ -563,6 +615,9 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
     /// dispatch, never an over-commit).  Best-effort and idempotent.  The
     /// upload itself runs outside the pool lock.
     pub fn acquire(&self, layer: u32, expert: u32) {
+        if !self.admits(layer, expert) {
+            return;
+        }
         let key = (layer, expert);
         let now = self.tick();
         let reserve = self.per_slot_bytes;
@@ -750,7 +805,9 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
 
     /// Protect `(layer, expert)` from LRU eviction (it is in the hot set).
     pub fn mark_hot(&self, layer: u32, expert: u32) {
-        self.lock().hot.insert((layer, expert));
+        if self.admits(layer, expert) {
+            self.lock().hot.insert((layer, expert));
+        }
     }
 
     /// Stop protecting `(layer, expert)` (it left the hot set).
@@ -763,12 +820,13 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
     /// (the routing-frequency refresh hands it over that way) and is capped
     /// at [`HOT_SET_SHARE`] of the pool's slots, so evictable slots always
     /// exist and a hot budget sized from host RAM cannot freeze the pool.
+    /// Experts the pool does not admit are skipped before the cap.
     pub fn replace_hot_set(&self, hot: &[(u32, u32)]) {
         let cap = (self.capacity_bytes / self.per_slot_bytes) as usize * HOT_SET_SHARE.0
             / HOT_SET_SHARE.1;
         let mut st = self.lock();
         st.hot.clear();
-        st.hot.extend(hot.iter().take(cap).copied());
+        st.hot.extend(hot.iter().filter(|(l, e)| self.admits(*l, *e)).take(cap).copied());
     }
 
     /// Whether `(layer, expert)` is in the protected hot set right now
@@ -1046,7 +1104,7 @@ impl<T: DeviceExpertSlot> ExpertUploader<T> {
     /// full.
     pub fn request(&self, layer: u32, expert: u32) {
         let key = (layer, expert);
-        if self.pool.contains(layer, expert) {
+        if !self.pool.admits(layer, expert) || self.pool.contains(layer, expert) {
             return;
         }
         {

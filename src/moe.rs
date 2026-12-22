@@ -304,6 +304,16 @@ pub fn route(
 /// correctness.
 pub const EXPERT_SLOT_BYTES_ESTIMATE: u64 = 400_000 * 4;
 
+/// Whether `qt`'s block bytes can be handed to a device backend as
+/// `qt.dtype()`.  False for a format Joshua decodes itself on the CPU
+/// (MXFP4, NVFP4, the low-bit and most IQ formats): their borrowed tensors
+/// report a placeholder dtype, and a device decoder trusting it reads the
+/// bytes as a different format (garbage or NaN).  Such experts stay on the
+/// host path.
+pub fn device_decodable(qt: &QTensor) -> bool {
+    qt.ggml_type() == crate::gguf_ext::ggml_id_from_dtype(qt.dtype())
+}
+
 /// Upload a quantized `QMatMul`'s blocks onto `device` (backend-generic via
 /// `QStorage::from_data` — CPU, Vulkan, Metal, OpenCL, CUDA).  `None` when
 /// the matmul is not a raw `QMatMul::QTensor` or the upload fails; the
@@ -315,6 +325,9 @@ pub fn upload_qmatmul(q: &candle_core::quantized::QMatMul, device: &Device) -> O
     };
     if device.same_device(&qt.device()) {
         return Some(q.clone());
+    }
+    if !device_decodable(qt) {
+        return None;
     }
     let bytes = qt.data().ok()?;
     let storage = QStorage::from_data(Cow::Borrowed(&bytes), device, qt.dtype()).ok()?;
@@ -905,6 +918,30 @@ mod tests {
     use super::*;
     use candle_core::quantized::QMatMul;
     use candle_core::Module;
+
+    /// A format candle cannot name reports a placeholder dtype; the device
+    /// expert caches must see through it (a MXFP4 expert uploaded as its
+    /// placeholder Q2_K decoded to garbage on the GPU) while still taking
+    /// candle formats and IQ2_XXS, whose reported dtype is real.
+    #[test]
+    fn device_decodable_rejects_placeholder_dtypes() -> Result<()> {
+        use crate::mmap_tensor::owned_qtensor_raw;
+        let shape = (2, 256);
+        let mxfp4 = owned_qtensor_raw::<crate::mxfp4::BlockMxfp4>(&vec![0u8; 2 * 8 * 17], shape.into())?;
+        assert_eq!(mxfp4.dtype(), GgmlDType::Q2K, "MXFP4 reports a placeholder dtype");
+        assert_eq!(mxfp4.ggml_type(), crate::mxfp4::GGML_TYPE_MXFP4);
+        assert!(!device_decodable(&mxfp4));
+        assert!(upload_qmatmul(&QMatMul::from_qtensor(mxfp4)?, &Device::Cpu).is_some(),
+            "the CPU shares the host tensor, whatever its format");
+
+        let iq2 = owned_qtensor_raw::<crate::iq2xxs::BlockIq2Xxs>(&vec![0u8; 2 * 66], shape.into())?;
+        assert_eq!(iq2.dtype(), GgmlDType::Iq2Xxs);
+        assert!(device_decodable(&iq2));
+
+        let q8 = QTensor::quantize(&Tensor::zeros(shape, DType::F32, &Device::Cpu)?, GgmlDType::Q8_0)?;
+        assert!(device_decodable(&q8));
+        Ok(())
+    }
 
     #[test]
     fn topk_never_selects_nan_when_finite_available() -> Result<()> {

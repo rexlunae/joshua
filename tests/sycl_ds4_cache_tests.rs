@@ -134,3 +134,55 @@ fn deepseek4_sycl_vram_expert_cache_matches_cpu() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The released V4 GGUFs keep their first layers' routed experts in MXFP4,
+/// a format only the host decodes; its borrowed tensors report a placeholder
+/// Q2_K dtype.  A cache large enough to hold every expert used to upload
+/// those as Q2_K, and the device read them as garbage (NaN routing on the
+/// next layer, or `<｜image｜>` spam on the real model).  They must stay on
+/// the host while the other layers' experts still use the cache.
+#[test]
+fn deepseek4_sycl_vram_cache_keeps_mxfp4_experts_on_host() {
+    let Some(sycl) = sycl_or_skip() else { return };
+    let dir = common::model_dir("sycl-ds4-cache-mxfp4");
+    let model = dir.join("model.gguf");
+    common::write_tiny_deepseek4_gguf_opts(
+        &model,
+        // `q2k_down` widens the experts to 256 so an MXFP4 projection is
+        // block-aligned for the placeholder Q2_K too: before the fix every
+        // expert uploaded, and the hash layer's decoded as garbage.
+        common::TinyDeepseek4Opts { mxfp4_hash_experts: true, q2k_down: true, ..Default::default() },
+    );
+    // IQ2_XXS gate/up and Q2_K down over a 256-wide expert.
+    const Q2K_SLOT_BYTES: u64 = 2 * 256 * 66 + 256 * 84;
+
+    let mut plain = load(&model, &Device::Cpu, &Device::Cpu, None);
+    // Room for every expert of every layer.
+    let mut cached = load(&model, &Device::Cpu, &sycl, Some(64 * Q2K_SLOT_BYTES));
+    let report = cached.device_expert_cache().expect("a device cache");
+    assert_eq!(report.slots, 64, "slots are sized by the experts the device takes: {report:?}");
+
+    let tokens = [1u32, 4, 2, 7, 5];
+    assert_close(
+        "sycl ds4 mxfp4 prefill",
+        &logits(&mut cached, &tokens, 0, &Device::Cpu),
+        &logits(&mut plain, &tokens, 0, &Device::Cpu),
+    );
+    cached.wait_for_expert_uploads();
+    for (i, t) in [3u32, 3, 8, 3, 6, 3].iter().enumerate() {
+        assert_close(
+            &format!("sycl ds4 mxfp4 decode step {i}"),
+            &logits(&mut cached, &[*t], tokens.len() + i, &Device::Cpu),
+            &logits(&mut plain, &[*t], tokens.len() + i, &Device::Cpu),
+        );
+        cached.wait_for_expert_uploads();
+    }
+    let report = cached.device_expert_cache().unwrap();
+    assert!(report.stats.hits > 0, "the non-MXFP4 layer should hit the cache: {report:?}");
+    assert!(
+        report.resident <= 8,
+        "only the one non-hash layer's 8 experts may be resident: {report:?}"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}

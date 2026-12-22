@@ -1404,7 +1404,6 @@ pub fn write_tiny_glm5next_gguf(path: &Path, arch: &str) {
 ///   With `mxfp4` the routed experts are MXFP4 blocks; without, their exact
 ///   f32 decode — the two files describe the same model.
 pub fn write_tiny_kimi_gguf(path: &Path, arch: &str, mxfp4: bool) {
-    use joshua::mxfp4::{BlockMxfp4, GGML_TYPE_MXFP4};
     const VOCAB: usize = 16;
     const EMB: usize = 8;
     const H: usize = 2;
@@ -1490,24 +1489,9 @@ pub fn write_tiny_kimi_gguf(path: &Path, arch: &str, mxfp4: bool) {
         if !k3 {
             return RawTensor::f32(&name, weights(NE * rows * cols, expert_seed * 31), &[NE, rows, cols]);
         }
-        let n_blocks = NE * rows * cols / 32;
-        let bytes = weights(n_blocks * 17, expert_seed * 31);
-        let blocks: Vec<BlockMxfp4> = (0..n_blocks)
-            .map(|b| {
-                let byte = |j: usize| ((bytes[b * 17 + j] + 0.1) * 1275.0) as u8;
-                BlockMxfp4 {
-                    e: 121 + byte(0) % 3,
-                    qs: std::array::from_fn(|j| byte(j + 1)),
-                }
-            })
-            .collect();
+        let blocks = mxfp4_blocks(&weights(NE * rows * cols / 32 * 17, expert_seed * 31));
         if mxfp4 {
-            RawTensor {
-                name,
-                dtype: GGML_TYPE_MXFP4,
-                dims: vec![NE, rows, cols],
-                data: blocks.iter().flat_map(|b| std::iter::once(b.e).chain(b.qs)).collect(),
-            }
+            RawTensor::mxfp4(&name, &blocks, &[NE, rows, cols])
         } else {
             let decoded = blocks
                 .iter()
@@ -2503,7 +2487,33 @@ pub struct RawTensor {
     pub data: Vec<u8>,
 }
 
+/// Deterministic MXFP4 blocks: 17 seed values per block become its
+/// exponent (2^-6 .. 2^-4, so decoded weights stay small) and its 16
+/// packed nibble pairs.
+pub fn mxfp4_blocks(seed: &[f32]) -> Vec<joshua::mxfp4::BlockMxfp4> {
+    seed.chunks_exact(17)
+        .map(|v| {
+            let byte = |j: usize| ((v[j] + 0.1) * 1275.0) as u8;
+            joshua::mxfp4::BlockMxfp4 {
+                e: 121 + byte(0) % 3,
+                qs: std::array::from_fn(|j| byte(j + 1)),
+            }
+        })
+        .collect()
+}
+
 impl RawTensor {
+    /// An MXFP4 tensor (a format candle cannot name) from its blocks.
+    pub fn mxfp4(name: &str, blocks: &[joshua::mxfp4::BlockMxfp4], dims: &[usize]) -> Self {
+        assert_eq!(blocks.len() * 32, dims.iter().product::<usize>(), "{name}: block count");
+        Self {
+            name: name.into(),
+            dtype: joshua::mxfp4::GGML_TYPE_MXFP4,
+            dims: dims.to_vec(),
+            data: blocks.iter().flat_map(|b| std::iter::once(b.e).chain(b.qs)).collect(),
+        }
+    }
+
     pub fn f32(name: &str, data: Vec<f32>, dims: &[usize]) -> Self {
         let data = data.iter().flat_map(|v| v.to_le_bytes()).collect();
         Self {
@@ -2792,6 +2802,10 @@ pub struct TinyDeepseek4Opts {
     pub q2k_down: bool,
     /// Override routed intermediate width for multi-block shard fixtures.
     pub expert_width: Option<usize>,
+    /// Store the hash layers' routed experts as MXFP4, as the released V4
+    /// GGUFs store their first layers' experts.  MXFP4 is a format only the
+    /// host decodes, so a device expert cache must leave these on the host.
+    pub mxfp4_hash_experts: bool,
     /// Emit a `deepseek41` file with **no `output.weight`** — the head is tied to
     /// `token_embd` exactly as DeepSeek-V4.1-Flash ships.  Only meaningful with
     /// `v41: true`.
@@ -2934,6 +2948,7 @@ pub fn write_tiny_deepseek4_gguf_opts(path: &Path, opts: TinyDeepseek4Opts) {
         candle_only,
         q2k_down,
         expert_width,
+        mxfp4_hash_experts,
         v41,
     } = opts;
     let arch = if v41 { "deepseek41" } else { "deepseek4" };
@@ -3370,8 +3385,12 @@ pub fn write_tiny_deepseek4_gguf_opts(path: &Path, opts: TinyDeepseek4Opts) {
         // `candle_only` uses Q8_0 for the routed experts so the whole file
         // stays loadable without the raw header (IQ2_XXS is not a dtype
         // candle's `Content` can carry).
+        let mxfp4 = mxfp4_hash_experts && i < n_hash;
         let exps = |name: &str, data: Vec<f32>| {
-            if ref41_dtype_mix {
+            if mxfp4 {
+                let seed: Vec<f32> = data.iter().cycle().take(data.len() / 32 * 17).copied().collect();
+                RawTensor::mxfp4(name, &mxfp4_blocks(&seed), &[NE, nfe, EMB])
+            } else if ref41_dtype_mix {
                 let tensor = Tensor::from_vec(data, (NE, nfe, EMB), &Device::Cpu).unwrap();
                 let quantized = QTensor::quantize(&tensor, GgmlDType::Q3K).unwrap();
                 RawTensor {
@@ -3388,7 +3407,10 @@ pub fn write_tiny_deepseek4_gguf_opts(path: &Path, opts: TinyDeepseek4Opts) {
         };
         tensors.push(exps(&format!("{p}.ffn_gate_exps.weight"), gate_up));
         tensors.push(exps(&format!("{p}.ffn_up_exps.weight"), up));
-        tensors.push(if q2k_down || ref41_dtype_mix {
+        tensors.push(if mxfp4 {
+            let seed: Vec<f32> = down.iter().cycle().take(down.len() / 32 * 17).copied().collect();
+            RawTensor::mxfp4(&format!("{p}.ffn_down_exps.weight"), &mxfp4_blocks(&seed), &[NE, EMB, nfe])
+        } else if q2k_down || ref41_dtype_mix {
             RawTensor::q2k(&format!("{p}.ffn_down_exps.weight"), down, &[NE, EMB, nfe])
         } else {
             RawTensor::q8_0(&format!("{p}.ffn_down_exps.weight"), down, &[NE, EMB, nfe])
