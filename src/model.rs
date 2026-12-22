@@ -1295,6 +1295,31 @@ impl QuantizedModel {
         session!(self, m => m.mtp_draft(next, pos, n), _ => Ok(Vec::new()))
     }
 
+    /// Whether [`Self::cached_draft`] can draft for this model: a MoE loader
+    /// whose routed-expert dispatch honours
+    /// [`crate::moe::CachedDraftScope`] and that can roll its drafts back.
+    pub fn supports_cached_draft(&self) -> bool {
+        match self {
+            Self::Qwen(m) => crate::native_session::LayerStack::n_expert(m.weights()) > 0,
+            Self::DeepSeek2(m) => crate::native_session::LayerStack::n_expert(m.weights()) > 0,
+            Self::DeepSeek4(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Up to `n` drafts after `next`, the token about to be fed at `pos`,
+    /// from this model run with only its cached routed experts (see
+    /// [`crate::native_session::Session::cached_draft`]); empty where
+    /// [`Self::supports_cached_draft`] does not hold.
+    pub fn cached_draft(&mut self, next: u32, pos: usize, n: usize) -> Result<Vec<u32>> {
+        match self {
+            Self::Qwen(m) => m.cached_draft(next, pos, n),
+            Self::DeepSeek2(m) => m.cached_draft(next, pos, n),
+            Self::DeepSeek4(m) => m.cached_draft(next, pos, n),
+            _ => Ok(Vec::new()),
+        }
+    }
+
     /// Set how many prefix checkpoints a session of a recurrent model keeps
     /// (`0` turns them off); see
     /// [`crate::native_session::Session::set_prefix_checkpoints`].  Other
@@ -1387,6 +1412,17 @@ impl QuantizedModel {
     /// arbitrary earlier prefix.
     pub fn supports_speculative(&self) -> bool {
         self.supports_rewind()
+    }
+
+    /// [`Self::forward_all_logits`] for a speculative verification pass,
+    /// which a loader may run without the bulk read-ahead a prefill or a
+    /// scoring window gets (`deepseek4`, see
+    /// [`crate::quantized_deepseek4::ModelWeights::forward_verify`]).
+    pub fn forward_verify(&mut self, input: &Tensor, index_pos: usize) -> Result<Tensor> {
+        match self {
+            Self::DeepSeek4(m) => m.forward_verify(input, index_pos),
+            _ => self.forward_all_logits(input, index_pos),
+        }
     }
 
     /// Forward pass returning the logits of every input position,

@@ -564,6 +564,18 @@ pub struct EngineOptions {
     /// gate of [`Self::speculative`] (on unless that config turns it off)
     /// holds drafting off while it measures slower than plain decoding.
     pub mtp: usize,
+    /// Cached-experts drafting: up to this many draft tokens per decode step
+    /// from the model itself run with **only the routed experts it already
+    /// holds in fast memory** (the VRAM expert cache, or on a host-only model
+    /// the experts whose pages are in RAM), verified by the full model in one
+    /// pass, so output is unchanged (CCAMoE-style self-speculation).  For MoE
+    /// models larger than fast memory, where a full step waits on expert
+    /// reads that a draft step skips.  `0` (the default) turns it off.
+    /// Applies to the `qwen`-family, `deepseek2` and `deepseek4` loaders; a
+    /// separate draft model or MTP takes its place.  The cost gate of
+    /// [`Self::speculative`] (on unless that config turns it off) holds
+    /// drafting off while it measures slower than plain decoding.
+    pub cached_draft: usize,
     /// A separate draft model for speculative decoding: a small GGUF that
     /// shares this model's tokenizer proposes up to [`Self::draft_max`]
     /// tokens per step, which this model verifies in one forward pass.
@@ -854,6 +866,13 @@ impl EngineOptions {
         self
     }
 
+    /// Draft up to `n` tokens per step with the model's own cached experts
+    /// (`0`: off).  See [`EngineOptions::cached_draft`].
+    pub fn cached_draft(mut self, n: usize) -> Self {
+        self.cached_draft = n;
+        self
+    }
+
     /// Draft with a separate small model (`None`: off).  See
     /// [`EngineOptions::draft_model`].
     pub fn draft_model(mut self, path: Option<PathBuf>) -> Self {
@@ -1097,6 +1116,8 @@ pub struct Engine {
     speculative: Option<SpeculativeConfig>,
     /// MTP drafts per step (see [`EngineOptions::mtp`]).
     mtp: usize,
+    /// Cached-experts drafts per step (see [`EngineOptions::cached_draft`]).
+    cached_draft: usize,
     /// The separate draft model, when one is loaded (see
     /// [`EngineOptions::draft_model`]).
     draft: Option<crate::draft_model::DraftModel>,
@@ -1419,11 +1440,16 @@ impl GenSession {
     /// Feed `tokens` at absolute position `pos`, returning the logits of
     /// every fed position (row `i` predicts the token after `tokens[i]`).
     /// Only valid when [`GenSession::supports_speculative`] holds.
+    ///
+    /// `verify`: a speculative verification pass (see
+    /// [`crate::model::QuantizedModel::forward_verify`]) rather than bulk
+    /// scoring.
     fn forward_tokens_all(
         &mut self,
         tokens: &[u32],
         pos: usize,
         device: &Device,
+        verify: bool,
     ) -> Result<Vec<Vec<f32>>> {
         match self {
             Self::Candle(model) => {
@@ -1431,8 +1457,12 @@ impl GenSession {
                 let input = Tensor::new(tokens, &input_dev)
                     .and_then(|t| t.unsqueeze(0))
                     .map_err(|e| JoshuaError::Inference(e.to_string()))?;
-                model
-                    .forward_all_logits(&input, pos)
+                let logits = if verify {
+                    model.forward_verify(&input, pos)
+                } else {
+                    model.forward_all_logits(&input, pos)
+                };
+                logits
                     .and_then(|l| l.squeeze(0))
                     .and_then(|l| l.to_vec2::<f32>())
                     .map_err(|e| JoshuaError::Inference(e.to_string()))
@@ -1456,6 +1486,25 @@ impl GenSession {
         match self {
             Self::Candle(model) => model
                 .mtp_draft(next, pos, n)
+                .map_err(|e| JoshuaError::Inference(e.to_string())),
+            Self::Npu(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// Whether this session can draft with its own cached experts.
+    fn supports_cached_draft(&self) -> bool {
+        match self {
+            Self::Candle(model) => model.supports_cached_draft(),
+            Self::Npu(_) => false,
+        }
+    }
+
+    /// Up to `n` cached-experts drafts after `next`, the token about to be
+    /// fed at `pos`.
+    fn cached_draft(&mut self, next: u32, pos: usize, n: usize) -> Result<Vec<u32>> {
+        match self {
+            Self::Candle(model) => model
+                .cached_draft(next, pos, n)
                 .map_err(|e| JoshuaError::Inference(e.to_string())),
             Self::Npu(_) => Ok(Vec::new()),
         }
@@ -3183,6 +3232,24 @@ impl Engine {
             0 => crate::draft_model::DEFAULT_DRAFT_MODEL_MAX,
             n => n,
         };
+        // Cached-experts drafting gives way to a draft model and to MTP; it
+        // needs a MoE architecture that can verify and roll back.
+        let mut cached_draft = options.cached_draft.min(crate::speculative::MAX_CACHED_DRAFT);
+        if cached_draft > 0 {
+            let reason = if draft.is_some() {
+                Some("--draft-model drafts")
+            } else if mtp > 0 {
+                Some("--mtp drafts")
+            } else if !arch.is_some_and(|a| a.supports_speculative_decoding()) {
+                Some("this model's loader cannot draft with its cached experts")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                tracing::warn!("--draft-cached is ignored: {reason}");
+                cached_draft = 0;
+            }
+        }
 
         let cli_sampling = options.sampling.clone();
         let template_override = options.chat_template.clone();
@@ -3253,6 +3320,7 @@ impl Engine {
             remote_capacity: None,
             speculative,
             mtp,
+            cached_draft,
             draft,
             draft_max,
             tool_call_parser: options.tool_call_parser,
@@ -3297,7 +3365,11 @@ impl Engine {
                     .into(),
             ));
         }
-        if options.speculative.is_some() || options.mtp != 0 || options.draft_model.is_some() {
+        if options.speculative.is_some()
+            || options.mtp != 0
+            || options.cached_draft != 0
+            || options.draft_model.is_some()
+        {
             return Err(JoshuaError::InvalidRequest(
                 "SLLM checkpoints do not support token speculative decoding".into(),
             ));
@@ -3382,6 +3454,7 @@ impl Engine {
             arch: None,
             speculative: None,
             mtp: 0,
+            cached_draft: 0,
             draft: None,
             draft_max: 0,
             tool_call_parser: None,
@@ -6223,10 +6296,22 @@ impl Engine {
         } else {
             0
         };
+        let cached_draft = if !plain
+            && draft_model.is_none()
+            && mtp == 0
+            && self.cached_draft > 0
+            && model.supports_cached_draft()
+            && model.supports_speculative()
+        {
+            self.cached_draft
+        } else {
+            0
+        };
         let spec = self.speculative.filter(|_| {
             !plain
                 && draft_model.is_none()
                 && mtp == 0
+                && cached_draft == 0
                 && !penalty_seed.is_empty()
                 && model.supports_speculative()
         });
@@ -6235,16 +6320,21 @@ impl Engine {
             self.draft_max
         } else if mtp > 0 {
             mtp
+        } else if cached_draft > 0 {
+            cached_draft
         } else {
             spec.map_or(1, |c| c.max_draft)
         };
-        let mut draft_len = if draft_model.is_some() || mtp > 0 {
+        // A drafter that always has a draft (a draft model, MTP, the cached
+        // experts) asks the cost gate before drafting.
+        let always_drafts = draft_model.is_some() || mtp > 0 || cached_draft > 0;
+        let mut draft_len = if always_drafts {
             max_draft
         } else {
             spec.map_or(0, |c| c.max_draft)
         };
         // Holds drafting off while it measures slower than plain decoding.
-        let gated = if draft_model.is_some() || mtp > 0 {
+        let gated = if always_drafts {
             self.speculative.is_none_or(|c| c.cost_gate)
         } else {
             spec.is_some_and(|c| c.cost_gate)
@@ -6402,6 +6492,12 @@ impl Engine {
                 if n > 0 && gate.as_mut().is_none_or(SpeculationGate::allow) {
                     drafts = model.mtp_draft(next_token, n_cur, n)?;
                 }
+            } else if cached_draft > 0 {
+                // Like MTP: always a draft, so the gate is asked first.
+                let n = draft_len.min(room).min(ctx_room);
+                if n > 0 && gate.as_mut().is_none_or(SpeculationGate::allow) {
+                    drafts = model.cached_draft(next_token, n_cur, n)?;
+                }
             } else if let Some(d) = drafter.as_mut() {
                 d.draft_into(draft_len.min(room).min(ctx_room), &mut drafts);
                 if !drafts.is_empty() && !gate.as_mut().is_none_or(SpeculationGate::allow) {
@@ -6428,7 +6524,7 @@ impl Engine {
             block.reserve(drafts.len() + 1);
             block.push(next_token);
             block.extend_from_slice(&drafts);
-            let mut rows = model.forward_tokens_all(&block, n_cur, &self.dense_device)?;
+            let mut rows = model.forward_tokens_all(&block, n_cur, &self.dense_device, true)?;
             fed_tokens.push(next_token);
             n_cur += 1;
             // `drafts[i]` is decided by row i at this absolute position.  An
@@ -7870,6 +7966,13 @@ impl Engine {
         if self.mtp > 0 && !model.set_mtp(true) {
             tracing::warn!(
                 "--mtp requested, but this model has no NextN / MTP block the loader reads; \
+                 the flag is ignored"
+            );
+        }
+        if self.cached_draft > 0 && !model.supports_cached_draft() {
+            tracing::warn!(
+                "--draft-cached requested, but this model's loader cannot draft with its \
+                 cached experts (a MoE model on the qwen, deepseek2 or deepseek4 loader); \
                  the flag is ignored"
             );
         }
@@ -9951,7 +10054,7 @@ fn score_window(
         let fed = &window[slice.from..slice.to];
         let targets = &window[slice.from..slice.target_end];
         let rows = if all_positions {
-            session.forward_tokens_all(fed, slice.pos, device)?
+            session.forward_tokens_all(fed, slice.pos, device, false)?
         } else {
             let mut rows = Vec::with_capacity(fed.len());
             for (i, tok) in fed.iter().enumerate() {

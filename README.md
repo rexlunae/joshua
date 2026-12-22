@@ -1273,6 +1273,7 @@ prints the dense/expert split of any GGUF to sanity-check a new model.
 | `JOSHUA_SPECULATIVE` | Max draft tokens per speculative decode step (default 0 = off; also `--speculative`) |
 | `JOSHUA_DRAFT_MODEL` | Draft GGUF for draft-model speculative decoding (also `--draft-model`) |
 | `JOSHUA_DRAFT_MAX` | Most draft-model tokens per step (default 4; also `--draft-max`) |
+| `JOSHUA_DRAFT_CACHED` | Most cached-experts draft tokens per step (same as `--draft-cached`; 0 = off) |
 | `JOSHUA_SIMD` | Force a lower CPU kernel family: `avx512`, `avx2`, `neon` or `scalar` (default: the widest the CPU supports).  Every level computes the same f32-activation math, so this bisects a numerical difference or a slowdown to one family |
 | `JOSHUA_SKIP_PLACEMENT_BENCH` | Skip the startup quantized-matmul probe that `auto` dense placement uses |
 | `JOSHUA_OPENCL_NATIVE` / `JOSHUA_VULKAN_NATIVE` | `0` runs every operator through the CPU round-trip instead of the device kernels (default on) |
@@ -1392,6 +1393,25 @@ drafting while it measures slower than plain decoding.
 
 ```bash
 joshua run Qwen3-30B-A3B-Q4_K_M.gguf "Explain ..." --draft-model Qwen3-0.6B-Q8_0.gguf --draft-max 4
+```
+
+`--draft-cached N` (or [`EngineOptions::cached_draft`]) drafts with no second
+model at all: the MoE model drafts up to N tokens (at most 8) by running
+itself with **only the routed experts it already holds in fast memory** —
+the VRAM expert cache, or on a host-only model the experts whose pages are
+in RAM — and the full model verifies the drafts in one pass, so output is
+unchanged.  Each draft step skips the expert reads that make a full step slow
+when the model is larger than VRAM or RAM; a dropped expert's routing weight
+goes to the kept ones.  The drafts leave no trace: every layer is cut back
+and its running state (recurrent matrices, sliding windows, compressors)
+restored afterwards, and draft passes neither upload experts nor steer the
+hot set.  It applies to MoE models on the qwen, `deepseek2` and `deepseek4`
+loaders; `--draft-model` and `--mtp` take its place, and the cost gate stops
+drafting while it measures slower than plain decoding.  On a model that fits
+its fast memory a draft step costs a full step, so leave it off there.
+
+```bash
+joshua run DeepSeek-V4-Flash.gguf "Explain ..." --device sycl --vram-expert-cache 10240 --draft-cached 3
 ```
 
 ---
