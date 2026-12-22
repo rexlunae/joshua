@@ -953,11 +953,16 @@ pub fn split_device_thread() -> bool {
     *ON.get_or_init(|| std::env::var("JOSHUA_SPLIT_DEVICE_THREAD").is_ok_and(|v| v == "1"))
 }
 
-/// `JOSHUA_SPLIT_PREFILL=host`: keep a prefill's experts on the host and use
-/// the device cache for decode only (a measurement mode).
-pub fn split_prefill_on_host() -> bool {
+/// Whether a multi-token prefill also runs its cached experts on the device.
+/// Off by default: a prompt routes through nearly every expert, which churns
+/// the cache with experts the decode that follows does not want, and on a B50
+/// next to a 9950X the round trips cost more than the device saves (Qwen4-35B
+/// Q4_K_M, 4 GiB cache: prefill 28 -> 45 tok/s and decode hit rate 75% -> 82%
+/// with the prompt kept on the host). `JOSHUA_SPLIT_PREFILL=device` restores
+/// it, for a fast device beside a slow CPU.
+pub fn split_prefill_on_device() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("JOSHUA_SPLIT_PREFILL").is_ok_and(|v| v == "host"))
+    *ON.get_or_init(|| std::env::var("JOSHUA_SPLIT_PREFILL").is_ok_and(|v| v == "device"))
 }
 
 /// [`dispatch_decode_split`] across two exclusive VRAM expert caches (Tier-1

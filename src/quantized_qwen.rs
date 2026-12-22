@@ -1889,8 +1889,9 @@ impl Moe {
             return self.dispatch_cached(x2, topk_idx, weights);
         }
         if let Some(cache) = &self.device_cache {
-            // A verification block is a decode step: it keeps the cache.
-            if n_tokens == 1 || _verify || !crate::moe::split_prefill_on_host() {
+            // A prompt chunk stays on the host. A verification block is a
+            // decode step, so it keeps the cache.
+            if n_tokens == 1 || _verify || crate::moe::split_prefill_on_device() {
                 return self.dispatch_split(cache, x2, topk_idx, weights, n_tokens);
             }
         }
@@ -4081,7 +4082,14 @@ mod tests {
 
         let xs = Tensor::randn(0f32, 1f32, (1, 4, 8), &dev)?; // [b, seq, h]
         let (a, _) = moe.forward(&xs, None, false)?;
-        let (b, _) = mixed.forward(&xs, None, false)?;
+        // A prompt chunk stays on the host and leaves the cache alone.
+        let (p, _) = mixed.forward(&xs, None, false)?;
+        let stats = res.stats();
+        assert_eq!((stats.hits, stats.misses), (0, 0), "prefill used the cache: {stats:?}");
+        assert_eq!(a.flatten_all()?.to_vec1::<f32>()?, p.flatten_all()?.to_vec1::<f32>()?);
+        // A verification block runs the cached experts from it.
+        let (b, _) = mixed.forward(&xs, None, true)?;
+        assert!(res.stats().hits > 0, "verification skipped the cache: {:?}", res.stats());
         let av = a.flatten_all()?.to_vec1::<f32>()?;
         let bv = b.flatten_all()?.to_vec1::<f32>()?;
         assert_eq!(av.len(), bv.len());

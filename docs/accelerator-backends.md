@@ -255,6 +255,8 @@ the card for the real numbers).
 | `JOSHUA_OPENCL_NATIVE_DENY=k_a,k_b` | Refuse the named kernels so their ops take the CPU path (bisecting a bad result on one driver). |
 | `JOSHUA_OPENCL_CHECK_NAN=1` | Count NaNs on the device after every native f32 launch and name the first op that produced one. |
 | `JOSHUA_OPENCL_BUILD_OPTS="…"` | Extra options for the OpenCL kernel compiler (e.g. `-cl-opt-disable`). |
+| `JOSHUA_SPLIT_PREFILL=device` | Qwen with a VRAM expert cache: run a prompt's cached experts on the device too. By default a prompt's experts stay on the host and the cache serves decode and draft verification. |
+| `JOSHUA_SYCL_QGEMV=mr` / `=v1` | SYCL: `mr` also takes the multi-row kernel for Q4_K and Q6_K on the Arc Pro B50, which otherwise keeps the one-row kernel for its rounding contract; `v1` forces the one-row kernel for every format. |
 | `JOSHUA_EXPERT_MISS=upload` | Decode misses of the VRAM expert cache upload synchronously and run on the device (measurement mode). |
 | `JOSHUA_EXPERT_HOST_PAGES=keep` | Keep an uploaded expert's host pages instead of releasing them (inclusive tiers; the default releases them). |
 | `JOSHUA_EXPERT_STATS=1` | Probe each host miss's page residency for the decode time split even without a `debug` log filter. |
