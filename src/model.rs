@@ -765,6 +765,40 @@ impl QuantizedModel {
         ssd_expert_cache: crate::placement::SsdExpertCache,
         extra_shards: Vec<crate::tensor_source::ExtraShard>,
     ) -> Result<Self> {
+        Self::from_gguf_mmap_placed_with_cache_device(
+            gguf,
+            reader,
+            device,
+            expert_device,
+            mmap,
+            file,
+            n_ctx,
+            device_expert_cache_bytes,
+            None,
+            engram_tier,
+            ssd_expert_cache,
+            extra_shards,
+        )
+    }
+
+    /// [`QuantizedModel::from_gguf_mmap_placed_with_shards`] plus an optional
+    /// separate accelerator hosting the whole-expert VRAM cache (currently
+    /// consumed by the `qwen`-family loaders).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_gguf_mmap_placed_with_cache_device<R: Read + Seek>(
+        gguf: gguf_file::Content,
+        reader: &mut R,
+        device: &Device,
+        expert_device: &Device,
+        mmap: Option<std::sync::Arc<memmap2::Mmap>>,
+        file: Option<std::sync::Arc<std::fs::File>>,
+        n_ctx: usize,
+        device_expert_cache_bytes: Option<u64>,
+        cache_device: Option<&Device>,
+        engram_tier: crate::placement::EngramTier,
+        ssd_expert_cache: crate::placement::SsdExpertCache,
+        extra_shards: Vec<crate::tensor_source::ExtraShard>,
+    ) -> Result<Self> {
         let arch = Architecture::detect(&gguf.metadata).map_err(candle_core::Error::Msg)?;
 
         if !extra_shards.is_empty() && (!arch.is_native() || arch.is_deepseek4()) {
@@ -859,7 +893,7 @@ impl QuantizedModel {
             | Architecture::ChatGlm
             | Architecture::Glm4
             | Architecture::Glm4Moe => {
-                crate::quantized_qwen::ModelWeights::from_gguf_mmap_placed_with_shards(
+                crate::quantized_qwen::ModelWeights::from_gguf_mmap_placed_with_cache_device(
                     gguf,
                     raw,
                     reader,
@@ -867,6 +901,7 @@ impl QuantizedModel {
                     expert_device,
                     mmap,
                     device_expert_cache_bytes,
+                    cache_device,
                     engram_tier,
                     extra_shards,
                 )

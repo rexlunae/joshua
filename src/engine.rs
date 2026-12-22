@@ -407,6 +407,10 @@ pub struct EngineOptions {
     /// This also applies to host-placed experts. [`VramExpertCache::Bytes`]
     /// fixes the budget; [`VramExpertCache::Disabled`] opts out.
     pub device_expert_cache: VramExpertCache,
+    /// Optional separate accelerator backend for the VRAM expert cache
+    /// (`--expert-cache-device`, e.g., `--device sycl --expert-cache-device cuda`).
+    /// `None` keeps the cache on `--device`.
+    pub device_expert_cache_backend: Option<ComputeBackend>,
     /// Tier-3 NVMe/SSD staging slab over the routed experts (`--ssd-expert-cache`):
     /// a bounded host-RAM slab that `pread(2)`-streams a hot subset of the
     /// routed experts off the SSD (see [`crate::residency::NvmeResidency`]).
@@ -729,6 +733,13 @@ impl EngineOptions {
         self
     }
 
+    /// Place the VRAM expert cache on a separate accelerator backend. See
+    /// [`EngineOptions::device_expert_cache_backend`].
+    pub fn vram_expert_cache_backend(mut self, backend: Option<ComputeBackend>) -> Self {
+        self.device_expert_cache_backend = backend;
+        self
+    }
+
     /// Set the cache-aware routing policy.  See
     /// [`EngineOptions::cache_aware_routing`].
     pub fn cache_aware_routing(mut self, setting: Option<crate::moe::cache_aware::CacheAwareRouting>) -> Self {
@@ -1037,6 +1048,9 @@ pub struct Engine {
     /// Resolved bounded VRAM expert-cache byte budget the loaders get (see
     /// [`EngineOptions::device_expert_cache`]); `None` disables.
     device_expert_cache: Option<u64>,
+    /// Separate accelerator hosting the VRAM expert cache when distinct from
+    /// `dense_device` (see [`EngineOptions::device_expert_cache_backend`]).
+    cache_device: Option<Device>,
     /// The Tier-3 `--ssd-expert-cache` policy the loader resolves into an NVMe
     /// staging-slab budget at load (see [`EngineOptions::ssd_expert_cache`]).
     ssd_expert_cache: crate::placement::SsdExpertCache,
@@ -2917,32 +2931,108 @@ impl Engine {
             n_ctx as u64,
             DEVICE_KV_RESERVE_BYTES,
         );
-        let qwen4_cuda_cache_capable = arch == Some(Architecture::Qwen4Exp)
-            && dense_device.is_cuda()
-            && expert_device.is_cpu()
-            && crate::quantized_qwen::supports_gate_up_cache(&raw);
-        let qwen_host_cache_capable = expert_bytes > 0
-            && arch.is_some_and(|a| a.is_qwen_loader())
-            && !dense_device.is_cpu()
-            && !dense_device.is_sycl_cpu()
-            && expert_device.is_cpu()
-            && crate::quantized_qwen::supports_whole_expert_cache(&raw, &dense_device);
-        let cache_plan = resolve_vram_cache_placement(&VramCachePlacementInput {
-            requested_placement,
-            placement,
-            cache_capable,
-            qwen4_cuda_cache_capable,
-            qwen_host_cache_capable,
-            dense_on_cpu: dense_device.is_cpu(),
-            expert_on_cpu: expert_device.is_cpu(),
-            expert_bytes,
-            dense_upper: footprint.dense_upper,
-            device_budget,
-            device_budget_explicit: options.device_memory_budget.is_some(),
-            session_reserve,
-            probe_decode_speedup: bench.as_ref().map(|b| b.decode_speedup()),
-            setting: options.device_expert_cache,
-        })?;
+        let explicit_cache_device = match options.device_expert_cache_backend {
+            Some(cb) => {
+                let candidate = if backend_matches_device(cb, &device) {
+                    device.clone()
+                } else {
+                    Self::resolve_device(cb)?
+                };
+                if candidate.is_cpu() || candidate.is_sycl_cpu() {
+                    return Err(JoshuaError::ModelLoad(
+                        "--expert-cache-device requires an accelerator GPU, not CPU".into(),
+                    ));
+                }
+                if same_physical_device(&candidate, &dense_device) {
+                    None
+                } else {
+                    Some(candidate)
+                }
+            }
+            None => None,
+        };
+        let (
+            dense_on_cpu_from_cache,
+            expert_on_device_from_cache,
+            device_expert_cache,
+            cache_plan_log,
+        ) = if let Some(cd) = &explicit_cache_device {
+            let shares_main_device = same_physical_device(cd, &device);
+            let cache_dev_budget = if shares_main_device {
+                device_budget
+            } else {
+                crate::placement::device_memory_info(cd).map(|(free, _)| free)
+            };
+            let free_memory_measured = (shares_main_device && options.device_memory_budget.is_some())
+                || crate::placement::device_reports_free_memory(cd);
+            let qwen_host_cache_capable = expert_bytes > 0
+                && arch.is_some_and(|a| a.is_qwen_loader())
+                && expert_device.is_cpu()
+                && crate::quantized_qwen::supports_whole_expert_cache(&raw, cd);
+            let budget = resolve_secondary_cache_plan(
+                qwen_host_cache_capable,
+                cache_dev_budget,
+                free_memory_measured,
+                options.device_expert_cache,
+            )?;
+            if let Some(b) = budget {
+                tracing::info!(
+                    "vram-expert-cache on secondary device {cd:?}: {:.2} GiB (budget {:?}, free_measured={free_memory_measured})",
+                    b as f64 / 2f64.powi(30),
+                    cache_dev_budget.map(|v| format!("{:.2} GiB", v as f64 / 2f64.powi(30))),
+                );
+            } else if !qwen_host_cache_capable {
+                tracing::warn!(
+                    "--expert-cache-device {cd:?} requested, but this model has no uploadable whole-expert Qwen cache layers on {cd:?}; keeping experts on host"
+                );
+            } else if !free_memory_measured
+                && matches!(
+                    options.device_expert_cache,
+                    crate::placement::VramExpertCache::Auto
+                        | crate::placement::VramExpertCache::Unset
+                )
+            {
+                tracing::warn!(
+                    "--expert-cache-device {cd:?} cannot probe live free VRAM; pass an explicit \
+                     --vram-expert-cache <MiB> budget to enable it"
+                );
+            }
+            (false, false, budget, None)
+        } else {
+            let qwen4_cuda_cache_capable = arch == Some(Architecture::Qwen4Exp)
+                && dense_device.is_cuda()
+                && expert_device.is_cpu()
+                && crate::quantized_qwen::supports_gate_up_cache(&raw);
+            let qwen_host_cache_capable = expert_bytes > 0
+                && arch.is_some_and(|a| a.is_qwen_loader())
+                && !dense_device.is_cpu()
+                && !dense_device.is_sycl_cpu()
+                && expert_device.is_cpu()
+                && crate::quantized_qwen::supports_whole_expert_cache(&raw, &dense_device);
+            let cache_plan = resolve_vram_cache_placement(&VramCachePlacementInput {
+                requested_placement,
+                placement,
+                cache_capable,
+                qwen4_cuda_cache_capable,
+                qwen_host_cache_capable,
+                dense_on_cpu: dense_device.is_cpu(),
+                expert_on_cpu: expert_device.is_cpu(),
+                expert_bytes,
+                dense_upper: footprint.dense_upper,
+                device_budget,
+                device_budget_explicit: options.device_memory_budget.is_some(),
+                session_reserve,
+                probe_decode_speedup: bench.as_ref().map(|b| b.decode_speedup()),
+                setting: options.device_expert_cache,
+            })?;
+            (
+                cache_plan.dense_on_cpu,
+                cache_plan.expert_on_device,
+                cache_plan.device_expert_cache,
+                Some(cache_plan),
+            )
+        };
+        if let Some(cache_plan) = cache_plan_log.as_ref() {
         match options.device_expert_cache {
             crate::placement::VramExpertCache::Disabled => {
                 tracing::info!("vram expert cache: disabled (--vram-expert-cache 0)");
@@ -3008,13 +3098,13 @@ impl Engine {
                 }
             }
         }
-        if cache_plan.dense_on_cpu {
+        }
+        if dense_on_cpu_from_cache {
             dense_device = Device::Cpu;
         }
-        if cache_plan.expert_on_device {
+        if expert_on_device_from_cache {
             expert_device = device.clone();
         }
-        let device_expert_cache = cache_plan.device_expert_cache;
         if !device.is_cpu() && dense_device.is_cpu() {
             if !dense_fits && options.dense_placement == crate::placement::DensePlacement::Auto {
                 if !expert_device.is_cpu() {
@@ -3039,7 +3129,7 @@ impl Engine {
                         device,
                     );
                 }
-            } else if cache_plan.dense_for_cache {
+            } else if cache_plan_log.as_ref().is_some_and(|p| p.dense_for_cache) {
                 tracing::info!(
                     "dense placement: cpu — moved the dense set to CPU-BLAS to expand the VRAM \
                      expert cache on {:?}",
@@ -3102,7 +3192,9 @@ impl Engine {
                 requested_placement,
                 match device_expert_cache {
                     Some(b) if b > 0 => {
-                        let cache_device = if !expert_device.is_cpu() {
+                        let cache_device = if let Some(cd) = &explicit_cache_device {
+                            cd
+                        } else if !expert_device.is_cpu() {
                             &expert_device
                         } else {
                             &dense_device
@@ -3181,7 +3273,11 @@ impl Engine {
                 // budget conservatively before the loader checks block types.
                 let accel = |d: &Device| d.is_opencl() || d.is_sycl() || d.is_vulkan() || d.is_cuda();
                 let ds4 = a.is_deepseek4();
-                let cache = device_expert_cache.filter(|&b| b > 0);
+                let cache = if explicit_cache_device.is_some() {
+                    None
+                } else {
+                    device_expert_cache.filter(|&b| b > 0)
+                };
                 let pool_on_device = !ds4 && !expert_device.is_cpu();
                 let cache_on_device = if ds4 {
                     cache.filter(|_| accel(&expert_device) || accel(&dense_device))
@@ -3305,6 +3401,7 @@ impl Engine {
             pin_hot_experts,
             expert_cache_auto,
             device_expert_cache,
+            cache_device: explicit_cache_device,
             ssd_expert_cache: options.ssd_expert_cache,
             engram_tier: options.engram_tier,
             prefill_chunk,
@@ -3435,6 +3532,7 @@ impl Engine {
             pin_hot_experts: 0,
             expert_cache_auto: false,
             device_expert_cache: None,
+            cache_device: None,
             ssd_expert_cache: options.ssd_expert_cache,
             engram_tier: options.engram_tier,
             prefill_chunk: DEFAULT_PREFILL_CHUNK,
@@ -7910,7 +8008,7 @@ impl Engine {
         // Hand the loader the mapping so architectures Joshua implements
         // itself can borrow weights in place rather than copying them.
         let load = || {
-            QuantizedModel::from_gguf_mmap_placed_with_shards(
+            QuantizedModel::from_gguf_mmap_placed_with_cache_device(
                 gguf,
                 &mut cursor,
                 &self.dense_device,
@@ -7919,6 +8017,7 @@ impl Engine {
                 self.model_file.clone(),
                 self.n_ctx as usize,
                 self.device_expert_cache,
+                self.cache_device.as_ref(),
                 self.engram_tier,
                 self.ssd_expert_cache,
                 extra_shards,
@@ -8159,6 +8258,89 @@ struct VramCachePlacement {
     implied: bool,
     auto_engaged: bool,
     decline: Option<crate::placement::AutoVramCacheDecline>,
+}
+
+fn backend_matches_device(cb: ComputeBackend, dev: &Device) -> bool {
+    match cb {
+        ComputeBackend::Auto => false,
+        ComputeBackend::Cpu => dev.is_cpu(),
+        ComputeBackend::Cuda => dev.is_cuda(),
+        ComputeBackend::Metal => dev.is_metal(),
+        ComputeBackend::OpenCl => dev.is_opencl(),
+        ComputeBackend::Vulkan => dev.is_vulkan(),
+        ComputeBackend::Sycl => dev.is_sycl(),
+    }
+}
+
+fn adapter_name(dev: &Device) -> Option<String> {
+    match dev {
+        #[cfg(feature = "opencl")]
+        Device::OpenCl(d) => Some(d.name().trim().to_ascii_lowercase()),
+        #[cfg(feature = "sycl")]
+        Device::Sycl(d) => Some(d.name().trim().to_ascii_lowercase()),
+        #[cfg(feature = "vulkan")]
+        Device::Vulkan(d) => Some(d.name().trim().to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+fn same_physical_device(a: &Device, b: &Device) -> bool {
+    if a.location() == b.location() {
+        return true;
+    }
+    matches!((adapter_name(a), adapter_name(b)), (Some(na), Some(nb)) if !na.is_empty() && na == nb)
+}
+
+/// Budget the VRAM expert cache when placed on a separate accelerator from
+/// `dense_device`. Neither dense weights nor the KV cache occupy the
+/// secondary card, so only headroom and CPU-dense scratch are reserved.
+///
+/// When `free_memory_measured` is `false` (SYCL/OpenCL without an explicit
+/// `--vram-budget`), `Auto`/`Unset` stays disabled rather than sizing from
+/// total capacity; explicit `Bytes` budgets are still capped against the
+/// reported allowance.
+fn resolve_secondary_cache_plan(
+    qwen_host_cache_capable: bool,
+    cache_device_budget: Option<u64>,
+    free_memory_measured: bool,
+    setting: crate::placement::VramExpertCache,
+) -> Result<Option<u64>, JoshuaError> {
+    if !qwen_host_cache_capable {
+        return Ok(None);
+    }
+    let leftover = cache_device_budget.map(|free| {
+        crate::placement::device_expert_cache_bytes(
+            free,
+            0,
+            crate::placement::DEVICE_PLACEMENT_HEADROOM + DEVICE_SCRATCH_RESERVE_DENSE_ON_CPU,
+            0,
+        )
+    });
+    match setting {
+        crate::placement::VramExpertCache::Disabled
+        | crate::placement::VramExpertCache::Bytes(0) => Ok(None),
+        crate::placement::VramExpertCache::Auto | crate::placement::VramExpertCache::Unset => {
+            if !free_memory_measured {
+                Ok(None)
+            } else {
+                Ok(leftover.filter(|&b| b > 0))
+            }
+        }
+        crate::placement::VramExpertCache::Bytes(requested) => {
+            if let Some(available) = leftover {
+                if requested > available {
+                    return Err(JoshuaError::ModelLoad(format!(
+                        "--vram-expert-cache requests {:.2} GiB, but only {:.2} GiB is available \
+                         on --expert-cache-device after headroom and scratch reserves; reduce the \
+                         cache budget or use `auto`",
+                        requested as f64 / 2f64.powi(30),
+                        available as f64 / 2f64.powi(30),
+                    )));
+                }
+            }
+            Ok(Some(requested))
+        }
+    }
 }
 
 /// Pure decision for sizing the VRAM expert cache and promoting
@@ -13702,6 +13884,59 @@ mod tests {
         .unwrap();
         assert!(!cpu_fixed.expert_on_device);
         assert_eq!(cpu_fixed.device_expert_cache, Some(MIB));
+    }
+
+    #[test]
+    fn secondary_cache_plan_reserves_only_headroom_and_scratch() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let auto = resolve_secondary_cache_plan(
+            true,
+            Some(16 * GIB),
+            true,
+            crate::placement::VramExpertCache::Auto,
+        )
+        .unwrap();
+        assert_eq!(auto, Some(14 * GIB + 512 * MIB));
+        // When the backend only reports total capacity (SYCL/OpenCL), Auto stays off.
+        let unmeasured_auto = resolve_secondary_cache_plan(
+            true,
+            Some(16 * GIB),
+            false,
+            crate::placement::VramExpertCache::Auto,
+        )
+        .unwrap();
+        assert_eq!(unmeasured_auto, None);
+        let fixed = resolve_secondary_cache_plan(
+            true,
+            Some(16 * GIB),
+            false,
+            crate::placement::VramExpertCache::Bytes(2 * GIB),
+        )
+        .unwrap();
+        assert_eq!(fixed, Some(2 * GIB));
+        let err = resolve_secondary_cache_plan(
+            true,
+            Some(16 * GIB),
+            false,
+            crate::placement::VramExpertCache::Bytes(15 * GIB),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("only 14.50 GiB is available"), "got: {err}");
+        assert_eq!(
+            resolve_secondary_cache_plan(
+                false,
+                Some(16 * GIB),
+                true,
+                crate::placement::VramExpertCache::Bytes(2 * GIB),
+            )
+            .unwrap(),
+            None
+        );
+        assert!(backend_matches_device(ComputeBackend::Cpu, &Device::Cpu));
+        assert!(!backend_matches_device(ComputeBackend::Auto, &Device::Cpu));
+        assert!(!backend_matches_device(ComputeBackend::Cuda, &Device::Cpu));
     }
 }
 
