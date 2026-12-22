@@ -799,6 +799,41 @@ impl QuantizedModel {
         ssd_expert_cache: crate::placement::SsdExpertCache,
         extra_shards: Vec<crate::tensor_source::ExtraShard>,
     ) -> Result<Self> {
+        Self::from_gguf_mmap_placed_with_cache_devices(
+            gguf,
+            reader,
+            device,
+            expert_device,
+            mmap,
+            file,
+            n_ctx,
+            device_expert_cache_bytes,
+            cache_device,
+            None,
+            engram_tier,
+            ssd_expert_cache,
+            extra_shards,
+        )
+    }
+
+    /// [`QuantizedModel::from_gguf_mmap_placed_with_cache_device`] plus an
+    /// optional Tier-2 overflow VRAM expert cache on a separate physical GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_gguf_mmap_placed_with_cache_devices<R: Read + Seek>(
+        gguf: gguf_file::Content,
+        reader: &mut R,
+        device: &Device,
+        expert_device: &Device,
+        mmap: Option<std::sync::Arc<memmap2::Mmap>>,
+        file: Option<std::sync::Arc<std::fs::File>>,
+        n_ctx: usize,
+        device_expert_cache_bytes: Option<u64>,
+        cache_device: Option<&Device>,
+        overflow_cache: Option<(&Device, u64)>,
+        engram_tier: crate::placement::EngramTier,
+        ssd_expert_cache: crate::placement::SsdExpertCache,
+        extra_shards: Vec<crate::tensor_source::ExtraShard>,
+    ) -> Result<Self> {
         let arch = Architecture::detect(&gguf.metadata).map_err(candle_core::Error::Msg)?;
 
         if !extra_shards.is_empty() && (!arch.is_native() || arch.is_deepseek4()) {
@@ -893,7 +928,7 @@ impl QuantizedModel {
             | Architecture::ChatGlm
             | Architecture::Glm4
             | Architecture::Glm4Moe => {
-                crate::quantized_qwen::ModelWeights::from_gguf_mmap_placed_with_cache_device(
+                crate::quantized_qwen::ModelWeights::from_gguf_mmap_placed_with_cache_devices(
                     gguf,
                     raw,
                     reader,
@@ -902,6 +937,7 @@ impl QuantizedModel {
                     mmap,
                     device_expert_cache_bytes,
                     cache_device,
+                    overflow_cache,
                     engram_tier,
                     extra_shards,
                 )
@@ -1022,6 +1058,22 @@ impl QuantizedModel {
         match self {
             Self::DeepSeek4(m) => m.device_expert_cache(),
             Self::Qwen(m) => m.device_expert_cache(),
+            _ => None,
+        }
+    }
+
+    /// The Tier-2 overflow VRAM expert cache's budget, occupancy, and counters.
+    pub fn overflow_expert_cache(&self) -> Option<crate::residency::DeviceCacheReport> {
+        match self {
+            Self::Qwen(m) => m.overflow_expert_cache(),
+            _ => None,
+        }
+    }
+
+    /// Phase timing of a Qwen Tier-2 overflow VRAM expert cache's dispatches.
+    pub fn overflow_split_timing(&self) -> Option<crate::moe::SplitTimingReport> {
+        match self {
+            Self::Qwen(m) => m.overflow_split_timing(),
             _ => None,
         }
     }
