@@ -410,7 +410,7 @@ impl GateUpCache {
                 let handles = moe.experts.get(id as usize).and_then(|m| m.prefetch.as_ref());
                 let t2_hit = if draft {
                     if t2.tier_order == crate::placement::ResolvedOverflowTierOrder::AfterRam
-                        && crate::moe::host_expert_cached(handles)
+                        && crate::moe::host_expert_confirmed_resident(handles)
                     {
                         t2.ram_hits
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -255,7 +255,7 @@ impl ModelRegistry {
     /// Claim `workers` for a load, failing if any is claimed already.
     /// Dropping the claim releases them unless it is kept.
     #[cfg(feature = "distributed")]
-    fn claim_workers(&self, workers: &[std::net::SocketAddr]) -> crate::Result<WorkerClaim<'_>> {
+    pub(super) fn claim_workers(&self, workers: &[std::net::SocketAddr]) -> crate::Result<WorkerClaim<'_>> {
         let mut claimed = self.workers.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(w) = workers.iter().find(|w| claimed.contains(w)) {
             return Err(crate::JoshuaError::InvalidRequest(format!(
@@ -270,7 +270,7 @@ impl ModelRegistry {
     }
 
     /// Release workers a fully unloaded model held.
-    fn release_workers(&self, workers: &[std::net::SocketAddr]) {
+    pub(super) fn release_workers(&self, workers: &[std::net::SocketAddr]) {
         self.workers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -279,7 +279,7 @@ impl ModelRegistry {
 }
 
 #[cfg(feature = "distributed")]
-struct WorkerClaim<'a> {
+pub(super) struct WorkerClaim<'a> {
     registry: &'a ModelRegistry,
     workers: Vec<std::net::SocketAddr>,
 }
@@ -287,7 +287,7 @@ struct WorkerClaim<'a> {
 #[cfg(feature = "distributed")]
 impl WorkerClaim<'_> {
     /// Keep the workers claimed; unloading the model releases them.
-    fn keep(mut self) {
+    pub(super) fn keep(mut self) {
         self.workers.clear();
     }
 }

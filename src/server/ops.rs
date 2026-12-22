@@ -91,56 +91,24 @@ impl ServerMetrics {
     }
 
     pub(crate) fn prometheus(&self, in_flight: usize, max_concurrency: usize, models: usize) -> String {
-        let mut out = String::new();
-        let uptime = self.started.elapsed().as_secs();
-        out.push_str("# HELP joshua_uptime_seconds Seconds since the server started.\n");
-        out.push_str("# TYPE joshua_uptime_seconds gauge\n");
-        out.push_str(&format!("joshua_uptime_seconds {uptime}\n"));
-        out.push_str("# HELP joshua_http_requests_total HTTP requests received.\n");
-        out.push_str("# TYPE joshua_http_requests_total counter\n");
-        out.push_str(&format!(
-            "joshua_http_requests_total {}\n",
-            self.http_requests.load(Ordering::Relaxed)
-        ));
-        out.push_str("# HELP joshua_http_errors_total HTTP requests answered 4xx/5xx.\n");
-        out.push_str("# TYPE joshua_http_errors_total counter\n");
-        out.push_str(&format!(
-            "joshua_http_errors_total {}\n",
-            self.http_errors.load(Ordering::Relaxed)
-        ));
-        out.push_str("# HELP joshua_prompt_tokens_total Prompt tokens processed.\n");
-        out.push_str("# TYPE joshua_prompt_tokens_total counter\n");
-        out.push_str(&format!(
-            "joshua_prompt_tokens_total {}\n",
-            self.prompt_tokens.load(Ordering::Relaxed)
-        ));
-        out.push_str("# HELP joshua_completion_tokens_total Tokens generated.\n");
-        out.push_str("# TYPE joshua_completion_tokens_total counter\n");
-        out.push_str(&format!(
-            "joshua_completion_tokens_total {}\n",
-            self.completion_tokens.load(Ordering::Relaxed)
-        ));
-        out.push_str("# HELP joshua_embedding_tokens_total Tokens embedded.\n");
-        out.push_str("# TYPE joshua_embedding_tokens_total counter\n");
-        out.push_str(&format!(
-            "joshua_embedding_tokens_total {}\n",
-            self.embed_tokens.load(Ordering::Relaxed)
-        ));
-        out.push_str("# HELP joshua_streaming_requests_total Requests served over SSE.\n");
-        out.push_str("# TYPE joshua_streaming_requests_total counter\n");
-        out.push_str(&format!(
-            "joshua_streaming_requests_total {}\n",
-            self.streamed_requests.load(Ordering::Relaxed)
-        ));
-        out.push_str("# HELP joshua_in_flight_requests Requests holding a generation permit.\n");
-        out.push_str("# TYPE joshua_in_flight_requests gauge\n");
-        out.push_str(&format!("joshua_in_flight_requests {in_flight}\n"));
-        out.push_str("# HELP joshua_max_concurrency Configured admission cap.\n");
-        out.push_str("# TYPE joshua_max_concurrency gauge\n");
-        out.push_str(&format!("joshua_max_concurrency {max_concurrency}\n"));
-        out.push_str("# HELP joshua_models_loaded Models currently loaded.\n");
-        out.push_str("# TYPE joshua_models_loaded gauge\n");
-        out.push_str(&format!("joshua_models_loaded {models}\n"));
+        use std::fmt::Write as _;
+        let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let metrics = [
+            ("joshua_uptime_seconds", "gauge", "Seconds since the server started.", self.started.elapsed().as_secs()),
+            ("joshua_http_requests_total", "counter", "HTTP requests received.", load(&self.http_requests)),
+            ("joshua_http_errors_total", "counter", "HTTP requests answered 4xx/5xx.", load(&self.http_errors)),
+            ("joshua_prompt_tokens_total", "counter", "Prompt tokens processed.", load(&self.prompt_tokens)),
+            ("joshua_completion_tokens_total", "counter", "Tokens generated.", load(&self.completion_tokens)),
+            ("joshua_embedding_tokens_total", "counter", "Tokens embedded.", load(&self.embed_tokens)),
+            ("joshua_streaming_requests_total", "counter", "Requests served over SSE.", load(&self.streamed_requests)),
+            ("joshua_in_flight_requests", "gauge", "Requests holding a generation permit.", in_flight as u64),
+            ("joshua_max_concurrency", "gauge", "Configured admission cap.", max_concurrency as u64),
+            ("joshua_models_loaded", "gauge", "Models currently loaded.", models as u64),
+        ];
+        let mut out = String::with_capacity(metrics.len() * 128);
+        for (name, kind, help, value) in metrics {
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}");
+        }
         out
     }
 }

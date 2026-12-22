@@ -1817,7 +1817,7 @@ struct OverflowAttachOpts {
     cpu_ram_us: Option<f64>,
     overflow_gpu_us: Option<f64>,
     drop_host_pages: bool,
-    file: Option<Arc<std::fs::File>>,
+    shard_files: Vec<(Arc<memmap2::Mmap>, Arc<std::fs::File>)>,
 }
 
 /// The bounded VRAM expert cache shared by every MoE block of a model whose
@@ -1918,7 +1918,7 @@ impl DeviceCache {
         host_handles: Option<&crate::residency::ExpertHandles>,
     ) -> Option<Arc<dyn crate::moe::Expert + Send + Sync>> {
         if self.tier_order == crate::placement::ResolvedOverflowTierOrder::AfterRam
-            && crate::moe::host_expert_cached(host_handles)
+            && crate::moe::host_expert_confirmed_resident(host_handles)
         {
             self.ram_hits
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1956,7 +1956,12 @@ fn attach_device_cache(
 )> {
     use crate::residency::ExpertResidency as _;
     let is_overflow = overflow.is_some();
-    let drop_host_pages = overflow.as_ref().is_some_and(|o| o.drop_host_pages);
+    let shard_files = overflow
+        .as_ref()
+        .map(|o| o.shard_files.clone())
+        .unwrap_or_default();
+    let drop_host_pages =
+        overflow.as_ref().is_some_and(|o| o.drop_host_pages) && !shard_files.is_empty();
     let mut host: Vec<Vec<Mlp>> = Vec::with_capacity(layers.len());
     let mut host_handles: Vec<Vec<Option<crate::residency::ExpertHandles>>> =
         if drop_host_pages {
@@ -2003,17 +2008,15 @@ fn attach_device_cache(
         let mlp = m.to_device(&target)?;
         Some(Arc::new(DeviceExpert { mlp, bytes }))
     });
-    let (tier_order, cpu_ram_us, overflow_gpu_us, file, overflow_of) = match overflow {
+    let (tier_order, cpu_ram_us, overflow_gpu_us, overflow_of) = match overflow {
         Some(o) => (
             o.tier_order,
             o.cpu_ram_us,
             o.overflow_gpu_us,
-            o.file,
             Some(o.t1_contains),
         ),
         None => (
             crate::placement::ResolvedOverflowTierOrder::BeforeRam,
-            None,
             None,
             None,
             None,
@@ -2052,7 +2055,12 @@ fn attach_device_cache(
                 .get(l as usize)
                 .and_then(|row| row.get(e as usize))
             {
-                h.release_host_pages(file.as_deref());
+                h.release_host_pages_with(|range| {
+                    shard_files
+                        .iter()
+                        .find(|(m, _)| range.same_mapping(m))
+                        .map(|(_, f)| f.as_ref())
+                });
             }
             true
         }) as crate::residency::ReleaseHook
@@ -4288,13 +4296,23 @@ fn load_parts<R: Read + Seek>(
                     cpu_ram_us,
                     overflow_gpu_us,
                 );
+                let mut shard_files = Vec::with_capacity(1 + rd.src.extra.len());
+                if let (Some(m), Some(f)) = (&rd.src.mmap, &file) {
+                    shard_files.push((Arc::clone(m), Arc::clone(f)));
+                }
+                for shard in &rd.src.extra {
+                    if let Some(f) = &shard.file {
+                        shard_files.push((Arc::clone(&shard.mmap), Arc::clone(f)));
+                    }
+                }
+                let drop_host_pages = ov_spec.drop_host_pages && !shard_files.is_empty();
                 let opts = OverflowAttachOpts {
                     t1_contains,
                     tier_order,
                     cpu_ram_us,
                     overflow_gpu_us,
-                    drop_host_pages: ov_spec.drop_host_pages,
-                    file,
+                    drop_host_pages,
+                    shard_files,
                 };
                 if let Some((ov_pool, ov_uploader)) =
                     attach_device_cache(&mut layers, ov_dev, ov_budget, Some(opts))

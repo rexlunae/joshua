@@ -880,7 +880,8 @@ pub struct Engine {
     /// Additional mmap-backed shards (split GGUF parts `2..=N` and/or an
     /// explicit `--ple` engram sidecar), paired with `overrides` (`true` for
     /// `--ple`).
-    extra_mmaps: Vec<(Arc<Mmap>, bool)>,
+    /// Additional mmap-backed GGUF shards `(mmap, file, overrides)`.
+    extra_mmaps: Vec<(Arc<Mmap>, Option<Arc<File>>, bool)>,
     /// Kept as a field for the internal draft helper; SLLM never uses it.
     tokenizer: Arc<Tokenizer>,
     /// Present only for SLLM checkpoints, which have neither GGUF weights nor
@@ -2257,7 +2258,8 @@ impl Engine {
         // Open any sibling split-GGUF shards (`split.count > 1`) and/or an
         // explicit `--ple` engram sidecar.
         let mut total_file_len = file_len;
-        let mut extra_shards: Vec<(Arc<Mmap>, crate::gguf_ext::GgufHeader, bool)> = Vec::new();
+        let mut extra_shards: Vec<(Arc<Mmap>, Arc<File>, crate::gguf_ext::GgufHeader, bool)> =
+            Vec::new();
         let mut missing_shard2_for_ple = false;
         let split_info = primary_raw.split_info();
         if let Some(split) = split_info {
@@ -2295,7 +2297,7 @@ impl Engine {
                         sibling_path
                     )));
                 }
-                let (s_mmap, s_raw, s_len) = map_and_validate_extra_shard(&sibling_path)?;
+                let (s_mmap, s_file, s_raw, s_len) = map_and_validate_extra_shard(&sibling_path)?;
                 match s_raw.split_info() {
                     Some(si) if si.no == part_no && si.count == split.count => {}
                     other => {
@@ -2307,7 +2309,7 @@ impl Engine {
                     }
                 }
                 total_file_len = total_file_len.saturating_add(s_len);
-                extra_shards.push((s_mmap, s_raw, false));
+                extra_shards.push((s_mmap, s_file, s_raw, false));
             }
         }
         // Validate the original split shard set's tensor count BEFORE applying
@@ -2319,7 +2321,7 @@ impl Engine {
         } else {
             let split_refs: Vec<(&crate::gguf_ext::GgufHeader, bool)> = extra_shards
                 .iter()
-                .map(|(_, h, ov)| (h, *ov))
+                .map(|(_, _, h, ov)| (h, *ov))
                 .collect();
             crate::gguf_ext::merge_shard_headers(&primary_raw, &split_refs)
                 .map_err(|e| JoshuaError::ModelLoad(format!("GGUF shard merge failed: {e}")))?
@@ -2347,7 +2349,7 @@ impl Engine {
             }
         }
         let raw = if let Some(ple_path) = &options.ple_path {
-            let (p_mmap, p_raw, p_len) = map_and_validate_extra_shard(ple_path)?;
+            let (p_mmap, p_file, p_raw, p_len) = map_and_validate_extra_shard(ple_path)?;
             if !p_raw.tensors.contains_key("per_layer_token_embd.weight") {
                 return Err(JoshuaError::ModelLoad(format!(
                     "--ple file {:?} does not contain `per_layer_token_embd.weight`",
@@ -2369,7 +2371,7 @@ impl Engine {
             let merged =
                 crate::gguf_ext::merge_shard_headers(&base_merged, &[(&p_raw, true)])
                     .map_err(|e| JoshuaError::ModelLoad(format!("GGUF shard merge failed: {e}")))?;
-            extra_shards.push((p_mmap, p_raw, true));
+            extra_shards.push((p_mmap, p_file, p_raw, true));
             merged
         } else {
             base_merged
@@ -2391,7 +2393,7 @@ impl Engine {
                 // than per shard.
                 let mut pin_targets: Vec<(&Mmap, &crate::gguf_ext::GgufHeader)> =
                     vec![(&mmap, &primary_raw)];
-                for (s_mmap, s_raw, is_ple_override) in &extra_shards {
+                for (s_mmap, _, s_raw, is_ple_override) in &extra_shards {
                     let ple_only = *is_ple_override
                         || s_raw
                             .tensors
@@ -2409,9 +2411,9 @@ impl Engine {
                 )?;
             }
         }
-        let extra_mmaps: Vec<(Arc<Mmap>, bool)> = extra_shards
+        let extra_mmaps: Vec<(Arc<Mmap>, Option<Arc<File>>, bool)> = extra_shards
             .into_iter()
-            .map(|(m, _, ov)| (m, ov))
+            .map(|(m, f, _, ov)| (m, Some(f), ov))
             .collect();
 
         // The API identifier is the file stem — the documented contract on
@@ -2837,14 +2839,27 @@ impl Engine {
                     options.overflow_expert_cache,
                 )?;
                 if let Some(b) = ov_budget {
-                    let drop_host_pages = match std::env::var("JOSHUA_EXPERT_HOST_PAGES").as_deref() {
-                        Ok("keep") | Ok("0") => false,
-                        Ok("drop") | Ok("1") => true,
-                        _ => crate::placement::host_ram_overcommitted_for_experts(
-                            expert_bytes,
-                            device_expert_cache.unwrap_or(0),
-                            crate::placement::available_ram_bytes(),
-                        ),
+                    let drop_host_pages = if model_file.is_none() {
+                        if matches!(
+                            std::env::var("JOSHUA_EXPERT_HOST_PAGES").as_deref(),
+                            Ok("drop") | Ok("1")
+                        ) {
+                            tracing::warn!(
+                                "JOSHUA_EXPERT_HOST_PAGES=drop ignored for anonymous huge-page mapping \
+                                 (MADV_DONTNEED would discard model weights)"
+                            );
+                        }
+                        false
+                    } else {
+                        match std::env::var("JOSHUA_EXPERT_HOST_PAGES").as_deref() {
+                            Ok("keep") | Ok("0") => false,
+                            Ok("drop") | Ok("1") => true,
+                            _ => crate::placement::host_ram_overcommitted_for_experts(
+                                expert_bytes,
+                                device_expert_cache.unwrap_or(0),
+                                crate::placement::available_ram_bytes(),
+                            ),
+                        }
                     };
                     tracing::info!(
                         "overflow VRAM expert cache on {candidate:?}: {:.2} GiB (budget {:?}, free_measured={ov_free_measured}, tier_order={:?}, drop_host_pages={drop_host_pages})",
@@ -7494,7 +7509,10 @@ impl Engine {
         let extra_shards: Vec<crate::tensor_source::ExtraShard> = self
             .extra_mmaps
             .iter()
-            .map(|(m, ov)| crate::tensor_source::ExtraShard::from_mmap(Arc::clone(m), *ov))
+            .map(|(m, f, ov)| {
+                crate::tensor_source::ExtraShard::from_mmap(Arc::clone(m), *ov)
+                    .map(|s| s.with_file(f.clone()))
+            })
             .collect::<candle_core::Result<_>>()
             .map_err(|e| JoshuaError::ModelLoad(format!("extra shard header read failed: {e}")))?;
         // Hand the loader the mapping so architectures Joshua implements

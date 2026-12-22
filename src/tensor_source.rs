@@ -25,6 +25,9 @@ pub struct ExtraShard {
     pub ct: gguf_file::Content,
     pub raw: Option<GgufHeader>,
     pub mmap: Arc<memmap2::Mmap>,
+    /// File descriptor backing `mmap`, when file-backed (used to evict the
+    /// right shard's page-cache pages on host-page release).
+    pub file: Option<Arc<std::fs::File>>,
     /// When `true` (`--ple` sidecar), this shard's tensors override same-named
     /// tensors from earlier shards.
     pub overrides: bool,
@@ -43,8 +46,15 @@ impl ExtraShard {
             ct,
             raw,
             mmap,
+            file: None,
             overrides,
         })
+    }
+
+    /// Attach the file descriptor backing `self.mmap`.
+    pub fn with_file(mut self, file: Option<Arc<std::fs::File>>) -> Self {
+        self.file = file;
+        self
     }
 
     pub fn has(&self, name: &str) -> bool {

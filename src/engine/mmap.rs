@@ -1043,7 +1043,7 @@ pub(super) fn resolve_tokenizer_path(model_dir: &Path) -> Result<PathBuf> {
 /// pages, so large PLE tables demand-page cleanly from storage).
 pub(super) fn map_and_validate_extra_shard(
     path: &Path,
-) -> Result<(Arc<Mmap>, crate::gguf_ext::GgufHeader, u64)> {
+) -> Result<(Arc<Mmap>, Arc<File>, crate::gguf_ext::GgufHeader, u64)> {
     let file = File::open(path).map_err(|e| {
         JoshuaError::ModelLoad(format!("failed to open GGUF shard {:?}: {e}", path))
     })?;
@@ -1061,7 +1061,7 @@ pub(super) fn map_and_validate_extra_shard(
     raw.validate_shard_layout(len).map_err(|e| {
         JoshuaError::ModelLoad(format!("GGUF layout check failed for {:?}: {e}", path))
     })?;
-    Ok((mmap, raw, len))
+    Ok((mmap, Arc::new(file), raw, len))
 }
 
 /// Find the primary `.gguf` file in a model directory.

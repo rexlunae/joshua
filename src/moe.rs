@@ -1343,6 +1343,21 @@ pub fn host_expert_cached(handles: Option<&crate::residency::ExpertHandles>) -> 
     }
 }
 
+/// Whether an expert is *confirmed* to be in host RAM without a disk fault:
+/// `true` when `handles` is `None` (owned RAM weights, not mmap-backed) or
+/// when `mincore` reports every mapped page resident; `false` when the expert
+/// is mmap-backed and residency cannot be probed (e.g. non-Linux) or any page
+/// is non-resident. Used by `after-ram` overflow routing so unknown residency
+/// never bypasses a warm secondary GPU copy.
+pub fn host_expert_confirmed_resident(
+    handles: Option<&crate::residency::ExpertHandles>,
+) -> bool {
+    match handles {
+        None => true,
+        Some(h) => matches!(h.resident_pages(), Some((resident, total)) if resident == total),
+    }
+}
+
 /// Test hook: while set, a cached-experts draft pass treats **no** expert as
 /// cached, so its drafts come from the shared experts and residual alone and
 /// the verification pass rejects most of them — the rollback path a real
@@ -2131,6 +2146,24 @@ mod tests {
             assert!(prompt_pass(1, false) && prompt_pass(4, true));
         }
         assert!(!prompt_pass(1, false));
+    }
+
+    #[test]
+    fn host_expert_confirmed_resident_rejects_unprobeable_mmap_handles() {
+        struct Unprobeable;
+        impl crate::mmap_tensor::MmapPrefetch for Unprobeable {
+            fn prefetch(&self) {}
+        }
+        assert!(host_expert_confirmed_resident(None));
+        let h = crate::residency::ExpertHandles {
+            gate: Arc::new(Unprobeable),
+            up: Arc::new(Unprobeable),
+            down: Arc::new(Unprobeable),
+        };
+        // `host_expert_cached` keeps draft behavior (`true`); confirmed check
+        // refuses to claim residency when `resident_pages()` is `None`.
+        assert!(host_expert_cached(Some(&h)));
+        assert!(!host_expert_confirmed_resident(Some(&h)));
     }
 
     #[test]

@@ -77,13 +77,23 @@ impl ExpertHandles {
     }
 
     /// Release the expert's host pages: drop them from the mapping and,
-    /// when the model `file` is known, from the page cache too.  For an
-    /// expert that is resident on a device, so the RAM it occupied can hold
-    /// experts that are not.  Best-effort.
+    /// when the owning shard's `file` is known, from the page cache too.
+    /// For an expert that is resident on a device, so the RAM it occupied can
+    /// hold experts that are not.  Best-effort.
     pub fn release_host_pages(&self, file: Option<&std::fs::File>) {
+        self.release_host_pages_with(|_| file);
+    }
+
+    /// Like [`ExpertHandles::release_host_pages`], resolving the backing file
+    /// descriptor per mapped range (so multi-shard split GGUFs evict each
+    /// projection from its own shard file instead of substituting shard 1).
+    pub fn release_host_pages_with<'a>(
+        &self,
+        file_for: impl Fn(&crate::mmap_tensor::MappedRange) -> Option<&'a std::fs::File>,
+    ) {
         for r in self.mapped_ranges() {
             r.drop_pages();
-            if let Some(f) = file {
+            if let Some(f) = file_for(&r) {
                 r.evict_from_cache(f);
             }
         }
@@ -207,6 +217,44 @@ mod tests {
 
     fn handle(counter: &Arc<AtomicUsize>) -> Arc<dyn crate::mmap_tensor::MmapPrefetch> {
         Arc::new(CountingPrefetch(Arc::clone(counter)))
+    }
+
+    #[test]
+    fn release_host_pages_with_matches_each_projection_to_its_own_shard() {
+        struct MappedPrefetch(crate::mmap_tensor::MappedRange);
+        impl crate::mmap_tensor::MmapPrefetch for MappedPrefetch {
+            fn prefetch(&self) {}
+            fn mapped_range(&self) -> Option<crate::mmap_tensor::MappedRange> {
+                Some(self.0.clone())
+            }
+        }
+        let mk_map = || {
+            Arc::new(
+                memmap2::MmapOptions::new()
+                    .len(4096)
+                    .map_anon()
+                    .unwrap()
+                    .make_read_only()
+                    .unwrap(),
+            )
+        };
+        let (m1, m2, m3) = (mk_map(), mk_map(), mk_map());
+        let handles = ExpertHandles {
+            gate: Arc::new(MappedPrefetch(crate::mmap_tensor::MappedRange::for_test(&m1, 0, 4096))),
+            up: Arc::new(MappedPrefetch(crate::mmap_tensor::MappedRange::for_test(&m2, 0, 4096))),
+            down: Arc::new(MappedPrefetch(crate::mmap_tensor::MappedRange::for_test(&m3, 0, 4096))),
+        };
+        let shard_ids = [(&m1, 1u8), (&m2, 2u8)];
+        let seen = std::cell::RefCell::new(Vec::new());
+        handles.release_host_pages_with(|r| {
+            let hit = shard_ids
+                .iter()
+                .find(|(m, _)| r.same_mapping(m))
+                .map(|(_, id)| *id);
+            seen.borrow_mut().push(hit);
+            None
+        });
+        assert_eq!(*seen.borrow(), vec![Some(1), Some(2), None]);
     }
 
     /// Acquiring an expert prefetches its three weight tensors and counts
