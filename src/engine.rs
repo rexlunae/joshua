@@ -447,9 +447,8 @@ pub struct EngineOptions {
     /// Opt-in cache-aware expert routing (`--cache-aware-routing`): on a
     /// near tie, route to an expert already in the VRAM expert cache.
     /// Changes outputs slightly; `None` (the default) keeps exact routing.
-    /// Process-wide: an engine loaded with `Some` turns it on for the whole
-    /// process, and `None` leaves the current setting alone.  See
-    /// [`crate::moe::cache_aware`].
+    /// Per engine: it applies to the models this engine loads, never to
+    /// another engine's in the same process.  See [`crate::moe::cache_aware`].
     pub cache_aware_routing: Option<crate::moe::cache_aware::CacheAwareRouting>,
     /// Tokens per prefill chunk; `0` selects [`DEFAULT_PREFILL_CHUNK`].
     ///
@@ -1094,6 +1093,9 @@ pub struct Engine {
     /// The Tier-3 `--ssd-expert-cache` policy the loader resolves into an NVMe
     /// staging-slab budget at load (see [`EngineOptions::ssd_expert_cache`]).
     ssd_expert_cache: crate::placement::SsdExpertCache,
+    /// This engine's cache-aware routing (see
+    /// [`EngineOptions::cache_aware_routing`]), set on each model it loads.
+    cache_aware_routing: Option<crate::moe::cache_aware::CacheAwareRouting>,
     /// Where a DeepSeek-V4.1 model's Engram n-gram tables are resident (a
     /// separate placement policy from the routed experts; see
     /// [`EngineOptions::engram_tier`]).
@@ -2424,12 +2426,7 @@ impl Engine {
 
     /// Load a GGUF model or SLLM descriptor with full [`EngineOptions`].
     pub fn with_options(model_path: impl AsRef<Path>, options: EngineOptions) -> Result<Self> {
-        // Only ever turns the policy on: an engine built without it (a
-        // tokenizer-only engine for worker-hosted models, say) must not turn
-        // it off for the models already loaded in this process.
-        if options.cache_aware_routing.is_some() {
-            crate::moe::cache_aware::set(options.cache_aware_routing);
-        }
+        crate::moe::cache_aware::log_setting(options.cache_aware_routing);
         let raw_path = if model_path.as_ref().is_dir() {
             find_model_in_dir_excluding(model_path.as_ref(), options.ple_path.as_deref())?
         } else {
@@ -3526,6 +3523,7 @@ impl Engine {
             cache_device: explicit_cache_device,
             overflow_cache,
             ssd_expert_cache: options.ssd_expert_cache,
+            cache_aware_routing: options.cache_aware_routing,
             engram_tier: options.engram_tier,
             prefill_chunk,
             prefill_budget,
@@ -3658,6 +3656,7 @@ impl Engine {
             cache_device: None,
             overflow_cache: None,
             ssd_expert_cache: options.ssd_expert_cache,
+            cache_aware_routing: options.cache_aware_routing,
             engram_tier: options.engram_tier,
             prefill_chunk: DEFAULT_PREFILL_CHUNK,
             prefill_budget: Duration::ZERO,
@@ -8182,6 +8181,7 @@ impl Engine {
             load()
         }
         .map_err(|e| JoshuaError::ModelLoad(format!("model init failed: {e}")))?;
+        model.set_cache_aware_routing(self.cache_aware_routing);
         let mut budget = if self.expert_cache_auto {
             self.auto_expert_budget(&model)
         } else {

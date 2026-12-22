@@ -571,6 +571,23 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
         let _ = self.on_publish.set(cb);
     }
 
+    /// The Tier-1 publish callback for a Tier-2 overflow pool: when Tier-1
+    /// publishes `(layer, expert)`, drop it from this pool's hot set and
+    /// release its slot here.  It holds the pool weakly: the overflow pool's
+    /// admission check already holds Tier-1 strongly, so a strong reference
+    /// back would form a cycle and keep both pools (and their device
+    /// allocations) alive after the model is dropped.
+    pub fn release_on_publish(self: &Arc<Self>) -> Arc<dyn Fn(u32, u32) + Send + Sync>
+    {
+        let pool = Arc::downgrade(self);
+        Arc::new(move |layer, expert| {
+            if let Some(pool) = pool.upgrade() {
+                pool.unmark_hot(layer, expert);
+                ExpertResidency::release(&*pool, layer, expert);
+            }
+        })
+    }
+
     /// Release every resident slot that [`Self::admits`] now rejects (e.g.
     /// experts promoted to Tier-1 while their Tier-2 copy was held through
     /// readback during `on_publish`).
@@ -2885,11 +2902,7 @@ mod composite_nvme_tests {
             DeviceResidency::new(20, 10, t2_upload)
                 .with_admission(Arc::new(move |l, e| !t1_for_admit.contains(l, e))),
         );
-        let t2_cb = Arc::clone(&t2);
-        t1.set_on_publish(Arc::new(move |l, e| {
-            t2_cb.unmark_hot(l, e);
-            t2_cb.release(l, e);
-        }));
+        t1.set_on_publish(t2.release_on_publish());
 
         // (a) Resident Tier-2 expert promoted to Tier-1 while held through readback.
         t2.acquire(0, 2);
@@ -2912,5 +2925,96 @@ mod composite_nvme_tests {
         assert!(t1.contains(0, 5));
         assert!(!t2.contains(0, 5), "in-flight Tier-2 upload must not recreate duplicate");
         assert_eq!(t2.stats().upload_failures, 0);
+    }
+    /// Two pools wired as Tier-1 and its Tier-2 overflow (admission holds
+    /// Tier-1, Tier-1's publish callback reaches Tier-2) are both freed once
+    /// the model's own references go: the callback must not keep Tier-2
+    /// alive, or Tier-2 keep Tier-1 alive, after an unload.
+    #[test]
+    fn two_tier_pools_drop_after_unload() {
+        struct Slot(u64);
+        impl DeviceExpertSlot for Slot {
+            fn device_bytes(&self) -> u64 {
+                self.0
+            }
+        }
+        let upload = || -> Arc<dyn Fn(u32, u32) -> Option<Arc<Slot>> + Send + Sync> {
+            Arc::new(|_, _| Some(Arc::new(Slot(10))))
+        };
+        let t1 = Arc::new(DeviceResidency::new(20, 10, upload()));
+        let t1_for_admit = Arc::clone(&t1);
+        let t2 = Arc::new(
+            DeviceResidency::new(20, 10, upload())
+                .with_admission(Arc::new(move |l, e| !t1_for_admit.contains(l, e))),
+        );
+        t1.set_on_publish(t2.release_on_publish());
+        t2.acquire(0, 1);
+        t1.acquire(0, 1); // publishes: the callback evicts Tier-2's copy
+        assert!(t1.contains(0, 1));
+        assert!(!t2.contains(0, 1));
+        t2.acquire(0, 2);
+        assert!(t2.contains(0, 2));
+
+        let (w1, w2) = (Arc::downgrade(&t1), Arc::downgrade(&t2));
+        drop(t1);
+        drop(t2);
+        assert!(w2.upgrade().is_none(), "Tier-2 pool outlived the model");
+        assert!(w1.upgrade().is_none(), "Tier-1 pool outlived the model");
+    }
+
+    /// Unloading while Tier-1's upload worker is inside the publish
+    /// callback, holding Tier-2 (as an upgraded weak reference does): the
+    /// last Tier-2 reference then drops on that worker, which must not own a
+    /// path to any uploader (dropping one there would join its own thread).
+    /// The unload waits for the workers, and both pools are gone after it.
+    #[test]
+    fn two_tier_teardown_with_a_publish_in_flight() {
+        struct Slot(u64);
+        impl DeviceExpertSlot for Slot {
+            fn device_bytes(&self) -> u64 {
+                self.0
+            }
+        }
+        let upload = || -> Arc<dyn Fn(u32, u32) -> Option<Arc<Slot>> + Send + Sync> {
+            Arc::new(|_, _| Some(Arc::new(Slot(10))))
+        };
+        let t1 = Arc::new(DeviceResidency::new(20, 10, upload()));
+        let t1_up = ExpertUploader::spawn(Arc::clone(&t1));
+        // Admission captures Tier-1's pool alone, never its uploader.
+        let t1_for_admit = Arc::clone(&t1);
+        let t2 = Arc::new(
+            DeviceResidency::new(20, 10, upload())
+                .with_admission(Arc::new(move |l, e| !t1_for_admit.contains(l, e))),
+        );
+        let t2_up = ExpertUploader::spawn(Arc::clone(&t2));
+        t2_up.request(0, 1);
+        t2_up.wait_idle();
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        let (ent, res) = (Arc::clone(&entered), Arc::clone(&resume));
+        let weak_t2 = Arc::downgrade(&t2);
+        t1.set_on_publish(Arc::new(move |l, e| {
+            let held = weak_t2.upgrade();
+            ent.wait();
+            res.wait();
+            if let Some(t2) = held {
+                t2.unmark_hot(l, e);
+                ExpertResidency::release(&*t2, l, e);
+            }
+        }));
+        t1_up.request(0, 1);
+        entered.wait();
+
+        // Unload: drop everything the model holds while the callback runs.
+        let (w1, w2) = (Arc::downgrade(&t1), Arc::downgrade(&t2));
+        drop(t2_up);
+        drop(t2);
+        drop(t1);
+        assert!(w2.upgrade().is_some(), "the in-flight callback holds Tier-2");
+        resume.wait();
+        drop(t1_up); // joins Tier-1's worker, where Tier-2's last reference drops
+        assert!(w2.upgrade().is_none(), "Tier-2 pool outlived the unload");
+        assert!(w1.upgrade().is_none(), "Tier-1 pool outlived the unload");
     }
 }
