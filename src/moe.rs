@@ -402,6 +402,39 @@ pub(crate) fn check_expert_id(
     Ok(())
 }
 
+/// Each expert's routed tokens and their weights, in token order (duplicate
+/// routes kept), after validating every id. Indices and weights stay separate
+/// so tensors can take ownership directly.
+#[allow(clippy::type_complexity)]
+fn bucket_routes(
+    arch: &str,
+    n_experts: usize,
+    routing: &Routing,
+    n_tokens: usize,
+    k: usize,
+) -> Result<Vec<(Vec<u32>, Vec<f32>)>> {
+    let mut counts = vec![0usize; n_experts];
+    for t in 0..n_tokens {
+        for slot in 0..k {
+            let e = routing.ids[t * k + slot] as usize;
+            check_expert_id(arch, e, n_experts, t, slot)?;
+            counts[e] += 1;
+        }
+    }
+    let mut per_expert: Vec<(Vec<u32>, Vec<f32>)> = counts
+        .into_iter()
+        .map(|count| (Vec::with_capacity(count), Vec::with_capacity(count)))
+        .collect();
+    for t in 0..n_tokens {
+        for slot in 0..k {
+            let (tokens, weights) = &mut per_expert[routing.ids[t * k + slot] as usize];
+            tokens.push(t as u32);
+            weights.push(routing.weights[t * k + slot]);
+        }
+    }
+    Ok(per_expert)
+}
+
 /// Run a routed MoE block over `n_tokens` rows (prefill).
 ///
 /// `x2` is `[n_tokens, hidden]`, `topk_idx` / `weights` are `[n_tokens, k]`;
@@ -442,27 +475,7 @@ pub fn dispatch_prefill_with<E: Expert>(
     let out_device = x2.device().clone();
     let x2 = on_device(x2, expert_device)?;
 
-    // Validate routing and reserve each expert's exact token count. Keep the
-    // indices and weights separate so tensors can take ownership directly.
-    let mut counts = vec![0usize; experts.len()];
-    for t in 0..n_tokens {
-        for slot in 0..k {
-            let e = routing.ids[t * k + slot] as usize;
-            check_expert_id(arch, e, experts.len(), t, slot)?;
-            counts[e] += 1;
-        }
-    }
-    let mut per_expert: Vec<_> = counts
-        .into_iter()
-        .map(|count| (Vec::with_capacity(count), Vec::with_capacity(count)))
-        .collect();
-    for t in 0..n_tokens {
-        for slot in 0..k {
-            let (tokens, weights) = &mut per_expert[routing.ids[t * k + slot] as usize];
-            tokens.push(t as u32);
-            weights.push(routing.weights[t * k + slot]);
-        }
-    }
+    let per_expert = bucket_routes(arch, experts.len(), &routing, n_tokens, k)?;
 
     let default_fwd = |e: usize, x: &Tensor| experts[e].forward(x);
     let fwd = forward_expert.unwrap_or(&default_fwd);
@@ -613,6 +626,166 @@ pub(crate) fn dispatch_decode_rows(
     let w = weights.reshape((k, 1, 1))?; // [k, 1, 1]
     let y = out.broadcast_mul(&w)?.sum(0)?; // [1, h]
     Ok((y, ids))
+}
+
+// ─── Split dispatch: a device cache over a host expert pool ─────────────────
+
+/// A bounded device cache in front of a host-resident expert pool.
+///
+/// `lookup(e)` returns expert `e`'s resident form on `device`, or `None` to
+/// run the host expert. The split dispatches below enqueue every resident
+/// expert on the device first, run the host experts while the device works,
+/// and only then read the device outputs back. Each route's output is the
+/// tensor a one-expert-at-a-time loop computes and the reduction order is
+/// unchanged, so the overlap does not change the result.
+pub struct SplitExperts<'a> {
+    /// Device holding the resident experts.
+    pub device: &'a Device,
+    /// The resident form of an expert, if any. The dispatch holds the handle
+    /// until the expert's output has been read back.
+    pub lookup: &'a dyn Fn(usize) -> Option<Arc<dyn Expert>>,
+}
+
+/// [`dispatch_decode`] over a [`SplitExperts`] cache.
+///
+/// `host` runs the host experts named by the ids it receives over the row on
+/// `expert_device` and returns one output per id, in order (a loader may run
+/// them in parallel). Outputs go back into route order before the usual
+/// reduction.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_decode_split(
+    arch: &str,
+    n_experts: usize,
+    expert_device: &Device,
+    x2: &Tensor,
+    topk_idx: &Tensor,
+    weights: &Tensor,
+    k: usize,
+    split: &SplitExperts<'_>,
+    host: impl FnOnce(&Tensor, &[u32]) -> Result<Vec<Tensor>>,
+) -> Result<(Tensor, Vec<u32>)> {
+    dispatch_decode_rows(arch, n_experts, x2, topk_idx, weights, k, |ids| {
+        let resident: Vec<_> = ids.iter().map(|&e| (split.lookup)(e as usize)).collect();
+        // Device part first: its launches are asynchronous, so the host
+        // experts below run while the device works.
+        let mut device_outs = Vec::new();
+        if resident.iter().any(Option::is_some) {
+            let x = on_device(x2, split.device)?;
+            for r in resident.iter().flatten() {
+                device_outs.push(r.forward(&x)?);
+            }
+        }
+        let misses: Vec<u32> = ids
+            .iter()
+            .zip(&resident)
+            .filter_map(|(&e, r)| r.is_none().then_some(e))
+            .collect();
+        let host_outs = if misses.is_empty() {
+            Vec::new()
+        } else {
+            host(on_device(x2, expert_device)?.as_ref(), &misses)?
+        };
+        if host_outs.len() != misses.len() {
+            candle_core::bail!(
+                "{arch}: {} host expert outputs for {} routes",
+                host_outs.len(),
+                misses.len()
+            );
+        }
+        let device_outs = read_back(&device_outs, expert_device)?;
+        let (mut device_outs, mut host_outs) = (device_outs.into_iter(), host_outs.into_iter());
+        resident
+            .into_iter()
+            .map(|r| {
+                if r.is_some() { device_outs.next() } else { host_outs.next() }
+                    .ok_or_else(|| candle_core::Error::Msg(format!("{arch}: missing expert output")))
+            })
+            .collect()
+    })
+}
+
+/// Bring device outputs to `device` with one transfer (it waits for the
+/// launches that produce them) and split them back into the same shapes.
+fn read_back(outs: &[Tensor], device: &Device) -> Result<Vec<Tensor>> {
+    if outs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = Tensor::cat(outs, 0)?;
+    let rows = on_device(&rows, device)?;
+    let mut start = 0;
+    outs.iter()
+        .map(|out| {
+            let n = out.dim(0)?;
+            let row = rows.narrow(0, start, n)?;
+            start += n;
+            Ok(row)
+        })
+        .collect()
+}
+
+/// [`dispatch_prefill`] over a [`SplitExperts`] cache, for a host expert pool
+/// (`expert_device` is the CPU).
+///
+/// Every resident expert's token block is launched on the device first; the
+/// host experts then run and accumulate in expert order, and each device
+/// output is read back and accumulated when its turn in that order comes, so
+/// the sum is the same as the sequential dispatch's.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_prefill_split<E: Expert>(
+    arch: &str,
+    experts: &[E],
+    expert_device: &Device,
+    x2: &Tensor,
+    topk_idx: &Tensor,
+    weights: &Tensor,
+    n_tokens: usize,
+    k: usize,
+    split: &SplitExperts<'_>,
+) -> Result<(Tensor, Vec<u32>)> {
+    if !expert_device.is_cpu() {
+        candle_core::bail!("{arch}: split prefill needs a host expert pool");
+    }
+    let h = x2.dim(1)?;
+    let routing = Routing::read(topk_idx, weights)?;
+    let out_device = x2.device().clone();
+    let per_expert = bucket_routes(arch, experts.len(), &routing, n_tokens, k)?;
+
+    // Device part first, so the host experts below overlap it.
+    let mut pending: Vec<Option<(Arc<dyn Expert>, Tensor)>> = Vec::with_capacity(experts.len());
+    let mut x_dev: Option<Cow<'_, Tensor>> = None;
+    for (e, (tokens, _)) in per_expert.iter().enumerate() {
+        let resident = if tokens.is_empty() { None } else { (split.lookup)(e) };
+        pending.push(match resident {
+            Some(r) => {
+                let x = match &x_dev {
+                    Some(x) => x,
+                    None => x_dev.insert(on_device(x2, split.device)?),
+                };
+                let idx = Tensor::new(tokens.as_slice(), split.device)?;
+                let out = r.forward(&x.index_select(&idx, 0)?)?;
+                Some((r, out))
+            }
+            None => None,
+        });
+    }
+
+    let x_host = on_device(x2, expert_device)?;
+    let mut y = vec![0f32; n_tokens * h];
+    for (e, ((tokens, w), pending)) in per_expert.into_iter().zip(pending).enumerate() {
+        if tokens.is_empty() {
+            continue;
+        }
+        let out = match pending {
+            Some((_resident, out)) => out.to_device(expert_device)?,
+            None => {
+                let idx = Tensor::new(tokens.as_slice(), expert_device)?;
+                experts[e].forward(&x_host.index_select(&idx, 0)?)?
+            }
+        };
+        accumulate_cpu_expert(&out, h, tokens.iter().copied().zip(w.iter().copied()), &mut y)?;
+    }
+    let y = Tensor::from_vec(y, (n_tokens, h), expert_device)?;
+    Ok((on_device(&y, &out_device)?.into_owned(), routing.ids))
 }
 
 // ─── Stacked expert tensors ──────────────────────────────────────────────────
@@ -1073,6 +1246,58 @@ mod tests {
                 "prefill vs decode diverge: {x} vs {y}"
             );
         }
+        Ok(())
+    }
+
+    /// A "device" form that differs from the host expert, so a route that
+    /// runs the wrong form, or lands in the wrong slot, changes the output.
+    struct Doubled(Arc<Linear>);
+
+    impl Expert for Doubled {
+        fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+            self.0.forward(xs)?.affine(2.0, 0.5)
+        }
+    }
+
+    /// The split dispatches give bitwise the result of running each route's
+    /// form one after another, for decode and prefill, with hits and misses
+    /// interleaved and duplicate routes.
+    #[test]
+    fn split_dispatch_matches_sequential_mixed_dispatch_exactly() -> Result<()> {
+        let (n, h, k, tokens) = (6usize, 32usize, 3usize, 5usize);
+        let dev = Device::Cpu;
+        let ex: Vec<Arc<Linear>> = experts(n, h)?.into_iter().map(Arc::new).collect();
+        let host: Vec<Linear> = experts(n, h)?;
+        let resident = |e: usize| -> Option<Arc<dyn Expert>> {
+            [1usize, 4].contains(&e).then(|| Arc::new(Doubled(ex[e].clone())) as Arc<dyn Expert>)
+        };
+        let seq = |e: usize, x: &Tensor| match resident(e) {
+            Some(r) => r.forward(x),
+            None => host[e].forward(x),
+        };
+        let split = SplitExperts { device: &dev, lookup: &resident };
+        let host_rows = |x: &Tensor, ids: &[u32]| -> Result<Vec<Tensor>> {
+            ids.iter().map(|&e| host[e as usize].forward(x)).collect()
+        };
+
+        let row = Tensor::randn(0f32, 1f32, (1, h), &dev)?;
+        let idx = Tensor::new(&[[4u32, 0, 4]], &dev)?;
+        let w = Tensor::new(&[[0.5f32, 0.3, 0.2]], &dev)?;
+        let (a, ia) = dispatch_decode_with("t", &host, &dev, &row, &idx, &w, k, Some(&seq))?;
+        let (b, ib) = dispatch_decode_split("t", n, &dev, &row, &idx, &w, k, &split, host_rows)?;
+        assert_eq!(ia, ib);
+        assert_eq!(a.flatten_all()?.to_vec1::<f32>()?, b.flatten_all()?.to_vec1::<f32>()?);
+
+        let xs = Tensor::randn(0f32, 1f32, (tokens, h), &dev)?;
+        let idx = Tensor::new(
+            &[[1u32, 0, 4], [2, 1, 1], [5, 4, 3], [0, 2, 1], [3, 3, 4]],
+            &dev,
+        )?;
+        let w = Tensor::randn(0f32, 1f32, (tokens, k), &dev)?;
+        let (a, ia) = dispatch_prefill_with("t", &host, &dev, &xs, &idx, &w, tokens, k, Some(&seq))?;
+        let (b, ib) = dispatch_prefill_split("t", &host, &dev, &xs, &idx, &w, tokens, k, &split)?;
+        assert_eq!(ia, ib);
+        assert_eq!(a.flatten_all()?.to_vec1::<f32>()?, b.flatten_all()?.to_vec1::<f32>()?);
         Ok(())
     }
 

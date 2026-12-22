@@ -957,7 +957,6 @@ impl QuantizedModel {
     pub fn device_expert_cache(&self) -> Option<crate::residency::DeviceCacheReport> {
         match self {
             Self::DeepSeek4(m) => m.device_expert_cache(),
-            #[cfg(feature = "cuda")]
             Self::Qwen(m) => m.device_expert_cache(),
             _ => None,
         }
