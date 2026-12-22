@@ -2926,7 +2926,7 @@ impl Engine {
             && !dense_device.is_cpu()
             && !dense_device.is_sycl_cpu()
             && expert_device.is_cpu()
-            && crate::quantized_qwen::supports_whole_expert_cache(&raw);
+            && crate::quantized_qwen::supports_whole_expert_cache(&raw, &dense_device);
         let cache_plan = resolve_vram_cache_placement(&VramCachePlacementInput {
             requested_placement,
             placement,

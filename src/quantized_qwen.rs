@@ -1468,11 +1468,11 @@ impl Mlp {
     }
 
     /// Bytes of this expert's quantized blocks when every weight can be
-    /// uploaded to a device as is (see [`Weight::to_uploadable`]); `None`
-    /// for a host-only format.
-    fn uploadable_bytes(&self) -> Option<u64> {
+    /// uploaded to `device` as is (see [`Weight::to_uploadable`]); `None`
+    /// for a host-only or backend-unsupported format.
+    fn uploadable_bytes(&self, device: &Device) -> Option<u64> {
         let bytes = |w: &Weight| match w {
-            Weight::Candle(QMatMul::QTensor(q)) if crate::moe::device_decodable(q) => {
+            Weight::Candle(QMatMul::QTensor(q)) if crate::moe::device_decodable_on(q, device) => {
                 Some(q.storage_size_in_bytes() as u64)
             }
             _ => None,
@@ -1580,9 +1580,9 @@ fn attach_device_cache(
     for (i, layer) in layers.iter().enumerate() {
         match &layer.ffn {
             FeedForward::Moe(m) if m.layer as usize == i => {
-                let ok: Vec<bool> = m.experts.iter().map(|x| x.uploadable_bytes().is_some()).collect();
+                let ok: Vec<bool> = m.experts.iter().map(|x| x.uploadable_bytes(device).is_some()).collect();
                 for x in &m.experts {
-                    slot_bytes = slot_bytes.max(x.uploadable_bytes().unwrap_or(0));
+                    slot_bytes = slot_bytes.max(x.uploadable_bytes(device).unwrap_or(0));
                 }
                 host.push(m.experts.clone());
                 uploadable.push(ok);
@@ -1604,7 +1604,7 @@ fn attach_device_cache(
     let target = device.clone();
     let upload = Arc::new(move |l: u32, e: u32| {
         let m = host.get(l as usize)?.get(e as usize)?;
-        let bytes = m.uploadable_bytes()?;
+        let bytes = m.uploadable_bytes(&target)?;
         let mlp = m.to_device(&target)?;
         Some(Arc::new(DeviceExpert { mlp, bytes }))
     });
@@ -2722,8 +2722,15 @@ const MAX_CACHED_ROUTES: usize = 8;
 /// Check the merged header before assigning an automatic budget. The loader
 /// still validates the actual tensor shapes and slot size before uploading.
 /// Whether a GGUF header has at least one MoE layer whose routed projections
-/// can all be uploaded as a whole-expert VRAM cache slot.
-pub(crate) fn supports_whole_expert_cache(header: &crate::gguf_ext::GgufHeader) -> bool {
+/// can all be uploaded as a whole-expert VRAM cache slot on `device`.
+pub(crate) fn supports_whole_expert_cache(
+    header: &crate::gguf_ext::GgufHeader,
+    device: &Device,
+) -> bool {
+    supports_whole_expert_cache_on(header, device.is_metal())
+}
+
+fn supports_whole_expert_cache_on(header: &crate::gguf_ext::GgufHeader, is_metal: bool) -> bool {
     use candle_core::quantized::GgmlDType;
     let uploadable = |name: &str| {
         header
@@ -2732,11 +2739,14 @@ pub(crate) fn supports_whole_expert_cache(header: &crate::gguf_ext::GgufHeader) 
             .and_then(|t| match t.dtype {
                 // Kept off candle's CPU loader, but a mapped IQ2_XXS expert is
                 // held as `GgmlDType::Iq2Xxs` storage and is admitted to the
-                // cache like any other device-decodable format.
+                // cache on backends whose `QStorage::from_data` supports it.
                 crate::iq2xxs::GGML_TYPE_IQ2_XXS => Some(GgmlDType::Iq2Xxs),
                 id => crate::gguf_ext::ggml_dtype_from_id(id),
             })
-            .is_some_and(|d| !matches!(d, GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16))
+            .is_some_and(|d| {
+                !matches!(d, GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16)
+                    && crate::moe::device_supports_quantized_dtype(d, is_metal)
+            })
     };
     header.tensors.keys().any(|name| {
         let Some(prefix) = name.strip_suffix(".ffn_up_exps.weight") else {
@@ -4487,41 +4497,75 @@ mod tests {
             tensor_data_offset: 0,
         };
         // Q4_K (12) gate/up/down -> eligible.
-        assert!(super::supports_whole_expert_cache(&header(&[
-            ("blk.0.ffn_gate_exps.weight", 12),
-            ("blk.0.ffn_up_exps.weight", 12),
-            ("blk.0.ffn_down_exps.weight", 12),
-        ])));
+        assert!(super::supports_whole_expert_cache(
+            &header(&[
+                ("blk.0.ffn_gate_exps.weight", 12),
+                ("blk.0.ffn_up_exps.weight", 12),
+                ("blk.0.ffn_down_exps.weight", 12),
+            ]),
+            &Device::Cpu,
+        ));
         // All layers have a host-only (MXFP4 = 39) or unquantized (F32 = 0) projection -> false.
-        assert!(!super::supports_whole_expert_cache(&header(&[
-            ("blk.0.ffn_gate_exps.weight", 39),
-            ("blk.0.ffn_up_exps.weight", 12),
-            ("blk.0.ffn_down_exps.weight", 12),
-        ])));
-        assert!(!super::supports_whole_expert_cache(&header(&[
-            ("blk.0.ffn_gate_exps.weight", 0),
-            ("blk.0.ffn_up_exps.weight", 12),
-            ("blk.0.ffn_down_exps.weight", 12),
-        ])));
-        // IQ2_XXS (16) gate/up with a Q4_K down -> eligible.
-        assert!(super::supports_whole_expert_cache(&header(&[
+        assert!(!super::supports_whole_expert_cache(
+            &header(&[
+                ("blk.0.ffn_gate_exps.weight", 39),
+                ("blk.0.ffn_up_exps.weight", 12),
+                ("blk.0.ffn_down_exps.weight", 12),
+            ]),
+            &Device::Cpu,
+        ));
+        assert!(!super::supports_whole_expert_cache(
+            &header(&[
+                ("blk.0.ffn_gate_exps.weight", 0),
+                ("blk.0.ffn_up_exps.weight", 12),
+                ("blk.0.ffn_down_exps.weight", 12),
+            ]),
+            &Device::Cpu,
+        ));
+        // IQ2_XXS (16) gate/up with a Q4_K down -> eligible off Metal, rejected on Metal.
+        let iq2_only = header(&[
             ("blk.0.ffn_gate_exps.weight", 16),
             ("blk.0.ffn_up_exps.weight", 16),
             ("blk.0.ffn_down_exps.weight", 12),
-        ])));
-        // Mixed-format model with at least one fully uploadable layer -> true.
-        assert!(super::supports_whole_expert_cache(&header(&[
-            ("blk.0.ffn_gate_exps.weight", 39),
-            ("blk.0.ffn_up_exps.weight", 12),
+        ]);
+        assert!(super::supports_whole_expert_cache(&iq2_only, &Device::Cpu));
+        assert!(super::supports_whole_expert_cache_on(&iq2_only, false));
+        assert!(!super::supports_whole_expert_cache_on(&iq2_only, true));
+        // Mixed IQ2_XXS + Q4_K layers -> eligible on Metal via the Q4_K layer.
+        let iq2_mixed = header(&[
+            ("blk.0.ffn_gate_exps.weight", 16),
+            ("blk.0.ffn_up_exps.weight", 16),
             ("blk.0.ffn_down_exps.weight", 12),
             ("blk.1.ffn_gate_exps.weight", 12),
             ("blk.1.ffn_up_exps.weight", 12),
             ("blk.1.ffn_down_exps.weight", 12),
-        ])));
+        ]);
+        assert!(super::supports_whole_expert_cache_on(&iq2_mixed, true));
+        #[cfg(not(feature = "metal"))]
+        {
+            let metal = Device::Metal(candle_core::MetalDevice);
+            assert!(!super::supports_whole_expert_cache(&iq2_only, &metal));
+            assert!(super::supports_whole_expert_cache(&iq2_mixed, &metal));
+        }
+        // Mixed-format model with at least one fully uploadable layer -> true.
+        assert!(super::supports_whole_expert_cache(
+            &header(&[
+                ("blk.0.ffn_gate_exps.weight", 39),
+                ("blk.0.ffn_up_exps.weight", 12),
+                ("blk.0.ffn_down_exps.weight", 12),
+                ("blk.1.ffn_gate_exps.weight", 12),
+                ("blk.1.ffn_up_exps.weight", 12),
+                ("blk.1.ffn_down_exps.weight", 12),
+            ]),
+            &Device::Cpu,
+        ));
         // Dense-only header -> false.
-        assert!(!super::supports_whole_expert_cache(&header(&[
-            ("blk.0.ffn_up.weight", 12),
-            ("blk.0.ffn_down.weight", 12),
-        ])));
+        assert!(!super::supports_whole_expert_cache(
+            &header(&[
+                ("blk.0.ffn_up.weight", 12),
+                ("blk.0.ffn_down.weight", 12),
+            ]),
+            &Device::Cpu,
+        ));
     }
 }

@@ -339,6 +339,17 @@ pub fn device_decodable(qt: &QTensor) -> bool {
     qt.ggml_type() == crate::gguf_ext::ggml_id_from_dtype(qt.dtype())
 }
 
+/// Whether `QStorage::from_data` admits `dtype` on the target backend.
+/// Metal currently rejects `IQ2_XXS` weights (`vendor/candle-core/src/quantized/mod.rs`).
+pub fn device_supports_quantized_dtype(dtype: GgmlDType, is_metal: bool) -> bool {
+    !(is_metal && dtype == GgmlDType::Iq2Xxs)
+}
+
+/// Whether `qt` can be decoded and uploaded as-is on `device`.
+pub fn device_decodable_on(qt: &QTensor, device: &Device) -> bool {
+    device_decodable(qt) && device_supports_quantized_dtype(qt.dtype(), device.is_metal())
+}
+
 /// Upload a quantized `QMatMul`'s blocks onto `device` (backend-generic via
 /// `QStorage::from_data` — CPU, Vulkan, Metal, OpenCL, CUDA).  `None` when
 /// the matmul is not a raw `QMatMul::QTensor` or the upload fails; the
@@ -351,7 +362,7 @@ pub fn upload_qmatmul(q: &candle_core::quantized::QMatMul, device: &Device) -> O
     if device.same_device(&qt.device()) {
         return Some(q.clone());
     }
-    if !device_decodable(qt) {
+    if !device_decodable_on(qt, device) {
         return None;
     }
     let bytes = qt.data().ok()?;
@@ -1269,9 +1280,18 @@ mod tests {
         let iq2 = owned_qtensor_raw::<crate::iq2xxs::BlockIq2Xxs>(&vec![0u8; 2 * 66], shape.into())?;
         assert_eq!(iq2.dtype(), GgmlDType::Iq2Xxs);
         assert!(device_decodable(&iq2));
+        assert!(device_supports_quantized_dtype(GgmlDType::Iq2Xxs, false));
+        assert!(!device_supports_quantized_dtype(GgmlDType::Iq2Xxs, true));
+        assert!(device_supports_quantized_dtype(GgmlDType::Q4K, true));
 
         let q8 = QTensor::quantize(&Tensor::zeros(shape, DType::F32, &Device::Cpu)?, GgmlDType::Q8_0)?;
         assert!(device_decodable(&q8));
+        #[cfg(not(feature = "metal"))]
+        {
+            let metal = Device::Metal(candle_core::MetalDevice);
+            assert!(!device_decodable_on(&iq2, &metal));
+            assert!(device_decodable_on(&q8, &metal));
+        }
         Ok(())
     }
 
