@@ -1925,6 +1925,9 @@ impl Moe {
             );
         }
         if let Some(cache) = &self.device_cache {
+            // Take each handle when the route is kept, so a background upload
+            // that evicts the slot afterwards cannot fail the draft.
+            let picked: std::cell::RefCell<Vec<(usize, Arc<DeviceExpert>)>> = Default::default();
             let held: std::cell::RefCell<Vec<Arc<DeviceExpert>>> = Default::default();
             let result = crate::moe::dispatch_cached_decode(
                 self.arch,
@@ -1932,14 +1935,25 @@ impl Moe {
                 x2,
                 topk_idx,
                 weights,
-                |e| cache.pool.contains(self.layer, e as u32),
+                |e| match cache.pool.peek(self.layer, e as u32) {
+                    Some(dev) => {
+                        picked.borrow_mut().push((e, dev));
+                        true
+                    }
+                    None => false,
+                },
                 |e, x| {
-                    let dev = cache.pool.peek(self.layer, e as u32).ok_or_else(|| {
-                        candle_core::Error::Msg(format!(
-                            "{}: cached draft expert {e} evicted before forward",
-                            self.arch
-                        ))
-                    })?;
+                    let dev = picked
+                        .borrow()
+                        .iter()
+                        .find(|(p, _)| *p == e)
+                        .map(|(_, d)| d.clone())
+                        .ok_or_else(|| {
+                            candle_core::Error::Msg(format!(
+                                "{}: cached draft expert {e} was not selected",
+                                self.arch
+                            ))
+                        })?;
                     let xd = crate::moe::on_device(x, &cache.device)?;
                     let out = dev.mlp.forward(&xd)?;
                     held.borrow_mut().push(dev);
