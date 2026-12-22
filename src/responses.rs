@@ -22,20 +22,15 @@
 //! `truncation: "auto"`, `top_logprobs` and `max_tool_calls`.
 
 use std::collections::{HashMap, VecDeque};
-use std::convert::Infallible;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    response::{
-        sse::{Event, Sse},
-        IntoResponse, Response,
-    },
+    response::{IntoResponse, Response},
     Json,
 };
-use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -755,29 +750,23 @@ pub(crate) async fn create(
     let mut options = chat
         .to_generation_options_with(&defaults)
         .map_err(ApiError::bad_request)?;
-    selected.apply(&mut options);
-    let crate::server::Selected {
-        model: resolved_model,
-        engine,
-        ..
-    } = selected;
-    crate::server::prepare_generation_options(&engine, &mut options)?;
+    let engine = Arc::clone(&selected.engine);
     if engine.is_sllm() {
         crate::server::validate_sllm_chat(&chat.messages, chat.tools.as_deref())?;
     }
-    engine.validate_options(&options).map_err(ApiError::from)?;
-    options.cache_scope = Some(crate::affinity::cache_scope(
-        &headers,
-        options.context_window,
+    crate::server::finalize_generation_options(
+        &engine,
+        &mut options,
+        Some(&selected),
+        Some(&headers),
+        true,
         req.prompt_cache_key.as_deref(),
-    ));
+        true,
+    )?;
+    let resolved_model = selected.model;
     let messages = chat.messages.clone();
     let tools = chat.offered_tools();
-    let model = if req.model.is_empty() {
-        resolved_model
-    } else {
-        req.model.clone()
-    };
+    let model = crate::server::response_model_name(&req.model, resolved_model);
     let meta = Meta::of(&req, model);
     let show_reasoning = state.reasoning_format != ReasoningOutput::Hidden;
 
@@ -802,39 +791,17 @@ pub(crate) async fn create(
             };
             run.stream(Emitter::new(tx, meta), &store, history);
         });
-        let events = stream::unfold((rx, cancel), |(mut rx, cancel)| async move {
-            rx.recv().await.map(|(event, data)| {
-                (
-                    Ok::<Event, Infallible>(Event::default().event(event).data(data)),
-                    (rx, cancel),
-                )
-            })
-        });
-        return Ok(Sse::new(events)
-            .keep_alive(axum::response::sse::KeepAlive::default())
-            .into_response());
+        return Ok(crate::server::sse_named_response(rx, cancel));
     }
 
-    let tool_call_format = if tools.is_some() {
-        engine
-            .tool_call_format_for_request(&messages, tools.as_deref(), &options)
-            .map_err(ApiError::from)?
-    } else {
-        engine.tool_call_format()
-    };
-    let cancel = CancelOnDrop::new();
-    let completion = tokio::task::spawn_blocking({
-        let engine = Arc::clone(&engine);
-        let tools = tools.clone();
-        let flag = cancel.flag();
-        move || {
-            engine.complete_chat_cancellable_detailed(&messages, tools.as_deref(), &options, &flag)
-        }
-    })
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(ApiError::from)?;
-    state.metrics.record_generation(&completion.usage);
+    let (tool_call_format, completion) = crate::server::complete_chat_blocking(
+        &state,
+        &engine,
+        messages,
+        tools.clone(),
+        options,
+    )
+    .await?;
 
     let answer = chat_answer(
         &engine,

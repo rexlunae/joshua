@@ -1648,42 +1648,50 @@ unsafe fn delta_rank1_dot_avx2(row: &mut [f32], ki: f32, qi: f32, u: &[f32], o: 
     }
 }
 
-/// Fused `silu(gate) * up` on contiguous f32 slices, written directly into a
-/// single output `Vec<f32>` (parallelized on `POOL` only for large prefill
-/// tensors).
-pub(crate) fn fused_swiglu_f32(gate: &[f32], up: &[f32]) -> Vec<f32> {
-    let n = gate.len().min(up.len());
-    let mut out = vec![0f32; n];
+/// Fused `silu(gate) * up` on contiguous f32 slices, written directly into
+/// `dst` (must cover `gate.len().min(up.len())` elements; parallelized on
+/// `POOL` only for large prefill tensors).
+pub(crate) fn fused_swiglu_into(gate: &[f32], up: &[f32], dst: &mut [f32]) {
+    let n = gate.len().min(up.len()).min(dst.len());
+    let dst = &mut dst[..n];
     if n <= 32768 {
         for i in 0..n {
             let g = gate[i];
-            out[i] = (g / (1.0 + (-g).exp())) * up[i];
+            dst[i] = (g / (1.0 + (-g).exp())) * up[i];
         }
-        return out;
+        return;
     }
     let pool = &*POOL;
     let threads = pool.current_num_threads();
     if threads <= 1 {
         for i in 0..n {
             let g = gate[i];
-            out[i] = (g / (1.0 + (-g).exp())) * up[i];
+            dst[i] = (g / (1.0 + (-g).exp())) * up[i];
         }
-        return out;
+        return;
     }
     let chunk = (n / (threads * 2)).max(4096);
     pool.install(|| {
-        out.par_chunks_mut(chunk)
+        dst.par_chunks_mut(chunk)
             .enumerate()
-            .for_each(|(ci, dst)| {
+            .for_each(|(ci, out)| {
                 let start = ci * chunk;
-                let g = &gate[start..start + dst.len()];
-                let u = &up[start..start + dst.len()];
-                for i in 0..dst.len() {
+                let g = &gate[start..start + out.len()];
+                let u = &up[start..start + out.len()];
+                for i in 0..out.len() {
                     let v = g[i];
-                    dst[i] = (v / (1.0 + (-v).exp())) * u[i];
+                    out[i] = (v / (1.0 + (-v).exp())) * u[i];
                 }
             });
     });
+}
+
+/// Fused `silu(gate) * up` on contiguous f32 slices, returning a newly
+/// allocated `Vec<f32>`.
+pub(crate) fn fused_swiglu_f32(gate: &[f32], up: &[f32]) -> Vec<f32> {
+    let n = gate.len().min(up.len());
+    let mut out = vec![0f32; n];
+    fused_swiglu_into(gate, up, &mut out);
     out
 }
 
@@ -1823,6 +1831,22 @@ mod tests {
             let mut visited = seen.into_inner().unwrap();
             visited.sort_unstable();
             assert_eq!(visited, (0..n).collect::<Vec<_>>(), "for_each_row n={n}");
+        }
+    }
+
+    #[test]
+    fn fused_swiglu_into_matches_reference_bitwise() {
+        let gate: Vec<f32> = (0..128).map(|i| (i as f32 - 64.0) * 0.1).collect();
+        let up: Vec<f32> = (0..128).map(|i| (i as f32 * 0.31).cos()).collect();
+        let mut dst = vec![-999.0f32; 128];
+        fused_swiglu_into(&gate, &up, &mut dst);
+        let want: Vec<f32> = gate
+            .iter()
+            .zip(&up)
+            .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+            .collect();
+        for i in 0..128 {
+            assert_eq!(dst[i].to_bits(), want[i].to_bits(), "mismatch at {i}");
         }
     }
 }

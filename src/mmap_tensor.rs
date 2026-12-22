@@ -128,6 +128,20 @@ impl MappedRange {
         }
     }
 
+    /// Whether this range points into the exact same mapping instance as `mmap`.
+    pub fn same_mapping(&self, mmap: &Arc<Mmap>) -> bool {
+        Arc::ptr_eq(&self.mmap, mmap)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(mmap: &Arc<Mmap>, offset: usize, len: usize) -> Self {
+        Self {
+            mmap: Arc::clone(mmap),
+            offset,
+            len,
+        }
+    }
+
     /// The whole pages strictly inside the range, `(offset, len)`; `None`
     /// when the range holds no whole page.  Partial pages at either end are
     /// shared with a neighbouring tensor, so page-granular release leaves

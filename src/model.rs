@@ -627,6 +627,26 @@ macro_rules! session {
     };
 }
 
+/// Configuration for a Tier-2 overflow VRAM expert cache on a separate GPU.
+#[derive(Debug, Clone)]
+pub struct OverflowCacheSpec {
+    pub device: Device,
+    pub budget_bytes: u64,
+    pub tier_order: crate::placement::OverflowTierOrder,
+    pub drop_host_pages: bool,
+    pub skip_probe: bool,
+}
+
+/// Resolved policy and runtime telemetry for a Tier-2 overflow VRAM expert cache.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverflowCacheInfo {
+    pub tier_order: crate::placement::ResolvedOverflowTierOrder,
+    pub cpu_ram_us: Option<f64>,
+    pub overflow_gpu_us: Option<f64>,
+    pub ram_hits: u64,
+    pub drop_host_pages: bool,
+}
+
 impl QuantizedModel {
     /// Load a model from a GGUF file, dispatching to the correct quantized
     /// loader based on `general.architecture`.
@@ -834,6 +854,49 @@ impl QuantizedModel {
         ssd_expert_cache: crate::placement::SsdExpertCache,
         extra_shards: Vec<crate::tensor_source::ExtraShard>,
     ) -> Result<Self> {
+        let spec = overflow_cache.map(|(d, budget_bytes)| OverflowCacheSpec {
+            device: d.clone(),
+            budget_bytes,
+            tier_order: crate::placement::OverflowTierOrder::Auto,
+            drop_host_pages: false,
+            skip_probe: false,
+        });
+        Self::from_gguf_mmap_placed_with_overflow_spec(
+            gguf,
+            reader,
+            device,
+            expert_device,
+            mmap,
+            file,
+            n_ctx,
+            device_expert_cache_bytes,
+            cache_device,
+            spec.as_ref(),
+            engram_tier,
+            ssd_expert_cache,
+            extra_shards,
+        )
+    }
+
+    /// [`QuantizedModel::from_gguf_mmap_placed_with_cache_device`] plus an
+    /// optional [`OverflowCacheSpec`] describing a Tier-2 overflow VRAM expert
+    /// cache and its latency-ordered tiering / host-page policy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_gguf_mmap_placed_with_overflow_spec<R: Read + Seek>(
+        gguf: gguf_file::Content,
+        reader: &mut R,
+        device: &Device,
+        expert_device: &Device,
+        mmap: Option<std::sync::Arc<memmap2::Mmap>>,
+        file: Option<std::sync::Arc<std::fs::File>>,
+        n_ctx: usize,
+        device_expert_cache_bytes: Option<u64>,
+        cache_device: Option<&Device>,
+        overflow_cache: Option<&OverflowCacheSpec>,
+        engram_tier: crate::placement::EngramTier,
+        ssd_expert_cache: crate::placement::SsdExpertCache,
+        extra_shards: Vec<crate::tensor_source::ExtraShard>,
+    ) -> Result<Self> {
         let arch = Architecture::detect(&gguf.metadata).map_err(candle_core::Error::Msg)?;
 
         if !extra_shards.is_empty() && (!arch.is_native() || arch.is_deepseek4()) {
@@ -928,13 +991,14 @@ impl QuantizedModel {
             | Architecture::ChatGlm
             | Architecture::Glm4
             | Architecture::Glm4Moe => {
-                crate::quantized_qwen::ModelWeights::from_gguf_mmap_placed_with_cache_devices(
+                crate::quantized_qwen::ModelWeights::from_gguf_mmap_placed_with_overflow_spec(
                     gguf,
                     raw,
                     reader,
                     device,
                     expert_device,
                     mmap,
+                    file,
                     device_expert_cache_bytes,
                     cache_device,
                     overflow_cache,
@@ -1087,6 +1151,14 @@ impl QuantizedModel {
     pub fn overflow_split_timing(&self) -> Option<crate::moe::SplitTimingReport> {
         match self {
             Self::Qwen(m) => m.overflow_split_timing(),
+            _ => None,
+        }
+    }
+
+    /// Resolved policy and telemetry of a Qwen Tier-2 overflow VRAM expert cache.
+    pub fn overflow_cache_info(&self) -> Option<OverflowCacheInfo> {
+        match self {
+            Self::Qwen(m) => m.overflow_cache_info(),
             _ => None,
         }
     }

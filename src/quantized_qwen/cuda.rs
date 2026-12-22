@@ -407,12 +407,21 @@ impl GateUpCache {
                 self.uploader.request(moe.layer, id);
             }
             if let Some(t2) = &moe.overflow_cache {
+                let handles = moe.experts.get(id as usize).and_then(|m| m.prefetch.as_ref());
                 let t2_hit = if draft {
-                    t2.pool
-                        .peek(moe.layer, id)
-                        .map(|d| d as Arc<dyn crate::moe::Expert + Send + Sync>)
+                    if t2.tier_order == crate::placement::ResolvedOverflowTierOrder::AfterRam
+                        && crate::moe::host_expert_confirmed_resident(handles)
+                    {
+                        t2.ram_hits
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        None
+                    } else {
+                        t2.pool
+                            .peek(moe.layer, id)
+                            .map(|d| d as Arc<dyn crate::moe::Expert + Send + Sync>)
+                    }
                 } else {
-                    t2.lookup_overflow(moe.layer, id, t1_full)
+                    t2.lookup_overflow(moe.layer, id, t1_full, handles)
                 };
                 if let Some(dev) = t2_hit {
                     t2_hits.push((slot, dev));
@@ -430,10 +439,13 @@ impl GateUpCache {
                     }
                     let pairs = self.project(&hits, x, false)?;
                     if self.full {
-                        let mut acts = Vec::with_capacity(hits.len() * self.rows);
-                        for pair in pairs.chunks_exact(2 * self.rows) {
+                        let mut acts = vec![0f32; hits.len() * self.rows];
+                        for (pair, dst) in pairs
+                            .chunks_exact(2 * self.rows)
+                            .zip(acts.chunks_exact_mut(self.rows))
+                        {
                             let (gate, up) = pair.split_at(self.rows);
-                            acts.extend(crate::simd::fused_swiglu_f32(gate, up));
+                            crate::simd::fused_swiglu_into(gate, up, dst);
                         }
                         let acts = Tensor::from_vec(acts, (hits.len(), self.rows), x.device())?;
                         let ys = self.project(&hits, &acts, true)?;
@@ -459,6 +471,10 @@ impl GateUpCache {
                             return Ok(Vec::new());
                         }
                         let host = crate::moe::on_device(x, &Device::Cpu)?;
+                        let _busy = moe
+                            .overflow_cache
+                            .as_ref()
+                            .and_then(|t2| t2.busy_guard_indexed(moe.layer, ids, &misses));
                         return misses
                             .par_iter()
                             .map(|&slot| {
@@ -476,29 +492,56 @@ impl GateUpCache {
                     };
                     let t1 = std::time::Instant::now();
                     let x_t2 = crate::moe::on_device(x, &t2.device)?;
-                    let mut t2_outs = Vec::with_capacity(t2_hits.len());
-                    for (_, dev) in &t2_hits {
-                        t2_outs.push(dev.forward(&x_t2)?);
-                    }
+                    let grouped = if t2_hits.len() > 1 {
+                        let t2_refs: Vec<&(dyn crate::moe::Expert + Send + Sync)> =
+                            t2_hits.iter().map(|(_, dev)| dev.as_ref()).collect();
+                        super::DeviceExpert::forward_group(&x_t2, &t2_refs)?
+                    } else {
+                        None
+                    };
+                    let t2_outs = if grouped.is_none() {
+                        let mut outs = Vec::with_capacity(t2_hits.len());
+                        for (_, dev) in &t2_hits {
+                            outs.push(dev.forward(&x_t2)?);
+                        }
+                        outs
+                    } else {
+                        Vec::new()
+                    };
                     let t2_t = std::time::Instant::now();
                     let mut combined = match &host {
-                        Some(h) => misses
-                            .par_iter()
-                            .map(|&slot| {
-                                let y = moe.experts[ids[slot] as usize].forward(h)?;
-                                Ok((slot, y))
-                            })
-                            .collect::<Result<Vec<_>>>()?,
+                        Some(h) => {
+                            let _busy = t2.busy_guard_indexed(moe.layer, ids, &misses);
+                            misses
+                                .par_iter()
+                                .map(|&slot| {
+                                    let y = moe.experts[ids[slot] as usize].forward(h)?;
+                                    Ok((slot, y))
+                                })
+                                .collect::<Result<Vec<_>>>()?
+                        }
                         None => Vec::with_capacity(t2_hits.len()),
                     };
                     let t3 = std::time::Instant::now();
-                    let rows = Tensor::cat(&t2_outs, 0)?;
+                    let rows = match grouped {
+                        Some(g) => g,
+                        None if t2_outs.len() == 1 => t2_outs[0].clone(),
+                        None => Tensor::cat(&t2_outs, 0)?,
+                    };
                     let rows = crate::moe::on_device(&rows, &Device::Cpu)?;
-                    let mut start = 0usize;
-                    for (i, (slot, _)) in t2_hits.iter().enumerate() {
-                        let n = t2_outs[i].dim(0)?;
-                        combined.push((*slot, rows.narrow(0, start, n)?));
-                        start += n;
+                    if t2_hits.len() == 1 && rows.dim(0)? == 1 {
+                        combined.push((t2_hits[0].0, rows.into_owned()));
+                    } else if !t2_outs.is_empty() {
+                        let mut start = 0usize;
+                        for (i, (slot, _)) in t2_hits.iter().enumerate() {
+                            let n = t2_outs[i].dim(0)?;
+                            combined.push((*slot, rows.narrow(0, start, n)?));
+                            start += n;
+                        }
+                    } else {
+                        for (i, (slot, _)) in t2_hits.iter().enumerate() {
+                            combined.push((*slot, rows.narrow(0, i, 1)?));
+                        }
                     }
                     let t4 = std::time::Instant::now();
                     if !draft {

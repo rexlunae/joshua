@@ -319,13 +319,16 @@ pub(crate) fn options(
         .apply(&mut options)
         .map_err(ApiError::bad_request)?;
     options.constraint = constraint;
-    if let Some(selected) = adapter {
-        selected.apply(&mut options);
-    }
-    crate::server::prepare_generation_options(engine, &mut options)?;
     let key = body.get("prompt_cache_key").and_then(Value::as_str);
-    options.cache_scope = Some(crate::affinity::cache_scope(headers, None, key));
-    engine.validate_options(&options).map_err(ApiError::from)?;
+    crate::server::finalize_generation_options(
+        engine,
+        &mut options,
+        adapter,
+        Some(headers),
+        false,
+        key,
+        true,
+    )?;
     Ok(options)
 }
 
