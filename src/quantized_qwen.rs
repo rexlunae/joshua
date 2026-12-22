@@ -1566,7 +1566,7 @@ impl Moe {
         let (b, seq_len, h) = xs.dims3()?;
         let n_tokens = b * seq_len;
         let x2 = xs.reshape((n_tokens, h))?;
-        let (topk_idx, weights) = self.route(&x2)?;
+        let (topk_idx, weights) = self.route(&x2, verify)?;
         // dispatch already drains the routed ids to the host for its own
         // bucketing; reuse them for the hot-expert cache instead of a second
         // device-to-host sync (which would cost a synchronization per layer
@@ -1580,9 +1580,9 @@ impl Moe {
 
     /// Router logits → scores → top-k ids and their weights (see
     /// [`crate::moe::route`]).
-    fn route(&self, x2: &Tensor) -> Result<(Tensor, Tensor)> {
+    fn route(&self, x2: &Tensor, verify: bool) -> Result<(Tensor, Tensor)> {
         let scores = self.gating.scores(&x2.matmul(&self.gate_t)?)?; // [n_tokens, n_expert]
-        let resident = self.resident_predicate();
+        let resident = self.resident_predicate(x2.dim(0)?, verify);
         crate::moe::route_cached(
             &scores,
             self.gate_bias.as_ref(),
@@ -1595,17 +1595,35 @@ impl Moe {
     }
 
     /// "Is expert `e` resident on the device" for cache-aware routing: the
-    /// cache that [`Self::dispatch`] actually runs hits from (the shared
-    /// Qwen4 CUDA gate/up cache when attached, else the generic pool).
-    fn resident_predicate(&self) -> Option<Box<dyn Fn(u32) -> bool + '_>> {
+    /// cache that [`Self::dispatch`] will run hits from for this batch.
+    /// With the shared Qwen4 CUDA gate/up cache attached that is the cache
+    /// when dispatch consults it ([`Self::gate_up_dispatch`]) and nothing
+    /// otherwise (those rows run on the host whatever is routed); else the
+    /// generic pool.
+    fn resident_predicate(&self, _n_tokens: usize, _verify: bool) -> Option<Box<dyn Fn(u32) -> bool + '_>> {
         let layer = self.layer;
         #[cfg(feature = "cuda")]
-        if let Some(cache) = &self.gate_up_cache {
+        if self.gate_up_cache.is_some() {
+            let cache = self.gate_up_dispatch(_n_tokens, _verify)?;
             return Some(Box::new(move |e: u32| cache.contains(layer, e)));
         }
         self.residency
             .as_ref()
             .map(|pool| Box::new(move |e: u32| pool.contains(layer, e)) as Box<dyn Fn(u32) -> bool + '_>)
+    }
+
+    /// The shared CUDA gate/up cache when [`Self::dispatch`] runs this batch
+    /// through it: a single decode row on the parallel host-decode path, or
+    /// a speculative verification block with full slots.
+    #[cfg(feature = "cuda")]
+    fn gate_up_dispatch(&self, n_tokens: usize, verify: bool) -> Option<&Arc<cuda::GateUpCache>> {
+        if crate::activation_trace::enabled() {
+            return None;
+        }
+        let cache = self.gate_up_cache.as_ref()?;
+        let decode = n_tokens == 1 && self.parallel_decode;
+        let verify = verify && (2..=crate::speculative::MAX_MTP_DRAFT + 1).contains(&n_tokens) && cache.full;
+        (decode || verify).then_some(cache)
     }
 
     /// Run each selected expert over its routed tokens and accumulate the
@@ -1625,10 +1643,8 @@ impl Moe {
     ) -> Result<(Tensor, Vec<u32>)> {
         let _p = prof::Phase::start(&prof::EXPERTS);
         #[cfg(feature = "cuda")]
-        if _verify && (2..=crate::speculative::MAX_MTP_DRAFT + 1).contains(&n_tokens)
-            && !crate::activation_trace::enabled()
-        {
-            if let Some(cache) = self.gate_up_cache.as_ref().filter(|c| c.full) {
+        if n_tokens > 1 {
+            if let Some(cache) = self.gate_up_dispatch(n_tokens, _verify) {
                 return cache.verify(self, x2, topk_idx, weights);
             }
         }
@@ -3455,7 +3471,7 @@ mod tests {
         let dev = Device::Cpu;
         let moe = tiny_moe(&dev, true)?;
         let xs = Tensor::randn(0f32, 1f32, (1, 3, 8), &dev)?;
-        let (_, weights) = moe.route(&xs.reshape((3, 8))?)?;
+        let (_, weights) = moe.route(&xs.reshape((3, 8))?, false)?;
         let sums: Vec<f32> = weights.sum_keepdim(D::Minus1)?.flatten_all()?.to_vec1()?;
         for s in sums {
             assert!((s - 1.0).abs() < 1e-4, "routing weights must sum to 1, got {s}");
