@@ -2921,6 +2921,22 @@ impl Moe {
         routed_ids.sort_unstable();
         routed_ids.dedup();
 
+        // A cached-experts draft pass (see `crate::moe::CachedDraftScope`):
+        // keep only the routes whose expert is already in fast memory,
+        // rescaled to the row's total weight, and run them as a read-only
+        // pass that uploads, stages and seeds nothing.
+        let draft = n_tokens == 1 && crate::moe::cached_draft();
+        let (per_expert, decode, ctx) = if draft {
+            let kept = crate::moe::cached_routes(&ids[..k], &wts[..k], |e| self.draft_cached(e));
+            let mut buckets = vec![Vec::new(); self.experts.len()];
+            for (e, w) in kept {
+                buckets[e as usize].push((0u32, w));
+            }
+            (buckets, false, DispatchCtx { seed_prefill: false, ..ctx })
+        } else {
+            (per_expert, decode, ctx)
+        };
+
         let y = match &self.device_pool {
             Some(pool) => self.dispatch_pooled(
                 pool,
@@ -2944,12 +2960,28 @@ impl Moe {
                 let active: Vec<usize> = (0..self.experts.len())
                     .filter(|e| !per_expert[*e].is_empty())
                     .collect();
-                self.host_or_staged(&x2, &per_expert, &active, n_tokens, h, decode, &routed_ids)?
+                let seed: &[u32] = if draft { &[] } else { &routed_ids };
+                self.host_or_staged(&x2, &per_expert, &active, n_tokens, h, decode, seed)?
             }
         };
         // …and hand the block's output back to the model's device.
         let y = crate::moe::on_device(&y, &out_device)?.into_owned();
         Ok((y, routed_ids))
+    }
+
+    /// Whether routed expert `e` is cached for a cached-experts draft pass:
+    /// resident in the device pool when there is one; otherwise every expert
+    /// on an accelerator, and on the host those whose pages are all in RAM.
+    fn draft_cached(&self, e: usize) -> bool {
+        match &self.device_pool {
+            Some(pool) => {
+                pool.pool.admits(self.layer, e as u32) && pool.pool.contains(self.layer, e as u32)
+            }
+            None if !self.expert_device.is_cpu() => true,
+            None => crate::moe::host_expert_cached(
+                self.experts.get(e).and_then(|m| m.prefetch.as_ref()),
+            ),
+        }
     }
 
     /// Run the routed experts `active` over their token buckets on the host
@@ -4890,6 +4922,59 @@ impl ModelWeights {
         Ok(())
     }
 
+    /// Draft up to `n` tokens after `next`, the token about to be fed at
+    /// `pos`, by running this model with only its cached routed experts (see
+    /// [`crate::moe::CachedDraftScope`]); the full model verifies them, so
+    /// output is unchanged.  Greedy picks.
+    ///
+    /// Leaves the session as it was: every layer's sliding window and
+    /// compressor states are copied before the first draft pass and put back
+    /// after the last (what a prefix checkpoint holds), and the history is cut
+    /// back to `pos`.  Empty when `pos` is not the fed length or nothing has
+    /// been fed yet.
+    pub fn cached_draft(&mut self, next: u32, pos: usize, n: usize) -> Result<Vec<u32>> {
+        if n == 0 || pos == 0 || pos != self.history.len() {
+            return Ok(Vec::new());
+        }
+        let mut saved = Vec::with_capacity(self.kv.len());
+        for state in &self.kv {
+            let Some(swa) = state.swa.as_ref() else {
+                return Ok(Vec::new());
+            };
+            saved.push(PrefixLayerState {
+                swa: swa.clone(),
+                comp_state: state.comp_state.clone(),
+                lid_state: state.lid_state.clone(),
+            });
+        }
+        // A pending verification pass describes the state about to change.
+        self.verify = None;
+        let device = self.shared.tok_embeddings.lookup_device();
+        let mut picks = Vec::with_capacity(n);
+        let drafted = {
+            let _scope = crate::moe::CachedDraftScope::enter();
+            let mut tok = next;
+            (|| -> Result<()> {
+                for d in 0..n {
+                    let input = Tensor::new(&[tok], &device)?.unsqueeze(0)?;
+                    let logits = self.forward_inner(&input, pos + d, 1, true)?;
+                    tok = logits.flatten_all()?.argmax(0)?.to_scalar::<u32>()?;
+                    picks.push(tok);
+                }
+                Ok(())
+            })()
+        };
+        for (state, memory) in self.kv.iter_mut().zip(saved) {
+            state.swa = Some(memory.swa);
+            state.comp_state = memory.comp_state;
+            state.lid_state = memory.lid_state;
+            state.capture = None;
+        }
+        self.history.truncate(pos);
+        drafted?;
+        Ok(picks)
+    }
+
     /// The longest prefix of at most `keep` tokens this session can resume
     /// from: `keep` itself inside a pending verification pass or when that
     /// many tokens are already cached, else the latest prefix checkpoint at
@@ -5033,15 +5118,20 @@ impl ModelWeights {
         // before the layer loop so the prefetch has a full step of compute
         // to stream in behind.  The per-token routing recorded below feeds
         // the counters.
-        let step = self.hot_experts.begin_step(seq_len == 1);
-        if self.hot_experts.refresh_due(seq_len == 1) {
+        // A cached-experts draft pass (see `ModelWeights::cached_draft`) is not
+        // a decode step: it steers neither the hot set, the prefetch nor the
+        // device pool, and its routing is not recorded.
+        let draft = crate::moe::cached_draft();
+        let decode_step = seq_len == 1 && !draft;
+        let step = self.hot_experts.begin_step(decode_step);
+        if self.hot_experts.refresh_due(decode_step) {
             let hot = self.hot_experts.refresh();
             self.shared.residency.replace_hot_set(&hot);
             for (l, e) in hot {
                 self.shared.residency.acquire(l, e);
             }
         }
-        if seq_len == 1 && step.is_multiple_of(crate::hot_experts::REFRESH_STEPS) {
+        if decode_step && step.is_multiple_of(crate::hot_experts::REFRESH_STEPS) {
             self.log_device_cache(step);
         }
 
@@ -5055,7 +5145,7 @@ impl ModelWeights {
         // no head start.  Mispredictions are cheap: the advice call is
         // idempotent and best-effort, and the dispatch-level prefetch still
         // covers whatever was missed.
-        if seq_len == 1 {
+        if decode_step {
             self.prefetch_speculative();
         }
 
@@ -5106,8 +5196,10 @@ impl ModelWeights {
             }
             let t_moe = std::time::Instant::now();
             let (h, routed_ids) = layer.ffn.forward(&ffn_in.h, input, ctx.clone())?;
-            last_routed[i] = routed_ids;
-            self.hot_experts.record(i, &last_routed[i], step);
+            if !draft {
+                last_routed[i] = routed_ids;
+                self.hot_experts.record(i, &last_routed[i], step);
+            }
             stream = ffn_in.finish(&h, self.shared.cfg.v41)?;
             if let Some((_, m, _)) = prof.as_mut() {
                 m.push(t_moe.elapsed().as_secs_f64());

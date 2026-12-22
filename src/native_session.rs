@@ -699,17 +699,26 @@ impl<W: LayerStack> Session<W> {
     /// position of the first input token.  Returns the last position's
     /// logits, `[1, vocab]`.
     pub fn forward(&mut self, input: &Tensor, offset: usize) -> Result<Tensor> {
-        self.forward_impl(input, offset, false)
+        self.forward_impl(input, offset, false, false)
     }
 
     /// [`Self::forward`], returning the logits of **every** input position,
     /// `[1, seq_len, vocab]` — the speculative-decoding verification pass,
     /// which scores a whole draft in one step (see [`crate::speculative`]).
     pub fn forward_all_logits(&mut self, input: &Tensor, offset: usize) -> Result<Tensor> {
-        self.forward_impl(input, offset, true)
+        self.forward_impl(input, offset, true, false)
     }
 
-    fn forward_impl(&mut self, input: &Tensor, offset: usize, all_logits: bool) -> Result<Tensor> {
+    /// `draft`: a cached-experts draft pass (see [`Self::cached_draft`]),
+    /// which leaves the routing record and the hot-expert cadence alone, so
+    /// the drafts' experts never steer what the cache keeps.
+    fn forward_impl(
+        &mut self,
+        input: &Tensor,
+        offset: usize,
+        all_logits: bool,
+        draft: bool,
+    ) -> Result<Tensor> {
         let (_b, seq_len) = input.dims2()?;
         // A verification pass is a (multi-token) decode step, not a prefill:
         // it advances the hot-expert cadence like a single-token step.
@@ -742,8 +751,8 @@ impl<W: LayerStack> Session<W> {
         // pages, so the common routing path stays resident instead of
         // faulting from disk each step.  Runs before the layer loop so the
         // prefetch has a full step of compute to stream in behind.
-        let step = self.hot_experts.begin_step(decode);
-        if self.hot_experts.refresh_due(decode) {
+        let step = (!draft).then(|| self.hot_experts.begin_step(decode));
+        if !draft && self.hot_experts.refresh_due(decode) {
             let hot = self.hot_experts.refresh();
             // Members that left the frequency window must become evictable.
             w.residency().replace_hot_set(&hot);
@@ -758,7 +767,7 @@ impl<W: LayerStack> Session<W> {
         // pages `l` layers of compute to stream in behind, instead of faulting
         // one 4 KiB page at a time inside the expert matmul.  A wrong guess
         // costs only the advice call (`deepseek4` does the same).
-        if decode && self.predict_experts {
+        if decode && self.predict_experts && !draft {
             for (l, ids) in self.last_routed.iter().enumerate() {
                 for &e in ids {
                     w.residency().prefetch_hint(l as u32, e);
@@ -785,13 +794,18 @@ impl<W: LayerStack> Session<W> {
         }
         // The fused kernel knows nothing of LoRA deltas: an adapter set takes
         // the layer-by-layer path.
-        if seq_len == 1 && !all_logits && self.mtp.is_none() && self.lora.is_none() {
+        if seq_len == 1 && !all_logits && !draft && self.mtp.is_none() && self.lora.is_none() {
             if let Some(logits) = w.fused_decode(&mut self.state, &xs, offset)? {
                 return Ok(logits);
             }
         }
         for l in 0..self.state.len() {
             let (out, routed) = w.layer(l, &mut self.state, &xs, &layer_input)?;
+            let Some(step) = step else {
+                // A draft pass records nothing.
+                xs = out;
+                continue;
+            };
             self.hot_experts.record(l, &routed, step);
             if self.predict_experts {
                 record_last_routed(&mut self.last_routed[l], &routed, seq_len);
@@ -950,6 +964,55 @@ impl<W: LayerStack> Session<W> {
         }
         W::truncate_state(&mut m.state, pos)?;
         Tensor::cat(&picks, 0)?.to_vec1::<u32>()
+    }
+
+    /// Draft up to `n` tokens after `next`, the token about to be fed at
+    /// `pos`, by running the model itself with **only its cached routed
+    /// experts** (see [`crate::moe::CachedDraftScope`]): each draft pass
+    /// skips the experts that would have to come from slow memory, so it
+    /// costs a fraction of a full step, and the full model's verification
+    /// pass decides which drafts stand, so output is unchanged.  Greedy
+    /// picks.
+    ///
+    /// Leaves the session exactly as it was: every layer is cut back to
+    /// `pos` and its running state (recurrent matrices, conv windows)
+    /// restored from a copy taken before the first draft pass — the same
+    /// copy a prefix checkpoint holds.  Empty when `pos` is not the fed
+    /// length or MTP is on (its block would advance with the drafts).
+    pub fn cached_draft(&mut self, next: u32, pos: usize, n: usize) -> Result<Vec<u32>> {
+        if n == 0 || self.mtp.is_some() || (self.weights.wants_tokens() && self.tokens.len() != pos) {
+            return Ok(Vec::new());
+        }
+        // A pending verification pass refers to the state the drafts are about
+        // to overwrite; the engine has finished with it by now.
+        self.discard_verify();
+        let saved: Vec<Option<W::Checkpoint>> = self.state.iter().map(W::checkpoint_state).collect();
+        let device = self.input_device();
+        let mut picks = Vec::with_capacity(n);
+        let drafted = {
+            let _scope = crate::moe::CachedDraftScope::enter();
+            let mut tok = next;
+            (|| -> Result<()> {
+                for d in 0..n {
+                    let input = Tensor::new(&[tok], &device)?.unsqueeze(0)?;
+                    let logits = self.forward_impl(&input, pos + d, false, true)?;
+                    tok = logits.flatten_all()?.argmax(0)?.to_scalar::<u32>()?;
+                    picks.push(tok);
+                }
+                Ok(())
+            })()
+        };
+        // Roll back whether or not every pass succeeded.
+        for (s, cp) in self.state.iter_mut().zip(&saved) {
+            W::clear_verify(s);
+            W::truncate_state(s, pos)?;
+            if let Some(cp) = cp {
+                W::restore_checkpoint(s, cp)?;
+            }
+        }
+        self.tokens.truncate(pos);
+        drafted?;
+        Ok(picks)
     }
 
     /// Set the routing-frequency hot-expert cache budget (experts kept

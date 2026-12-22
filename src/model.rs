@@ -1289,6 +1289,31 @@ impl QuantizedModel {
         session!(self, m => m.mtp_draft(next, pos, n), _ => Ok(Vec::new()))
     }
 
+    /// Whether [`Self::cached_draft`] can draft for this model: a MoE loader
+    /// whose routed-expert dispatch honours
+    /// [`crate::moe::CachedDraftScope`] and that can roll its drafts back.
+    pub fn supports_cached_draft(&self) -> bool {
+        match self {
+            Self::Qwen(m) => crate::native_session::LayerStack::n_expert(m.weights()) > 0,
+            Self::DeepSeek2(m) => crate::native_session::LayerStack::n_expert(m.weights()) > 0,
+            Self::DeepSeek4(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Up to `n` drafts after `next`, the token about to be fed at `pos`,
+    /// from this model run with only its cached routed experts (see
+    /// [`crate::native_session::Session::cached_draft`]); empty where
+    /// [`Self::supports_cached_draft`] does not hold.
+    pub fn cached_draft(&mut self, next: u32, pos: usize, n: usize) -> Result<Vec<u32>> {
+        match self {
+            Self::Qwen(m) => m.cached_draft(next, pos, n),
+            Self::DeepSeek2(m) => m.cached_draft(next, pos, n),
+            Self::DeepSeek4(m) => m.cached_draft(next, pos, n),
+            _ => Ok(Vec::new()),
+        }
+    }
+
     /// Set how many prefix checkpoints a session of a recurrent model keeps
     /// (`0` turns them off); see
     /// [`crate::native_session::Session::set_prefix_checkpoints`].  Other

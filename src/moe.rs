@@ -615,6 +615,128 @@ pub(crate) fn dispatch_decode_rows(
     Ok((y, ids))
 }
 
+// ─── Cached-experts drafting ─────────────────────────────────────────────────
+
+thread_local! {
+    /// Whether this thread is running a cached-experts draft pass (see
+    /// [`CachedDraftScope`]).
+    static CACHED_DRAFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the forward passes run while it lives as **cached-experts draft
+/// passes**: every routed MoE block that honours it runs only the experts it
+/// already holds in fast memory and drops the rest (see
+/// [`dispatch_cached_decode`]).  The draft tokens such a pass proposes are
+/// verified by the full model, so this changes speed, never output.
+///
+/// A thread-local rather than a parameter so the flag reaches the MoE blocks
+/// without threading a new argument through every loader's layer stack; a
+/// session's forward pass runs its MoE dispatch on the calling thread.
+/// Scopes nest: dropping one restores the previous value.
+#[must_use = "the scope ends when the guard drops"]
+pub struct CachedDraftScope {
+    prev: bool,
+}
+
+impl CachedDraftScope {
+    /// Start a cached-experts draft scope on this thread.
+    pub fn enter() -> Self {
+        Self {
+            prev: CACHED_DRAFT.with(|c| c.replace(true)),
+        }
+    }
+}
+
+impl Drop for CachedDraftScope {
+    fn drop(&mut self) {
+        CACHED_DRAFT.with(|c| c.set(self.prev));
+    }
+}
+
+/// Whether the current forward pass is a cached-experts draft pass.
+pub fn cached_draft() -> bool {
+    CACHED_DRAFT.with(|c| c.get())
+}
+
+/// Whether an expert whose host weights are `handles` counts as cached for a
+/// draft pass on a model with no device expert cache: every page of it is in
+/// RAM now, so running it costs compute but no disk read.  An expert with no
+/// probe-able mapping (read into owned memory, or a platform without
+/// `mincore`) is in RAM by construction.
+pub fn host_expert_cached(handles: Option<&crate::residency::ExpertHandles>) -> bool {
+    match handles.and_then(|h| h.resident_pages()) {
+        Some((resident, total)) => resident == total,
+        None => true,
+    }
+}
+
+/// Test hook: while set, a cached-experts draft pass treats **no** expert as
+/// cached, so its drafts come from the shared experts and residual alone and
+/// the verification pass rejects most of them — the rollback path a real
+/// partial cache exercises.  Never set outside tests.
+#[doc(hidden)]
+pub static CACHED_DRAFT_DROP_ALL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Keep the routes of one decode row whose expert is `cached`, rescaled so
+/// their weights still sum to what the whole row's did.  Returns the kept
+/// `(expert, weight)` pairs in route order; empty when none is cached.
+pub fn cached_routes(ids: &[u32], weights: &[f32], cached: impl Fn(usize) -> bool) -> Vec<(u32, f32)> {
+    let total: f32 = weights.iter().sum();
+    let drop_all = CACHED_DRAFT_DROP_ALL.load(std::sync::atomic::Ordering::Relaxed);
+    let cached = |e: usize| !drop_all && cached(e);
+    let kept: Vec<(u32, f32)> = ids
+        .iter()
+        .zip(weights)
+        .filter(|(&e, _)| cached(e as usize))
+        .map(|(&e, &w)| (e, w))
+        .collect();
+    let kept_sum: f32 = kept.iter().map(|(_, w)| w).sum();
+    if kept.is_empty() || !(kept_sum.is_finite() && kept_sum > 0.0) || !total.is_finite() {
+        return kept;
+    }
+    let scale = total / kept_sum;
+    kept.into_iter().map(|(e, w)| (e, w * scale)).collect()
+}
+
+/// The routed MoE block of one decode row in a cached-experts draft pass:
+/// only the routes [`cached_routes`] keeps run (through `fwd`, which runs the
+/// expert's fast form), and the block's output is their rescaled weighted sum
+/// — zeros when none of the row's experts is cached, leaving the shared
+/// expert (if any) and the residual to carry the step.  Returns the output on
+/// `x2`'s device plus the ids that ran.
+pub fn dispatch_cached_decode(
+    arch: &str,
+    n_experts: usize,
+    x2: &Tensor,
+    topk_idx: &Tensor,
+    weights: &Tensor,
+    cached: impl Fn(usize) -> bool,
+    fwd: impl Fn(usize, &Tensor) -> Result<Tensor>,
+) -> Result<(Tensor, Vec<u32>)> {
+    let ids: Vec<u32> = topk_idx.flatten_all()?.to_vec1()?;
+    let w: Vec<f32> = weights.flatten_all()?.to_dtype(DType::F32)?.to_vec1()?;
+    for (s, &e) in ids.iter().enumerate() {
+        check_expert_id(arch, e as usize, n_experts, 0, s)?;
+    }
+    let kept = cached_routes(&ids, &w, cached);
+    let h = x2.dim(1)?;
+    let mut y: Option<Tensor> = None;
+    for &(e, wt) in &kept {
+        let out = fwd(e as usize, x2)?;
+        let out = on_device(&out, x2.device())?.affine(wt as f64, 0.0)?;
+        y = Some(match y {
+            Some(acc) => (acc + out)?,
+            None => out,
+        });
+    }
+    let y = match y {
+        Some(y) => y,
+        None => Tensor::zeros((1, h), x2.dtype(), x2.device())?,
+    };
+    Ok((y, kept.into_iter().map(|(e, _)| e).collect()))
+}
+
 // ─── Stacked expert tensors ──────────────────────────────────────────────────
 
 /// One expert borrowed in place from the model mapping: the quantized
@@ -1119,6 +1241,65 @@ mod tests {
 
     /// A router id past the expert count is an error naming the token and
     /// slot, on both paths.
+    #[test]
+    fn cached_routes_rescale_to_the_row_total() {
+        let kept = cached_routes(&[3, 5, 7], &[0.5, 0.3, 0.2], |e| e != 5);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].0, 3);
+        assert_eq!(kept[1].0, 7);
+        assert!((kept[0].1 - 0.5 / 0.7).abs() < 1e-6);
+        assert!((kept[1].1 - 0.2 / 0.7).abs() < 1e-6);
+        // Unnormalized rows keep their own total.
+        let kept = cached_routes(&[1, 2], &[2.0, 1.0], |e| e == 1);
+        assert_eq!(kept, vec![(1, 3.0)]);
+        assert!(cached_routes(&[1, 2], &[0.6, 0.4], |_| false).is_empty());
+    }
+
+    #[test]
+    fn cached_draft_scope_nests_and_restores() {
+        assert!(!cached_draft());
+        {
+            let _outer = CachedDraftScope::enter();
+            assert!(cached_draft());
+            {
+                let _inner = CachedDraftScope::enter();
+                assert!(cached_draft());
+            }
+            assert!(cached_draft());
+        }
+        assert!(!cached_draft());
+    }
+
+    #[test]
+    fn cached_decode_runs_only_cached_experts() -> Result<()> {
+        let dev = Device::Cpu;
+        let ex = experts(4, 3)?;
+        let x = Tensor::new(&[[0.5f32, -1.0, 2.0]], &dev)?;
+        let idx = Tensor::new(&[[2u32, 0]], &dev)?;
+        let w = Tensor::new(&[[0.25f32, 0.75]], &dev)?;
+        // Only expert 2 cached: its output carries the whole row weight.
+        let (y, ran) = dispatch_cached_decode("test", 4, &x, &idx, &w, |e| e == 2, |e, x| ex[e].forward(x))?;
+        assert_eq!(ran, vec![2]);
+        let want = ex[2].forward(&x)?;
+        let (a, b): (Vec<f32>, Vec<f32>) = (y.flatten_all()?.to_vec1()?, want.flatten_all()?.to_vec1()?);
+        for (a, b) in a.iter().zip(&b) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+        // All cached: the plain decode dispatch.
+        let (y, _) = dispatch_cached_decode("test", 4, &x, &idx, &w, |_| true, |e, x| ex[e].forward(x))?;
+        let (want, _) = dispatch_decode("test", &ex, &dev, &x, &idx, &w, 2)?;
+        let (a, b): (Vec<f32>, Vec<f32>) = (y.flatten_all()?.to_vec1()?, want.flatten_all()?.to_vec1()?);
+        for (a, b) in a.iter().zip(&b) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+        // None cached: zeros.
+        let (y, ran) = dispatch_cached_decode("test", 4, &x, &idx, &w, |_| false, |e, x| ex[e].forward(x))?;
+        assert!(ran.is_empty());
+        assert_eq!(y.dims(), &[1, 3]);
+        assert!(y.flatten_all()?.to_vec1::<f32>()?.iter().all(|v| *v == 0.0));
+        Ok(())
+    }
+
     #[test]
     fn out_of_range_expert_is_an_error() -> Result<()> {
         let ex = experts(2, 8)?;

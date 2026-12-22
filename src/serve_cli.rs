@@ -435,6 +435,23 @@ pub struct ModelLoadArgs {
         hide_default_value = true
     )]
     pub mtp: usize,
+    /// Cached-experts drafting: draft up to N tokens per step (at most 8)
+    /// by running this model with only the routed experts it already holds
+    /// in fast memory (the VRAM expert cache, or on a host-only model the
+    /// experts whose pages are in RAM), and verify them with the full model
+    /// in one forward pass.  Output is unchanged.  For MoE models larger than
+    /// VRAM or RAM, where a full step waits on expert reads a draft step
+    /// skips.  Applies to MoE models on the qwen, deepseek2 and deepseek4
+    /// loaders; --draft-model and --mtp take its place.  `0` (the default)
+    /// disables it.
+    #[arg(
+        help_heading = "Speculative decoding",
+        long,
+        env = "JOSHUA_DRAFT_CACHED",
+        default_value_t = 0,
+        hide_default_value = true
+    )]
+    pub draft_cached: usize,
     /// Draft-model speculative decoding: a small GGUF that shares this
     /// model's tokenizer (e.g. Qwen3-0.6B for a Qwen3 MoE) drafts up to
     /// --draft-max tokens per step, verified in one forward pass of this
@@ -565,6 +582,7 @@ impl ModelLoadArgs {
             .prefill_budget_ms(self.prefill_budget_ms)
             .speculative(speculative_config(self.speculative))
             .mtp(self.mtp)
+            .cached_draft(self.draft_cached)
             .draft_model(self.draft_model.clone())
             .draft_max(self.draft_max)
             .mlock_hot_weights(

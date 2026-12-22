@@ -808,6 +808,32 @@ impl Moe {
         weights: &Tensor,
         n_tokens: usize,
     ) -> Result<(Tensor, Vec<u32>)> {
+        if n_tokens == 1 && crate::moe::cached_draft() {
+            // A cached-experts draft pass (see `crate::moe::CachedDraftScope`):
+            // only the experts already in fast memory run.
+            let cached = |e: usize| match &self.residency {
+                Some(res) => res.contains(self.layer, e as u32),
+                None if !self.expert_device.is_cpu() => true,
+                None => crate::moe::host_expert_cached(
+                    self.experts.get(e).and_then(|m| m.prefetch.as_ref()),
+                ),
+            };
+            return crate::moe::dispatch_cached_decode(
+                self.arch,
+                self.experts.len(),
+                x2,
+                topk_idx,
+                weights,
+                cached,
+                |e, x| {
+                    let xe = crate::moe::on_device(x, &self.expert_device)?;
+                    match self.residency.as_ref().and_then(|r| r.peek(self.layer, e as u32)) {
+                        Some(dev) => dev.forward(&xe),
+                        None => self.experts[e].forward(&xe),
+                    }
+                },
+            );
+        }
         // Residency-aware per-expert forward: on a `DeviceResidency` hit run the
         // uploaded weights on the expert device; on a miss run the host form.
         // `None` residency keeps today's single-device path byte-for-byte.
