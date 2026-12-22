@@ -393,6 +393,9 @@ pub struct EngineOptions {
     /// Byte budget policy for the Tier-2 overflow VRAM expert cache
     /// (`--overflow-vram-expert-cache`).
     pub overflow_expert_cache: VramExpertCache,
+    /// Ordering between host RAM and the overflow GPU
+    /// (`--overflow-tier-order`).
+    pub overflow_tier_order: crate::placement::OverflowTierOrder,
     /// Tier-3 NVMe/SSD staging slab over the routed experts (`--ssd-expert-cache`):
     /// a bounded host-RAM slab that `pread(2)`-streams a hot subset of the
     /// routed experts off the SSD (see [`crate::residency::NvmeResidency`]).
@@ -735,6 +738,13 @@ impl EngineOptions {
         self
     }
 
+    /// Set ordering between host RAM and the overflow GPU.
+    /// See [`EngineOptions::overflow_tier_order`].
+    pub fn overflow_tier_order(mut self, order: crate::placement::OverflowTierOrder) -> Self {
+        self.overflow_tier_order = order;
+        self
+    }
+
     /// Set the cache-aware routing policy.  See
     /// [`EngineOptions::cache_aware_routing`].
     pub fn cache_aware_routing(mut self, setting: Option<crate::moe::cache_aware::CacheAwareRouting>) -> Self {
@@ -1046,9 +1056,9 @@ pub struct Engine {
     /// Separate accelerator hosting the VRAM expert cache when distinct from
     /// `dense_device` (see [`EngineOptions::device_expert_cache_backend`]).
     cache_device: Option<Device>,
-    /// Optional Tier-2 overflow VRAM expert cache `(device, budget_bytes)` on
-    /// a distinct physical GPU (see [`EngineOptions::overflow_expert_cache_backend`]).
-    overflow_cache: Option<(Device, u64)>,
+    /// Optional overflow VRAM expert cache spec on a distinct physical GPU
+    /// (see [`EngineOptions::overflow_expert_cache_backend`]).
+    overflow_cache: Option<crate::model::OverflowCacheSpec>,
     /// The Tier-3 `--ssd-expert-cache` policy the loader resolves into an NVMe
     /// staging-slab budget at load (see [`EngineOptions::ssd_expert_cache`]).
     ssd_expert_cache: crate::placement::SsdExpertCache,
@@ -3067,12 +3077,28 @@ impl Engine {
                     options.overflow_expert_cache,
                 )?;
                 if let Some(b) = ov_budget {
+                    let drop_host_pages = match std::env::var("JOSHUA_EXPERT_HOST_PAGES").as_deref() {
+                        Ok("keep") | Ok("0") => false,
+                        Ok("drop") | Ok("1") => true,
+                        _ => crate::placement::host_ram_overcommitted_for_experts(
+                            expert_bytes,
+                            device_expert_cache.unwrap_or(0),
+                            crate::placement::available_ram_bytes(),
+                        ),
+                    };
                     tracing::info!(
-                        "tier-2 overflow VRAM expert cache on {candidate:?}: {:.2} GiB (budget {:?}, free_measured={ov_free_measured})",
+                        "overflow VRAM expert cache on {candidate:?}: {:.2} GiB (budget {:?}, free_measured={ov_free_measured}, tier_order={:?}, drop_host_pages={drop_host_pages})",
                         b as f64 / 2f64.powi(30),
                         ov_budget_info.map(|v| format!("{:.2} GiB", v as f64 / 2f64.powi(30))),
+                        options.overflow_tier_order,
                     );
-                    Some((candidate, b))
+                    Some(crate::model::OverflowCacheSpec {
+                        device: candidate,
+                        budget_bytes: b,
+                        tier_order: options.overflow_tier_order,
+                        drop_host_pages,
+                        skip_probe: options.skip_placement_bench.unwrap_or(false),
+                    })
                 } else {
                     if !overflow_capable {
                         tracing::warn!(
@@ -7714,7 +7740,7 @@ impl Engine {
         // Hand the loader the mapping so architectures Joshua implements
         // itself can borrow weights in place rather than copying them.
         let load = || {
-            QuantizedModel::from_gguf_mmap_placed_with_cache_devices(
+            QuantizedModel::from_gguf_mmap_placed_with_overflow_spec(
                 gguf,
                 &mut cursor,
                 &self.dense_device,
@@ -7724,7 +7750,7 @@ impl Engine {
                 self.n_ctx as usize,
                 self.device_expert_cache,
                 self.cache_device.as_ref(),
-                self.overflow_cache.as_ref().map(|(d, b)| (d, *b)),
+                self.overflow_cache.as_ref(),
                 self.engram_tier,
                 self.ssd_expert_cache,
                 extra_shards,

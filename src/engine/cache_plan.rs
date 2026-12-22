@@ -369,9 +369,18 @@ pub(super) fn expert_cache_diagnostics_json(
     model: &crate::model::QuantizedModel,
 ) -> Option<serde_json::Value> {
     let report = model.device_expert_cache()?;
-    let overflow = model
-        .overflow_expert_cache()
-        .map(|ov| tier_cache_diagnostics_json(&ov, model.overflow_split_timing()));
+    let overflow = model.overflow_expert_cache().map(|ov| {
+        let mut json = tier_cache_diagnostics_json(&ov, model.overflow_split_timing());
+        json["host_releases"] = serde_json::json!(ov.host_releases);
+        if let Some(info) = model.overflow_cache_info() {
+            json["tier_order"] = serde_json::json!(info.tier_order.as_str());
+            json["cpu_ram_us"] = serde_json::json!(info.cpu_ram_us);
+            json["overflow_gpu_us"] = serde_json::json!(info.overflow_gpu_us);
+            json["ram_hits"] = serde_json::json!(info.ram_hits);
+            json["drop_host_pages"] = serde_json::json!(info.drop_host_pages);
+        }
+        json
+    });
     let mut payload = tier_cache_diagnostics_json(&report, model.split_timing());
     payload["overflow"] = overflow.unwrap_or(serde_json::Value::Null);
     Some(payload)

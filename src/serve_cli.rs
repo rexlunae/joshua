@@ -147,6 +147,33 @@ impl From<HugePagesArg> for HugePages {
     }
 }
 
+/// CLI values for `--overflow-tier-order` (CLI form of
+/// [`crate::placement::OverflowTierOrder`]).
+#[derive(Debug, Clone, Copy, ValueEnum, Default, PartialEq, Eq)]
+pub enum OverflowTierOrderArg {
+    /// Probe one expert on host RAM vs the overflow GPU at load time and put
+    /// the faster tier first.
+    #[default]
+    Auto,
+    /// Always consult the overflow GPU before falling back to host RAM.
+    #[value(name = "before-ram")]
+    BeforeRam,
+    /// Check host RAM (`mincore`) first; consult the overflow GPU only when an
+    /// expert is not fully resident in host RAM.
+    #[value(name = "after-ram")]
+    AfterRam,
+}
+
+impl From<OverflowTierOrderArg> for crate::placement::OverflowTierOrder {
+    fn from(arg: OverflowTierOrderArg) -> Self {
+        match arg {
+            OverflowTierOrderArg::Auto => Self::Auto,
+            OverflowTierOrderArg::BeforeRam => Self::BeforeRam,
+            OverflowTierOrderArg::AfterRam => Self::AfterRam,
+        }
+    }
+}
+
 /// Values for `--mlock-hot-weights` (CLI form of [`MlockMode`]).
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum MlockArg {
@@ -431,6 +458,18 @@ pub struct ModelLoadArgs {
         default_value = "auto"
     )]
     pub overflow_vram_expert_cache: ExpertCacheSizeArg,
+    /// Ordering between host RAM and `--overflow-expert-cache-device`:
+    /// `auto` probes one expert at load time and puts the faster tier first;
+    /// `before-ram` always uses GPU-2 as Tier-2; `after-ram` checks host RAM
+    /// first and uses GPU-2 as Tier-3 ahead of disk.
+    #[arg(
+        help_heading = "Placement and caches",
+        long,
+        env = "JOSHUA_OVERFLOW_TIER_ORDER",
+        value_enum,
+        default_value = "auto"
+    )]
+    pub overflow_tier_order: OverflowTierOrderArg,
     /// Size the Tier-3 NVMe/SSD expert staging slab (`--ssd-expert-cache`):
     /// a bounded host-RAM slab that `pread(2)`-streams a hot subset of the
     /// routed experts off the SSD (see `NvmeResidency`).  `auto` derives the
@@ -687,6 +726,7 @@ impl ModelLoadArgs {
             .vram_expert_cache_backend(self.expert_cache_device.map(Into::into))
             .overflow_expert_cache_backend(self.overflow_expert_cache_device.map(|a| a.0))
             .overflow_expert_cache(overflow_vram_cache)
+            .overflow_tier_order(self.overflow_tier_order.into())
             .ssd_expert_cache(ssd_cache)
             .cache_aware_routing(self.cache_aware_routing.then(|| {
                 crate::moe::cache_aware::CacheAwareRouting {
@@ -2069,6 +2109,24 @@ mod tests {
         .load
         .engine_options(None);
         assert_eq!(disabled.overflow_expert_cache, VramExpertCache::Disabled);
+        assert_eq!(
+            disabled.overflow_tier_order,
+            crate::placement::OverflowTierOrder::Auto
+        );
+        for (flag, want) in [
+            ("auto", crate::placement::OverflowTierOrder::Auto),
+            ("before-ram", crate::placement::OverflowTierOrder::BeforeRam),
+            ("after-ram", crate::placement::OverflowTierOrder::AfterRam),
+        ] {
+            let parsed = parse_flags(
+                ["--model-dir", "/m", "--overflow-tier-order", flag],
+                false,
+            )
+            .unwrap()
+            .load
+            .engine_options(None);
+            assert_eq!(parsed.overflow_tier_order, want, "--overflow-tier-order {flag}");
+        }
     }
 
     #[test]
