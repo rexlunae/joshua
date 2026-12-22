@@ -1833,9 +1833,9 @@ impl Moe {
                 cache.contains(layer, e) || overflow.is_some_and(|t2| t2.pool.contains(layer, e))
             }));
         }
-        // Single-token decode and verification only: a prefill keeps exact
+        // Single-token decode and verification only: a prompt keeps exact
         // routing.
-        if _n_tokens > 1 && !_verify {
+        if crate::moe::prompt_pass(_n_tokens, _verify) {
             return None;
         }
         let overflow = self.overflow_cache.as_ref();
@@ -1889,7 +1889,11 @@ impl Moe {
             return self.dispatch_cached(x2, topk_idx, weights);
         }
         if let Some(cache) = &self.device_cache {
-            return self.dispatch_split(cache, x2, topk_idx, weights, n_tokens);
+            // A prompt stays on the host. A verification block is a decode
+            // step, so it keeps the cache.
+            if !crate::moe::prompt_pass(n_tokens, _verify) || crate::moe::split_prefill_on_device() {
+                return self.dispatch_split(cache, x2, topk_idx, weights, n_tokens);
+            }
         }
         if n_tokens == 1 {
             // One handoff per layer instead of three per expert. Indexed
@@ -4078,7 +4082,22 @@ mod tests {
 
         let xs = Tensor::randn(0f32, 1f32, (1, 4, 8), &dev)?; // [b, seq, h]
         let (a, _) = moe.forward(&xs, None, false)?;
-        let (b, _) = mixed.forward(&xs, None, false)?;
+        // A prompt chunk stays on the host and leaves the cache alone.
+        let (p, _) = mixed.forward(&xs, None, false)?;
+        let stats = res.stats();
+        assert_eq!((stats.hits, stats.misses), (0, 0), "prefill used the cache: {stats:?}");
+        assert_eq!(a.flatten_all()?.to_vec1::<f32>()?, p.flatten_all()?.to_vec1::<f32>()?);
+        // So do a one-token prompt tail and an all-position scoring pass.
+        {
+            let _prompt = crate::moe::PromptScope::enter();
+            mixed.forward(&xs.narrow(1, 0, 1)?, None, false)?;
+            mixed.forward(&xs, None, true)?;
+            let stats = res.stats();
+            assert_eq!((stats.hits, stats.misses), (0, 0), "prompt used the cache: {stats:?}");
+        }
+        // A verification block runs the cached experts from it.
+        let (b, _) = mixed.forward(&xs, None, true)?;
+        assert!(res.stats().hits > 0, "verification skipped the cache: {:?}", res.stats());
         let av = a.flatten_all()?.to_vec1::<f32>()?;
         let bv = b.flatten_all()?.to_vec1::<f32>()?;
         assert_eq!(av.len(), bv.len());

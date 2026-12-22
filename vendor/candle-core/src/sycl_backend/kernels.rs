@@ -680,6 +680,21 @@ pub fn qgemv_multirow(dtype: crate::quantized::GgmlDType) -> bool {
     !forced_v1 && matches!(dtype, Iq2Xxs | Q2K | Q4K | Q5K | Q6K)
 }
 
+/// Whether an `m`-row matvec takes `k_qgemv_mr` on this device.  Q4_K and
+/// Q6_K normally stay on the one-row kernel on the adapter Qwen's parity
+/// contract was validated on: it needs ordered 32-element FMA chunks and the
+/// 256-lane tree, and the multi-row dots accumulate in another order.
+/// `JOSHUA_SYCL_QGEMV=mr` takes the multi-row kernel there too (a measurement
+/// switch: outputs may differ by rounding).
+fn takes_qgemv_mr(c: &Ctx, dtype: crate::quantized::GgmlDType, m: usize) -> bool {
+    use crate::quantized::GgmlDType::{Q4K, Q6K};
+    static MR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let forced_mr = *MR.get_or_init(|| matches!(std::env::var("JOSHUA_SYCL_QGEMV"), Ok(s) if s.eq_ignore_ascii_case("mr")));
+    m <= QGEMV_MR_MAX_ROWS
+        && qgemv_multirow(dtype)
+        && (forced_mr || !(c.canonical_quantized && matches!(dtype, Q4K | Q6K)))
+}
+
 /// Output columns one `k_qgemv_mr` work-group handles: enough that every
 /// lane owns at least one 8-element group of its column (`K / 8` groups per
 /// column), capped at 8 so a group never spans more than 8 columns.
@@ -696,11 +711,7 @@ pub(crate) fn qgemv_mr_cols(k: usize, wg: usize) -> usize {
 #[allow(clippy::too_many_arguments)]
 pub fn run_qgemv(c: &Ctx, dtype: crate::quantized::GgmlDType, x: usize, w: usize, out: usize, m: usize, n: usize, k: usize, woff: u64, xoff: usize) -> Result<()> {
     check_block_k(k, dtype.block_size(), "qgemv")?;
-    // Qwen's B50 parity contract needs ordered 32-element FMA chunks and
-    // the 256-lane tree. The eight-element MR dots change accumulation
-    // order; only keep them on the legacy/unvalidated adapter path.
-    if m <= QGEMV_MR_MAX_ROWS && qgemv_multirow(dtype)
-        && !(c.canonical_quantized && matches!(dtype, crate::quantized::GgmlDType::Q4K | crate::quantized::GgmlDType::Q6K)) {
+    if takes_qgemv_mr(c, dtype, m) {
         let mut kn = c.kernel("k_qgemv_mr")?;
         let wg = kn.wg;
         let cols = qgemv_mr_cols(k, wg);
@@ -738,8 +749,7 @@ pub fn run_qgemv_grouped(c: &Ctx, dtype: crate::quantized::GgmlDType, x: usize, 
     to_i32(coff + g * m * n)?;
     to_i32(xoff + g.saturating_sub(1) * xstride + m * k)?;
     let pad = |i: usize| ws.get(i).copied().unwrap_or(ws[0]);
-    let mr = m <= QGEMV_MR_MAX_ROWS && qgemv_multirow(dtype)
-        && !(c.canonical_quantized && matches!(dtype, crate::quantized::GgmlDType::Q4K | crate::quantized::GgmlDType::Q6K));
+    let mr = takes_qgemv_mr(c, dtype, m);
     let mut kn = c.kernel(if mr { "k_qgemv_mr_g" } else { "k_qgemv_g" })?;
     let wg = kn.wg;
     kn.buf(x)?.buf(out)?.val(to_i32(n)?)?.val(to_i32(k)?)?.val(qtype_code(dtype))?;

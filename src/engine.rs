@@ -6266,6 +6266,7 @@ impl Engine {
         new_tokens: &[u32],
         base: usize,
     ) -> Result<Vec<f32>> {
+        let _prompt = crate::moe::PromptScope::enter();
         let mut last: Vec<f32> = Vec::new();
 
         // Layer-streaming prefill: sweep each layer once over all chunks,
@@ -10483,6 +10484,7 @@ fn score_window(
     device: &Device,
     on_rows: &mut dyn FnMut(usize, &[u32], &[Vec<f32>]),
 ) -> Result<usize> {
+    let _prompt = crate::moe::PromptScope::enter();
     let mut fed_to = 0;
     for slice in crate::ppl::slices(0, window.len(), crate::ppl::SCORE_ROWS_PER_PASS) {
         let fed = &window[slice.from..slice.to];
