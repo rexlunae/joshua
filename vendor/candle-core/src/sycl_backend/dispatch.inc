@@ -1103,6 +1103,82 @@
         });
         return;
     }
+    if (name == "k_qgemv_g") {
+        require(count == 27, "wrong kernel argument count");
+        auto a0 = arg<const float*>(args, count, 0);
+        auto a1 = arg<float*>(args, count, 1);
+        auto a2 = arg<int>(args, count, 2);
+        auto a3 = arg<int>(args, count, 3);
+        auto a4 = arg<int>(args, count, 4);
+        auto a5 = arg<int>(args, count, 5);
+        auto a6 = arg<int>(args, count, 6);
+        auto a7 = arg<int>(args, count, 7);
+        auto a8 = arg<int>(args, count, 8);
+        auto a9 = arg<int>(args, count, 9);
+        auto a10 = arg<int>(args, count, 10);
+        auto a11 = arg<const uchar*>(args, count, 11);
+        auto a12 = arg<const uchar*>(args, count, 12);
+        auto a13 = arg<const uchar*>(args, count, 13);
+        auto a14 = arg<const uchar*>(args, count, 14);
+        auto a15 = arg<const uchar*>(args, count, 15);
+        auto a16 = arg<const uchar*>(args, count, 16);
+        auto a17 = arg<const uchar*>(args, count, 17);
+        auto a18 = arg<const uchar*>(args, count, 18);
+        auto a19 = arg<uint64_t>(args, count, 19);
+        auto a20 = arg<uint64_t>(args, count, 20);
+        auto a21 = arg<uint64_t>(args, count, 21);
+        auto a22 = arg<uint64_t>(args, count, 22);
+        auto a23 = arg<uint64_t>(args, count, 23);
+        auto a24 = arg<uint64_t>(args, count, 24);
+        auto a25 = arg<uint64_t>(args, count, 25);
+        auto a26 = arg<uint64_t>(args, count, 26);
+        ctx.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint64_t, 1> local(sycl::range<1>((sizeof(float) * (REDUCTION_LANES) + 7) / 8), h);
+            h.parallel_for(sycl::nd_range<3>(global, local_size), [=](sycl::nd_item<3> item) {
+                auto scratch = reinterpret_cast<uchar*>(local.template get_multi_ptr<sycl::access::decorated::no>().get());
+                Kernels{item, scratch}.k_qgemv_g(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26);
+            });
+        });
+        return;
+    }
+    if (name == "k_qgemv_mr_g") {
+        require(count == 27, "wrong kernel argument count");
+        auto a0 = arg<const float*>(args, count, 0);
+        auto a1 = arg<float*>(args, count, 1);
+        auto a2 = arg<int>(args, count, 2);
+        auto a3 = arg<int>(args, count, 3);
+        auto a4 = arg<int>(args, count, 4);
+        auto a5 = arg<int>(args, count, 5);
+        auto a6 = arg<int>(args, count, 6);
+        auto a7 = arg<int>(args, count, 7);
+        auto a8 = arg<int>(args, count, 8);
+        auto a9 = arg<int>(args, count, 9);
+        auto a10 = arg<int>(args, count, 10);
+        auto a11 = arg<const uchar*>(args, count, 11);
+        auto a12 = arg<const uchar*>(args, count, 12);
+        auto a13 = arg<const uchar*>(args, count, 13);
+        auto a14 = arg<const uchar*>(args, count, 14);
+        auto a15 = arg<const uchar*>(args, count, 15);
+        auto a16 = arg<const uchar*>(args, count, 16);
+        auto a17 = arg<const uchar*>(args, count, 17);
+        auto a18 = arg<const uchar*>(args, count, 18);
+        auto a19 = arg<uint64_t>(args, count, 19);
+        auto a20 = arg<uint64_t>(args, count, 20);
+        auto a21 = arg<uint64_t>(args, count, 21);
+        auto a22 = arg<uint64_t>(args, count, 22);
+        auto a23 = arg<uint64_t>(args, count, 23);
+        auto a24 = arg<uint64_t>(args, count, 24);
+        auto a25 = arg<uint64_t>(args, count, 25);
+        auto a26 = arg<uint64_t>(args, count, 26);
+        ctx.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint64_t, 1> local(sycl::range<1>((sizeof(float) * (QGEMV_MR_MAX_ROWS * WG) + 7) / 8), h);
+            h.parallel_for(sycl::nd_range<3>(global, local_size), [=](sycl::nd_item<3> item) {
+                auto scratch = reinterpret_cast<uchar*>(local.template get_multi_ptr<sycl::access::decorated::no>().get());
+                Kernels{item, scratch}.k_qgemv_mr_g(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26);
+            });
+        });
+        return;
+    }
     if (name == "k_hgemv") {
         require(count == 10, "wrong kernel argument count");
         auto a0 = arg<const float*>(args, count, 0);

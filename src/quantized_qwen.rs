@@ -1532,6 +1532,45 @@ impl crate::moe::Expert for DeviceExpert {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         self.mlp.forward(xs)
     }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+}
+
+impl DeviceExpert {
+    /// A decode row through several cached experts in a few launches: the
+    /// gate and up projections of every expert as one grouped matvec each,
+    /// one SwiGLU over all of them, and one grouped down projection, instead
+    /// of five or so launches per expert. Row `g` of the `[G, hidden]` result
+    /// is bitwise what `experts[g].forward(x)` returns. `Ok(None)` when the
+    /// backend has no grouped matvec or the experts do not share one layout
+    /// (fused gate/up, another weight kind, mixed dtypes), or while
+    /// activations are being traced per expert.
+    fn forward_group(x: &Tensor, experts: &[&(dyn crate::moe::Expert + Send + Sync)]) -> Result<Option<Tensor>> {
+        if crate::activation_trace::enabled() || x.dim(0)? != 1 {
+            return Ok(None);
+        }
+        let (mut gates, mut ups, mut downs) = (Vec::new(), Vec::new(), Vec::new());
+        for e in experts {
+            let Some(d) = e.as_any().and_then(|a| a.downcast_ref::<DeviceExpert>()) else {
+                return Ok(None);
+            };
+            match (&d.mlp.gate, &d.mlp.up, &d.mlp.down) {
+                (Some(Weight::Candle(g)), Weight::Candle(u), Weight::Candle(dn)) => {
+                    gates.push(g);
+                    ups.push(u);
+                    downs.push(dn);
+                }
+                _ => return Ok(None),
+            }
+        }
+        let Some(gate) = QMatMul::grouped_matvec(&gates, x, true)? else { return Ok(None) };
+        let Some(up) = QMatMul::grouped_matvec(&ups, x, true)? else { return Ok(None) };
+        // The per-expert path's activation on a device row: `silu(gate) * up`.
+        let act = (silu(&gate)? * up)?;
+        QMatMul::grouped_matvec(&downs, &act, false)
+    }
 }
 
 /// The bounded VRAM expert cache shared by every MoE block of a model whose
@@ -1862,6 +1901,7 @@ impl Moe {
             lookup: &lookup,
             timing: Some(&cache.timing),
             device_worker: cache.device_worker.as_deref(),
+            group: Some(std::sync::Arc::new(DeviceExpert::forward_group)),
         };
         if n_tokens > 1 {
             return crate::moe::dispatch_prefill_split(

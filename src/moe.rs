@@ -392,6 +392,37 @@ pub fn on_device<'a>(x: &'a Tensor, device: &Device) -> Result<Cow<'a, Tensor>> 
 pub trait Expert {
     /// Run the expert over `xs` (`[n, hidden]` → `[n, hidden]`).
     fn forward(&self, xs: &Tensor) -> Result<Tensor>;
+
+    /// The concrete expert, for a [`GroupForward`] that runs several of one
+    /// loader's experts together. `None` (the default) keeps the expert out
+    /// of any group.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+}
+
+/// Runs several device experts over one row in a few launches instead of a
+/// few per expert: `[1, hidden]` in, `[G, hidden]` out, row `g` bitwise what
+/// `experts[g].forward` returns. `Ok(None)` when it cannot (the experts are
+/// not all of its kind, the backend has no grouped kernels), and the split
+/// dispatch then runs the experts one by one.
+pub type GroupForward =
+    Arc<dyn Fn(&Tensor, &[&(dyn Expert + Send + Sync)]) -> Result<Option<Tensor>> + Send + Sync>;
+
+/// The device experts of one decode row, grouped when `group` can, otherwise
+/// one by one; one output row per expert.
+fn forward_device_row(
+    x: &Tensor,
+    experts: &[Arc<dyn Expert + Send + Sync>],
+    group: Option<&GroupForward>,
+) -> Result<Vec<Tensor>> {
+    if let (Some(group), true) = (group, experts.len() > 1) {
+        let refs: Vec<&(dyn Expert + Send + Sync)> = experts.iter().map(|e| e.as_ref()).collect();
+        if let Some(rows) = group(x, &refs)? {
+            return Ok(vec![rows]);
+        }
+    }
+    experts.iter().map(|e| e.forward(x)).collect()
 }
 
 /// Per-expert forward used by the MoE dispatch, with optional residency
@@ -686,6 +717,8 @@ pub struct SplitExperts<'a> {
     /// thread so neither holds up the host experts (see [`split_device_thread`]).
     /// Tied to the model's cache lifetime so backend thread-local pools drop on unload.
     pub device_worker: Option<&'a SplitDeviceWorker>,
+    /// Runs a decode row's device experts together (see [`GroupForward`]).
+    pub group: Option<GroupForward>,
 }
 
 /// Cumulative wall time of the split dispatches' phases (diagnostics): how
@@ -788,14 +821,13 @@ pub fn dispatch_decode_split(
         let x_host = if misses.is_empty() { None } else { Some(on_device(x2, expert_device)?) };
         let t1 = std::time::Instant::now();
         let launch = || -> Result<Vec<Tensor>> {
-            let mut outs = Vec::new();
             if resident.iter().any(Option::is_some) {
                 let x = on_device(x2, split.device)?;
-                for r in resident.iter().flatten() {
-                    outs.push(r.forward(&x)?);
-                }
+                let experts: Vec<_> = resident.iter().flatten().cloned().collect();
+                forward_device_row(&x, &experts, split.group.as_ref())
+            } else {
+                Ok(Vec::new())
             }
-            Ok(outs)
         };
         let run_host = |host: Box<dyn FnOnce(&Tensor, &[u32]) -> Result<Vec<Tensor>> + '_>| {
             match &x_host {
@@ -817,12 +849,10 @@ pub fn dispatch_decode_split(
             let x_in = x2.clone();
             let dev = split.device.clone();
             let host_dev = expert_device.clone();
+            let group = split.group.clone();
             let rx = worker.submit(move || -> Result<Vec<Tensor>> {
                 let x = on_device(&x_in, &dev)?;
-                let mut outs = Vec::with_capacity(device_experts.len());
-                for r in &device_experts {
-                    outs.push(r.forward(&x)?);
-                }
+                let outs = forward_device_row(&x, &device_experts, group.as_ref())?;
                 read_back(&outs, &host_dev)
             });
             let host_res = run_host(Box::new(host));
@@ -923,23 +953,16 @@ pub fn split_device_thread() -> bool {
     *ON.get_or_init(|| std::env::var("JOSHUA_SPLIT_DEVICE_THREAD").is_ok_and(|v| v == "1"))
 }
 
-/// Bring device outputs to `device` with one transfer (it waits for the
-/// launches that produce them) and split them back into the same shapes.
+/// Bring a decode row's device outputs to `device` with one transfer (it
+/// waits for the launches that produce them) and split them into one row per
+/// expert (a grouped output holds several).
 fn read_back(outs: &[Tensor], device: &Device) -> Result<Vec<Tensor>> {
     if outs.is_empty() {
         return Ok(Vec::new());
     }
     let rows = Tensor::cat(outs, 0)?;
     let rows = on_device(&rows, device)?;
-    let mut start = 0;
-    outs.iter()
-        .map(|out| {
-            let n = out.dim(0)?;
-            let row = rows.narrow(0, start, n)?;
-            start += n;
-            Ok(row)
-        })
-        .collect()
+    (0..rows.dim(0)?).map(|i| rows.narrow(0, i, 1)).collect()
 }
 
 /// [`dispatch_prefill`] over a [`SplitExperts`] cache, for a host expert pool
@@ -1653,6 +1676,10 @@ mod tests {
         fn forward(&self, xs: &Tensor) -> Result<Tensor> {
             self.0.forward(xs)?.affine(2.0, 0.5)
         }
+
+        fn as_any(&self) -> Option<&dyn std::any::Any> {
+            Some(self)
+        }
     }
 
     /// The split dispatches give bitwise the result of running each route's
@@ -1672,8 +1699,8 @@ mod tests {
             None => host[e].forward(x),
         };
         let worker = SplitDeviceWorker::spawn().expect("spawn split device worker");
-        let split = SplitExperts { device: &dev, lookup: &resident, timing: None, device_worker: None };
-        let threaded = SplitExperts { device_worker: Some(&worker), ..SplitExperts { device: &dev, lookup: &resident, timing: None, device_worker: None } };
+        let split = SplitExperts { device: &dev, lookup: &resident, timing: None, device_worker: None, group: None };
+        let threaded = SplitExperts { device_worker: Some(&worker), ..SplitExperts { device: &dev, lookup: &resident, timing: None, device_worker: None, group: None } };
         let host_rows = |x: &Tensor, ids: &[u32]| -> Result<Vec<Tensor>> {
             ids.iter().map(|&e| host[e as usize].forward(x)).collect()
         };
@@ -1688,6 +1715,31 @@ mod tests {
         let (c, ic) = dispatch_decode_split("t", n, &dev, &row, &idx, &w, k, &threaded, host_rows)?;
         assert_eq!(ia, ic);
         assert_eq!(a.flatten_all()?.to_vec1::<f32>()?, c.flatten_all()?.to_vec1::<f32>()?);
+        // A group forward stands in for the device experts of a row with
+        // several hits, on the calling thread and on the worker.
+        let grouped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let group: GroupForward = {
+            let grouped = grouped.clone();
+            Arc::new(move |x: &Tensor, es: &[&(dyn Expert + Send + Sync)]| {
+                let mut rows = Vec::new();
+                for e in es {
+                    let Some(d) = e.as_any().and_then(|a| a.downcast_ref::<Doubled>()) else {
+                        return Ok(None);
+                    };
+                    rows.push(d.forward(x)?);
+                }
+                grouped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Tensor::cat(&rows, 0).map(Some)
+            })
+        };
+        let idx2 = Tensor::new(&[[4u32, 1, 0]], &dev)?;
+        let (a2, _) = dispatch_decode_with("t", &host, &dev, &row, &idx2, &w, k, Some(&seq))?;
+        for worker in [None, Some(&worker)] {
+            let split = SplitExperts { device: &dev, lookup: &resident, timing: None, device_worker: worker, group: Some(group.clone()) };
+            let (g, _) = dispatch_decode_split("t", n, &dev, &row, &idx2, &w, k, &split, host_rows)?;
+            assert_eq!(a2.flatten_all()?.to_vec1::<f32>()?, g.flatten_all()?.to_vec1::<f32>()?);
+        }
+        assert_eq!(grouped.load(std::sync::atomic::Ordering::Relaxed), 2);
         drop(threaded);
         drop(worker);
 
