@@ -20,6 +20,15 @@ fn sycl_or_skip() -> Option<Device> {
     }
 }
 
+fn sycl_gpu_or_skip() -> Option<Device> {
+    let dev = sycl_or_skip()?;
+    if dev.is_sycl_cpu() {
+        eprintln!("SKIP: SYCL device 0 is a CPU runtime, not a GPU");
+        return None;
+    }
+    Some(dev)
+}
+
 fn load(
     model: &Path,
     device: &Device,
@@ -84,7 +93,7 @@ fn assert_close(what: &str, dev: &[f32], cpu: &[f32]) {
 
 #[test]
 fn deepseek4_sycl_vram_expert_cache_matches_cpu() {
-    let Some(sycl) = sycl_or_skip() else { return };
+    let Some(sycl) = sycl_gpu_or_skip() else { return };
     let dir = common::model_dir("sycl-ds4-cache");
     let model = dir.join("model.gguf");
     common::write_tiny_deepseek4_gguf(&model);
@@ -143,7 +152,7 @@ fn deepseek4_sycl_vram_expert_cache_matches_cpu() {
 /// the host while the other layers' experts still use the cache.
 #[test]
 fn deepseek4_sycl_vram_cache_keeps_mxfp4_experts_on_host() {
-    let Some(sycl) = sycl_or_skip() else { return };
+    let Some(sycl) = sycl_gpu_or_skip() else { return };
     let dir = common::model_dir("sycl-ds4-cache-mxfp4");
     let model = dir.join("model.gguf");
     common::write_tiny_deepseek4_gguf_opts(
@@ -183,6 +192,225 @@ fn deepseek4_sycl_vram_cache_keeps_mxfp4_experts_on_host() {
         report.resident <= 8,
         "only the one non-hash layer's 8 experts may be resident: {report:?}"
     );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn deepseek4_sycl_engine_places_vram_cache_on_sycl_with_cpu_dense() {
+    use joshua::{
+        ComputeBackend, DensePlacement, Engine, EngineOptions, ExpertPlacement, GenerationOptions,
+        VramExpertCache,
+    };
+    let Some(_) = sycl_gpu_or_skip() else { return };
+    let dir = common::model_dir("sycl-ds4-engine-cache-placement");
+    common::write_tiny_deepseek4_gguf(&dir.join("model.gguf"));
+    let cpu = Engine::with_options(
+        &dir,
+        EngineOptions::with_n_ctx(64).backend(ComputeBackend::Cpu),
+    )
+    .unwrap();
+    let gen = GenerationOptions {
+        max_tokens: 4,
+        temperature: 0.,
+        ..Default::default()
+    };
+    let (expected, expected_usage, _, _) = cpu.complete_raw("hello a", &gen).unwrap();
+
+    // 1. Default Auto/Auto/Auto: never silently builds the cache on CPU.
+    let auto_all = Engine::with_options(
+        &dir,
+        EngineOptions::with_n_ctx(64)
+            .backend(ComputeBackend::Sycl)
+            .dense_placement(DensePlacement::Auto)
+            .expert_placement(ExpertPlacement::Auto),
+    )
+    .unwrap();
+    assert!(auto_all.device().is_sycl());
+    assert!(auto_all.expert_device().is_sycl());
+    assert!(auto_all.device_expert_cache().is_some_and(|b| b > 0));
+    let (actual, usage, _, _) = auto_all.complete_raw("hello a", &gen).unwrap();
+    assert_eq!(actual, expected, "auto/auto/auto greedy mismatch");
+    assert_eq!(usage.completion_tokens, expected_usage.completion_tokens);
+
+    // 2. Dense Cpu + Expert Auto + Cache Auto: dense stays on CPU, cache on SYCL.
+    let cpu_dense_auto = Engine::with_options(
+        &dir,
+        EngineOptions::with_n_ctx(64)
+            .backend(ComputeBackend::Sycl)
+            .dense_placement(DensePlacement::Cpu)
+            .expert_placement(ExpertPlacement::Auto)
+            .vram_expert_cache(VramExpertCache::Auto),
+    )
+    .unwrap();
+    assert!(cpu_dense_auto.dense_device().is_cpu());
+    assert!(cpu_dense_auto.expert_device().is_sycl());
+    assert!(cpu_dense_auto.device_expert_cache().is_some_and(|b| b > 0));
+    let (actual, usage, _, _) = cpu_dense_auto.complete_raw("hello a", &gen).unwrap();
+    assert_eq!(actual, expected, "cpu dense + auto cache greedy mismatch");
+    assert_eq!(usage.completion_tokens, expected_usage.completion_tokens);
+
+    // 3. Dense Cpu + Expert Host + Cache Auto: stays fully on CPU.
+    let cpu_dense_host_auto = Engine::with_options(
+        &dir,
+        EngineOptions::with_n_ctx(64)
+            .backend(ComputeBackend::Sycl)
+            .dense_placement(DensePlacement::Cpu)
+            .expert_placement(ExpertPlacement::Host)
+            .vram_expert_cache(VramExpertCache::Auto),
+    )
+    .unwrap();
+    assert!(cpu_dense_host_auto.dense_device().is_cpu());
+    assert!(cpu_dense_host_auto.expert_device().is_cpu());
+    assert_eq!(cpu_dense_host_auto.device_expert_cache(), None);
+
+    // 4. Dense Cpu + Expert Host + explicit Bytes: cache still runs on SYCL.
+    let cpu_dense_host_fixed = Engine::with_options(
+        &dir,
+        EngineOptions::with_n_ctx(64)
+            .backend(ComputeBackend::Sycl)
+            .dense_placement(DensePlacement::Cpu)
+            .expert_placement(ExpertPlacement::Host)
+            .vram_expert_cache(VramExpertCache::Bytes(3 * SLOT_BYTES)),
+    )
+    .unwrap();
+    assert!(cpu_dense_host_fixed.dense_device().is_cpu());
+    assert!(cpu_dense_host_fixed.expert_device().is_sycl());
+    assert_eq!(
+        cpu_dense_host_fixed.device_expert_cache(),
+        Some(3 * SLOT_BYTES)
+    );
+    let (actual, usage, _, _) = cpu_dense_host_fixed.complete_raw("hello a", &gen).unwrap();
+    assert_eq!(actual, expected, "cpu dense + fixed cache greedy mismatch");
+    assert_eq!(usage.completion_tokens, expected_usage.completion_tokens);
+
+    // 5. Dense Cpu + oversized explicit Bytes: rejected against remaining budget
+    // (2 GiB − 1 GiB headroom − 512 MiB CPU-dense scratch = 0.50 GiB).
+    let oversized = match Engine::with_options(
+        &dir,
+        EngineOptions::with_n_ctx(64)
+            .backend(ComputeBackend::Sycl)
+            .dense_placement(DensePlacement::Cpu)
+            .expert_placement(ExpertPlacement::Host)
+            .device_memory_budget(Some(2 << 30))
+            .vram_expert_cache(VramExpertCache::Bytes(1 << 30)),
+    ) {
+        Err(err) => err.to_string(),
+        Ok(_) => panic!("oversized explicit cache budget must be rejected"),
+    };
+    assert!(
+        oversized.contains("only 0.50 GiB is available"),
+        "expected remaining allowance error, got: {oversized}"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn deepseek4_sycl_cpu_device_skips_auto_vram_cache_and_keeps_explicit_on_cpu() {
+    use joshua::{
+        ComputeBackend, DensePlacement, Engine, EngineOptions, ExpertPlacement, GenerationOptions,
+        VramExpertCache,
+    };
+    let Some(dev) = sycl_or_skip() else { return };
+    if !dev.is_sycl_cpu() {
+        eprintln!("SKIP: SYCL device 0 is a GPU, not a CPU runtime");
+        return;
+    }
+    assert!(
+        joshua::placement::device_memory_info(&dev).is_none(),
+        "SYCL CPU runtimes report system RAM, not dedicated VRAM"
+    );
+
+    let dir = common::model_dir("sycl-cpu-ds4-cache-placement");
+    common::write_tiny_deepseek4_gguf(&dir.join("model.gguf"));
+    let cpu = Engine::with_options(
+        &dir,
+        EngineOptions::with_n_ctx(64).backend(ComputeBackend::Cpu),
+    )
+    .unwrap();
+    let gen = GenerationOptions {
+        max_tokens: 4,
+        temperature: 0.,
+        ..Default::default()
+    };
+    let (expected, expected_usage, _, _) = cpu.complete_raw("hello a", &gen).unwrap();
+
+    // Auto cache must stay off on a SYCL CPU runtime even with an explicit budget.
+    for budget in [None, Some(16 << 30)] {
+        let engine = Engine::with_options(
+            &dir,
+            EngineOptions::with_n_ctx(64)
+                .backend(ComputeBackend::Sycl)
+                .dense_placement(DensePlacement::Cpu)
+                .expert_placement(ExpertPlacement::Auto)
+                .vram_expert_cache(VramExpertCache::Auto)
+                .device_memory_budget(budget),
+        )
+        .unwrap();
+        assert!(engine.device().is_sycl_cpu());
+        assert!(engine.dense_device().is_cpu());
+        assert!(engine.expert_device().is_cpu());
+        assert_eq!(engine.device_expert_cache(), None);
+    }
+
+    // Explicit fixed budget still works as a CPU software pool without claiming
+    // the SYCL CPU device as an accelerator expert target.
+    let explicit = Engine::with_options(
+        &dir,
+        EngineOptions::with_n_ctx(64)
+            .backend(ComputeBackend::Sycl)
+            .dense_placement(DensePlacement::Cpu)
+            .vram_expert_cache(VramExpertCache::Bytes(3 * SLOT_BYTES)),
+    )
+    .unwrap();
+    assert!(explicit.device().is_sycl_cpu());
+    assert!(explicit.dense_device().is_cpu());
+    assert!(explicit.expert_device().is_cpu());
+    assert_eq!(explicit.device_expert_cache(), Some(3 * SLOT_BYTES));
+    let (actual, usage, _, _) = explicit.complete_raw("hello a", &gen).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(usage.completion_tokens, expected_usage.completion_tokens);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn qwen3moe_sycl_cpu_device_keeps_auto_experts_on_host_with_cpu_dense() {
+    use joshua::{ComputeBackend, DensePlacement, Engine, EngineOptions, GenerationOptions};
+    let Some(dev) = sycl_or_skip() else { return };
+    if !dev.is_sycl_cpu() {
+        eprintln!("SKIP: SYCL device 0 is a GPU, not a CPU runtime");
+        return;
+    }
+
+    let dir = common::model_dir("sycl-cpu-qwen3moe-placement");
+    common::write_tiny_qwen3moe_gguf(&dir.join("model.gguf"));
+    let cpu = Engine::with_options(
+        &dir,
+        EngineOptions::with_n_ctx(64).backend(ComputeBackend::Cpu),
+    )
+    .unwrap();
+    let sycl_cpu = Engine::with_options(
+        &dir,
+        EngineOptions::with_n_ctx(64)
+            .backend(ComputeBackend::Sycl)
+            .dense_placement(DensePlacement::Cpu),
+    )
+    .unwrap();
+    assert!(sycl_cpu.device().is_sycl_cpu());
+    assert!(sycl_cpu.dense_device().is_cpu());
+    assert!(sycl_cpu.expert_device().is_cpu());
+
+    let gen = GenerationOptions {
+        max_tokens: 4,
+        temperature: 0.,
+        ..Default::default()
+    };
+    let (expected, expected_usage, _, _) = cpu.complete_raw("hello a", &gen).unwrap();
+    let (actual, usage, _, _) = sycl_cpu.complete_raw("hello a", &gen).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(usage.completion_tokens, expected_usage.completion_tokens);
 
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -42,6 +42,9 @@ impl SyclDevice {
     pub fn id(&self) -> DeviceId {
         DeviceId(0)
     }
+    pub fn is_cpu_device(&self) -> bool {
+        false
+    }
 }
 
 impl crate::backend::BackendStorage for SyclStorage {
