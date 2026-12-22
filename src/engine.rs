@@ -3018,7 +3018,13 @@ impl Engine {
             }
             expert_device = Device::Cpu;
         }
-        if can_cache {
+        // An explicit budget for the Qwen loader's whole-expert cache (dense
+        // set on the accelerator, experts on the host) is held to the same
+        // leftover, though auto never engages it off CUDA.
+        let qwen_host_cache = arch.is_some_and(|a| a.is_qwen_loader())
+            && !dense_device.is_cpu()
+            && expert_device.is_cpu();
+        if can_cache || qwen_host_cache {
             if let (Some(requested), Some(available)) =
                 (device_expert_cache, vram_cache_leftover)
             {

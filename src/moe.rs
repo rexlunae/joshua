@@ -666,7 +666,16 @@ pub fn dispatch_decode_split(
 ) -> Result<(Tensor, Vec<u32>)> {
     dispatch_decode_rows(arch, n_experts, x2, topk_idx, weights, k, |ids| {
         let resident: Vec<_> = ids.iter().map(|&e| (split.lookup)(e as usize)).collect();
-        // Device part first: its launches are asynchronous, so the host
+        let misses: Vec<u32> = ids
+            .iter()
+            .zip(&resident)
+            .filter_map(|(&e, r)| r.is_none().then_some(e))
+            .collect();
+        // Stage the host row before enqueueing any expert: a device-to-host
+        // copy is a blocking read on the queue (OpenCL, SYCL), and after the
+        // launches it would wait for the device experts too.
+        let x_host = if misses.is_empty() { None } else { Some(on_device(x2, expert_device)?) };
+        // Device part next: its launches are asynchronous, so the host
         // experts below run while the device works.
         let mut device_outs = Vec::new();
         if resident.iter().any(Option::is_some) {
@@ -675,15 +684,9 @@ pub fn dispatch_decode_split(
                 device_outs.push(r.forward(&x)?);
             }
         }
-        let misses: Vec<u32> = ids
-            .iter()
-            .zip(&resident)
-            .filter_map(|(&e, r)| r.is_none().then_some(e))
-            .collect();
-        let host_outs = if misses.is_empty() {
-            Vec::new()
-        } else {
-            host(on_device(x2, expert_device)?.as_ref(), &misses)?
+        let host_outs = match &x_host {
+            Some(x) => host(x.as_ref(), &misses)?,
+            None => Vec::new(),
         };
         if host_outs.len() != misses.len() {
             candle_core::bail!(
@@ -726,10 +729,12 @@ fn read_back(outs: &[Tensor], device: &Device) -> Result<Vec<Tensor>> {
 /// [`dispatch_prefill`] over a [`SplitExperts`] cache, for a host expert pool
 /// (`expert_device` is the CPU).
 ///
-/// Every resident expert's token block is launched on the device first; the
-/// host experts then run and accumulate in expert order, and each device
-/// output is read back and accumulated when its turn in that order comes, so
-/// the sum is the same as the sequential dispatch's.
+/// The host rows are staged first (a device-to-host copy blocks on the
+/// queue), then every resident expert's token block is launched on the
+/// device and the host experts run while it works. Only then are the device
+/// outputs read back, and every output is accumulated in expert order, so
+/// the sum is the same as the sequential dispatch's. The host outputs are
+/// held until then: at most one prefill chunk's routed rows.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_prefill_split<E: Expert>(
     arch: &str,
@@ -749,8 +754,9 @@ pub fn dispatch_prefill_split<E: Expert>(
     let routing = Routing::read(topk_idx, weights)?;
     let out_device = x2.device().clone();
     let per_expert = bucket_routes(arch, experts.len(), &routing, n_tokens, k)?;
+    let x_host = on_device(x2, expert_device)?;
 
-    // Device part first, so the host experts below overlap it.
+    // Device part next, so the host experts below overlap it.
     let mut pending: Vec<Option<(Arc<dyn Expert>, Tensor)>> = Vec::with_capacity(experts.len());
     let mut x_dev: Option<Cow<'_, Tensor>> = None;
     for (e, (tokens, _)) in per_expert.iter().enumerate() {
@@ -769,18 +775,24 @@ pub fn dispatch_prefill_split<E: Expert>(
         });
     }
 
-    let x_host = on_device(x2, expert_device)?;
+    let mut host_outs: Vec<Option<Tensor>> = Vec::with_capacity(experts.len());
+    for (e, ((tokens, _), pending)) in per_expert.iter().zip(&pending).enumerate() {
+        host_outs.push(if tokens.is_empty() || pending.is_some() {
+            None
+        } else {
+            let idx = Tensor::new(tokens.as_slice(), expert_device)?;
+            Some(experts[e].forward(&x_host.index_select(&idx, 0)?)?)
+        });
+    }
     let mut y = vec![0f32; n_tokens * h];
-    for (e, ((tokens, w), pending)) in per_expert.into_iter().zip(pending).enumerate() {
+    for (((tokens, w), pending), host_out) in per_expert.into_iter().zip(pending).zip(host_outs) {
         if tokens.is_empty() {
             continue;
         }
-        let out = match pending {
-            Some((_resident, out)) => out.to_device(expert_device)?,
-            None => {
-                let idx = Tensor::new(tokens.as_slice(), expert_device)?;
-                experts[e].forward(&x_host.index_select(&idx, 0)?)?
-            }
+        let out = match (pending, host_out) {
+            (Some((_resident, out)), _) => out.to_device(expert_device)?,
+            (None, Some(out)) => out,
+            (None, None) => candle_core::bail!("{arch}: missing expert output"),
         };
         accumulate_cpu_expert(&out, h, tokens.iter().copied().zip(w.iter().copied()), &mut y)?;
     }
