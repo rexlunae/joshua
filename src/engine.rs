@@ -1426,11 +1426,16 @@ impl GenSession {
     /// Feed `tokens` at absolute position `pos`, returning the logits of
     /// every fed position (row `i` predicts the token after `tokens[i]`).
     /// Only valid when [`GenSession::supports_speculative`] holds.
+    ///
+    /// `verify`: a speculative verification pass (see
+    /// [`crate::model::QuantizedModel::forward_verify`]) rather than bulk
+    /// scoring.
     fn forward_tokens_all(
         &mut self,
         tokens: &[u32],
         pos: usize,
         device: &Device,
+        verify: bool,
     ) -> Result<Vec<Vec<f32>>> {
         match self {
             Self::Candle(model) => {
@@ -1438,8 +1443,12 @@ impl GenSession {
                 let input = Tensor::new(tokens, &input_dev)
                     .and_then(|t| t.unsqueeze(0))
                     .map_err(|e| JoshuaError::Inference(e.to_string()))?;
-                model
-                    .forward_all_logits(&input, pos)
+                let logits = if verify {
+                    model.forward_verify(&input, pos)
+                } else {
+                    model.forward_all_logits(&input, pos)
+                };
+                logits
                     .and_then(|l| l.squeeze(0))
                     .and_then(|l| l.to_vec2::<f32>())
                     .map_err(|e| JoshuaError::Inference(e.to_string()))
@@ -6561,7 +6570,7 @@ impl Engine {
             block.reserve(drafts.len() + 1);
             block.push(next_token);
             block.extend_from_slice(&drafts);
-            let mut rows = model.forward_tokens_all(&block, n_cur, &self.dense_device)?;
+            let mut rows = model.forward_tokens_all(&block, n_cur, &self.dense_device, true)?;
             fed_tokens.push(next_token);
             n_cur += 1;
             // `drafts[i]` is decided by row i at this absolute position.  An
@@ -9899,7 +9908,7 @@ fn score_window(
         let fed = &window[slice.from..slice.to];
         let targets = &window[slice.from..slice.target_end];
         let rows = if all_positions {
-            session.forward_tokens_all(fed, slice.pos, device)?
+            session.forward_tokens_all(fed, slice.pos, device, false)?
         } else {
             let mut rows = Vec::with_capacity(fed.len());
             for (i, tok) in fed.iter().enumerate() {

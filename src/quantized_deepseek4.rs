@@ -4817,7 +4817,7 @@ impl ModelWeights {
         // no longer describes this state; drop it rather than let a later
         // truncate restore into the middle of a different history.
         self.verify = None;
-        let logits = self.forward_inner(input, offset, seq_len, true)?;
+        let logits = self.forward_inner(input, offset, seq_len, true, true)?;
         self.note_pass(seq_len == 1, t_pass.elapsed());
         if seq_len > 1 {
             self.log_prefill_timing(Some(seq_len));
@@ -4839,11 +4839,24 @@ impl ModelWeights {
     /// and [`Attention::rollback`] — so a rejected draft leaves a cache
     /// exactly matching plain decoding.
     pub fn forward_all_logits(&mut self, input: &Tensor, index_pos: usize) -> Result<Tensor> {
+        self.all_logits(input, index_pos, true)
+    }
+
+    /// [`Self::forward_all_logits`] for a speculative verification pass: a
+    /// handful of draft rows whose routed experts are read through the
+    /// dispatch like a decode step's, so it never starts the prefill's
+    /// whole-layer expert read-ahead, whatever its row count.  Bulk scoring
+    /// (perplexity, prompt logprobs) keeps the read-ahead.
+    pub fn forward_verify(&mut self, input: &Tensor, index_pos: usize) -> Result<Tensor> {
+        self.all_logits(input, index_pos, false)
+    }
+
+    fn all_logits(&mut self, input: &Tensor, index_pos: usize, layer_prefetch: bool) -> Result<Tensor> {
         let (_b, seq_len) = input.dims2()?;
         for state in &mut self.kv {
             state.capture = Some(LayerCapture::default());
         }
-        let logits = self.forward_inner(input, index_pos, seq_len, false)?;
+        let logits = self.forward_inner(input, index_pos, seq_len, false, layer_prefetch)?;
         let layers = self
             .kv
             .iter_mut()
@@ -4964,7 +4977,7 @@ impl ModelWeights {
             (|| -> Result<()> {
                 for d in 0..n {
                     let input = Tensor::new(&[tok], &device)?.unsqueeze(0)?;
-                    let logits = self.forward_inner(&input, pos + d, 1, true)?;
+                    let logits = self.forward_inner(&input, pos + d, 1, true, true)?;
                     tok = logits.flatten_all()?.argmax(0)?.to_scalar::<u32>()?;
                     picks.push(tok);
                 }
@@ -5062,6 +5075,7 @@ impl ModelWeights {
         offset: usize,
         seq_len: usize,
         last_only: bool,
+        layer_prefetch: bool,
     ) -> Result<Tensor> {
         crate::route_trace::begin_call(if seq_len == 1 {
             crate::route_trace::Phase::Decode
@@ -5103,10 +5117,9 @@ impl ModelWeights {
         // additionally needs the model file handle, so loads that supply a
         // mapping but no file (public `from_gguf_mmap(..., Some(mmap), None)`)
         // keep the hints and just skip the thread.
-        // A verification pass (`!last_only`) scores a handful of draft rows:
-        // its routed experts are read through the dispatch like a decode
-        // step's, never by streaming whole layers.
-        let prefetch_layers = last_only
+        // A verification pass (`!layer_prefetch`, see `forward_verify`) reads
+        // its routed experts through the dispatch, never whole layers.
+        let prefetch_layers = layer_prefetch
             && seq_len >= PREFETCH_AHEAD_MIN
             && !self.shared.layer_expert_ranges.is_empty()
             && self.shared.mmap.is_some();

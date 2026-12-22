@@ -1408,6 +1408,17 @@ impl QuantizedModel {
         self.supports_rewind()
     }
 
+    /// [`Self::forward_all_logits`] for a speculative verification pass,
+    /// which a loader may run without the bulk read-ahead a prefill or a
+    /// scoring window gets (`deepseek4`, see
+    /// [`crate::quantized_deepseek4::ModelWeights::forward_verify`]).
+    pub fn forward_verify(&mut self, input: &Tensor, index_pos: usize) -> Result<Tensor> {
+        match self {
+            Self::DeepSeek4(m) => m.forward_verify(input, index_pos),
+            _ => self.forward_all_logits(input, index_pos),
+        }
+    }
+
     /// Forward pass returning the logits of every input position,
     /// `[1, seq_len, vocab]` — the speculative-decoding verification pass.
     /// Only the [`crate::native_session::Session`] loaders and `deepseek4`
