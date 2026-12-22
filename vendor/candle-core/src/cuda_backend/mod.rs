@@ -1423,7 +1423,19 @@ impl CudaStorage {
         if !self.device.same_device(dst) {
             let _ = dst.enable_peer_access(&self.device);
         }
+        let src_stream = self.device.cuda_stream();
         let dst_stream = dst.cuda_stream();
+        let sync_cross = (!self.device.is_event_tracking() || !dst.is_event_tracking())
+            && !std::sync::Arc::ptr_eq(&src_stream, &dst_stream);
+        if sync_cross {
+            // Order dst_stream reads after src_stream writes when per-slice
+            // event tracking is disabled.
+            if let Ok(ev) = src_stream.record_event(None) {
+                dst_stream.wait(&ev).w()?;
+            } else {
+                self.device.synchronize()?;
+            }
+        }
         let storage_slice = match self.dtype() {
             DType::U8 => {
                 let cuda_slice = self.as_cuda_slice::<u8>()?;
@@ -1496,6 +1508,14 @@ impl CudaStorage {
                 CudaStorageSlice::F8E8M0(result)
             }
         };
+        if sync_cross {
+            // Order src_stream deallocation after dst_stream finishes reading.
+            if let Ok(ev) = dst_stream.record_event(None) {
+                src_stream.wait(&ev).w()?;
+            } else {
+                dst.synchronize()?;
+            }
+        }
 
         Ok(Self {
             slice: storage_slice,

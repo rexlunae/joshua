@@ -64,10 +64,21 @@ impl From<ComputeBackend> for DeviceSelector {
 /// then CPU. This selects an available backend; dense placement is
 /// measured separately after opening it. Qualified model preferences
 /// are applied by the constructor within their benchmarked bounds.
+/// Create a CUDA device on a non-blocking stream with per-slice event tracking
+/// disabled so single-stream CUDA Graph capture does not record slice events.
+#[cfg(feature = "cuda")]
+fn new_cuda_device(ordinal: usize) -> candle_core::Result<Device> {
+    let device = Device::new_cuda_with_stream(ordinal)?;
+    // SAFETY: Joshua disables cudarc per-slice event tracking at device creation
+    // and synchronizes cross-stream transfers and transfer-stream drops explicitly.
+    unsafe { device.as_cuda_device()?.disable_event_tracking() };
+    Ok(device)
+}
+
 pub(super) fn default_device() -> Device {
     #[cfg(feature = "cuda")]
     {
-        match Device::new_cuda(0) {
+        match new_cuda_device(0) {
             Ok(device) => return device,
             Err(e) => tracing::warn!("CUDA unavailable, falling back to CPU: {e}"),
         }
@@ -288,7 +299,7 @@ pub(super) fn resolve_device_ordinal(backend: ComputeBackend, ordinal: usize) ->
         ComputeBackend::Cuda => {
             #[cfg(feature = "cuda")]
             {
-                Device::new_cuda(ordinal).map_err(|e| {
+                new_cuda_device(ordinal).map_err(|e| {
                     JoshuaError::ModelLoad(format!(
                         "CUDA device {ordinal} requested but unavailable: {e}. \
                          Build with `--features cuda` and a CUDA toolkit, \

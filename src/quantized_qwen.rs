@@ -74,6 +74,8 @@ use crate::moe::Gating;
 #[cfg(feature = "cuda")]
 mod cuda;
 #[cfg(feature = "cuda")]
+mod cuda_graph;
+#[cfg(feature = "cuda")]
 mod delta_cuda;
 #[cfg(feature = "cuda")]
 mod hc_cuda;
@@ -2788,6 +2790,9 @@ pub struct Weights {
     /// The decode megakernel, when requested and the model fits it (see
     /// [`crate::megakernel`]).
     mega: Option<crate::megakernel::Plan>,
+    /// CUDA Graph capture/replay for dense single-token decode.
+    #[cfg(feature = "cuda")]
+    cuda_graph: Option<cuda_graph::CudaDecodeGraph>,
 }
 
 /// Final norm of the MTP block before the shared `output` head.
@@ -3017,11 +3022,16 @@ impl crate::native_session::LayerStack for Weights {
     }
 
     fn fused_decode(&self, states: &mut [LayerState], xs: &Tensor, offset: usize) -> Result<Option<Tensor>> {
-        let Some(mega) = &self.mega else {
-            return Ok(None);
-        };
-        let mut caches: Vec<&mut crate::attention::KvCache> = states.iter_mut().map(|s| &mut s.kv).collect();
-        mega.decode(&mut caches, xs, offset)
+        if let Some(mega) = &self.mega {
+            let mut caches: Vec<&mut crate::attention::KvCache> =
+                states.iter_mut().map(|s| &mut s.kv).collect();
+            return mega.decode(&mut caches, xs, offset);
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(cg) = &self.cuda_graph {
+            return cg.decode(self, states, xs, offset);
+        }
+        Ok(None)
     }
 
     fn has_mtp(&self) -> bool {
@@ -3482,6 +3492,10 @@ impl Weights {
     /// the model fits it; otherwise say why and keep the layer-by-layer path.
     #[cfg_attr(not(feature = "sycl"), allow(unused_mut))]
     fn with_megakernel(mut self) -> Self {
+        #[cfg(feature = "cuda")]
+        {
+            self.cuda_graph = cuda_graph::CudaDecodeGraph::try_new(&self);
+        }
         if !crate::megakernel::requested() {
             return self;
         }
@@ -3890,6 +3904,8 @@ impl ModelWeights {
                 mtp: parts.mtp,
                 engram_residency: parts.engram_residency,
                 mega: None,
+                #[cfg(feature = "cuda")]
+                cuda_graph: None,
             }
             .with_megakernel(),
         ))
@@ -5675,6 +5691,114 @@ mod tests {
             "AfterRam should skip GPU-2 for a RAM-resident expert"
         );
         assert_eq!(cache.ram_hits.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_graph_decode_matches_eager_across_kv_growth() -> Result<()> {
+        let Ok(dev) = Device::new_cuda_with_stream(0) else {
+            return Ok(());
+        };
+        unsafe { dev.as_cuda_device()?.disable_event_tracking() };
+        let (h, inter, vocab) = (8usize, 16usize, 12usize);
+        let mk_lin = |rows: usize, cols: usize, seed: f32| -> Result<Linear> {
+            let v: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as f32) * 0.173 + seed).sin() * 0.15)
+                .collect();
+            let t = Tensor::from_vec(v, (rows, cols), &Device::Cpu)?.to_device(&dev)?;
+            Ok(Linear {
+                w: Weight::Candle(QMatMul::Tensor(t)),
+                b: None,
+            })
+        };
+        let mk_layer = |idx: usize| -> Result<Layer> {
+            let s = idx as f32 * 1.7;
+            let attn = tiny_attention(&dev, idx == 0, idx == 1)?;
+            let norm = || rms_from_f32(&[1.0; 8], h, &dev);
+            let mlp = Mlp {
+                gate: Some(mk_lin(inter, h, 1.0 + s)?.w),
+                up: mk_lin(inter, h, 2.0 + s)?.w,
+                down: mk_lin(h, inter, 3.0 + s)?.w,
+                prefetch: None,
+            };
+            Ok(Layer {
+                mixer: Mixer::Attention(attn),
+                residual: Residual::PreNorm {
+                    attn_norm: norm()?,
+                    ffn_norm: norm()?,
+                },
+                ffn: FeedForward::Dense(mlp),
+            })
+        };
+        let tok_w = Tensor::randn(0f32, 0.2f32, (vocab, h), &Device::Cpu)?.to_device(&dev)?;
+        let out_lin = mk_lin(vocab, h, 5.0)?;
+        let layers = vec![mk_layer(0)?, mk_layer(1)?];
+        let mut weights = Weights {
+            arch: "qwen3",
+            tok_embeddings: TokenEmbedding::Dense(tok_w),
+            layers,
+            norm: HeadNorm::Rms(rms_from_f32(&[1.0; 8], h, &dev)?),
+            output: out_lin,
+            streams: 1,
+            device: dev.clone(),
+            residency: Arc::new(crate::residency::CpuResidency::new(Vec::new())),
+            n_expert: 0,
+            mtp: None,
+            engram_residency: crate::placement::EngramResidency::ResolveFromMmap,
+            mega: None,
+            cuda_graph: None,
+        };
+        weights.cuda_graph = cuda_graph::CudaDecodeGraph::try_new(&weights);
+        assert!(weights.cuda_graph.is_some(), "expected CUDA graph to attach");
+
+        use crate::native_session::{LayerInput, LayerStack};
+        let prefill_x: Vec<f32> = (0..4 * h).map(|i| ((i as f32) * 0.23).cos() * 0.3).collect();
+        let xs_pre = Tensor::from_vec(prefill_x, (1, 4, h), &Device::Cpu)?.to_device(&dev)?;
+        let mask = crate::moe::causal_mask(4, 0, &dev)?;
+        let mut st_graph: Vec<LayerState> = (0..2).map(|_| LayerState::default()).collect();
+        let mut st_eager: Vec<LayerState> = (0..2).map(|_| LayerState::default()).collect();
+        let input_pre = LayerInput {
+            mask: Some(&mask),
+            offset: 0,
+            tokens: &[],
+            verify: false,
+            lora: None,
+        };
+        for l in 0..2 {
+            let _ = weights.layer(l, &mut st_graph, &xs_pre, &input_pre)?;
+            let _ = weights.layer(l, &mut st_eager, &xs_pre, &input_pre)?;
+        }
+
+        // Run 20 single-token decode steps (positions 4..24), crossing `SeqKvCache::grow()`.
+        for step in 0..20usize {
+            let offset = 4 + step;
+            let row: Vec<f32> = (0..h)
+                .map(|i| ((step * h + i) as f32 * 0.31).sin() * 0.4)
+                .collect();
+            let xs = Tensor::from_vec(row, (1, 1, h), &Device::Cpu)?.to_device(&dev)?;
+
+            let got = weights
+                .fused_decode(&mut st_graph, &xs, offset)?
+                .expect("CUDA graph decode returned None");
+
+            let mut xe = xs.clone();
+            let li = LayerInput {
+                mask: None,
+                offset,
+                tokens: &[],
+                verify: false,
+                lora: None,
+            };
+            for l in 0..2 {
+                xe = weights.layer(l, &mut st_eager, &xe, &li)?.0;
+            }
+            let want = weights.head(&xe.squeeze(1)?)?;
+            let diff: f32 = (got - want)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
+            assert!(diff < 1e-4, "step {step} (offset={offset}): max_abs_diff={diff}");
+        }
+        let replays = weights.cuda_graph.as_ref().unwrap().replays();
+        assert!(replays > 10, "expected >10 graph replays, got {replays}");
         Ok(())
     }
 }

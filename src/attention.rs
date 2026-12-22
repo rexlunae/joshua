@@ -178,6 +178,69 @@ impl Rope {
         Tensor::cat(&[&rot, &pass], D::Minus1)
     }
 
+    /// Device-position-indirect single-token RoPE (`[1, n_head, 1, hd]`) for
+    /// CUDA Graph capture/replay, reading `pos = *pos_dev` on the GPU.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn apply_leading_cuda_pos(
+        &self,
+        x: &Tensor,
+        pos_dev: &candle_core::cuda_backend::cudarc::driver::CudaSlice<u32>,
+    ) -> Result<Tensor> {
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle_core::cuda_backend::{kernels, WrapErr};
+        use candle_core::op::BackpropOp;
+        use candle_core::CudaStorage;
+
+        let (b, n_head, seq, hd) = x.dims4()?;
+        if b != 1 || seq != 1 || !x.device().is_cuda() || x.dtype() != candle_core::DType::F32 {
+            bail!("apply_leading_cuda_pos requires CUDA f32 [1, n_head, 1, hd]");
+        }
+        let n_rot = self.n_rot()?;
+        if n_rot > hd || !n_rot.is_multiple_of(2) {
+            bail!("apply_leading_cuda_pos invalid n_rot={n_rot} for hd={hd}");
+        }
+        let x = x.contiguous()?;
+        let dev = x.device().as_cuda_device()?;
+        let (xs, xl) = x.storage_and_layout();
+        let (cs, cl) = self.cos.storage_and_layout();
+        let (ss, sl) = self.sin.storage_and_layout();
+        let (Storage::Cuda(xs), Storage::Cuda(cs), Storage::Cuda(ss)) = (&*xs, &*cs, &*ss) else {
+            bail!("expected CUDA storage for rope_single_pos_f32");
+        };
+        let xv = xs.as_cuda_slice::<f32>()?.slice(xl.start_offset()..);
+        let cv = cs.as_cuda_slice::<f32>()?.slice(cl.start_offset()..);
+        let sv = ss.as_cuda_slice::<f32>()?.slice(sl.start_offset()..);
+        let interleaved: i32 = i32::from(self.style == RopeStyle::Interleaved);
+        let func = dev.get_or_load_func("rope_single_pos_f32", &kernels::MLP_OPS)?;
+        // SAFETY: kernel writes every element in 0..n_head * hd before use.
+        let mut out = unsafe { dev.alloc::<f32>(n_head * hd)? };
+        let cfg = LaunchConfig::for_num_elems((n_head * hd) as u32);
+        let mut args = func.builder();
+        args.arg(&xv)
+            .arg(&cv)
+            .arg(&sv)
+            .arg(pos_dev)
+            .arg(&mut out)
+            .arg(&n_head)
+            .arg(&hd)
+            .arg(&n_rot)
+            .arg(&interleaved);
+        // SAFETY: shapes validated above; caller guarantees *pos_dev < max_seq.
+        unsafe { args.launch(cfg) }.w()?;
+        Ok(Tensor::from_storage(
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
+            candle_core::Shape::from((1, n_head, 1, hd)),
+            BackpropOp::none(),
+            false,
+        ))
+    }
+
+    /// Maximum sequence length covered by the precomputed sin/cos table.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn max_seq(&self) -> Result<usize> {
+        self.cos.dim(0)
+    }
+
     /// Rotate rows of `x` (`[n, d]`, `d >= n_rot`) at explicit per-row
     /// `positions` (`[n]` u32); like [`Self::apply_leading`], only the
     /// leading `n_rot` dims turn.
@@ -456,6 +519,161 @@ thread_local! {
 }
 
 #[cfg(feature = "cuda")]
+fn split_scratch_lens(n_head: usize, n_splits: usize, dv: usize) -> (usize, usize) {
+    if n_splits > 1 {
+        ((n_head * n_splits * 2).max(2), (n_head * n_splits * dv).max(1))
+    } else {
+        (2, 1)
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn launch_gqa_decode_split(
+    dev: &candle_core::CudaDevice,
+    q: &Tensor,
+    k_buf: &Tensor,
+    v_buf: &Tensor,
+    n_head: usize,
+    n_kv: usize,
+    pos_arg: GqaPosArg<'_>,
+    dk: usize,
+    dv: usize,
+    n_splits: usize,
+    scale: f32,
+    ml_buf: &mut candle_core::cuda_backend::cudarc::driver::CudaSlice<f32>,
+    pv_buf: &mut candle_core::cuda_backend::cudarc::driver::CudaSlice<f32>,
+) -> Result<Tensor> {
+    use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+    use candle_core::cuda_backend::{kernels, WrapErr};
+    use candle_core::op::BackpropOp;
+    use candle_core::CudaStorage;
+
+    let cap = k_buf.dim(2)?;
+    let q = q.contiguous()?;
+    let (qs, ql) = q.storage_and_layout();
+    let (ks, kl) = k_buf.storage_and_layout();
+    let (vs, vl) = v_buf.storage_and_layout();
+    let (Storage::Cuda(qs), Storage::Cuda(ks), Storage::Cuda(vs)) = (&*qs, &*ks, &*vs) else {
+        bail!("expected CUDA storage for fused GQA decode attention");
+    };
+    let qv = qs.as_cuda_slice::<f32>()?.slice(ql.start_offset()..);
+    let kv = ks.as_cuda_slice::<f32>()?.slice(kl.start_offset()..);
+    let vv = vs.as_cuda_slice::<f32>()?.slice(vl.start_offset()..);
+    let (need_ml, need_v) = split_scratch_lens(n_head, n_splits, dv);
+
+    // SAFETY: kernel writes every element in 0..n_head * dv before use.
+    let mut out = unsafe { dev.alloc::<f32>(n_head * dv)? };
+    {
+        let mut ml_view = ml_buf.slice_mut(0..need_ml);
+        let mut pv_view = pv_buf.slice_mut(0..need_v);
+        let cfg = LaunchConfig {
+            grid_dim: (n_head as u32, n_splits as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let kname = match pos_arg {
+            GqaPosArg::Host(_) => "gqa_decode_split_f32",
+            GqaPosArg::Device(_) => "gqa_decode_split_pos_f32",
+        };
+        let func = dev.get_or_load_func(kname, &kernels::MLP_OPS)?;
+        let host_seq = match pos_arg {
+            GqaPosArg::Host(seq_total) => seq_total,
+            GqaPosArg::Device(_) => 0,
+        };
+        let mut args = func.builder();
+        args.arg(&qv)
+            .arg(&kv)
+            .arg(&vv)
+            .arg(&mut out)
+            .arg(&mut ml_view)
+            .arg(&mut pv_view)
+            .arg(&n_head)
+            .arg(&n_kv);
+        match pos_arg {
+            GqaPosArg::Host(_) => {
+                args.arg(&host_seq);
+            }
+            GqaPosArg::Device(pos_dev) => {
+                args.arg(pos_dev);
+            }
+        }
+        args.arg(&cap)
+            .arg(&dk)
+            .arg(&dv)
+            .arg(&n_splits)
+            .arg(&scale);
+        // SAFETY: dimensions validated (`dk <= 256`, `dv <= 256`, `b == 1`, `seq_len == 1`).
+        unsafe { args.launch(cfg) }.w()?;
+    }
+    if n_splits > 1 {
+        let ml_in = ml_buf.slice(0..need_ml);
+        let pv_in = pv_buf.slice(0..need_v);
+        let reduce = dev.get_or_load_func("gqa_decode_reduce_f32", &kernels::MLP_OPS)?;
+        let cfg = LaunchConfig {
+            grid_dim: (n_head as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = reduce.builder();
+        args.arg(&ml_in)
+            .arg(&pv_in)
+            .arg(&mut out)
+            .arg(&n_head)
+            .arg(&n_splits)
+            .arg(&dv);
+        // SAFETY: `partial_ml` and `partial_v` populated by the preceding launch.
+        unsafe { args.launch(cfg) }.w()?;
+    }
+    Ok(Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
+        candle_core::Shape::from((1, 1, n_head * dv)),
+        BackpropOp::none(),
+        false,
+    ))
+}
+
+#[cfg(feature = "cuda")]
+enum GqaPosArg<'a> {
+    Host(usize),
+    Device(&'a candle_core::cuda_backend::cudarc::driver::CudaSlice<u32>),
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cached_attention_cuda_decode_pos(
+    q: &Tensor,
+    k_buf: &Tensor,
+    v_buf: &Tensor,
+    n_head: usize,
+    n_kv: usize,
+    pos_dev: &candle_core::cuda_backend::cudarc::driver::CudaSlice<u32>,
+    n_splits: usize,
+    dk: usize,
+    dv: usize,
+    scale: f32,
+    ml_scratch: &mut candle_core::cuda_backend::cudarc::driver::CudaSlice<f32>,
+    v_scratch: &mut candle_core::cuda_backend::cudarc::driver::CudaSlice<f32>,
+) -> Result<Tensor> {
+    let dev = q.device().as_cuda_device()?;
+    launch_gqa_decode_split(
+        dev,
+        q,
+        k_buf,
+        v_buf,
+        n_head,
+        n_kv,
+        GqaPosArg::Device(pos_dev),
+        dk,
+        dv,
+        n_splits,
+        scale,
+        ml_scratch,
+        v_scratch,
+    )
+}
+
+#[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn cached_attention_cuda_decode(
     q: &Tensor,
@@ -469,24 +687,7 @@ fn cached_attention_cuda_decode(
     dv: usize,
     scale: f32,
 ) -> Result<Tensor> {
-    use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
-    use candle_core::cuda_backend::{kernels, WrapErr};
-    use candle_core::op::BackpropOp;
-    use candle_core::CudaStorage;
-
-    let cap = k_buf.dim(2)?;
-    let q = q.contiguous()?;
     let dev = q.device().as_cuda_device()?;
-    let (qs, ql) = q.storage_and_layout();
-    let (ks, kl) = k_buf.storage_and_layout();
-    let (vs, vl) = v_buf.storage_and_layout();
-    let (Storage::Cuda(qs), Storage::Cuda(ks), Storage::Cuda(vs)) = (&*qs, &*ks, &*vs) else {
-        bail!("expected CUDA storage for fused GQA decode attention");
-    };
-    let qv = qs.as_cuda_slice::<f32>()?.slice(ql.start_offset()..);
-    let kv = ks.as_cuda_slice::<f32>()?.slice(kl.start_offset()..);
-    let vv = vs.as_cuda_slice::<f32>()?.slice(vl.start_offset()..);
-
     let n_splits = if seq_total <= 128 {
         1
     } else {
@@ -496,16 +697,7 @@ fn cached_attention_cuda_decode(
             .min(seq_total.div_ceil(64))
             .max(1)
     };
-    let need_ml = if n_splits > 1 {
-        (n_head * n_splits * 2).max(2)
-    } else {
-        2
-    };
-    let need_v = if n_splits > 1 {
-        (n_head * n_splits * dv).max(1)
-    } else {
-        1
-    };
+    let (need_ml, need_v) = split_scratch_lens(n_head, n_splits, dv);
 
     let stream_ptr = dev.cuda_stream().cu_stream() as usize;
     let thread_id = std::thread::current().id();
@@ -545,61 +737,21 @@ fn cached_attention_cuda_decode(
         });
     }
     let s_ref = scratch.as_mut().unwrap();
-
-    // SAFETY: kernel writes every element in 0..n_head * dv before use.
-    let mut out = unsafe { dev.alloc::<f32>(n_head * dv)? };
-    {
-        let mut ml_view = s_ref.ml.slice_mut(0..need_ml);
-        let mut pv_view = s_ref.v.slice_mut(0..need_v);
-        let func = dev.get_or_load_func("gqa_decode_split_f32", &kernels::MLP_OPS)?;
-        let cfg = LaunchConfig {
-            grid_dim: (n_head as u32, n_splits as u32, 1),
-            block_dim: (128, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut args = func.builder();
-        args.arg(&qv)
-            .arg(&kv)
-            .arg(&vv)
-            .arg(&mut out)
-            .arg(&mut ml_view)
-            .arg(&mut pv_view)
-            .arg(&n_head)
-            .arg(&n_kv)
-            .arg(&seq_total)
-            .arg(&cap)
-            .arg(&dk)
-            .arg(&dv)
-            .arg(&n_splits)
-            .arg(&scale);
-        // SAFETY: dimensions validated (`dk <= 256`, `dv <= 256`, `b == 1`, `seq_len == 1`).
-        unsafe { args.launch(cfg) }.w()?;
-    }
-    if n_splits > 1 {
-        let ml_in = s_ref.ml.slice(0..need_ml);
-        let pv_in = s_ref.v.slice(0..need_v);
-        let reduce = dev.get_or_load_func("gqa_decode_reduce_f32", &kernels::MLP_OPS)?;
-        let cfg = LaunchConfig {
-            grid_dim: (n_head as u32, 1, 1),
-            block_dim: (256, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut args = reduce.builder();
-        args.arg(&ml_in)
-            .arg(&pv_in)
-            .arg(&mut out)
-            .arg(&n_head)
-            .arg(&n_splits)
-            .arg(&dv);
-        // SAFETY: `partial_ml` and `partial_v` populated by the preceding launch.
-        unsafe { args.launch(cfg) }.w()?;
-    }
-    Ok(Tensor::from_storage(
-        Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
-        candle_core::Shape::from((1, 1, n_head * dv)),
-        BackpropOp::none(),
-        false,
-    ))
+    launch_gqa_decode_split(
+        dev,
+        q,
+        k_buf,
+        v_buf,
+        n_head,
+        n_kv,
+        GqaPosArg::Host(seq_total),
+        dk,
+        dv,
+        n_splits,
+        scale,
+        &mut s_ref.ml,
+        &mut s_ref.v,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -843,13 +995,13 @@ impl SeqKvCache {
     /// [`Self::len`] holding the cached positions.  Crate-visible for the
     /// loader tests and diagnostics; clones share storage (see the type
     /// docs).
-    #[cfg_attr(not(feature = "sycl"), allow(dead_code))] // the SYCL decode megakernel
+    #[cfg_attr(not(any(feature = "sycl", feature = "cuda")), allow(dead_code))]
     pub(crate) fn k(&self) -> &Tensor {
         &self.k
     }
 
     /// The value buffer `[b, n_kv, cap, dv]`.
-    #[cfg_attr(not(feature = "sycl"), allow(dead_code))] // the SYCL decode megakernel
+    #[cfg_attr(not(any(feature = "sycl", feature = "cuda")), allow(dead_code))]
     pub(crate) fn v(&self) -> &Tensor {
         &self.v
     }
@@ -955,10 +1107,65 @@ impl SeqKvCache {
         Ok(())
     }
 
+    /// Device-position-indirect single-row KV append for CUDA Graph capture.
+    /// Does not modify `self.len`; caller reserves before and advances after.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn append_single_row_cuda_pos(
+        &mut self,
+        k_new: &Tensor,
+        v_new: &Tensor,
+        pos_dev: &candle_core::cuda_backend::cudarc::driver::CudaSlice<u32>,
+    ) -> Result<()> {
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle_core::cuda_backend::{kernels, WrapErr};
+        let (b, n_kv, seq, dk) = k_new.dims4()?;
+        let dv = v_new.dim(3)?;
+        let cap = self.k.dim(2)?;
+        if b != 1 || seq != 1 {
+            bail!("append_single_row_cuda_pos requires b == 1, seq == 1");
+        }
+        let k_new = k_new.contiguous()?;
+        let v_new = v_new.contiguous()?;
+        let dev = k_new.device().as_cuda_device()?;
+        let (ks, kl) = k_new.storage_and_layout();
+        let (vs, vl) = v_new.storage_and_layout();
+        let (mut kds, kdl) = self.k.storage_mut_and_layout();
+        let (mut vds, vdl) = self.v.storage_mut_and_layout();
+        let (
+            Storage::Cuda(ks),
+            Storage::Cuda(vs),
+            Storage::Cuda(kds),
+            Storage::Cuda(vds),
+        ) = (&*ks, &*vs, &mut *kds, &mut *vds)
+        else {
+            bail!("expected CUDA storage for kv_append_pos_f32");
+        };
+        let ksv = ks.as_cuda_slice::<f32>()?.slice(kl.start_offset()..);
+        let vsv = vs.as_cuda_slice::<f32>()?.slice(vl.start_offset()..);
+        let mut kdv = kds.as_cuda_slice_mut::<f32>()?.slice_mut(kdl.start_offset()..);
+        let mut vdv = vds.as_cuda_slice_mut::<f32>()?.slice_mut(vdl.start_offset()..);
+        let func = dev.get_or_load_func("kv_append_pos_f32", &kernels::MLP_OPS)?;
+        let total = (n_kv * dk.max(dv)) as u32;
+        let cfg = LaunchConfig::for_num_elems(total);
+        let mut args = func.builder();
+        args.arg(&ksv)
+            .arg(&vsv)
+            .arg(&mut kdv)
+            .arg(&mut vdv)
+            .arg(&n_kv)
+            .arg(&cap)
+            .arg(pos_dev)
+            .arg(&dk)
+            .arg(&dv);
+        // SAFETY: caller reserved `cap >= *pos_dev + 1`.
+        unsafe { args.launch(cfg) }.w()?;
+        Ok(())
+    }
+
     /// Make room for `n` more rows past [`Self::len`] without writing them,
     /// for a kernel that writes the rows itself (the decode megakernel);
     /// [`Self::advance`] then counts them.
-    #[cfg_attr(not(feature = "sycl"), allow(dead_code))] // the SYCL decode megakernel
+    #[cfg_attr(not(any(feature = "sycl", feature = "cuda")), allow(dead_code))]
     pub(crate) fn reserve(&mut self, n: usize) -> Result<()> {
         let cap = self.k.dim(2)?;
         if self.len + n > cap {
@@ -968,7 +1175,7 @@ impl SeqKvCache {
     }
 
     /// Count `n` rows past [`Self::len`] that were written in place.
-    #[cfg_attr(not(feature = "sycl"), allow(dead_code))] // the SYCL decode megakernel
+    #[cfg_attr(not(any(feature = "sycl", feature = "cuda")), allow(dead_code))]
     pub(crate) fn advance(&mut self, n: usize) {
         self.len += n;
     }
