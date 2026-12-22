@@ -128,6 +128,8 @@ api! {
         numerics_version() -> u32;
         canonical_quantized(usize) -> u32;
         is_cpu(usize) -> u32;
+        can_access_peer(usize, usize) -> u32;
+        copy_peer(usize, usize, usize, usize, usize, usize, usize) -> i32;
         mega_new(usize, *const MegaModelDesc, *const MegaLayerDesc, *mut usize) -> i32;
         mega_free(usize) -> i32;
         mega_groups(usize) -> i32;
@@ -150,6 +152,28 @@ pub fn canonical_quantized(context: usize) -> bool {
 pub fn is_cpu(context: usize) -> bool {
     api().ok().and_then(|a| a.is_cpu)
         .is_some_and(|f| unsafe { f(context) == 1 })
+}
+
+pub fn can_access_peer(dst_context: usize, src_context: usize) -> bool {
+    api().ok().and_then(|a| a.can_access_peer)
+        .is_some_and(|f| unsafe { f(dst_context, src_context) == 1 })
+}
+
+pub fn copy_peer(
+    dst_ctx: usize,
+    dst_buf: usize,
+    src_ctx: usize,
+    src_buf: usize,
+    dst_off: usize,
+    src_off: usize,
+    bytes: usize,
+) -> Option<Result<()>> {
+    let f = api().ok()?.copy_peer?;
+    if unsafe { f(dst_ctx, dst_buf, src_ctx, src_buf, dst_off, src_off, bytes) } != 0 {
+        Some(Err(error("copy_peer")))
+    } else {
+        Some(Ok(()))
+    }
 }
 
 pub fn error(op: &str) -> Error {

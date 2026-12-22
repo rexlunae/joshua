@@ -1294,7 +1294,129 @@ impl CudaStorage {
         T::as_cuda_slice_mut(self)
     }
 
+    #[cfg(feature = "sycl")]
+    pub(crate) fn elem_count(&self) -> usize {
+        match &self.slice {
+            CudaStorageSlice::U8(s) => s.len(),
+            CudaStorageSlice::U32(s) => s.len(),
+            CudaStorageSlice::I16(s) => s.len(),
+            CudaStorageSlice::I32(s) => s.len(),
+            CudaStorageSlice::I64(s) => s.len(),
+            CudaStorageSlice::BF16(s) => s.len(),
+            CudaStorageSlice::F16(s) => s.len(),
+            CudaStorageSlice::F32(s) => s.len(),
+            CudaStorageSlice::F64(s) => s.len(),
+            CudaStorageSlice::F8E4M3(s) => s.len(),
+            CudaStorageSlice::F6E2M3(s) => s.len(),
+            CudaStorageSlice::F6E3M2(s) => s.len(),
+            CudaStorageSlice::F4(s) => s.len(),
+            CudaStorageSlice::F8E8M0(s) => s.len(),
+        }
+    }
+
+    #[cfg(feature = "sycl")]
+    pub(crate) fn copy_to_host_bytes(&self, byte_offset: usize, dst: &mut [u8]) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let elem = self.dtype().size_in_bytes();
+        if elem == 0 {
+            crate::bail!("cuda: sub-byte cross-device transfer is unsupported for {:?}", self.dtype());
+        }
+        let total_bytes = self
+            .elem_count()
+            .checked_mul(elem)
+            .ok_or_else(|| crate::Error::Msg("cuda: storage byte length overflow".into()))?;
+        if byte_offset > total_bytes || dst.len() > total_bytes - byte_offset {
+            crate::bail!("cuda: copy_to_host_bytes out of bounds");
+        }
+        let stream = self.device.cuda_stream();
+        self.device.cuda_context().bind_to_thread().w()?;
+        let (ptr, _record) = match &self.slice {
+            CudaStorageSlice::U8(s) => s.device_ptr(&stream),
+            CudaStorageSlice::U32(s) => s.device_ptr(&stream),
+            CudaStorageSlice::I16(s) => s.device_ptr(&stream),
+            CudaStorageSlice::I32(s) => s.device_ptr(&stream),
+            CudaStorageSlice::I64(s) => s.device_ptr(&stream),
+            CudaStorageSlice::BF16(s) => s.device_ptr(&stream),
+            CudaStorageSlice::F16(s) => s.device_ptr(&stream),
+            CudaStorageSlice::F32(s) => s.device_ptr(&stream),
+            CudaStorageSlice::F64(s) => s.device_ptr(&stream),
+            CudaStorageSlice::F8E4M3(s) => s.device_ptr(&stream),
+            CudaStorageSlice::F6E2M3(_)
+            | CudaStorageSlice::F6E3M2(_)
+            | CudaStorageSlice::F4(_)
+            | CudaStorageSlice::F8E8M0(_) => {
+                crate::bail!("cuda: sub-byte cross-device transfer is unsupported for {:?}", self.dtype());
+            }
+        };
+        let rc = unsafe {
+            cudarc::driver::sys::cuMemcpyDtoHAsync_v2(
+                dst.as_mut_ptr().cast(),
+                ptr + byte_offset as u64,
+                dst.len(),
+                stream.cu_stream(),
+            )
+        };
+        rc.result().w()?;
+        stream.synchronize().w()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "sycl")]
+    pub(crate) fn copy_from_host_bytes(&mut self, byte_offset: usize, src: &[u8]) -> Result<()> {
+        use cudarc::driver::DevicePtrMut as _;
+        if src.is_empty() {
+            return Ok(());
+        }
+        let elem = self.dtype().size_in_bytes();
+        if elem == 0 {
+            crate::bail!("cuda: sub-byte cross-device transfer is unsupported for {:?}", self.dtype());
+        }
+        let total_bytes = self
+            .elem_count()
+            .checked_mul(elem)
+            .ok_or_else(|| crate::Error::Msg("cuda: storage byte length overflow".into()))?;
+        if byte_offset > total_bytes || src.len() > total_bytes - byte_offset {
+            crate::bail!("cuda: copy_from_host_bytes out of bounds");
+        }
+        let stream = self.device.cuda_stream();
+        self.device.cuda_context().bind_to_thread().w()?;
+        let (ptr, _record) = match &mut self.slice {
+            CudaStorageSlice::U8(s) => s.device_ptr_mut(&stream),
+            CudaStorageSlice::U32(s) => s.device_ptr_mut(&stream),
+            CudaStorageSlice::I16(s) => s.device_ptr_mut(&stream),
+            CudaStorageSlice::I32(s) => s.device_ptr_mut(&stream),
+            CudaStorageSlice::I64(s) => s.device_ptr_mut(&stream),
+            CudaStorageSlice::BF16(s) => s.device_ptr_mut(&stream),
+            CudaStorageSlice::F16(s) => s.device_ptr_mut(&stream),
+            CudaStorageSlice::F32(s) => s.device_ptr_mut(&stream),
+            CudaStorageSlice::F64(s) => s.device_ptr_mut(&stream),
+            CudaStorageSlice::F8E4M3(s) => s.device_ptr_mut(&stream),
+            CudaStorageSlice::F6E2M3(_)
+            | CudaStorageSlice::F6E3M2(_)
+            | CudaStorageSlice::F4(_)
+            | CudaStorageSlice::F8E8M0(_) => {
+                crate::bail!("cuda: sub-byte cross-device transfer is unsupported for {:?}", self.dtype());
+            }
+        };
+        let rc = unsafe {
+            cudarc::driver::sys::cuMemcpyHtoDAsync_v2(
+                ptr + byte_offset as u64,
+                src.as_ptr().cast(),
+                src.len(),
+                stream.cu_stream(),
+            )
+        };
+        rc.result().w()?;
+        stream.synchronize().w()?;
+        Ok(())
+    }
+
     pub fn transfer_to_device(&self, dst: &CudaDevice) -> Result<Self> {
+        if !self.device.same_device(dst) {
+            let _ = dst.enable_peer_access(&self.device);
+        }
         let dst_stream = dst.cuda_stream();
         let storage_slice = match self.dtype() {
             DType::U8 => {

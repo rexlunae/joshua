@@ -402,6 +402,15 @@ impl Device {
         matches!(self, Self::Sycl(d) if d.is_cpu_device())
     }
 
+    /// True when this device can directly access `other`'s memory via same-vendor P2P.
+    pub fn can_access_peer(&self, other: &Device) -> bool {
+        match (self, other) {
+            (Self::Cuda(a), Self::Cuda(b)) => a.can_access_peer(b),
+            (Self::Sycl(a), Self::Sycl(b)) => a.can_access_peer(b),
+            _ => false,
+        }
+    }
+
     pub fn is_vulkan(&self) -> bool {
         matches!(self, Self::Vulkan(_))
     }
