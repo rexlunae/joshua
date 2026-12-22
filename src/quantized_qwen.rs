@@ -129,7 +129,9 @@ mod prof {
         Qsa,
         // Inside `Moe`.
         Route,
+        /// The routed experts, plus the shared expert when it runs with them.
         Experts,
+        /// The shared expert when it runs on its own.
         Shared,
     }
     const SLOTS: usize = Slot::Shared as usize + 1;
@@ -1877,6 +1879,17 @@ impl Moe {
         // bucketing; reuse them for the hot-expert cache instead of a second
         // device-to-host sync (which would cost a synchronization per layer
         // even when the cache is disabled).
+        if let Some(shared) = self.shared.as_ref().filter(|_| lora.is_none()) {
+            if self.shared_joins_experts(&x2, verify) {
+                let _p = prof::Phase::start(prof::Slot::Experts);
+                let (out, ids, shared) = self.host_decode_row(&x2, &topk_idx, &weights, Some(shared))?;
+                let out = match shared {
+                    Some(shared) => (out + shared)?,
+                    None => out,
+                };
+                return Ok((out.reshape((b, seq_len, h))?, ids));
+            }
+        }
         let (mut out, ids) = self.dispatch(&x2, &topk_idx, &weights, n_tokens, verify)?;
         if let Some(shared) = &self.shared {
             let _p = prof::Phase::start(prof::Slot::Shared);
@@ -1981,30 +1994,9 @@ impl Moe {
             }
         }
         if n_tokens == 1 {
-            // One handoff per layer instead of three per expert. Indexed
-            // collection keeps route order; traces need the caller's TLS.
             if self.parallel_decode && !crate::activation_trace::enabled() {
-                use rayon::prelude::*;
-                return crate::moe::dispatch_decode_rows(
-                    self.arch,
-                    self.experts.len(),
-                    x2,
-                    topk_idx,
-                    weights,
-                    self.n_expert_used,
-                    |ids| {
-                        #[cfg(feature = "cuda")]
-                        if let Some(cache) = &self.gate_up_cache {
-                            return cache.decode(self, ids, x2);
-                        }
-                        let x = crate::moe::on_device(x2, &self.expert_device)?;
-                        crate::simd::in_matmul_pool(|| {
-                            ids.par_iter()
-                                .map(|&e| self.experts[e as usize].forward(&x))
-                                .collect()
-                        })
-                    },
-                );
+                let (out, ids, _) = self.host_decode_row(x2, topk_idx, weights, None)?;
+                return Ok((out, ids));
             }
             crate::moe::dispatch_decode(
                 self.arch,
@@ -2027,6 +2019,70 @@ impl Moe {
                 self.n_expert_used,
             )
         }
+    }
+
+    /// Whether [`Self::forward`] can run the shared expert inside the routed
+    /// experts' own parallel section: one decode row whose routed experts all
+    /// run on the CPU, as does the row itself.
+    fn shared_joins_experts(&self, x2: &Tensor, verify: bool) -> bool {
+        #[cfg(feature = "cuda")]
+        if self.gate_up_cache.is_some() {
+            return false;
+        }
+        let on_host = self.device_cache.is_none()
+            || (crate::moe::prompt_pass(1, verify) && !crate::moe::split_prefill_on_device());
+        x2.dim(0).is_ok_and(|rows| rows == 1)
+            && self.parallel_decode
+            && on_host
+            && x2.device().is_cpu()
+            && self.expert_device.is_cpu()
+            && !crate::moe::cached_draft()
+            && !crate::activation_trace::enabled()
+    }
+
+    /// One decode row through its routed experts on the matmul pool, and
+    /// through `shared` at the same time when given (returned last).
+    ///
+    /// One handoff per layer instead of three per expert, the shared expert
+    /// included: its three small matmuls cost more in handoffs than in work
+    /// when they run on their own.  Indexed collection keeps route order.
+    fn host_decode_row(
+        &self,
+        x2: &Tensor,
+        topk_idx: &Tensor,
+        weights: &Tensor,
+        shared: Option<&SharedExpert>,
+    ) -> Result<(Tensor, Vec<u32>, Option<Tensor>)> {
+        use rayon::prelude::*;
+        let mut shared_out = None;
+        let (out, ids) = crate::moe::dispatch_decode_rows(
+            self.arch,
+            self.experts.len(),
+            x2,
+            topk_idx,
+            weights,
+            self.n_expert_used,
+            |ids| {
+                #[cfg(feature = "cuda")]
+                if let Some(cache) = &self.gate_up_cache {
+                    return cache.decode(self, ids, x2);
+                }
+                let x = crate::moe::on_device(x2, &self.expert_device)?;
+                let (routed, extra) = crate::simd::in_matmul_pool(|| {
+                    rayon::join(
+                        || {
+                            ids.par_iter()
+                                .map(|&e| self.experts[e as usize].forward(&x))
+                                .collect::<Result<Vec<_>>>()
+                        },
+                        || shared.map(|s| s.forward(x2, None)).transpose(),
+                    )
+                });
+                shared_out = extra?;
+                routed
+            },
+        )?;
+        Ok((out, ids, shared_out))
     }
 
     /// [`Self::dispatch`] with a VRAM expert cache: the cached experts run on
@@ -4256,6 +4312,39 @@ mod tests {
         for s in sums {
             assert!((s - 1.0).abs() < 1e-4, "routing weights must sum to 1, got {s}");
         }
+        Ok(())
+    }
+
+    /// The shared expert run inside the routed experts' parallel section
+    /// gives the bits it gives when it runs after them.
+    #[test]
+    fn shared_expert_joins_the_routed_experts_bitwise() -> Result<()> {
+        let dev = Device::Cpu;
+        let mut moe = tiny_moe(&dev, true)?;
+        moe.shared = Some(SharedExpert {
+            mlp: tiny_moe(&dev, true)?.experts.remove(0),
+            gate: Some(Tensor::randn(0f32, 1f32, (8, 1), &dev)?),
+        });
+        for _ in 0..8 {
+            let xs = Tensor::randn(0f32, 1f32, (1, 1, 8), &dev)?;
+            let x2 = xs.reshape((1, 8))?;
+            moe.parallel_decode = false;
+            assert!(!moe.shared_joins_experts(&x2, false));
+            let (serial, want) = moe.forward(&xs, None, false)?;
+            moe.parallel_decode = true;
+            assert!(moe.shared_joins_experts(&x2, false));
+            let (joined, got) = moe.forward(&xs, None, false)?;
+            assert_eq!(got, want);
+            let bits = |t: &Tensor| -> Result<Vec<u32>> {
+                Ok(t.flatten_all()?.to_vec1::<f32>()?.into_iter().map(f32::to_bits).collect())
+            };
+            assert_eq!(bits(&joined)?, bits(&serial)?);
+        }
+        // A cached-experts draft and a longer batch keep their own dispatch.
+        let batch = Tensor::randn(0f32, 1f32, (2, 8), &dev)?;
+        assert!(!moe.shared_joins_experts(&batch, false));
+        let _draft = crate::moe::CachedDraftScope::enter();
+        assert!(!moe.shared_joins_experts(&batch.narrow(0, 0, 1)?, false));
         Ok(())
     }
 
