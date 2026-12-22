@@ -100,8 +100,6 @@ mod prof {
     use std::sync::OnceLock;
     use std::time::Instant;
 
-    type Slot = &'static std::thread::LocalKey<Cell<u128>>;
-
     pub fn enabled() -> bool {
         static E: OnceLock<bool> = OnceLock::new();
         *E.get_or_init(|| {
@@ -109,11 +107,35 @@ mod prof {
         })
     }
 
+    /// Steps averaged per report line.
+    const EVERY: u64 = 16;
+
+    /// What a timer covers. The first group splits a step; the rest lie
+    /// inside one of them and are printed in parentheses after it.
+    #[derive(Clone, Copy)]
+    #[repr(usize)]
+    pub enum Slot {
+        Att,
+        Moe,
+        Head,
+        /// Hyper-connection mixers around both sub-blocks.
+        Mix,
+        Ple,
+        // Inside `Att`.
+        Project,
+        Conv,
+        Rule,
+        Gate,
+        Qsa,
+        // Inside `Moe`.
+        Route,
+        Experts,
+        Shared,
+    }
+    const SLOTS: usize = Slot::Shared as usize + 1;
+
     thread_local! {
-        pub static ATT: Cell<u128> = const { Cell::new(0) };
-        pub static MOE: Cell<u128> = const { Cell::new(0) };
-        pub static EXPERTS: Cell<u128> = const { Cell::new(0) };
-        pub static HEAD: Cell<u128> = const { Cell::new(0) };
+        static NANOS: [Cell<u128>; SLOTS] = const { [const { Cell::new(0) }; SLOTS] };
         static STEPS: Cell<u64> = const { Cell::new(0) };
     }
 
@@ -129,7 +151,7 @@ mod prof {
         fn drop(&mut self) {
             if let Some((t0, slot)) = self.0.take() {
                 let ns = t0.elapsed().as_nanos();
-                slot.with(|c| c.set(c.get() + ns));
+                NANOS.with(|n| n[slot as usize].set(n[slot as usize].get() + ns));
             }
         }
     }
@@ -139,28 +161,34 @@ mod prof {
         if !enabled() {
             return;
         }
-        STEPS.with(|s| {
-            let n = s.get() + 1;
-            s.set(n);
-            if n % 16 == 0 {
-                let a = ATT.with(|c| c.get());
-                let m = MOE.with(|c| c.get());
-                let e = EXPERTS.with(|c| c.get());
-                let h = HEAD.with(|c| c.get());
-                eprintln!(
-                    "[profile] avg ms/step over last 16: attention {:.1}, moe {:.1} \
-                     (expert matmuls {:.1}), lm_head {:.1}",
-                    a as f64 / 16e6,
-                    m as f64 / 16e6,
-                    e as f64 / 16e6,
-                    h as f64 / 16e6,
-                );
-                ATT.with(|c| c.set(0));
-                MOE.with(|c| c.set(0));
-                EXPERTS.with(|c| c.set(0));
-                HEAD.with(|c| c.set(0));
-            }
+        let n = STEPS.with(|s| {
+            s.set(s.get() + 1);
+            s.get()
         });
+        if n % EVERY != 0 {
+            return;
+        }
+        let ms = |slot: Slot| {
+            NANOS.with(|n| n[slot as usize].replace(0)) as f64 / (EVERY as f64 * 1e6)
+        };
+        eprintln!(
+            "[profile] avg ms/step over last {EVERY}: attention {:.2} (delta project {:.2}, \
+             conv {:.2}, rule {:.2}, gate+out {:.2}, qsa {:.2}), moe {:.2} (route {:.2}, \
+             experts {:.2}, shared {:.2}), mixers {:.2}, ple {:.2}, lm_head {:.2}",
+            ms(Slot::Att),
+            ms(Slot::Project),
+            ms(Slot::Conv),
+            ms(Slot::Rule),
+            ms(Slot::Gate),
+            ms(Slot::Qsa),
+            ms(Slot::Moe),
+            ms(Slot::Route),
+            ms(Slot::Experts),
+            ms(Slot::Shared),
+            ms(Slot::Mix),
+            ms(Slot::Ple),
+            ms(Slot::Head),
+        );
     }
 }
 
@@ -776,7 +804,7 @@ impl Attention {
         offset: usize,
         lora: Option<&LayerLora>,
     ) -> Result<Tensor> {
-        let _p = prof::Phase::start(&prof::ATT);
+        let _p = prof::Phase::start(prof::Slot::Att);
         let (b, seq_len, _) = xs.dims3()?;
         let cached = state.kv.as_ref().map_or(0, |cache| cache.len());
         if cached < offset {
@@ -795,7 +823,10 @@ impl Attention {
         let hd = self.head_dim;
         // QSA narrows each query to its selected cells (None: dense).
         let sparse = match &self.qsa {
-            Some(q) => q.mask(&mut state.index, xs, offset)?,
+            Some(q) => {
+                let _p = prof::Phase::start(prof::Slot::Qsa);
+                q.mask(&mut state.index, xs, offset)?
+            }
             None => None,
         };
         let mask = sparse.as_ref().or(mask);
@@ -1169,6 +1200,13 @@ impl GatedDeltaNet {
                 return delta_cuda::conv(qkv, &self.conv_w, &mut state.conv, t, dim, k);
             }
         }
+        if t == 1 {
+            if let Some((acc, tail)) = conv_row(&state.conv, qkv, &self.conv_w, k) {
+                let dim = acc.len();
+                state.conv = Tensor::from_vec(tail, (dim, k - 1), qkv.device())?;
+                return silu(&Tensor::from_vec(acc, (1, dim), qkv.device())?);
+            }
+        }
         let inp = Tensor::cat(&[&state.conv, &qkv.t()?], 1)?; // [conv_dim, k - 1 + t]
         let mut acc = inp.narrow(1, 0, t)?.broadcast_mul(&self.conv_w.narrow(1, 0, 1)?)?;
         for j in 1..k {
@@ -1192,7 +1230,7 @@ impl GatedDeltaNet {
         cap: &mut Option<RecurrentSnapshot>,
         xs: &Tensor,
     ) -> Result<Tensor> {
-        let _p = prof::Phase::start(&prof::ATT);
+        let _p = prof::Phase::start(prof::Slot::Att);
         let c = &self.ssm;
         let (b, t, h) = xs.dims3()?;
         if b != 1 {
@@ -1210,8 +1248,13 @@ impl GatedDeltaNet {
         // tokens' convolution history and re-seed it on rollback.
         let pre = if cap.is_some() { Some(state.clone()) } else { None };
 
-        let (qkv, z) = self.project(&x2)?;
-        let (beta, g) = self.gates(&x2)?;
+        let (qkv, z, beta, g) = {
+            let _p = prof::Phase::start(prof::Slot::Project);
+            let (qkv, z) = self.project(&x2)?;
+            let (beta, g) = self.gates(&x2)?;
+            (qkv, z, beta, g)
+        };
+        let _p_conv = prof::Phase::start(prof::Slot::Conv);
         let mixed = self.conv(state, &qkv)?; // [t, conv_dim]
         let (kd, vd) = (c.key_dim(), c.value_dim());
         #[cfg(feature = "cuda")]
@@ -1234,8 +1277,13 @@ impl GatedDeltaNet {
         );
         let v = mixed.narrow(1, 2 * kd, vd)?;
 
+        drop(_p_conv);
+
         let inputs = DeltaInputs { q, k, v, g, beta, qkv };
-        let o = inputs.run(c, &mut state.ssm, t)?;
+        let o = {
+            let _p = prof::Phase::start(prof::Slot::Rule);
+            inputs.run(c, &mut state.ssm, t)?
+        };
         if let (Some(pre), Some(cap)) = (pre, cap.as_mut()) {
             // Leave the preceding PLE block's capture intact.
             cap.pre = Some(pre);
@@ -1244,6 +1292,7 @@ impl GatedDeltaNet {
         }
 
         // Gated RMSNorm over each head: norm(o) · silu(z).
+        let _p_gate = prof::Phase::start(prof::Slot::Gate);
         #[cfg(feature = "cuda")]
         {
             let zo = z.reshape((t, c.n_v_heads, c.head_v_dim))?;
@@ -1264,6 +1313,40 @@ impl GatedDeltaNet {
         let o = (self.norm.forward(&o)? * z)?.reshape((1, t, vd))?;
         self.out.forward(&o)
     }
+}
+
+/// [`GatedDeltaNet::conv`] for one host row, before its SiLU: the convolved
+/// row and the next `[conv_dim, k - 1]` tail. Same products and additions in
+/// the same order as the tensor path, so the same bits, in one pass instead
+/// of a tensor per tap. `None` for tensors that are not contiguous host f32.
+fn conv_row(tail: &Tensor, qkv: &Tensor, weight: &Tensor, k: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+    use crate::moe::with_cpu_f32;
+    let hist = k.checked_sub(1).filter(|&h| h > 0)?;
+    with_cpu_f32(tail, |tail| {
+        with_cpu_f32(qkv, |new| {
+            with_cpu_f32(weight, |w| {
+                let dim = new.len();
+                if tail.len() != dim * hist || w.len() != dim * k {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(dim);
+                let mut next = Vec::with_capacity(dim * hist);
+                for ((old, &x), w) in tail.chunks_exact(hist).zip(new).zip(w.chunks_exact(k)) {
+                    let mut acc = old[0] * w[0];
+                    for (&v, &w) in old[1..].iter().zip(&w[1..]) {
+                        acc += v * w;
+                    }
+                    out.push(acc + x * w[hist]);
+                    next.extend_from_slice(&old[1..]);
+                    next.push(x);
+                }
+                Some((out, next))
+            })
+        })
+    })
+    .flatten()
+    .flatten()
+    .flatten()
 }
 
 /// `x / sqrt(sum(x²) + eps)` over the last dim (llama.cpp
@@ -1785,7 +1868,7 @@ impl Moe {
     /// Routed experts plus the shared expert; LoRA deltas reach only the
     /// shared expert (an adapter on the experts or router fails its load).
     fn forward(&self, xs: &Tensor, lora: Option<&LayerLora>, verify: bool) -> Result<(Tensor, Vec<u32>)> {
-        let _p = prof::Phase::start(&prof::MOE);
+        let _p = prof::Phase::start(prof::Slot::Moe);
         let (b, seq_len, h) = xs.dims3()?;
         let n_tokens = b * seq_len;
         let x2 = xs.reshape((n_tokens, h))?;
@@ -1796,6 +1879,7 @@ impl Moe {
         // even when the cache is disabled).
         let (mut out, ids) = self.dispatch(&x2, &topk_idx, &weights, n_tokens, verify)?;
         if let Some(shared) = &self.shared {
+            let _p = prof::Phase::start(prof::Slot::Shared);
             out = (out + shared.forward(&x2, lora)?)?;
         }
         Ok((out.reshape((b, seq_len, h))?, ids))
@@ -1804,7 +1888,8 @@ impl Moe {
     /// Router logits → scores → top-k ids and their weights (see
     /// [`crate::moe::route`]).
     fn route(&self, x2: &Tensor, verify: bool) -> Result<(Tensor, Tensor)> {
-        let scores = self.gating.scores(&x2.matmul(&self.gate_t)?)?; // [n_tokens, n_expert]
+        let _p = prof::Phase::start(prof::Slot::Route);
+        let scores = self.gating.scores(&crate::moe::router_logits(x2, &self.gate_t)?)?; // [n_tokens, n_expert]
         let resident = self.resident_predicate(x2.dim(0)?, verify);
         crate::moe::route_cached(
             &scores,
@@ -1876,7 +1961,7 @@ impl Moe {
         n_tokens: usize,
         _verify: bool,
     ) -> Result<(Tensor, Vec<u32>)> {
-        let _p = prof::Phase::start(&prof::EXPERTS);
+        let _p = prof::Phase::start(prof::Slot::Experts);
         #[cfg(feature = "cuda")]
         if n_tokens > 1 {
             if let Some(cache) = self.gate_up_dispatch(n_tokens, _verify) {
@@ -2256,12 +2341,10 @@ impl Layer {
             }
             Residual::Hyper { attn, ffn, ple } => {
                 let res = match ple {
-                    Some(p) => p.forward(
-                        xs,
-                        input.tokens,
-                        &mut state.ple_conv,
-                        &mut state.capture,
-                    )?,
+                    Some(p) => {
+                        let _p = prof::Phase::start(prof::Slot::Ple);
+                        p.forward(xs, input.tokens, &mut state.ple_conv, &mut state.capture)?
+                    }
                     None => xs.clone(),
                 };
                 let (h, inject) = attn.mix(&res)?;
@@ -2544,7 +2627,7 @@ impl crate::native_session::LayerStack for Weights {
     }
 
     fn head(&self, xs: &Tensor) -> Result<Tensor> {
-        let _p = prof::Phase::start(&prof::HEAD);
+        let _p = prof::Phase::start(prof::Slot::Head);
         let normed = match &self.norm {
             HeadNorm::Rms(n) => n.forward(xs)?,
             HeadNorm::Hyper(h) => h.mix(xs)?.0,
@@ -4107,6 +4190,24 @@ mod tests {
                 "mixed/host logit {i} diverges: {x} vs {y}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn conv_row_matches_the_tensor_path_bitwise() -> Result<()> {
+        let dev = Device::Cpu;
+        let (dim, k) = (37usize, 4usize);
+        let tail = Tensor::randn(0f32, 1f32, (dim, k - 1), &dev)?;
+        let qkv = Tensor::randn(0f32, 1f32, (1, dim), &dev)?;
+        let w = Tensor::randn(0f32, 1f32, (dim, k), &dev)?;
+        let inp = Tensor::cat(&[&tail, &qkv.t()?], 1)?;
+        let mut want = inp.narrow(1, 0, 1)?.broadcast_mul(&w.narrow(1, 0, 1)?)?;
+        for j in 1..k {
+            want = (want + inp.narrow(1, j, 1)?.broadcast_mul(&w.narrow(1, j, 1)?)?)?;
+        }
+        let (got, next) = conv_row(&tail, &qkv, &w, k).expect("host f32");
+        assert_eq!(got, want.flatten_all()?.to_vec1::<f32>()?);
+        assert_eq!(next, inp.narrow(1, 1, k - 1)?.flatten_all()?.to_vec1::<f32>()?);
         Ok(())
     }
 

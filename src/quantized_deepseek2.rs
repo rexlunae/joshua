@@ -725,7 +725,7 @@ impl Moe {
 
         // Router logits → per-expert scores; selection adds the aux-loss-free
         // bias and the group limit, the weights use the unbiased scores.
-        let probs = self.gating.scores(&x2.matmul(&self.gate_t)?)?; // [n_tokens, n_expert]
+        let probs = self.gating.scores(&crate::moe::router_logits(&x2, &self.gate_t)?)?; // [n_tokens, n_expert]
         // Single-token decode only: a prefill keeps exact routing.
         let resident = self.residency.as_ref().filter(|_| n_tokens == 1).map(|pool| {
             let layer = self.layer;
