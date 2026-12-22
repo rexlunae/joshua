@@ -682,10 +682,10 @@ pub struct SplitExperts<'a> {
     pub lookup: &'a dyn Fn(usize) -> Option<Arc<dyn Expert + Send + Sync>>,
     /// Where the split dispatch's wall time goes, when the caller keeps it.
     pub timing: Option<&'a SplitTiming>,
-    /// Run a decode row's device experts, launch and read-back, on a thread
-    /// of their own, so neither holds up the host experts (see
-    /// [`split_device_thread`]).
-    pub device_thread: bool,
+    /// Run a decode row's device experts, launch and read-back, on this worker
+    /// thread so neither holds up the host experts (see [`split_device_thread`]).
+    /// Tied to the model's cache lifetime so backend thread-local pools drop on unload.
+    pub device_worker: Option<&'a SplitDeviceWorker>,
 }
 
 /// Cumulative wall time of the split dispatches' phases (diagnostics): how
@@ -803,29 +803,37 @@ pub fn dispatch_decode_split(
                 None => Ok(Vec::new()),
             }
         };
-        let (device_outs, host_outs, t2, t3) = if split.device_thread
-            && !misses.is_empty()
-            && resident.iter().any(Option::is_some)
-        {
-            // Enqueue and read back the device experts on their own thread, so neither
-            // a blocking launch nor the read-back holds up the host experts.
-            // One long-lived worker: a thread's exit drains every device
-            // queue (its fault slot is recycled), which a thread per layer
-            // would pay at every MoE block.
-            let device_outs = std::sync::Mutex::new(None);
-            let host_outs = split_device_worker().in_place_scope(|scope| {
-                scope.spawn(|_| {
-                    let outs = launch().and_then(|outs| read_back(&outs, expert_device));
-                    *device_outs.lock().unwrap_or_else(|p| p.into_inner()) = Some(outs);
-                });
-                run_host(Box::new(host))
+        let (device_outs, host_outs, t2, t3) = if let (Some(worker), true, true) = (
+            split.device_worker,
+            !misses.is_empty(),
+            resident.iter().any(Option::is_some),
+        ) {
+            // Enqueue and read back the device experts on the model's worker
+            // thread, so neither a blocking launch nor read-back holds up the
+            // host experts, and dropping the cache joins the thread to release
+            // backend thread-local kernel pools on unload.
+            let device_experts: Vec<Arc<dyn Expert + Send + Sync>> =
+                resident.iter().flatten().cloned().collect();
+            let x_in = x2.clone();
+            let dev = split.device.clone();
+            let host_dev = expert_device.clone();
+            let rx = worker.submit(move || -> Result<Vec<Tensor>> {
+                let x = on_device(&x_in, &dev)?;
+                let mut outs = Vec::with_capacity(device_experts.len());
+                for r in &device_experts {
+                    outs.push(r.forward(&x)?);
+                }
+                read_back(&outs, &host_dev)
             });
-            let device_outs = device_outs
-                .into_inner()
-                .unwrap_or_else(|p| p.into_inner())
-                .unwrap_or_else(|| Err(candle_core::Error::Msg(format!("{arch}: device expert worker did not run"))));
+            let host_res = run_host(Box::new(host));
+            let device_res = match rx.and_then(|r| r.recv().ok()) {
+                Some(res) => res,
+                None => Err(candle_core::Error::Msg(format!(
+                    "{arch}: device expert worker did not run"
+                ))),
+            };
             let t = std::time::Instant::now();
-            (device_outs?, host_outs?, t1, t)
+            (device_res?, host_res?, t1, t)
         } else {
             // Device part first: its launches are asynchronous, so the host
             // experts below run while the device works.
@@ -857,21 +865,59 @@ pub fn dispatch_decode_split(
     })
 }
 
-/// The single long-lived thread that runs a split decode's device experts
-/// when [`SplitExperts::device_thread`] is set.
-fn split_device_worker() -> &'static rayon::ThreadPool {
-    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .thread_name(|_| "joshua-split-device".into())
-            .build()
-            .expect("split device worker")
-    })
+/// Single dedicated worker thread that runs a model's split-decode device
+/// experts when [`SplitExperts::device_worker`] is set.
+///
+/// Scoped to the model cache rather than process-wide so dropping the cache
+/// synchronously joins the thread and releases backend thread-local caches
+/// (such as OpenCL's `KERNEL_POOL`) on model unload, while avoiding a thread
+/// spawn/exit per MoE layer.
+pub struct SplitDeviceWorker {
+    tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SplitDeviceWorker {
+    pub fn spawn() -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let handle = std::thread::Builder::new()
+            .name("joshua-split-device".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            })?;
+        Ok(Self {
+            tx: std::sync::Mutex::new(Some(tx)),
+            handle: Some(handle),
+        })
+    }
+
+    fn submit<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<std::sync::mpsc::Receiver<T>> {
+        let (res_tx, res_rx) = std::sync::mpsc::channel();
+        let tx = self.tx.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
+        tx.send(Box::new(move || {
+            let _ = res_tx.send(job());
+        }))
+        .ok()?;
+        Some(res_rx)
+    }
+}
+
+impl Drop for SplitDeviceWorker {
+    fn drop(&mut self) {
+        self.tx.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// `JOSHUA_SPLIT_DEVICE_THREAD=1`: run a split decode's device experts on a
-/// thread of their own (a measurement mode; see [`SplitExperts::device_thread`]).
+/// worker thread owned by the model cache (see [`SplitExperts::device_worker`]).
 pub fn split_device_thread() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("JOSHUA_SPLIT_DEVICE_THREAD").is_ok_and(|v| v == "1"))
@@ -1441,6 +1487,32 @@ mod tests {
     }
 
     #[test]
+    fn split_device_worker_drops_thread_locals_on_drop() {
+        use std::cell::RefCell;
+        thread_local! {
+            static HELD: RefCell<Option<Arc<()>>> = const { RefCell::new(None) };
+        }
+        let token = Arc::new(());
+        let weak = Arc::downgrade(&token);
+        let worker = SplitDeviceWorker::spawn().expect("spawn worker");
+        let rx = worker
+            .submit(move || {
+                HELD.with(|cell| {
+                    *cell.borrow_mut() = Some(token);
+                });
+            })
+            .expect("submit");
+        rx.recv().expect("job ran");
+        assert_eq!(weak.strong_count(), 1, "worker thread should hold the Arc");
+        drop(worker);
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "dropping SplitDeviceWorker must join the thread and release thread-locals"
+        );
+    }
+
+    #[test]
     fn topk_never_selects_nan_when_finite_available() -> Result<()> {
         let scores = Tensor::new(&[
             [f32::NAN, 2.0f32, 1.0, f32::NAN],
@@ -1599,8 +1671,9 @@ mod tests {
             Some(r) => r.forward(x),
             None => host[e].forward(x),
         };
-        let split = SplitExperts { device: &dev, lookup: &resident, timing: None, device_thread: false };
-        let threaded = SplitExperts { device_thread: true, ..SplitExperts { device: &dev, lookup: &resident, timing: None, device_thread: false } };
+        let worker = SplitDeviceWorker::spawn().expect("spawn split device worker");
+        let split = SplitExperts { device: &dev, lookup: &resident, timing: None, device_worker: None };
+        let threaded = SplitExperts { device_worker: Some(&worker), ..SplitExperts { device: &dev, lookup: &resident, timing: None, device_worker: None } };
         let host_rows = |x: &Tensor, ids: &[u32]| -> Result<Vec<Tensor>> {
             ids.iter().map(|&e| host[e as usize].forward(x)).collect()
         };
@@ -1615,6 +1688,8 @@ mod tests {
         let (c, ic) = dispatch_decode_split("t", n, &dev, &row, &idx, &w, k, &threaded, host_rows)?;
         assert_eq!(ia, ic);
         assert_eq!(a.flatten_all()?.to_vec1::<f32>()?, c.flatten_all()?.to_vec1::<f32>()?);
+        drop(threaded);
+        drop(worker);
 
         let xs = Tensor::randn(0f32, 1f32, (tokens, h), &dev)?;
         let idx = Tensor::new(
