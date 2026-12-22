@@ -116,12 +116,17 @@ API uint32_t joshua_sycl_is_cpu(uintptr_t h) noexcept {
         return 0;
     }
 }
-// Optional ABI-1 query: 1 when `dst_h` can directly access `src_h` memory.
+// Optional ABI-1 query: 1 when `dst_h` can directly access `src_h` memory
+// within a shared SYCL context.
 API uint32_t joshua_sycl_can_access_peer(uintptr_t dst_h, uintptr_t src_h) noexcept {
     try {
         std::lock_guard lock(runtime_mutex);
-        auto dst_dev = context(dst_h).queue.get_device();
-        auto src_dev = context(src_h).queue.get_device();
+        auto& dst_ctx = context(dst_h);
+        auto& src_ctx = context(src_h);
+        if (&dst_ctx == &src_ctx) return 1;
+        if (dst_ctx.queue.get_context() != src_ctx.queue.get_context()) return 0;
+        auto dst_dev = dst_ctx.queue.get_device();
+        auto src_dev = src_ctx.queue.get_device();
         if (dst_dev == src_dev) return 1;
 #if !defined(JOSHUA_SYCL_EMU_IMPL) && defined(SYCL_EXT_ONEAPI_PEER_ACCESS)
         return dst_dev.ext_oneapi_can_access_peer(
@@ -158,6 +163,9 @@ API int joshua_sycl_copy_peer(
             return;
         }
 #if !defined(JOSHUA_SYCL_EMU_IMPL) && defined(SYCL_EXT_ONEAPI_PEER_ACCESS)
+        require(
+            dst_ctx.queue.get_context() == src_ctx.queue.get_context(),
+            "SYCL peer copy requires a shared SYCL context");
         auto dst_dev = dst_ctx.queue.get_device();
         auto src_dev = src_ctx.queue.get_device();
         require(

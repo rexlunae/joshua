@@ -193,6 +193,7 @@ impl SyclStorage {
             .checked_mul(self.numel)
             .ok_or_else(|| Error::Msg("sycl: overflow in storage size".into()))?;
         if bytes == 0 {
+            self.device.check_fault()?;
             return dst.alloc(self.dtype, 0);
         }
         if bridge::can_access_peer(dst.context(), self.device.context()) {
@@ -207,6 +208,10 @@ impl SyclStorage {
                 bytes,
             ) {
                 Some(Ok(())) => {
+                    if let Err(e) = self.device.check_fault() {
+                        unsafe { bridge::free(dst_buf) };
+                        return Err(e);
+                    }
                     return Ok(Self {
                         buffer: dst_buf,
                         dtype: self.dtype,
@@ -228,7 +233,8 @@ impl SyclStorage {
         if dst.is_empty() {
             return Ok(());
         }
-        read_buffer(self.device.queue(), self.buffer, byte_offset, dst.len(), dst.as_mut_ptr())
+        read_buffer(self.device.queue(), self.buffer, byte_offset, dst.len(), dst.as_mut_ptr())?;
+        self.device.check_fault()
     }
 
     #[cfg(feature = "cuda")]

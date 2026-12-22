@@ -3217,6 +3217,7 @@ pub(crate) fn transfer_sycl_to_cuda_chunked(
         .ok_or_else(|| Error::Msg("cross-device transfer: byte length overflow".into()))?;
     let mut dst_storage = unsafe { dst.alloc_uninit(&Shape::from_dims(&[numel]), dtype)? };
     if total_bytes == 0 {
+        src.device.check_fault()?;
         return Ok(dst_storage);
     }
     dst.with_pinned_staging(total_bytes, chunk_cap.max(1), |staging| {
@@ -3308,6 +3309,15 @@ mod cross_device_tests {
             .to_device(&Device::Cpu)?
             .to_vec1::<f32>()?;
         assert_eq!(got, big_vals);
+
+        // Out-of-range index on SYCL records a deferred fault that must surface on transfer to CUDA.
+        let table = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], (3,), &sycl)?;
+        let bad_idx = Tensor::from_vec(vec![99u32], (1,), &sycl)?;
+        let bad_out = table.index_select(&bad_idx, 0)?;
+        assert!(bad_out.to_device(&cuda).is_err(), "expected SYCL fault to propagate on cross-device transfer");
+        let good_idx = Tensor::from_vec(vec![1u32], (1,), &sycl)?;
+        let good_out = table.index_select(&good_idx, 0)?.to_device(&cuda)?;
+        assert_eq!(good_out.to_device(&Device::Cpu)?.to_vec1::<f32>()?, vec![2.0]);
 
         // Lightweight latency comparison (keep <= 4 MiB).
         for (label, elems) in [("16KiB", 4 * 1024usize), ("4MiB", 1024 * 1024usize)] {

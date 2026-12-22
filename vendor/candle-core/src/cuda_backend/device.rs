@@ -8,7 +8,7 @@ use half::{bf16, f16};
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use super::{CudaError, CudaStorage, CudaStorageSlice, WrapErr};
 
@@ -84,6 +84,8 @@ impl PortablePinnedBuffer {
         if ptr.is_null() {
             crate::bail!("cuda: cuMemHostAlloc returned null");
         }
+        // Zero once so `from_raw_parts_mut` never exposes uninitialized bytes.
+        unsafe { std::ptr::write_bytes(ptr, 0, len) };
         Ok(Self {
             ptr,
             len,
@@ -110,6 +112,7 @@ pub struct CudaDevice {
     // Declared before `context` so pinned host allocations drop before context teardown.
     #[cfg(feature = "sycl")]
     pinned_staging: Arc<Mutex<Option<PortablePinnedBuffer>>>,
+    peer_access: Arc<Mutex<Vec<(Weak<cudarc::driver::CudaContext>, bool)>>>,
     context: Arc<cudarc::driver::CudaContext>,
     modules: Arc<std::sync::RwLock<ModuleStore>>,
     custom_modules: Arc<std::sync::RwLock<HashMap<String, Arc<cudarc::driver::CudaModule>>>>,
@@ -364,30 +367,50 @@ impl CudaDevice {
     }
 
     /// Enable direct P2P access from this device to `peer`, caching the result
-    /// per `(dst_ordinal, src_ordinal)` pair. Returns `false` when unsupported.
+    /// for the lifetime of both CUDA contexts. Transient driver errors are not cached.
     pub fn enable_peer_access(&self, peer: &CudaDevice) -> bool {
-        let key = (self.context.ordinal(), peer.context.ordinal());
-        if key.0 == key.1 {
+        if self.context.ordinal() == peer.context.ordinal()
+            || Arc::ptr_eq(&self.context, &peer.context)
+        {
             return true;
         }
-        static PEER_CACHE: OnceLock<Mutex<HashMap<(usize, usize), bool>>> = OnceLock::new();
-        let cache = PEER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(&enabled) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
-            return enabled;
+        let peer_ptr = Arc::as_ptr(&peer.context);
+        {
+            let mut cache = self.peer_access.lock().unwrap_or_else(|p| p.into_inner());
+            cache.retain(|(w, _)| w.strong_count() > 0);
+            if let Some((_, enabled)) = cache.iter().find(|(w, _)| w.as_ptr() == peer_ptr) {
+                return *enabled;
+            }
         }
-        let enabled = if !self.can_access_peer(peer) {
-            false
-        } else if self.context.bind_to_thread().is_err() {
-            false
-        } else {
-            let rc = unsafe { cudarc::driver::sys::cuCtxEnablePeerAccess(peer.context.cu_ctx(), 0) };
-            matches!(
-                rc,
-                cudarc::driver::sys::CUresult::CUDA_SUCCESS
-                    | cudarc::driver::sys::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED
+        let mut can_access: std::ffi::c_int = 0;
+        let query_rc = unsafe {
+            cudarc::driver::sys::cuDeviceCanAccessPeer(
+                &mut can_access,
+                self.context.cu_device(),
+                peer.context.cu_device(),
             )
         };
-        cache.lock().unwrap_or_else(|p| p.into_inner()).insert(key, enabled);
+        if query_rc != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+            return false;
+        }
+        let enabled = if can_access == 0 {
+            false
+        } else {
+            if self.context.bind_to_thread().is_err() {
+                return false;
+            }
+            let rc = unsafe { cudarc::driver::sys::cuCtxEnablePeerAccess(peer.context.cu_ctx(), 0) };
+            match rc {
+                cudarc::driver::sys::CUresult::CUDA_SUCCESS
+                | cudarc::driver::sys::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED => true,
+                _ => return false,
+            }
+        };
+        let mut cache = self.peer_access.lock().unwrap_or_else(|p| p.into_inner());
+        cache.retain(|(w, _)| w.strong_count() > 0);
+        if !cache.iter().any(|(w, _)| w.as_ptr() == peer_ptr) {
+            cache.push((Arc::downgrade(&peer.context), enabled));
+        }
         enabled
     }
 
@@ -585,6 +608,7 @@ impl CudaDevice {
             id: DeviceId::new(),
             #[cfg(feature = "sycl")]
             pinned_staging: Arc::new(Mutex::new(None)),
+            peer_access: Arc::new(Mutex::new(Vec::new())),
             context,
             stream,
             transfer_stream: Arc::new(Mutex::new(None)),

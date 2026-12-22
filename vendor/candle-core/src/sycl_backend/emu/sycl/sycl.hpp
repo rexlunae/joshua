@@ -203,11 +203,17 @@ struct event {
     void wait_and_throw() {}
 };
 
+struct context {
+    bool operator==(const context&) const { return true; }
+    bool operator!=(const context&) const { return false; }
+};
+
 struct handler;
 struct queue {
     device dev;
     template<class H, class P> queue(device d, H, P) : dev(d) {}
     device get_device() const { return dev; }
+    context get_context() const { return {}; }
     template<class F> event submit(F&& f);
     event memcpy(void* d, const void* s, size_t n) { std::memmove(d, s, n); return {}; }
     event memset(void* d, int v, size_t n) { std::memset(d, v, n); return {}; }
