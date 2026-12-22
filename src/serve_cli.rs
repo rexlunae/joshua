@@ -64,6 +64,45 @@ impl From<DeviceArg> for ComputeBackend {
     }
 }
 
+/// CLI parser for `--overflow-expert-cache-device`: `<backend>` or
+/// `<backend>:<ordinal>` (e.g. `sycl`, `cuda`, `cuda:1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverflowDeviceArg(pub crate::engine::DeviceSelector);
+
+impl std::str::FromStr for OverflowDeviceArg {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (backend_str, ordinal) = match s.split_once(':') {
+            Some((b, ord_str)) => {
+                if ord_str.is_empty() {
+                    return Err(format!("missing device ordinal after ':' in `{s}`"));
+                }
+                let ord = ord_str
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid device ordinal `{ord_str}` in `{s}`"))?;
+                (b, Some(ord))
+            }
+            None => (s, None),
+        };
+        let backend = match backend_str.to_ascii_lowercase().as_str() {
+            "auto" => ComputeBackend::Auto,
+            "cpu" => ComputeBackend::Cpu,
+            "metal" => ComputeBackend::Metal,
+            "cuda" => ComputeBackend::Cuda,
+            "opencl" => ComputeBackend::OpenCl,
+            "vulkan" => ComputeBackend::Vulkan,
+            "sycl" => ComputeBackend::Sycl,
+            other => {
+                return Err(format!(
+                    "unknown device backend `{other}` (expected auto, cpu, metal, cuda, opencl, vulkan, or sycl)"
+                ));
+            }
+        };
+        Ok(Self(crate::engine::DeviceSelector { backend, ordinal }))
+    }
+}
+
 /// Physical-memory backing for the model mapping (CLI form of [`HugePages`]).
 #[derive(Debug, Clone, Copy, ValueEnum, Default, PartialEq, Eq)]
 pub enum HugePagesArg {
@@ -374,14 +413,14 @@ pub struct ModelLoadArgs {
     pub expert_cache_device: Option<DeviceArg>,
     /// Optional secondary GPU hosting a Tier-2 overflow VRAM expert cache
     /// alongside Tier-1 on `--device` (or `--expert-cache-device`).
-    /// Must be a distinct physical GPU from both `--device` and Tier-1.
+    /// Accepts `<backend>` or `<backend>:<ordinal>` (e.g. `sycl`, `cuda:1`);
+    /// must be a distinct physical GPU from both `--device` and Tier-1.
     #[arg(
         help_heading = "Placement and caches",
         long,
-        env = "JOSHUA_OVERFLOW_EXPERT_CACHE_DEVICE",
-        value_enum
+        env = "JOSHUA_OVERFLOW_EXPERT_CACHE_DEVICE"
     )]
-    pub overflow_expert_cache_device: Option<DeviceArg>,
+    pub overflow_expert_cache_device: Option<OverflowDeviceArg>,
     /// Size the Tier-2 overflow VRAM expert cache (`--overflow-expert-cache-device`):
     /// `auto` uses live free VRAM minus reserves on backends that report free
     /// memory (CUDA); a number fixes the MiB budget; `0` disables.
@@ -646,7 +685,7 @@ impl ModelLoadArgs {
             .expert_cache_auto(expert_cache_auto)
             .vram_expert_cache(vram_cache)
             .vram_expert_cache_backend(self.expert_cache_device.map(Into::into))
-            .overflow_expert_cache_backend(self.overflow_expert_cache_device.map(Into::into))
+            .overflow_expert_cache_backend(self.overflow_expert_cache_device.map(|a| a.0))
             .overflow_expert_cache(overflow_vram_cache)
             .ssd_expert_cache(ssd_cache)
             .cache_aware_routing(self.cache_aware_routing.then(|| {
@@ -1926,6 +1965,7 @@ mod tests {
 
     #[test]
     fn overflow_expert_cache_flags_parse() {
+        use crate::engine::DeviceSelector;
         let args = parse_flags(
             [
                 "--model-dir",
@@ -1939,11 +1979,55 @@ mod tests {
         )
         .unwrap();
         let opts = args.load.engine_options(None);
-        assert_eq!(opts.overflow_expert_cache_backend, Some(ComputeBackend::Sycl));
+        assert_eq!(
+            opts.overflow_expert_cache_backend,
+            Some(DeviceSelector {
+                backend: ComputeBackend::Sycl,
+                ordinal: None,
+            })
+        );
         assert_eq!(
             opts.overflow_expert_cache,
             VramExpertCache::Bytes(12288 * 1024 * 1024)
         );
+        let ord = parse_flags(
+            ["--model-dir", "/m", "--overflow-expert-cache-device", "cuda:1"],
+            false,
+        )
+        .unwrap()
+        .load
+        .engine_options(None);
+        assert_eq!(
+            ord.overflow_expert_cache_backend,
+            Some(DeviceSelector {
+                backend: ComputeBackend::Cuda,
+                ordinal: Some(1),
+            })
+        );
+        let bare = parse_flags(
+            ["--model-dir", "/m", "--overflow-expert-cache-device", "cuda"],
+            false,
+        )
+        .unwrap()
+        .load
+        .engine_options(None);
+        assert_eq!(
+            bare.overflow_expert_cache_backend,
+            Some(DeviceSelector {
+                backend: ComputeBackend::Cuda,
+                ordinal: None,
+            })
+        );
+        assert!(parse_flags(
+            ["--model-dir", "/m", "--overflow-expert-cache-device", "cuda:abc"],
+            false,
+        )
+        .is_err());
+        assert!(parse_flags(
+            ["--model-dir", "/m", "--overflow-expert-cache-device", "cuda:"],
+            false,
+        )
+        .is_err());
         let disabled = parse_flags(
             ["--model-dir", "/m", "--overflow-vram-expert-cache", "0"],
             false,

@@ -1603,7 +1603,10 @@ fn attach_device_cache(
     device: &Device,
     budget: u64,
     overflow_of: Option<Arc<dyn Fn(u32, u32) -> bool + Send + Sync>>,
-) -> Option<Arc<crate::residency::DeviceResidency<DeviceExpert>>> {
+) -> Option<(
+    Arc<crate::residency::DeviceResidency<DeviceExpert>>,
+    Arc<crate::residency::ExpertUploader<DeviceExpert>>,
+)> {
     use crate::residency::ExpertResidency as _;
     let mut host: Vec<Vec<Mlp>> = Vec::with_capacity(layers.len());
     let mut uploadable: Vec<Vec<bool>> = Vec::with_capacity(layers.len());
@@ -1664,7 +1667,7 @@ fn attach_device_cache(
             .flatten()
             .map(Arc::new),
         pool: pool.clone(),
-        uploader: Some(uploader),
+        uploader: Some(uploader.clone()),
         device: device.clone(),
         timing: Default::default(),
     };
@@ -1677,7 +1680,7 @@ fn attach_device_cache(
             }
         }
     }
-    Some(pool)
+    Some((pool, uploader))
 }
 
 /// An always-on shared expert, optionally scaled per token by
@@ -3664,19 +3667,12 @@ fn load_parts<R: Read + Seek>(
                 })
                 .collect(),
         );
-        let residency: Arc<dyn crate::residency::ExpertResidency> = match (cuda_budget, cache_budget) {
+        let mut residency: Arc<dyn crate::residency::ExpertResidency> = match (cuda_budget, cache_budget) {
             #[cfg(feature = "cuda")]
             (Some(budget), _) if rd.src.mmap.is_some() => cuda::attach(&mut layers, device, budget, cpu),
             (None, Some(budget)) => match attach_device_cache(&mut layers, target_cache_device, budget, None) {
-                Some(pool) => {
-                    let uploader = layers.iter().find_map(|l| match &l.ffn {
-                        FeedForward::Moe(m) => m.device_cache.as_ref()?.uploader.clone(),
-                        FeedForward::Dense(_) => None,
-                    });
-                    match uploader {
-                        Some(u) => Arc::new(crate::residency::CompositeResidency::with_device_pool(cpu, pool, u)),
-                        None => Arc::new(cpu),
-                    }
+                Some((pool, uploader)) => {
+                    Arc::new(crate::residency::CompositeResidency::with_device_pool(cpu, pool, uploader))
                 }
                 None => Arc::new(cpu),
             },
@@ -3700,8 +3696,56 @@ fn load_parts<R: Read + Seek>(
                     }
                     FeedForward::Dense(_) => None,
                 });
-            if tier1_contains.is_some() {
-                let _ = attach_device_cache(&mut layers, ov_dev, ov_budget, tier1_contains);
+            let tier1_full: Option<Arc<dyn Fn() -> bool + Send + Sync>> =
+                layers.iter().find_map(|l| match &l.ffn {
+                    FeedForward::Moe(m) => {
+                        #[cfg(feature = "cuda")]
+                        if let Some(c) = &m.gate_up_cache {
+                            let c = c.clone();
+                            return Some(Arc::new(move || c.is_full())
+                                as Arc<dyn Fn() -> bool + Send + Sync>);
+                        }
+                        m.device_cache.as_ref().map(|c| {
+                            let pool = c.pool.clone();
+                            Arc::new(move || {
+                                use crate::residency::ExpertResidency as _;
+                                pool.resident() >= pool.capacity()
+                            }) as Arc<dyn Fn() -> bool + Send + Sync>
+                        })
+                    }
+                    FeedForward::Dense(_) => None,
+                });
+            if let (Some(t1_contains), Some(t1_full)) = (tier1_contains, tier1_full) {
+                if let Some((ov_pool, ov_uploader)) =
+                    attach_device_cache(&mut layers, ov_dev, ov_budget, Some(t1_contains))
+                {
+                    let ov_cb_pool = ov_pool.clone();
+                    let on_t1_publish: Arc<dyn Fn(u32, u32) + Send + Sync> =
+                        Arc::new(move |l, e| {
+                            use crate::residency::ExpertResidency as _;
+                            ov_cb_pool.unmark_hot(l, e);
+                            ov_cb_pool.release(l, e);
+                        });
+                    for layer in &layers {
+                        if let FeedForward::Moe(m) = &layer.ffn {
+                            #[cfg(feature = "cuda")]
+                            if let Some(c) = &m.gate_up_cache {
+                                c.set_on_publish(on_t1_publish);
+                                break;
+                            }
+                            if let Some(c) = &m.device_cache {
+                                c.pool.set_on_publish(on_t1_publish);
+                                break;
+                            }
+                        }
+                    }
+                    residency = Arc::new(crate::residency::TwoTierResidency::new(
+                        residency,
+                        ov_pool,
+                        ov_uploader,
+                        t1_full,
+                    ));
+                }
             } else {
                 tracing::warn!(
                     "--overflow-expert-cache-device {ov_dev:?} ignored because no Tier-1 VRAM expert cache attached"

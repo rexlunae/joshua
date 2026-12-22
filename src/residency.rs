@@ -473,6 +473,9 @@ pub struct DeviceResidency<T: DeviceExpertSlot> {
     /// Which experts may take a slot at all (`None`: every one).  See
     /// [`DeviceResidency::with_admission`].
     admit: Option<Arc<dyn Fn(u32, u32) -> bool + Send + Sync>>,
+    /// Optional callback run outside the pool lock after a slot is published
+    /// (used to invalidate a promoted expert's stale Tier-2 copy).
+    on_publish: std::sync::OnceLock<Arc<dyn Fn(u32, u32) + Send + Sync>>,
     state: std::sync::Mutex<PoolState<T>>,
     /// Payloads evicted or released but not yet freed (see
     /// [`DeviceResidency::reclaim`]).
@@ -529,6 +532,7 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
             per_slot_bytes: per_slot_bytes.max(1),
             upload,
             admit: None,
+            on_publish: std::sync::OnceLock::new(),
             state: std::sync::Mutex::new(PoolState {
                 slots: Default::default(),
                 in_flight: Default::default(),
@@ -559,6 +563,28 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
     /// Whether `(layer, expert)` may take a slot.
     pub fn admits(&self, layer: u32, expert: u32) -> bool {
         self.admit.as_ref().is_none_or(|admit| admit(layer, expert))
+    }
+
+    /// Register a callback invoked (outside the pool lock) after a slot is
+    /// successfully published into this pool. Only the first call takes effect.
+    pub fn set_on_publish(&self, cb: Arc<dyn Fn(u32, u32) + Send + Sync>) {
+        let _ = self.on_publish.set(cb);
+    }
+
+    /// Release every resident slot that [`Self::admits`] now rejects (e.g.
+    /// experts promoted to Tier-1 while their Tier-2 copy was held through
+    /// readback during `on_publish`).
+    pub fn release_unadmitted(&self) {
+        if self.admit.is_none() {
+            return;
+        }
+        let keys: Vec<(u32, u32)> = self.lock().slots.keys().copied().collect();
+        for (l, e) in keys {
+            if !self.admits(l, e) {
+                self.unmark_hot(l, e);
+                self.release(l, e);
+            }
+        }
     }
 
     /// The byte budget this pool was built with.
@@ -645,8 +671,9 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
         self.retire_all(evicted);
 
         let payload = (self.upload)(layer, expert);
+        let still_admitted = payload.is_some() && self.admits(layer, expert);
 
-        let evicted = {
+        let (inserted, evicted) = {
             let mut st = self.lock();
             let reserved = st.in_flight.remove(&key).unwrap_or(reserve);
             st.used_bytes = st.used_bytes.saturating_sub(reserved);
@@ -655,6 +682,12 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return;
             };
+            if !still_admitted {
+                // Disqualified while uploading (e.g. promoted to Tier-1).
+                drop(st);
+                drop(payload);
+                return;
+            }
             let bytes = payload.device_bytes();
             // The reservation was an estimate; settle the real size.
             let (evicted, fits) = self.make_room(&mut st, bytes);
@@ -680,9 +713,18 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
             );
             self.uploads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            evicted
+            (true, evicted)
         };
         self.retire_all(evicted);
+        if inserted {
+            if !self.admits(layer, expert) {
+                self.release(layer, expert);
+                return;
+            }
+            if let Some(cb) = self.on_publish.get() {
+                cb(layer, expert);
+            }
+        }
     }
 
     /// Park `payload` until the next [`DeviceResidency::reclaim`]: dispatch
@@ -831,9 +873,17 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
     pub fn replace_hot_set(&self, hot: &[(u32, u32)]) {
         let cap = (self.capacity_bytes / self.per_slot_bytes) as usize * HOT_SET_SHARE.0
             / HOT_SET_SHARE.1;
+        // Filter outside `self.lock()` so a Tier-2 pool's `admits` callback
+        // (which may inspect Tier-1) never creates a nested lock order.
+        let filtered: Vec<(u32, u32)> = hot
+            .iter()
+            .filter(|(l, e)| self.admits(*l, *e))
+            .take(cap)
+            .copied()
+            .collect();
         let mut st = self.lock();
         st.hot.clear();
-        st.hot.extend(hot.iter().filter(|(l, e)| self.admits(*l, *e)).take(cap).copied());
+        st.hot.extend(filtered);
     }
 
     /// Whether `(layer, expert)` is in the protected hot set right now
@@ -1441,7 +1491,9 @@ impl<T: DeviceExpertSlot> ExpertResidency for CompositeResidency<T> {
         // which is what makes a small partial cache mostly hit.
         if let Some(u) = &self.uploader {
             for &(l, e) in hot {
-                u.request(l, e);
+                if self.device.as_ref().is_none_or(|d| d.is_hot(l, e)) {
+                    u.request(l, e);
+                }
             }
         }
     }
@@ -1456,6 +1508,77 @@ impl<T: DeviceExpertSlot> ExpertResidency for CompositeResidency<T> {
             slab.prefetch_hint(layer, expert);
         }
         self.cpu.acquire(layer, expert);
+    }
+}
+
+/// Primary residency (host + Tier-1 device cache) paired with an exclusive
+/// Tier-2 overflow device cache. Routing-frequency refreshes update both
+/// tiers, evict any Tier-2 duplicates promoted to Tier-1, and enqueue
+/// background Tier-2 replacements for hot Tier-1 misses once Tier-1 is full.
+pub struct TwoTierResidency<T: DeviceExpertSlot> {
+    primary: Arc<dyn ExpertResidency>,
+    overflow: Arc<DeviceResidency<T>>,
+    overflow_uploader: Arc<ExpertUploader<T>>,
+    primary_full: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl<T: DeviceExpertSlot> TwoTierResidency<T> {
+    pub fn new(
+        primary: Arc<dyn ExpertResidency>,
+        overflow: Arc<DeviceResidency<T>>,
+        overflow_uploader: Arc<ExpertUploader<T>>,
+        primary_full: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            primary,
+            overflow,
+            overflow_uploader,
+            primary_full,
+        }
+    }
+}
+
+impl<T: DeviceExpertSlot> ExpertResidency for TwoTierResidency<T> {
+    fn acquire(&self, layer: u32, expert: u32) {
+        if self.overflow.is_hot(layer, expert) {
+            return;
+        }
+        self.primary.acquire(layer, expert);
+    }
+
+    fn release(&self, layer: u32, expert: u32) {
+        self.primary.release(layer, expert);
+        self.overflow.release(layer, expert);
+    }
+
+    fn capacity(&self) -> usize {
+        self.primary.capacity()
+    }
+
+    fn mark_hot(&self, layer: u32, expert: u32) {
+        self.primary.mark_hot(layer, expert);
+    }
+
+    fn unmark_hot(&self, layer: u32, expert: u32) {
+        self.primary.unmark_hot(layer, expert);
+        self.overflow.unmark_hot(layer, expert);
+    }
+
+    fn replace_hot_set(&self, hot: &[(u32, u32)]) {
+        self.primary.replace_hot_set(hot);
+        self.overflow.release_unadmitted();
+        self.overflow.replace_hot_set(hot);
+        if (self.primary_full)() {
+            for &(l, e) in hot {
+                if self.overflow.is_hot(l, e) {
+                    self.overflow_uploader.request(l, e);
+                }
+            }
+        }
+    }
+
+    fn prefetch_hint(&self, layer: u32, expert: u32) {
+        self.primary.prefetch_hint(layer, expert);
     }
 }
 
@@ -2677,5 +2800,117 @@ mod composite_nvme_tests {
         assert!(comp.nvme().is_none());
         assert!(comp.nvme_lookup(0, 0).is_none());
         assert!(!comp.nvme_contains(0, 0));
+    }
+
+    #[test]
+    fn two_tier_residency_replaces_cold_overflow_entries_when_hot_set_shifts() {
+        #[derive(Clone)]
+        struct HeldSlot(u64);
+        impl DeviceExpertSlot for HeldSlot {
+            fn device_bytes(&self) -> u64 {
+                self.0
+            }
+        }
+        let mk = |cap: u64| {
+            let upload: Arc<dyn Fn(u32, u32) -> Option<Arc<HeldSlot>> + Send + Sync> =
+                Arc::new(|_, _| Some(Arc::new(HeldSlot(10))));
+            Arc::new(DeviceResidency::new(cap, 10, upload))
+        };
+        let t1 = mk(20); // 2 slots
+        let t2_upload: Arc<dyn Fn(u32, u32) -> Option<Arc<HeldSlot>> + Send + Sync> =
+            Arc::new(|_, _| Some(Arc::new(HeldSlot(10))));
+        let t1_for_admit = Arc::clone(&t1);
+        let t2 = Arc::new(
+            DeviceResidency::new(20, 10, t2_upload)
+                .with_admission(Arc::new(move |l, e| !t1_for_admit.contains(l, e))),
+        );
+        let t2_up = Arc::new(ExpertUploader::spawn(Arc::clone(&t2)));
+        let t1_full = {
+            let t1 = Arc::clone(&t1);
+            Arc::new(move || t1.resident() >= t1.capacity())
+        };
+        let two = TwoTierResidency::new(
+            Arc::new(CompositeResidency::with_device_pool(
+                CpuResidency::new(Vec::new()),
+                Arc::clone(&t1),
+                Arc::new(ExpertUploader::spawn(Arc::clone(&t1))),
+            )),
+            Arc::clone(&t2),
+            Arc::clone(&t2_up),
+            t1_full,
+        );
+        // Fill Tier-1 with (0, 0), (0, 1) and Tier-2 with (0, 2), (0, 3).
+        t1.acquire(0, 0);
+        t1.acquire(0, 1);
+        t2.acquire(0, 2);
+        t2.acquire(0, 3);
+        // Shift routing history to (0, 4): Tier-2 must mark it hot and replace an old entry.
+        two.replace_hot_set(&[(0, 0), (0, 1), (0, 4)]);
+        t2_up.wait_idle();
+        assert!(t2.is_hot(0, 4), "Tier-1 miss must be marked hot in Tier-2");
+        assert!(t2.contains(0, 4), "full Tier-2 must admit newly hot miss");
+        assert!(t2.resident() <= 2, "Tier-2 stays within budget");
+    }
+
+    #[test]
+    fn tier1_promotion_invalidates_tier2_slot_and_blocks_inflight_duplicate() {
+        #[derive(Clone)]
+        struct ReadbackSlot(u64);
+        impl DeviceExpertSlot for ReadbackSlot {
+            fn device_bytes(&self) -> u64 {
+                self.0
+            }
+            fn held_through_readback() -> bool {
+                true
+            }
+        }
+        let t1_upload: Arc<dyn Fn(u32, u32) -> Option<Arc<ReadbackSlot>> + Send + Sync> =
+            Arc::new(|_, _| Some(Arc::new(ReadbackSlot(10))));
+        let t1 = Arc::new(DeviceResidency::new(20, 10, t1_upload));
+
+        let gate_entered = Arc::new(std::sync::Barrier::new(2));
+        let gate_release = Arc::new(std::sync::Barrier::new(2));
+        let ge = Arc::clone(&gate_entered);
+        let gr = Arc::clone(&gate_release);
+        let t1_for_admit = Arc::clone(&t1);
+        let t2_upload: Arc<dyn Fn(u32, u32) -> Option<Arc<ReadbackSlot>> + Send + Sync> =
+            Arc::new(move |l, e| {
+                if (l, e) == (0, 5) {
+                    ge.wait();
+                    gr.wait();
+                }
+                Some(Arc::new(ReadbackSlot(10)))
+            });
+        let t2 = Arc::new(
+            DeviceResidency::new(20, 10, t2_upload)
+                .with_admission(Arc::new(move |l, e| !t1_for_admit.contains(l, e))),
+        );
+        let t2_cb = Arc::clone(&t2);
+        t1.set_on_publish(Arc::new(move |l, e| {
+            t2_cb.unmark_hot(l, e);
+            t2_cb.release(l, e);
+        }));
+
+        // (a) Resident Tier-2 expert promoted to Tier-1 while held through readback.
+        t2.acquire(0, 2);
+        let readback_handle = t2.lookup(0, 2).expect("resident in Tier-2");
+        t1.acquire(0, 2); // on_publish defers release while readback_handle is alive
+        assert!(t2.contains(0, 2), "readback-held slot stays until released");
+        drop(readback_handle);
+        t2.release_unadmitted();
+        assert!(!t2.contains(0, 2), "stale Tier-2 duplicate cleared after readback");
+
+        // (b) In-flight Tier-2 upload racing with Tier-1 promotion is discarded.
+        let t2_thread = {
+            let t2 = Arc::clone(&t2);
+            std::thread::spawn(move || t2.acquire(0, 5))
+        };
+        gate_entered.wait();
+        t1.acquire(0, 5);
+        gate_release.wait();
+        t2_thread.join().unwrap();
+        assert!(t1.contains(0, 5));
+        assert!(!t2.contains(0, 5), "in-flight Tier-2 upload must not recreate duplicate");
+        assert_eq!(t2.stats().upload_failures, 0);
     }
 }

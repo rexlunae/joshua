@@ -307,6 +307,16 @@ impl GateUpCache {
         self.uploader.pool().contains(layer, id)
     }
 
+    pub(super) fn is_full(&self) -> bool {
+        use crate::residency::ExpertResidency as _;
+        let pool = self.uploader.pool();
+        pool.resident() >= pool.capacity()
+    }
+
+    pub(super) fn set_on_publish(&self, cb: Arc<dyn Fn(u32, u32) + Send + Sync>) {
+        self.uploader.pool().set_on_publish(cb);
+    }
+
     #[cfg(test)]
     pub(super) fn acquire(&self, layer: u32, id: u32) {
         self.uploader.pool().acquire(layer, id);
