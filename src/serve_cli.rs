@@ -383,6 +383,7 @@ pub struct ModelLoadArgs {
         long,
         env = "JOSHUA_CACHE_AWARE_ROUTING",
         num_args = 0..=1,
+        require_equals = true,
         default_missing_value = "true",
         default_value = "false",
         action = clap::ArgAction::Set,
@@ -1854,6 +1855,17 @@ mod tests {
         assert_eq!((on.window, on.min_ratio, on.keep), (4, 0.5, 1));
         assert_eq!(load(&["--cache-aware-routing=0"]), None);
         assert!(parse_flags(["--model-dir", "/m", "--cache-aware-min-ratio", "1.5"], false).is_err());
+        // The bare switch never swallows a positional that follows it (the
+        // prompt of `joshua run`).
+        #[derive(Parser)]
+        struct RunLike {
+            #[command(flatten)]
+            load: ModelLoadArgs,
+            prompt: String,
+        }
+        let run = RunLike::try_parse_from(["run", "--cache-aware-routing", "Tell me a joke"]).unwrap();
+        assert!(run.load.cache_aware_routing);
+        assert_eq!(run.prompt, "Tell me a joke");
     }
 
     #[test]

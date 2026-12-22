@@ -43,15 +43,17 @@ pub struct CacheAwareRouting {
     /// The first `keep` picks are never swapped (at least 1).
     pub keep: usize,
     /// Only rows of batches up to this many tokens are rerouted: decode,
-    /// batched decode and speculative verification.  A long prefill keeps
-    /// the exact routing (its misses are amortised over many tokens, and
-    /// reading its scores back to the host would cost more than it saves).
+    /// batched decode and speculative verification (the default covers any
+    /// practical draft).  A prefill chunk keeps the exact routing (its
+    /// misses are amortised over many tokens, and reading its scores back
+    /// to the host would cost more than it saves).  A verification block
+    /// longer than this would also keep exact routing.
     pub max_tokens: usize,
 }
 
 impl Default for CacheAwareRouting {
     fn default() -> Self {
-        Self { window: 2, min_ratio: 0.75, keep: 1, max_tokens: 16 }
+        Self { window: 2, min_ratio: 0.75, keep: 1, max_tokens: 64 }
     }
 }
 

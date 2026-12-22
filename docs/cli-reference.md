@@ -221,7 +221,7 @@ Placement and caches:
           
           [env: JOSHUA_SSD_EXPERT_CACHE=]
 
-      --cache-aware-routing [<CACHE_AWARE_ROUTING>]
+      --cache-aware-routing[=<CACHE_AWARE_ROUTING>]
           Cache-aware expert routing (opt-in; changes outputs slightly): on a near tie, route a decode token to an expert already in the VRAM expert cache instead of one that would run on the host.  The top-1 pick is never swapped.  No effect without a VRAM expert cache
           
           [env: JOSHUA_CACHE_AWARE_ROUTING=]
@@ -725,7 +725,7 @@ Placement and caches:
           
           [env: JOSHUA_SSD_EXPERT_CACHE=]
 
-      --cache-aware-routing [<CACHE_AWARE_ROUTING>]
+      --cache-aware-routing[=<CACHE_AWARE_ROUTING>]
           Cache-aware expert routing (opt-in; changes outputs slightly): on a near tie, route a decode token to an expert already in the VRAM expert cache instead of one that would run on the host.  The top-1 pick is never swapped.  No effect without a VRAM expert cache
           
           [env: JOSHUA_CACHE_AWARE_ROUTING=]
@@ -955,7 +955,7 @@ Placement and caches:
           
           [env: JOSHUA_SSD_EXPERT_CACHE=]
 
-      --cache-aware-routing [<CACHE_AWARE_ROUTING>]
+      --cache-aware-routing[=<CACHE_AWARE_ROUTING>]
           Cache-aware expert routing (opt-in; changes outputs slightly): on a near tie, route a decode token to an expert already in the VRAM expert cache instead of one that would run on the host.  The top-1 pick is never swapped.  No effect without a VRAM expert cache
           
           [env: JOSHUA_CACHE_AWARE_ROUTING=]
@@ -1178,7 +1178,7 @@ Placement and caches:
           
           [env: JOSHUA_SSD_EXPERT_CACHE=]
 
-      --cache-aware-routing [<CACHE_AWARE_ROUTING>]
+      --cache-aware-routing[=<CACHE_AWARE_ROUTING>]
           Cache-aware expert routing (opt-in; changes outputs slightly): on a near tie, route a decode token to an expert already in the VRAM expert cache instead of one that would run on the host.  The top-1 pick is never swapped.  No effect without a VRAM expert cache
           
           [env: JOSHUA_CACHE_AWARE_ROUTING=]

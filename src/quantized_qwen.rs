@@ -1582,10 +1582,7 @@ impl Moe {
     /// [`crate::moe::route`]).
     fn route(&self, x2: &Tensor) -> Result<(Tensor, Tensor)> {
         let scores = self.gating.scores(&x2.matmul(&self.gate_t)?)?; // [n_tokens, n_expert]
-        let resident = self.residency.as_ref().map(|pool| {
-            let layer = self.layer;
-            move |e: u32| pool.contains(layer, e)
-        });
+        let resident = self.resident_predicate();
         crate::moe::route_cached(
             &scores,
             self.gate_bias.as_ref(),
@@ -1593,8 +1590,22 @@ impl Moe {
             self.weights_norm,
             self.weights_scale,
             Ok,
-            resident.as_ref().map(|f| f as &dyn Fn(u32) -> bool),
+            resident.as_deref(),
         )
+    }
+
+    /// "Is expert `e` resident on the device" for cache-aware routing: the
+    /// cache that [`Self::dispatch`] actually runs hits from (the shared
+    /// Qwen4 CUDA gate/up cache when attached, else the generic pool).
+    fn resident_predicate(&self) -> Option<Box<dyn Fn(u32) -> bool + '_>> {
+        let layer = self.layer;
+        #[cfg(feature = "cuda")]
+        if let Some(cache) = &self.gate_up_cache {
+            return Some(Box::new(move |e: u32| cache.contains(layer, e)));
+        }
+        self.residency
+            .as_ref()
+            .map(|pool| Box::new(move |e: u32| pool.contains(layer, e)) as Box<dyn Fn(u32) -> bool + '_>)
     }
 
     /// Run each selected expert over its routed tokens and accumulate the

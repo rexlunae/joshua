@@ -420,7 +420,8 @@ pub struct EngineOptions {
     /// Opt-in cache-aware expert routing (`--cache-aware-routing`): on a
     /// near tie, route to an expert already in the VRAM expert cache.
     /// Changes outputs slightly; `None` (the default) keeps exact routing.
-    /// Process-wide: applied when the engine loads.  See
+    /// Process-wide: an engine loaded with `Some` turns it on for the whole
+    /// process, and `None` leaves the current setting alone.  See
     /// [`crate::moe::cache_aware`].
     pub cache_aware_routing: Option<crate::moe::cache_aware::CacheAwareRouting>,
     /// Tokens per prefill chunk; `0` selects [`DEFAULT_PREFILL_CHUNK`].
@@ -2320,7 +2321,12 @@ impl Engine {
 
     /// Load a GGUF model or SLLM descriptor with full [`EngineOptions`].
     pub fn with_options(model_path: impl AsRef<Path>, options: EngineOptions) -> Result<Self> {
-        crate::moe::cache_aware::set(options.cache_aware_routing);
+        // Only ever turns the policy on: an engine built without it (a
+        // tokenizer-only engine for worker-hosted models, say) must not turn
+        // it off for the models already loaded in this process.
+        if options.cache_aware_routing.is_some() {
+            crate::moe::cache_aware::set(options.cache_aware_routing);
+        }
         let raw_path = if model_path.as_ref().is_dir() {
             find_model_in_dir_excluding(model_path.as_ref(), options.ple_path.as_deref())?
         } else {
