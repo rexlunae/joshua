@@ -1546,6 +1546,9 @@ struct DeviceCache {
     device: Device,
     /// Phase timing of the split dispatches, shared by every block.
     timing: Arc<crate::moe::SplitTiming>,
+    /// The device experts' own thread, under `JOSHUA_SPLIT_DEVICE_THREAD=1`.
+    /// Owned here so it exits when the model is dropped.
+    worker: Option<Arc<rayon::ThreadPool>>,
 }
 
 impl DeviceCache {
@@ -1627,6 +1630,13 @@ fn attach_device_cache(
         uploader: Some(uploader),
         device: device.clone(),
         timing: Default::default(),
+        worker: crate::moe::split_device_thread()
+            .then(crate::moe::split_device_worker)
+            .and_then(|w| {
+                w.map_err(|e| tracing::warn!("{e}; device experts stay on the calling thread"))
+                    .ok()
+            })
+            .map(Arc::new),
     };
     for layer in layers {
         if let FeedForward::Moe(m) = &mut layer.ffn {
@@ -1854,7 +1864,7 @@ impl Moe {
             device: &cache.device,
             lookup: &lookup,
             timing: Some(&cache.timing),
-            device_thread: crate::moe::split_device_thread(),
+            device_worker: cache.worker.as_deref(),
         };
         if n_tokens > 1 {
             return crate::moe::dispatch_prefill_split(
@@ -3709,7 +3719,7 @@ mod tests {
             2048, 1024, upload,
         ));
         res.acquire(0, 1);
-        moe.device_cache = Some(DeviceCache { pool: res.clone(), uploader: None, device: dev.clone(), timing: Default::default() });
+        moe.device_cache = Some(DeviceCache { pool: res.clone(), uploader: None, device: dev.clone(), timing: Default::default(), worker: None });
         let xs = Tensor::randn(0f32, 1f32, (1, 1, 8), &dev)?;
         {
             let _draft = crate::moe::CachedDraftScope::enter();
@@ -3772,6 +3782,7 @@ mod tests {
                 uploader: None,
                 device: dev.clone(),
                 timing: Default::default(),
+                worker: None,
             }),
         };
         let _ = &res;
