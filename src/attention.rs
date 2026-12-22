@@ -228,11 +228,24 @@ pub fn repeat_kv(x: Tensor, n_rep: usize) -> Result<Tensor> {
 /// the other clones still read — truncating a clone and appending then
 /// corrupts the original's history — so fork session state by building
 /// fresh caches, never by cloning; the loaders never clone layer state.
-#[derive(Clone)]
 pub struct SeqKvCache {
     k: Tensor, // [b, n_kv, cap, dk]
     v: Tensor, // [b, n_kv, cap, dv]
     len: usize,
+    #[cfg(feature = "cuda")]
+    split_scratch: Option<CudaSplitScratch>,
+}
+
+impl Clone for SeqKvCache {
+    fn clone(&self) -> Self {
+        Self {
+            k: self.k.clone(),
+            v: self.v.clone(),
+            len: self.len,
+            #[cfg(feature = "cuda")]
+            split_scratch: None,
+        }
+    }
 }
 
 /// One layer's optional KV cache, created on the layer's first forward.
@@ -395,7 +408,198 @@ pub fn cached_attention(
             return res;
         }
     }
+    #[cfg(feature = "cuda")]
+    if q.device().is_cuda()
+        && b == 1
+        && seq_len == 1
+        && mask.is_none()
+        && dk <= 256
+        && dv <= 256
+        && q.dtype() == candle_core::DType::F32
+        && cache.k.dtype() == candle_core::DType::F32
+        && cache.v.dtype() == candle_core::DType::F32
+        && cache.k.is_contiguous()
+        && cache.v.is_contiguous()
+        && !crate::activation_trace::enabled()
+    {
+        return cached_attention_cuda_decode(
+            q,
+            &cache.k,
+            &cache.v,
+            &mut cache.split_scratch,
+            n_head,
+            n_kv,
+            seq_total,
+            dk,
+            dv,
+            softmax_scale as f32,
+        );
+    }
     cached_attention_gemm(cache, q, b, n_head, n_kv, seq_len, dk, dv, mask, softmax_scale)
+}
+
+#[cfg(feature = "cuda")]
+struct CudaSplitScratch {
+    device_id: candle_core::cuda_backend::DeviceId,
+    stream_ptr: usize,
+    thread_id: std::thread::ThreadId,
+    ml: candle_core::cuda_backend::cudarc::driver::CudaSlice<f32>,
+    v: candle_core::cuda_backend::cudarc::driver::CudaSlice<f32>,
+    ml_cap: usize,
+    v_cap: usize,
+}
+
+#[cfg(all(feature = "cuda", test))]
+thread_local! {
+    static CUDA_SPLIT_SCRATCH_ALLOCS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn cached_attention_cuda_decode(
+    q: &Tensor,
+    k_buf: &Tensor,
+    v_buf: &Tensor,
+    scratch: &mut Option<CudaSplitScratch>,
+    n_head: usize,
+    n_kv: usize,
+    seq_total: usize,
+    dk: usize,
+    dv: usize,
+    scale: f32,
+) -> Result<Tensor> {
+    use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+    use candle_core::cuda_backend::{kernels, WrapErr};
+    use candle_core::op::BackpropOp;
+    use candle_core::CudaStorage;
+
+    let cap = k_buf.dim(2)?;
+    let q = q.contiguous()?;
+    let dev = q.device().as_cuda_device()?;
+    let (qs, ql) = q.storage_and_layout();
+    let (ks, kl) = k_buf.storage_and_layout();
+    let (vs, vl) = v_buf.storage_and_layout();
+    let (Storage::Cuda(qs), Storage::Cuda(ks), Storage::Cuda(vs)) = (&*qs, &*ks, &*vs) else {
+        bail!("expected CUDA storage for fused GQA decode attention");
+    };
+    let qv = qs.as_cuda_slice::<f32>()?.slice(ql.start_offset()..);
+    let kv = ks.as_cuda_slice::<f32>()?.slice(kl.start_offset()..);
+    let vv = vs.as_cuda_slice::<f32>()?.slice(vl.start_offset()..);
+
+    let n_splits = if seq_total <= 128 {
+        1
+    } else {
+        256usize
+            .div_ceil(n_head)
+            .clamp(2, 32)
+            .min(seq_total.div_ceil(64))
+            .max(1)
+    };
+    let need_ml = if n_splits > 1 {
+        (n_head * n_splits * 2).max(2)
+    } else {
+        2
+    };
+    let need_v = if n_splits > 1 {
+        (n_head * n_splits * dv).max(1)
+    } else {
+        1
+    };
+
+    let stream_ptr = dev.cuda_stream().cu_stream() as usize;
+    let thread_id = std::thread::current().id();
+    let reuse = scratch.as_ref().is_some_and(|s| {
+        s.device_id == dev.id()
+            && s.stream_ptr == stream_ptr
+            && s.thread_id == thread_id
+            && s.ml_cap >= need_ml
+            && s.v_cap >= need_v
+    });
+    if !reuse {
+        let (old_ml, old_v) = scratch
+            .as_ref()
+            .filter(|s| {
+                s.device_id == dev.id()
+                    && s.stream_ptr == stream_ptr
+                    && s.thread_id == thread_id
+            })
+            .map_or((0, 0), |s| (s.ml_cap, s.v_cap));
+        let ml_cap = need_ml.max(old_ml);
+        let v_cap = need_v.max(old_v);
+        // Allocate both buffers before replacing the existing entry so an error
+        // leaves the previously cached scratch intact.
+        // SAFETY: written completely before read on the ordered CUDA stream.
+        let ml = unsafe { dev.alloc::<f32>(ml_cap)? };
+        let v = unsafe { dev.alloc::<f32>(v_cap)? };
+        #[cfg(test)]
+        CUDA_SPLIT_SCRATCH_ALLOCS.with(|c| c.set(c.get() + 1));
+        *scratch = Some(CudaSplitScratch {
+            device_id: dev.id(),
+            stream_ptr,
+            thread_id,
+            ml,
+            v,
+            ml_cap,
+            v_cap,
+        });
+    }
+    let s_ref = scratch.as_mut().unwrap();
+
+    // SAFETY: kernel writes every element in 0..n_head * dv before use.
+    let mut out = unsafe { dev.alloc::<f32>(n_head * dv)? };
+    {
+        let mut ml_view = s_ref.ml.slice_mut(0..need_ml);
+        let mut pv_view = s_ref.v.slice_mut(0..need_v);
+        let func = dev.get_or_load_func("gqa_decode_split_f32", &kernels::MLP_OPS)?;
+        let cfg = LaunchConfig {
+            grid_dim: (n_head as u32, n_splits as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = func.builder();
+        args.arg(&qv)
+            .arg(&kv)
+            .arg(&vv)
+            .arg(&mut out)
+            .arg(&mut ml_view)
+            .arg(&mut pv_view)
+            .arg(&n_head)
+            .arg(&n_kv)
+            .arg(&seq_total)
+            .arg(&cap)
+            .arg(&dk)
+            .arg(&dv)
+            .arg(&n_splits)
+            .arg(&scale);
+        // SAFETY: dimensions validated (`dk <= 256`, `dv <= 256`, `b == 1`, `seq_len == 1`).
+        unsafe { args.launch(cfg) }.w()?;
+    }
+    if n_splits > 1 {
+        let ml_in = s_ref.ml.slice(0..need_ml);
+        let pv_in = s_ref.v.slice(0..need_v);
+        let reduce = dev.get_or_load_func("gqa_decode_reduce_f32", &kernels::MLP_OPS)?;
+        let cfg = LaunchConfig {
+            grid_dim: (n_head as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = reduce.builder();
+        args.arg(&ml_in)
+            .arg(&pv_in)
+            .arg(&mut out)
+            .arg(&n_head)
+            .arg(&n_splits)
+            .arg(&dv);
+        // SAFETY: `partial_ml` and `partial_v` populated by the preceding launch.
+        unsafe { args.launch(cfg) }.w()?;
+    }
+    Ok(Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
+        candle_core::Shape::from((1, 1, n_head * dv)),
+        BackpropOp::none(),
+        false,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -625,6 +829,8 @@ impl SeqKvCache {
             k: Tensor::zeros((b, n_kv, cap, dk), k_new.dtype(), dev)?,
             v: Tensor::zeros((b, n_kv, cap, dv), v_new.dtype(), dev)?,
             len: 0,
+            #[cfg(feature = "cuda")]
+            split_scratch: None,
         })
     }
 
@@ -679,9 +885,73 @@ impl SeqKvCache {
             self.grow(self.len + seq)?;
         }
         let cap = self.k.dim(2)?;
+        #[cfg(feature = "cuda")]
+        if b == 1
+            && seq == 1
+            && k_new.device().is_cuda()
+            && k_new.dtype() == candle_core::DType::F32
+            && v_new.dtype() == candle_core::DType::F32
+            && self.k.dtype() == candle_core::DType::F32
+            && self.v.dtype() == candle_core::DType::F32
+            && self.k.is_contiguous()
+            && self.v.is_contiguous()
+        {
+            self.append_single_row_cuda(&k_new, &v_new, n_kv, cap, dk, vd)?;
+            self.len += 1;
+            return Ok(());
+        }
         copy_rows(&k_new, seq, &self.k, cap, self.len, seq)?;
         copy_rows(&v_new, seq, &self.v, cap, self.len, seq)?;
         self.len += seq;
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn append_single_row_cuda(
+        &mut self,
+        k_new: &Tensor,
+        v_new: &Tensor,
+        n_kv: usize,
+        cap: usize,
+        dk: usize,
+        dv: usize,
+    ) -> Result<()> {
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle_core::cuda_backend::{kernels, WrapErr};
+        let dst_row = self.len;
+        let dev = k_new.device().as_cuda_device()?;
+        let (ks, kl) = k_new.storage_and_layout();
+        let (vs, vl) = v_new.storage_and_layout();
+        let (mut kds, kdl) = self.k.storage_mut_and_layout();
+        let (mut vds, vdl) = self.v.storage_mut_and_layout();
+        let (
+            Storage::Cuda(ks),
+            Storage::Cuda(vs),
+            Storage::Cuda(kds),
+            Storage::Cuda(vds),
+        ) = (&*ks, &*vs, &mut *kds, &mut *vds)
+        else {
+            bail!("expected CUDA storage for kv_append_f32");
+        };
+        let ksv = ks.as_cuda_slice::<f32>()?.slice(kl.start_offset()..);
+        let vsv = vs.as_cuda_slice::<f32>()?.slice(vl.start_offset()..);
+        let mut kdv = kds.as_cuda_slice_mut::<f32>()?.slice_mut(kdl.start_offset()..);
+        let mut vdv = vds.as_cuda_slice_mut::<f32>()?.slice_mut(vdl.start_offset()..);
+        let func = dev.get_or_load_func("kv_append_f32", &kernels::MLP_OPS)?;
+        let total = (n_kv * dk.max(dv)) as u32;
+        let cfg = LaunchConfig::for_num_elems(total);
+        let mut args = func.builder();
+        args.arg(&ksv)
+            .arg(&vsv)
+            .arg(&mut kdv)
+            .arg(&mut vdv)
+            .arg(&n_kv)
+            .arg(&cap)
+            .arg(&dst_row)
+            .arg(&dk)
+            .arg(&dv);
+        // SAFETY: shapes validated in `append` and capacity >= dst_row + 1.
+        unsafe { args.launch(cfg) }.w()?;
         Ok(())
     }
 
@@ -722,6 +992,8 @@ impl SeqKvCache {
             k: rows(&self.k)?,
             v: rows(&self.v)?,
             len: keep,
+            #[cfg(feature = "cuda")]
+            split_scratch: None,
         })
     }
 
@@ -1163,6 +1435,8 @@ mod tests {
             k: Tensor::zeros((b, n_kv, 3, d), DType::F32, &dev)?,
             v: Tensor::zeros((b, n_kv, 3, d), DType::F32, &dev)?,
             len: 0,
+            #[cfg(feature = "cuda")]
+            split_scratch: None,
         };
         // Five single-row appends: capacity 3 doubles to 6 on the 4th.
         for i in 0..5usize {
@@ -1431,6 +1705,182 @@ mod tests {
         for (i, (oc, og)) in outs_cpu.iter().zip(outs_gpu.iter()).enumerate() {
             let d = max_abs_diff(oc, og)?;
             assert!(d < 1e-4, "chunk {i} attn out max_abs_diff={d}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn gqa_cuda_decode_matches_gemm_reference() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        let cases: &[(usize, usize, usize, usize, &[usize])] = &[
+            (32, 8, 128, 128, &[1, 7, 16, 129, 1025, 3223]),
+            (16, 4, 192, 128, &[33, 257]),
+            (8, 4, 70, 66, &[17, 300]),
+        ];
+        for &(n_head, n_kv, dk, dv, lens) in cases {
+            let max_len = *lens.iter().max().unwrap();
+            let scale = 1.0 / (dk as f64).sqrt();
+            let make = |shape: (usize, usize, usize, usize), seed: f32| -> Result<Tensor> {
+                let n = shape.0 * shape.1 * shape.2 * shape.3;
+                let v: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.113 + seed).sin() * 0.5).collect();
+                Tensor::from_vec(v, shape, &cpu)
+            };
+            let k_all = make((1, n_kv, max_len, dk), 1.3)?;
+            let v_all = make((1, n_kv, max_len, dv), 2.7)?;
+            let q_step = make((1, n_head, 1, dk), 4.1)?;
+            let q_gpu = q_step.to_device(&dev)?;
+
+            let mut kv_gpu: KvCache = None;
+            let mut pos = 0usize;
+            for &target_len in lens {
+                // Append in a mix of prefill bulk and single-token steps so
+                // `kv_append_f32` and `grow()` are both exercised.
+                let need = target_len - pos;
+                if need > 1 {
+                    let k_bulk = k_all.narrow(2, pos, need - 1)?.to_device(&dev)?;
+                    let v_bulk = v_all.narrow(2, pos, need - 1)?.to_device(&dev)?;
+                    if kv_gpu.is_none() {
+                        kv_gpu = Some(SeqKvCache::new(&k_bulk, &v_bulk)?);
+                    }
+                    kv_gpu.as_mut().unwrap().append(&k_bulk, &v_bulk)?;
+                    pos += need - 1;
+                }
+                let k_one = k_all.narrow(2, pos, 1)?.to_device(&dev)?;
+                let v_one = v_all.narrow(2, pos, 1)?.to_device(&dev)?;
+                let got = cached_attention(&mut kv_gpu, &q_gpu, k_one, v_one, None, scale)?
+                    .to_device(&cpu)?;
+                pos += 1;
+                assert_eq!(pos, target_len);
+
+                let ref_cache = SeqKvCache {
+                    k: k_all.narrow(2, 0, target_len)?.contiguous()?,
+                    v: v_all.narrow(2, 0, target_len)?.contiguous()?,
+                    len: target_len,
+                    #[cfg(feature = "cuda")]
+                    split_scratch: None,
+                };
+                let want = cached_attention_gemm(
+                    &ref_cache, &q_step, 1, n_head, n_kv, 1, dk, dv, None, scale,
+                )?;
+                let diff = max_abs_diff(&got, &want)?;
+                assert!(
+                    diff < 1e-4,
+                    "shape=({n_head},{n_kv},{dk},{dv}) seq_total={target_len}: max_abs_diff={diff}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn gqa_cuda_decode_scratch_grows_and_reuses_across_split_threshold() -> Result<()> {
+        let Ok(dev) = candle_core::Device::new_cuda_with_stream(0) else {
+            return Ok(());
+        };
+        let (n_head, n_kv, dk, dv, cap) = (32usize, 8usize, 64usize, 64usize, 320usize);
+        let scale = 1.0f32 / (dk as f32).sqrt();
+        let make = |shape: (usize, usize, usize, usize), seed: f32| -> Result<Tensor> {
+            let n = shape.0 * shape.1 * shape.2 * shape.3;
+            let v: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.071 + seed).sin() * 0.4).collect();
+            Tensor::from_vec(v, shape, &candle_core::Device::Cpu)?.to_device(&dev)
+        };
+        let q = make((1, n_head, 1, dk), 0.5)?;
+        let k = make((1, n_kv, cap, dk), 1.1)?;
+        let v = make((1, n_kv, cap, dv), 2.3)?;
+
+        // Start from an empty session-owned scratch slot.
+        let mut scratch: Option<CudaSplitScratch> = None;
+        CUDA_SPLIT_SCRATCH_ALLOCS.with(|c| c.set(0));
+
+        // Below split threshold (n_splits == 1): allocates initial small scratch.
+        let _ = cached_attention_cuda_decode(
+            &q, &k, &v, &mut scratch, n_head, n_kv, 32, dk, dv, scale,
+        )?;
+        let after_small = CUDA_SPLIT_SCRATCH_ALLOCS.with(|c| c.get());
+        assert_eq!(after_small, 1, "expected 1 allocation for small context");
+
+        // Above split threshold (n_splits == 5): must grow and replace the cached slot.
+        let _ = cached_attention_cuda_decode(
+            &q, &k, &v, &mut scratch, n_head, n_kv, 257, dk, dv, scale,
+        )?;
+        let after_grow = CUDA_SPLIT_SCRATCH_ALLOCS.with(|c| c.get());
+        assert_eq!(after_grow, 2, "expected 1 growth allocation across split threshold");
+
+        // Next call at larger seq_total with the same n_splits (5) must reuse the grown slot.
+        let _ = cached_attention_cuda_decode(
+            &q, &k, &v, &mut scratch, n_head, n_kv, 300, dk, dv, scale,
+        )?;
+        let after_reuse = CUDA_SPLIT_SCRATCH_ALLOCS.with(|c| c.get());
+        assert_eq!(after_reuse, 2, "expected grown scratch slot to be reused");
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn gqa_cuda_decode_concurrent_threads_sharing_device_match_isolated() -> Result<()> {
+        let Ok(dev) = candle_core::Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let cpu = candle_core::Device::Cpu;
+        let (n_head, n_kv, dk, dv, seq_total) = (16usize, 4usize, 128usize, 128usize, 512usize);
+        let scale = 1.0f32 / (dk as f32).sqrt();
+        let make = |shape: (usize, usize, usize, usize), seed: f32| -> Result<Tensor> {
+            let n = shape.0 * shape.1 * shape.2 * shape.3;
+            let v: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.097 + seed).sin() * 0.5).collect();
+            Tensor::from_vec(v, shape, &cpu)?.to_device(&dev)
+        };
+        let inputs = [
+            (
+                make((1, n_head, 1, dk), 0.3)?,
+                make((1, n_kv, seq_total, dk), 1.7)?,
+                make((1, n_kv, seq_total, dv), 2.9)?,
+            ),
+            (
+                make((1, n_head, 1, dk), 4.1)?,
+                make((1, n_kv, seq_total, dk), 5.3)?,
+                make((1, n_kv, seq_total, dv), 6.7)?,
+            ),
+        ];
+        let mut ref_scratch: Option<CudaSplitScratch> = None;
+        let refs = [
+            cached_attention_cuda_decode(
+                &inputs[0].0, &inputs[0].1, &inputs[0].2, &mut ref_scratch, n_head, n_kv, seq_total, dk, dv, scale,
+            )?
+            .to_device(&cpu)?,
+            cached_attention_cuda_decode(
+                &inputs[1].0, &inputs[1].1, &inputs[1].2, &mut ref_scratch, n_head, n_kv, seq_total, dk, dv, scale,
+            )?
+            .to_device(&cpu)?,
+        ];
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = inputs
+            .into_iter()
+            .zip(refs)
+            .map(|((q, k, v), expected)| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                let cpu = cpu.clone();
+                std::thread::spawn(move || -> Result<()> {
+                    let mut scratch: Option<CudaSplitScratch> = None;
+                    barrier.wait();
+                    for iter in 0..32 {
+                        let got = cached_attention_cuda_decode(
+                            &q, &k, &v, &mut scratch, n_head, n_kv, seq_total, dk, dv, scale,
+                        )?
+                        .to_device(&cpu)?;
+                        let diff = max_abs_diff(&got, &expected)?;
+                        assert!(diff < 1e-4, "iter {iter}: max_abs_diff={diff}");
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("worker thread panicked")?;
         }
         Ok(())
     }
