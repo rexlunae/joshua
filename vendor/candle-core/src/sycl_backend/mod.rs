@@ -135,6 +135,13 @@ under /opt/intel/oneapi/{{umf,tcm}}/<ver>/lib."))
     pub fn host_unified_memory(&self) -> bool { false }
     /// True when the opened SYCL device is a CPU runtime (no GPU visible).
     pub fn is_cpu_device(&self) -> bool { self.inner.is_cpu }
+    /// Whether this device can directly access `peer`'s USM memory.
+    pub fn can_access_peer(&self, peer: &SyclDevice) -> bool {
+        if self.same_device(peer) {
+            return true;
+        }
+        bridge::can_access_peer(self.context(), peer.context())
+    }
     pub(crate) fn context(&self) -> usize { self.inner.context }
     pub(crate) fn queue(&self) -> usize { self.inner.context }
     pub(crate) fn transfer_queue(&self) -> usize { self.inner.context }
@@ -180,8 +187,62 @@ impl Drop for SyclStorage {
 
 impl SyclStorage {
     pub fn transfer_to_device(&self, dst: &SyclDevice) -> Result<Self> {
+        let bytes = self
+            .dtype
+            .size_in_bytes()
+            .checked_mul(self.numel)
+            .ok_or_else(|| Error::Msg("sycl: overflow in storage size".into()))?;
+        if bytes == 0 {
+            self.device.check_fault()?;
+            return dst.alloc(self.dtype, 0);
+        }
+        if bridge::can_access_peer(dst.context(), self.device.context()) {
+            let dst_buf = bridge::alloc(dst.context(), bytes)?;
+            match bridge::copy_peer(
+                dst.context(),
+                dst_buf,
+                self.device.context(),
+                self.buffer,
+                0,
+                0,
+                bytes,
+            ) {
+                Some(Ok(())) => {
+                    if let Err(e) = self.device.check_fault() {
+                        unsafe { bridge::free(dst_buf) };
+                        return Err(e);
+                    }
+                    return Ok(Self {
+                        buffer: dst_buf,
+                        dtype: self.dtype,
+                        numel: self.numel,
+                        device: dst.clone(),
+                    });
+                }
+                _ => {
+                    unsafe { bridge::free(dst_buf) };
+                }
+            }
+        }
         let cpu = self.to_cpu_storage()?;
         dst.storage_from_cpu_storage(&cpu)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) unsafe fn read_bytes_at(&self, byte_offset: usize, dst: &mut [u8]) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        read_buffer(self.device.queue(), self.buffer, byte_offset, dst.len(), dst.as_mut_ptr())?;
+        self.device.check_fault()
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) unsafe fn write_bytes_at(&self, byte_offset: usize, src: &[u8]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        write_buffer_at(self.device.queue(), self.buffer, byte_offset, src.len(), src.as_ptr())
     }
 
     pub fn from_vec<T: crate::WithDType>(slice: Vec<T>, device: &SyclDevice) -> Result<Self> {

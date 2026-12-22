@@ -185,6 +185,8 @@ template<> struct info_ret<info::device::max_work_item_sizes<3>> {
 struct device {
     static std::vector<device> get_devices() { return {device{}}; }
     bool is_gpu() const { return true; }
+    bool is_cpu() const { return false; }
+    bool operator==(const device&) const { return true; }
     bool has(aspect) const { return true; }
     template<class P> typename info_ret<P>::type get_info() const { return info_ret<P>::get(); }
 };
@@ -201,11 +203,17 @@ struct event {
     void wait_and_throw() {}
 };
 
+struct context {
+    bool operator==(const context&) const { return true; }
+    bool operator!=(const context&) const { return false; }
+};
+
 struct handler;
 struct queue {
     device dev;
     template<class H, class P> queue(device d, H, P) : dev(d) {}
     device get_device() const { return dev; }
+    context get_context() const { return {}; }
     template<class F> event submit(F&& f);
     event memcpy(void* d, const void* s, size_t n) { std::memmove(d, s, n); return {}; }
     event memset(void* d, int v, size_t n) { std::memset(d, v, n); return {}; }

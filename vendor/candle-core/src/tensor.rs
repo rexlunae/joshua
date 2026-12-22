@@ -2382,50 +2382,40 @@ impl Tensor {
             Ok(self.clone())
         } else {
             let storage = match (&*self.storage(), device) {
-                (Storage::Cpu(storage), Device::Cuda(cuda)) => {
-                    Storage::Cuda(cuda.storage_from_cpu_storage(storage)?)
-                }
-                (Storage::Cpu(storage), Device::Metal(metal)) => {
-                    Storage::Metal(metal.storage_from_cpu_storage(storage)?)
-                }
-                (Storage::Cpu(storage), Device::OpenCl(ocl)) => {
-                    Storage::OpenCl(ocl.storage_from_cpu_storage(storage)?)
-                }
-                (Storage::Cpu(storage), Device::Sycl(ocl)) => {
-                    Storage::Sycl(ocl.storage_from_cpu_storage(storage)?)
-                }
-                (Storage::Cpu(storage), Device::Vulkan(vk)) => {
-                    Storage::Vulkan(vk.storage_from_cpu_storage(storage)?)
-                }
-                (Storage::Cuda(storage), Device::Cpu) => Storage::Cpu(storage.to_cpu_storage()?),
-                (Storage::Metal(storage), Device::Cpu) => Storage::Cpu(storage.to_cpu_storage()?),
-                (Storage::OpenCl(storage), Device::Cpu) => Storage::Cpu(storage.to_cpu_storage()?),
-                (Storage::Sycl(storage), Device::Cpu) => Storage::Cpu(storage.to_cpu_storage()?),
-                (Storage::Vulkan(storage), Device::Cpu) => Storage::Cpu(storage.to_cpu_storage()?),
+                (Storage::Cpu(storage), target) => cpu_to_device_storage(storage, target)?,
+                (src, Device::Cpu) => Storage::Cpu(storage_to_cpu(src)?),
                 (Storage::OpenCl(storage), Device::OpenCl(ocl)) => {
-                    let dst = storage.transfer_to_device(ocl)?;
-                    Storage::OpenCl(dst)
+                    Storage::OpenCl(storage.transfer_to_device(ocl)?)
                 }
-                (Storage::Sycl(storage), Device::Sycl(ocl)) => {
-                    let dst = storage.transfer_to_device(ocl)?;
-                    Storage::Sycl(dst)
+                (Storage::Sycl(storage), Device::Sycl(sycl)) => {
+                    Storage::Sycl(storage.transfer_to_device(sycl)?)
                 }
                 (Storage::Vulkan(storage), Device::Vulkan(vk)) => {
-                    let dst = storage.transfer_to_device(vk)?;
-                    Storage::Vulkan(dst)
+                    Storage::Vulkan(storage.transfer_to_device(vk)?)
                 }
                 (Storage::Cuda(storage), Device::Cuda(cuda)) => {
                     // can't clone storage if it's the same device because of the underlying device ptr
-                    let dst_storage = storage.transfer_to_device(cuda)?;
-                    Storage::Cuda(dst_storage)
+                    Storage::Cuda(storage.transfer_to_device(cuda)?)
                 }
-                (Storage::Cpu(storage), Device::Cpu) => Storage::Cpu(storage.clone()),
-                _ => {
-                    bail!(
-                        "not implemented yet, self.device: {:?}, device: {:?}",
-                        self.device(),
-                        device
-                    )
+                #[cfg(all(feature = "cuda", feature = "sycl"))]
+                (Storage::Cuda(src), Device::Sycl(dst)) => {
+                    Storage::Sycl(transfer_cuda_to_sycl_chunked(
+                        src,
+                        dst,
+                        CROSS_DEVICE_PINNED_CHUNK_BYTES,
+                    )?)
+                }
+                #[cfg(all(feature = "cuda", feature = "sycl"))]
+                (Storage::Sycl(src), Device::Cuda(dst)) => {
+                    Storage::Cuda(transfer_sycl_to_cuda_chunked(
+                        src,
+                        dst,
+                        CROSS_DEVICE_PINNED_CHUNK_BYTES,
+                    )?)
+                }
+                (src, target) => {
+                    let cpu = storage_to_cpu(src)?;
+                    cpu_to_device_storage(&cpu, target)?
                 }
             };
             let op = BackpropOp::new1(self, Op::ToDevice);
@@ -3149,5 +3139,213 @@ impl std::ops::Div<&Tensor> for f64 {
 impl<S: Into<Shape>> From<(Storage, S)> for Tensor {
     fn from((storage, shape): (Storage, S)) -> Self {
         from_storage(storage, shape, BackpropOp::none(), false)
+    }
+}
+
+#[cfg(all(feature = "cuda", feature = "sycl"))]
+const CROSS_DEVICE_PINNED_CHUNK_BYTES: usize = 32 << 20;
+
+fn storage_to_cpu(storage: &Storage) -> Result<crate::CpuStorage> {
+    match storage {
+        Storage::Cpu(storage) => Ok(storage.clone()),
+        Storage::Cuda(storage) => storage.to_cpu_storage(),
+        Storage::Metal(storage) => storage.to_cpu_storage(),
+        Storage::OpenCl(storage) => storage.to_cpu_storage(),
+        Storage::Sycl(storage) => storage.to_cpu_storage(),
+        Storage::Vulkan(storage) => storage.to_cpu_storage(),
+    }
+}
+
+fn cpu_to_device_storage(storage: &crate::CpuStorage, device: &Device) -> Result<Storage> {
+    match device {
+        Device::Cpu => Ok(Storage::Cpu(storage.clone())),
+        Device::Cuda(cuda) => Ok(Storage::Cuda(cuda.storage_from_cpu_storage(storage)?)),
+        Device::Metal(metal) => Ok(Storage::Metal(metal.storage_from_cpu_storage(storage)?)),
+        Device::OpenCl(ocl) => Ok(Storage::OpenCl(ocl.storage_from_cpu_storage(storage)?)),
+        Device::Sycl(sycl) => Ok(Storage::Sycl(sycl.storage_from_cpu_storage(storage)?)),
+        Device::Vulkan(vk) => Ok(Storage::Vulkan(vk.storage_from_cpu_storage(storage)?)),
+    }
+}
+
+#[cfg(all(feature = "cuda", feature = "sycl"))]
+pub(crate) fn transfer_cuda_to_sycl_chunked(
+    src: &crate::CudaStorage,
+    dst: &crate::SyclDevice,
+    chunk_cap: usize,
+) -> Result<crate::SyclStorage> {
+    let dtype = src.dtype();
+    let numel = src.elem_count();
+    let elem = dtype.size_in_bytes();
+    if elem == 0 {
+        bail!("cross-device transfer: sub-byte dtype {dtype:?} is unsupported");
+    }
+    let total_bytes = numel
+        .checked_mul(elem)
+        .ok_or_else(|| Error::Msg("cross-device transfer: byte length overflow".into()))?;
+    let dst_storage = dst.alloc(dtype, numel)?;
+    if total_bytes == 0 {
+        return Ok(dst_storage);
+    }
+    src.device
+        .with_pinned_staging(total_bytes, chunk_cap.max(1), |staging| {
+            let mut offset = 0usize;
+            while offset < total_bytes {
+                let chunk = (total_bytes - offset).min(staging.len());
+                src.copy_to_host_bytes(offset, &mut staging[..chunk])?;
+                unsafe { dst_storage.write_bytes_at(offset, &staging[..chunk]) }?;
+                offset += chunk;
+            }
+            Ok(())
+        })?;
+    Ok(dst_storage)
+}
+
+#[cfg(all(feature = "cuda", feature = "sycl"))]
+pub(crate) fn transfer_sycl_to_cuda_chunked(
+    src: &crate::SyclStorage,
+    dst: &crate::CudaDevice,
+    chunk_cap: usize,
+) -> Result<crate::CudaStorage> {
+    let dtype = src.dtype;
+    let numel = src.numel;
+    let elem = dtype.size_in_bytes();
+    if elem == 0 {
+        bail!("cross-device transfer: sub-byte dtype {dtype:?} is unsupported");
+    }
+    let total_bytes = numel
+        .checked_mul(elem)
+        .ok_or_else(|| Error::Msg("cross-device transfer: byte length overflow".into()))?;
+    let mut dst_storage = unsafe { dst.alloc_uninit(&Shape::from_dims(&[numel]), dtype)? };
+    if total_bytes == 0 {
+        src.device.check_fault()?;
+        return Ok(dst_storage);
+    }
+    dst.with_pinned_staging(total_bytes, chunk_cap.max(1), |staging| {
+        let mut offset = 0usize;
+        while offset < total_bytes {
+            let chunk = (total_bytes - offset).min(staging.len());
+            unsafe { src.read_bytes_at(offset, &mut staging[..chunk]) }?;
+            dst_storage.copy_from_host_bytes(offset, &staging[..chunk])?;
+            offset += chunk;
+        }
+        Ok(())
+    })?;
+    Ok(dst_storage)
+}
+
+#[cfg(test)]
+mod cross_device_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_can_access_peer_is_false() {
+        assert!(!Device::Cpu.can_access_peer(&Device::Cpu));
+    }
+
+    #[cfg(all(feature = "cuda", feature = "sycl"))]
+    #[test]
+    fn cross_device_cuda_sycl_roundtrip_and_bench() -> Result<()> {
+        use std::time::Instant;
+        let cuda = Device::new_cuda(0)?;
+        let sycl = Device::new_sycl(0)?;
+
+        assert!(cuda.can_access_peer(&cuda));
+        assert!(sycl.can_access_peer(&sycl));
+        assert!(!cuda.can_access_peer(&sycl));
+        assert!(!sycl.can_access_peer(&cuda));
+
+        if let Device::Cuda(cd) = &cuda {
+            println!("CUDA dev0 dma_buf_supported = {}", cd.dma_buf_supported());
+        }
+
+        // Empty tensor round-trip.
+        let empty = Tensor::zeros((0,), DType::F32, &cuda)?;
+        let empty_s = empty.to_device(&sycl)?;
+        let empty_c = empty_s.to_device(&cuda)?;
+        assert_eq!(empty_c.dims(), &[0]);
+
+        // Bit-for-bit parity across supported dtypes.
+        let vals_f32: Vec<f32> = (0..257).map(|i| (i as f32 - 128.0) * 0.25).collect();
+        let cpu_f32 = Tensor::from_vec(vals_f32.clone(), (257,), &Device::Cpu)?;
+        for dtype in [
+            DType::F32,
+            DType::F16,
+            DType::BF16,
+            DType::U8,
+            DType::U32,
+            DType::I32,
+            DType::I64,
+        ] {
+            let src = cpu_f32.to_dtype(dtype)?;
+            let expected = src.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+            let c1 = src.to_device(&cuda)?;
+            let s1 = c1.to_device(&sycl)?;
+            let c2 = s1.to_device(&cuda)?;
+            let s2 = src.to_device(&sycl)?.to_device(&cuda)?.to_device(&sycl)?;
+            assert_eq!(c2.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.to_vec1::<f32>()?, expected, "CUDA->SYCL->CUDA {dtype:?}");
+            assert_eq!(s2.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.to_vec1::<f32>()?, expected, "SYCL->CUDA->SYCL {dtype:?}");
+        }
+
+        // Non-contiguous (transposed + narrowed) tensor view round-trip.
+        let mat: Vec<f32> = (0..48).map(|i| i as f32).collect();
+        let nc = Tensor::from_vec(mat, (6, 8), &Device::Cpu)?.t()?.narrow(0, 1, 5)?.narrow(1, 2, 3)?;
+        assert!(!nc.is_contiguous());
+        let nc_rt = nc.to_device(&cuda)?.to_device(&sycl)?.to_device(&cuda)?.to_device(&Device::Cpu)?;
+        assert_eq!(nc_rt.dims(), nc.dims());
+        assert_eq!(nc_rt.to_vec2::<f32>()?, nc.to_vec2::<f32>()?);
+
+        // Multi-chunk boundary test: 100 KiB F32 tensor with 16 KiB chunk cap.
+        let n_chunk = 25 * 1024;
+        let big_vals: Vec<f32> = (0..n_chunk).map(|i| (i % 997) as f32 * 0.125).collect();
+        let big_cuda = Tensor::from_vec(big_vals.clone(), (n_chunk,), &cuda)?;
+        let (Device::Cuda(cd), Device::Sycl(sd)) = (&cuda, &sycl) else { unreachable!() };
+        let s_chunked = {
+            let st = big_cuda.storage();
+            let Storage::Cuda(cs) = &*st else { unreachable!() };
+            transfer_cuda_to_sycl_chunked(cs, sd, 16 * 1024)?
+        };
+        let c_chunked = transfer_sycl_to_cuda_chunked(&s_chunked, cd, 16 * 1024)?;
+        let got = Tensor::from((Storage::Cuda(c_chunked), (n_chunk,)))
+            .to_device(&Device::Cpu)?
+            .to_vec1::<f32>()?;
+        assert_eq!(got, big_vals);
+
+        // Out-of-range index on SYCL records a deferred fault that must surface on transfer to CUDA.
+        let table = Tensor::from_vec(vec![1.0f32, 2.0, 3.0], (3,), &sycl)?;
+        let bad_idx = Tensor::from_vec(vec![99u32], (1,), &sycl)?;
+        let bad_out = table.index_select(&bad_idx, 0)?;
+        assert!(bad_out.to_device(&cuda).is_err(), "expected SYCL fault to propagate on cross-device transfer");
+        let good_idx = Tensor::from_vec(vec![1u32], (1,), &sycl)?;
+        let good_out = table.index_select(&good_idx, 0)?.to_device(&cuda)?;
+        assert_eq!(good_out.to_device(&Device::Cpu)?.to_vec1::<f32>()?, vec![2.0]);
+
+        // Lightweight latency comparison (keep <= 4 MiB).
+        for (label, elems) in [("16KiB", 4 * 1024usize), ("4MiB", 1024 * 1024usize)] {
+            let t_cuda = Tensor::zeros((elems,), DType::F32, &cuda)?;
+            // Warmup (allocates reusable pinned staging).
+            let _ = t_cuda.to_device(&sycl)?.to_device(&cuda)?;
+            let _ = t_cuda.to_device(&Device::Cpu)?.to_device(&sycl)?;
+
+            let iters = if elems <= 4 * 1024 { 50 } else { 10 };
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let s = t_cuda.to_device(&sycl)?;
+                let _ = s.to_device(&cuda)?;
+            }
+            let pinned_us = t0.elapsed().as_micros() as f64 / (iters as f64 * 2.0);
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                let s = t_cuda.to_device(&Device::Cpu)?.to_device(&sycl)?;
+                let _ = s.to_device(&Device::Cpu)?.to_device(&cuda)?;
+            }
+            let cpu_hop_us = t1.elapsed().as_micros() as f64 / (iters as f64 * 2.0);
+            println!(
+                "cross_device {label}: pinned_staging={pinned_us:.1}us/hop  cpu_hop={cpu_hop_us:.1}us/hop  ({:.2}x)",
+                cpu_hop_us / pinned_us.max(0.001)
+            );
+        }
+
+        Ok(())
     }
 }

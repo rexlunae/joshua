@@ -8,7 +8,7 @@ use half::{bf16, f16};
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use super::{CudaError, CudaStorage, CudaStorageSlice, WrapErr};
 
@@ -55,9 +55,64 @@ pub struct ModuleStore {
     mdls: [Option<Arc<cudarc::driver::CudaModule>>; kernels::ALL_IDS.len()],
 }
 
+#[cfg(feature = "sycl")]
+/// Page-locked portable host staging buffer freed via `cuMemFreeHost` before
+/// its owning CUDA context drops. Avoids `WRITECOMBINED` so both GPUs can read
+/// and write efficiently.
+struct PortablePinnedBuffer {
+    ptr: *mut u8,
+    len: usize,
+    ctx: Arc<cudarc::driver::CudaContext>,
+}
+
+#[cfg(feature = "sycl")]
+unsafe impl Send for PortablePinnedBuffer {}
+#[cfg(feature = "sycl")]
+unsafe impl Sync for PortablePinnedBuffer {}
+
+#[cfg(feature = "sycl")]
+impl PortablePinnedBuffer {
+    fn alloc(ctx: &Arc<cudarc::driver::CudaContext>, len: usize) -> Result<Self> {
+        ctx.bind_to_thread().w()?;
+        let ptr = unsafe {
+            cudarc::driver::result::malloc_host(
+                len,
+                cudarc::driver::sys::CU_MEMHOSTALLOC_PORTABLE,
+            )
+        }
+        .w()? as *mut u8;
+        if ptr.is_null() {
+            crate::bail!("cuda: cuMemHostAlloc returned null");
+        }
+        // Zero once so `from_raw_parts_mut` never exposes uninitialized bytes.
+        unsafe { std::ptr::write_bytes(ptr, 0, len) };
+        Ok(Self {
+            ptr,
+            len,
+            ctx: ctx.clone(),
+        })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+#[cfg(feature = "sycl")]
+impl Drop for PortablePinnedBuffer {
+    fn drop(&mut self) {
+        let _ = self.ctx.bind_to_thread();
+        let _ = unsafe { cudarc::driver::result::free_host(self.ptr.cast()) };
+    }
+}
+
 #[derive(Clone)]
 pub struct CudaDevice {
     id: DeviceId,
+    // Declared before `context` so pinned host allocations drop before context teardown.
+    #[cfg(feature = "sycl")]
+    pinned_staging: Arc<Mutex<Option<PortablePinnedBuffer>>>,
+    peer_access: Arc<Mutex<Vec<(Weak<cudarc::driver::CudaContext>, bool)>>>,
     context: Arc<cudarc::driver::CudaContext>,
     modules: Arc<std::sync::RwLock<ModuleStore>>,
     custom_modules: Arc<std::sync::RwLock<HashMap<String, Arc<cudarc::driver::CudaModule>>>>,
@@ -290,6 +345,105 @@ impl CudaDevice {
         self.stream.clone()
     }
 
+    #[cfg(feature = "sycl")]
+    pub(crate) fn cuda_context(&self) -> &Arc<cudarc::driver::CudaContext> {
+        &self.context
+    }
+
+    /// Whether this device can directly access `peer`'s memory over PCIe/NVLink.
+    pub fn can_access_peer(&self, peer: &CudaDevice) -> bool {
+        if self.context.ordinal() == peer.context.ordinal() {
+            return true;
+        }
+        let mut can_access: std::ffi::c_int = 0;
+        let rc = unsafe {
+            cudarc::driver::sys::cuDeviceCanAccessPeer(
+                &mut can_access,
+                self.context.cu_device(),
+                peer.context.cu_device(),
+            )
+        };
+        rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS && can_access != 0
+    }
+
+    /// Enable direct P2P access from this device to `peer`, caching the result
+    /// for the lifetime of both CUDA contexts. Transient driver errors are not cached.
+    pub fn enable_peer_access(&self, peer: &CudaDevice) -> bool {
+        if self.context.ordinal() == peer.context.ordinal()
+            || Arc::ptr_eq(&self.context, &peer.context)
+        {
+            return true;
+        }
+        let peer_ptr = Arc::as_ptr(&peer.context);
+        {
+            let mut cache = self.peer_access.lock().unwrap_or_else(|p| p.into_inner());
+            cache.retain(|(w, _)| w.strong_count() > 0);
+            if let Some((_, enabled)) = cache.iter().find(|(w, _)| w.as_ptr() == peer_ptr) {
+                return *enabled;
+            }
+        }
+        let mut can_access: std::ffi::c_int = 0;
+        let query_rc = unsafe {
+            cudarc::driver::sys::cuDeviceCanAccessPeer(
+                &mut can_access,
+                self.context.cu_device(),
+                peer.context.cu_device(),
+            )
+        };
+        if query_rc != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+            return false;
+        }
+        let enabled = if can_access == 0 {
+            false
+        } else {
+            if self.context.bind_to_thread().is_err() {
+                return false;
+            }
+            let rc = unsafe { cudarc::driver::sys::cuCtxEnablePeerAccess(peer.context.cu_ctx(), 0) };
+            match rc {
+                cudarc::driver::sys::CUresult::CUDA_SUCCESS
+                | cudarc::driver::sys::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED => true,
+                _ => return false,
+            }
+        };
+        let mut cache = self.peer_access.lock().unwrap_or_else(|p| p.into_inner());
+        cache.retain(|(w, _)| w.strong_count() > 0);
+        if !cache.iter().any(|(w, _)| w.as_ptr() == peer_ptr) {
+            cache.push((Arc::downgrade(&peer.context), enabled));
+        }
+        enabled
+    }
+
+    /// Whether the driver reports `dma-buf` sharing support for this device.
+    pub fn dma_buf_supported(&self) -> bool {
+        self.context
+            .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED)
+            .is_ok_and(|v| v != 0)
+    }
+
+    /// Borrow a reusable portable pinned host staging slice capped at `max_chunk`.
+    #[cfg(feature = "sycl")]
+    pub(crate) fn with_pinned_staging<R>(
+        &self,
+        total_bytes: usize,
+        max_chunk: usize,
+        f: impl FnOnce(&mut [u8]) -> Result<R>,
+    ) -> Result<R> {
+        self.check_capture_copy("cross_device_transfer")?;
+        let chunk_len = total_bytes.min(max_chunk);
+        let needed = chunk_len.max(1);
+        let mut guard = self
+            .pinned_staging
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let needs_alloc = guard.as_ref().is_none_or(|buf| buf.len < needed);
+        if needs_alloc {
+            *guard = Some(PortablePinnedBuffer::alloc(&self.context, needed)?);
+        }
+        let slice = guard.as_mut().unwrap().as_mut_slice();
+        f(&mut slice[..chunk_len])
+    }
+
     /// Lazily create the non-blocking stream shared by background weight uploads.
     pub fn cuda_transfer_stream(&self) -> Result<Arc<cudarc::driver::CudaStream>> {
         let mut stream = self.transfer_stream.lock().map_err(|_| {
@@ -452,6 +606,9 @@ impl CudaDevice {
         };
         Ok(Self {
             id: DeviceId::new(),
+            #[cfg(feature = "sycl")]
+            pinned_staging: Arc::new(Mutex::new(None)),
+            peer_access: Arc::new(Mutex::new(Vec::new())),
             context,
             stream,
             transfer_stream: Arc::new(Mutex::new(None)),

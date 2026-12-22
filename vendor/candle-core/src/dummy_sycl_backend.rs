@@ -45,6 +45,9 @@ impl SyclDevice {
     pub fn is_cpu_device(&self) -> bool {
         false
     }
+    pub fn can_access_peer(&self, _peer: &SyclDevice) -> bool {
+        false
+    }
 }
 
 impl crate::backend::BackendStorage for SyclStorage {
