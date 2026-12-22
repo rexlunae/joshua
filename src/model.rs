@@ -1054,6 +1054,19 @@ impl QuantizedModel {
 
     /// The model-wide device expert pool's budget, occupancy and counters,
     /// for the loaders that build one from a VRAM cache budget.
+    /// Set this model's opt-in cache-aware expert routing (see
+    /// [`crate::moe::cache_aware`]); `None` keeps exact routing.  Only the
+    /// MoE loaders with a device expert cache act on it.  Sessions derived
+    /// from this model share the setting; other models are unaffected.
+    pub fn set_cache_aware_routing(&self, setting: Option<crate::moe::cache_aware::CacheAwareRouting>) {
+        match self {
+            Self::Qwen(m) => m.set_cache_aware_routing(setting),
+            Self::DeepSeek2(m) => m.set_cache_aware_routing(setting),
+            Self::DeepSeek4(m) => m.set_cache_aware_routing(setting),
+            _ => {}
+        }
+    }
+
     pub fn device_expert_cache(&self) -> Option<crate::residency::DeviceCacheReport> {
         match self {
             Self::DeepSeek4(m) => m.device_expert_cache(),

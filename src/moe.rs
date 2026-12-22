@@ -319,12 +319,11 @@ pub fn route(
     route_cached(scores, bias, k, norm, scale, select, None)
 }
 
-/// [`route`] with opt-in cache-aware rerouting ([`cache_aware`]): when the
-/// process enabled `--cache-aware-routing` and `resident` (this layer's
-/// "is expert `e` in the device expert cache") is given, a near-tied pick
-/// that misses the cache may be swapped for a resident expert just below
-/// the top-k.  The weights then come from the final picks.  With the
-/// setting off or no `resident`, identical to [`route`].
+/// [`route`] with opt-in cache-aware rerouting ([`cache_aware`]): when
+/// `cache_aware` gives the model's setting and this layer's "is expert `e`
+/// in the device expert cache", a near-tied pick that misses the cache may
+/// be swapped for a resident expert just below the top-k.  The weights then
+/// come from the final picks.  With `None`, identical to [`route`].
 pub fn route_cached(
     scores: &Tensor,
     bias: Option<&Tensor>,
@@ -332,7 +331,7 @@ pub fn route_cached(
     norm: bool,
     scale: f64,
     select: impl FnOnce(Tensor) -> Result<Tensor>,
-    resident: Option<&dyn Fn(u32) -> bool>,
+    cache_aware: Option<(&cache_aware::CacheAwareRouting, &dyn Fn(u32) -> bool)>,
 ) -> Result<(Tensor, Tensor)> {
     let selection = match bias {
         Some(b) => scores.broadcast_add(&b.reshape((1, ()))?)?,
@@ -340,8 +339,8 @@ pub fn route_cached(
     };
     let selection = select(selection)?;
     let mut idx = topk_indices(&selection, k)?;
-    if let (Some(cfg), Some(resident)) = (cache_aware::get(), resident) {
-        if let Some(rerouted) = cache_aware::reroute(&cfg, &selection, scores, &idx, resident)? {
+    if let Some((cfg, resident)) = cache_aware {
+        if let Some(rerouted) = cache_aware::reroute(cfg, &selection, scores, &idx, resident)? {
             idx = rerouted;
         }
     }

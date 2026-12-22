@@ -2803,6 +2803,8 @@ struct Moe {
     /// rest on the demand-faulted host path.
     #[cfg(unix)]
     nvme_pool: Option<Arc<Ds4NvmePool>>,
+    /// The model's cache-aware routing setting (shared by its blocks).
+    cache_aware: Arc<crate::moe::cache_aware::Policy>,
 }
 
 impl Moe {
@@ -2841,7 +2843,8 @@ impl Moe {
         } else {
             // Decode steps only: a prefill (and a verification block, which
             // runs as one) keeps exact routing.
-            let resident = self.device_pool.as_ref().filter(|_| ctx.decode).map(|p| {
+            let cache_aware = self.cache_aware.get();
+            let resident = self.device_pool.as_ref().filter(|_| ctx.decode && cache_aware.is_some()).map(|p| {
                 let layer = self.layer;
                 move |e: u32| p.pool.contains(layer, e)
             });
@@ -2852,7 +2855,7 @@ impl Moe {
                 true,
                 self.weights_scale,
                 Ok,
-                resident.as_ref().map(|f| f as &dyn Fn(u32) -> bool),
+                cache_aware.as_ref().zip(resident.as_ref().map(|f| f as &dyn Fn(u32) -> bool)),
             )?;
             (weights, idx)
         };
@@ -4585,6 +4588,23 @@ impl ModelWeights {
         self.shared.residency.capacity()
     }
 
+    /// Set this model's cache-aware routing (every routed block).  Sessions
+    /// derived from it share the setting.
+    pub(crate) fn set_cache_aware_routing(&self, setting: Option<crate::moe::cache_aware::CacheAwareRouting>) {
+        for layer in &self.shared.layers {
+            let FeedForward::Moe(moe) = &layer.ffn;
+            moe.cache_aware.set(setting);
+        }
+    }
+
+    /// Whether this model reroutes near-tied cache misses.
+    fn cache_aware_routing(&self) -> bool {
+        self.shared.layers.first().is_some_and(|l| {
+            let FeedForward::Moe(moe) = &l.ffn;
+            moe.cache_aware.get().is_some()
+        })
+    }
+
     /// The device expert pool's budget, occupancy and hit/miss counters,
     /// when a VRAM cache was built at load.
     pub fn device_expert_cache(&self) -> Option<crate::residency::DeviceCacheReport> {
@@ -4734,7 +4754,7 @@ impl ModelWeights {
                 r.upload_drops,
                 r.host_releases,
             );
-            if crate::moe::cache_aware::get().is_some() {
+            if self.cache_aware_routing() {
                 let c = crate::moe::cache_aware::stats();
                 tracing::debug!(
                     "deepseek4 cache-aware routing @step {step}: {} rows, {} misses, {} swapped",
@@ -5761,6 +5781,7 @@ fn load_moe<R: Read + Seek>(
         device_pool: None,
         #[cfg(unix)]
         nvme_pool: None,
+        cache_aware: Default::default(),
     })
 }
 

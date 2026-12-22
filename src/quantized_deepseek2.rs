@@ -715,6 +715,8 @@ struct Moe {
     expert_device: Device,
     /// Bounded VRAM expert cache (#62): see `qwen3moe::Moe::residency`.
     residency: Option<std::sync::Arc<crate::residency::DeviceResidency<DeviceExpert>>>,
+    /// The model's cache-aware routing setting (shared by its blocks).
+    cache_aware: std::sync::Arc<crate::moe::cache_aware::Policy>,
 }
 
 impl Moe {
@@ -727,7 +729,8 @@ impl Moe {
         // bias and the group limit, the weights use the unbiased scores.
         let probs = self.gating.scores(&crate::moe::router_logits(&x2, &self.gate_t)?)?; // [n_tokens, n_expert]
         // Single-token decode only: a prefill keeps exact routing.
-        let resident = self.residency.as_ref().filter(|_| n_tokens == 1).map(|pool| {
+        let cache_aware = self.cache_aware.get();
+        let resident = self.residency.as_ref().filter(|_| n_tokens == 1 && cache_aware.is_some()).map(|pool| {
             let layer = self.layer;
             move |e: u32| pool.contains(layer, e)
         });
@@ -738,7 +741,7 @@ impl Moe {
             self.weights_norm,
             self.weights_scale,
             |sel| self.group_limit(&sel, n_tokens),
-            resident.as_ref().map(|f| f as &dyn Fn(u32) -> bool),
+            cache_aware.as_ref().zip(resident.as_ref().map(|f| f as &dyn Fn(u32) -> bool)),
         )?;
 
         // dispatch already drains the routed ids to the host for its own
@@ -1352,6 +1355,16 @@ impl<R: Read + Seek> Reader<R> {
 }
 
 impl ModelWeights {
+    /// Set this model's cache-aware routing (every routed block).  Sessions
+    /// derived from it share the setting.
+    pub(crate) fn set_cache_aware_routing(&self, setting: Option<crate::moe::cache_aware::CacheAwareRouting>) {
+        for layer in &self.weights().layers {
+            if let FeedForward::Moe(moe) = &layer.ffn {
+                moe.cache_aware.set(setting);
+            }
+        }
+    }
+
     /// Load a `deepseek` (DeepSeek-MoE) or `deepseek2` (DeepSeek-V2/V3,
     /// Kimi-K2) GGUF.
     pub fn from_gguf<R: Read + Seek>(
@@ -1725,6 +1738,7 @@ fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config, il: usize
         arch: rd.arch,
         expert_device: rd.expert_device.clone(),
         residency,
+        cache_aware: Default::default(),
     })
 }
 
@@ -2055,6 +2069,7 @@ mod tests {
             arch: "deepseek2",
             expert_device: dev.clone(),
             residency: None,
+            cache_aware: Default::default(),
         };
 
         // Batched path: 3 tokens in one forward (softmax routing per token).

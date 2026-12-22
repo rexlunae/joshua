@@ -1864,6 +1864,8 @@ struct Moe {
     /// Optional exclusive Tier-2 overflow VRAM expert cache on a second GPU
     /// (`--overflow-expert-cache-device`).
     overflow_cache: Option<DeviceCache>,
+    /// The model's cache-aware routing setting (shared by its blocks).
+    cache_aware: Arc<crate::moe::cache_aware::Policy>,
 }
 
 impl Moe {
@@ -1903,7 +1905,11 @@ impl Moe {
     fn route(&self, x2: &Tensor, verify: bool) -> Result<(Tensor, Tensor)> {
         let _p = prof::Phase::start(prof::Slot::Route);
         let scores = self.gating.scores(&crate::moe::router_logits(x2, &self.gate_t)?)?; // [n_tokens, n_expert]
-        let resident = self.resident_predicate(x2.dim(0)?, verify);
+        let cache_aware = self.cache_aware.get();
+        let n_tokens = x2.dim(0)?;
+        let resident = cache_aware
+            .as_ref()
+            .and_then(|cfg| Some((cfg, self.resident_predicate(n_tokens, verify)?)));
         crate::moe::route_cached(
             &scores,
             self.gate_bias.as_ref(),
@@ -1911,7 +1917,7 @@ impl Moe {
             self.weights_norm,
             self.weights_scale,
             Ok,
-            resident.as_deref(),
+            resident.as_ref().map(|(cfg, r)| (*cfg, r.as_ref())),
         )
     }
 
@@ -3151,6 +3157,7 @@ fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result
         expert_device: rd.expert_device.clone(),
         device_cache: None,
         overflow_cache: None,
+        cache_aware: Default::default(),
     })
 }
 
@@ -3542,6 +3549,17 @@ impl ModelWeights {
         })
     }
 
+    /// Set this model's cache-aware routing (every routed block, the MTP
+    /// block's included).  Sessions derived from it share the setting.
+    pub(crate) fn set_cache_aware_routing(&self, setting: Option<crate::moe::cache_aware::CacheAwareRouting>) {
+        let w = self.weights();
+        for layer in w.layers.iter().chain(w.mtp.as_ref().map(|m| &m.layer)) {
+            if let FeedForward::Moe(moe) = &layer.ffn {
+                moe.cache_aware.set(setting);
+            }
+        }
+    }
+
     pub(crate) fn device_expert_cache(&self) -> Option<crate::residency::DeviceCacheReport> {
         self.weights().layers.iter().find_map(|l| match &l.ffn {
             FeedForward::Moe(moe) => {
@@ -3903,13 +3921,9 @@ fn load_parts<R: Read + Seek>(
                 if let Some((ov_pool, ov_uploader)) =
                     attach_device_cache(&mut layers, ov_dev, ov_budget, Some(t1_contains))
                 {
-                    let ov_cb_pool = ov_pool.clone();
-                    let on_t1_publish: Arc<dyn Fn(u32, u32) + Send + Sync> =
-                        Arc::new(move |l, e| {
-                            use crate::residency::ExpertResidency as _;
-                            ov_cb_pool.unmark_hot(l, e);
-                            ov_cb_pool.release(l, e);
-                        });
+                    // Weak: Tier-2's admission check holds Tier-1, so a
+                    // strong reference back would leak both pools on unload.
+                    let on_t1_publish = ov_pool.release_on_publish();
                     for layer in &layers {
                         if let FeedForward::Moe(m) = &layer.ffn {
                             #[cfg(feature = "cuda")]
@@ -4122,6 +4136,7 @@ mod tests {
             expert_device: dev.clone(),
             device_cache: None,
             overflow_cache: None,
+            cache_aware: Default::default(),
         })
     }
 
@@ -4216,6 +4231,7 @@ mod tests {
                 timing: Default::default(),
             }),
             overflow_cache: None,
+            cache_aware: Default::default(),
         };
         let _ = &res;
 
@@ -4246,6 +4262,65 @@ mod tests {
                 "mixed/host logit {i} diverges: {x} vs {y}"
             );
         }
+        Ok(())
+    }
+
+    /// Cache-aware routing belongs to the model it was set on: two models
+    /// in one process with opposite settings route independently, and
+    /// turning it off on a model (a restart with the option cleared) brings
+    /// back exact routing there.
+    #[test]
+    fn cache_aware_routing_is_per_model() -> Result<()> {
+        use crate::moe::cache_aware::CacheAwareRouting;
+        let dev = Device::Cpu;
+        let base = tiny_moe(&dev, false)?;
+        let experts: Vec<Mlp> = base.experts.clone();
+        let upload: Arc<dyn Fn(u32, u32) -> Option<Arc<DeviceExpert>> + Send + Sync> =
+            Arc::new(move |_, e| {
+                experts.get(e as usize).map(|m| Arc::new(DeviceExpert { mlp: m.clone(), bytes: 1024 }))
+            });
+        let res = Arc::new(crate::residency::DeviceResidency::<DeviceExpert>::new(2048, 1024, upload));
+        res.acquire(0, 1);
+        res.acquire(0, 2);
+        let cached = || -> Result<Moe> {
+            let mut m = tiny_moe(&dev, false)?;
+            m.gate_t = base.gate_t.clone();
+            m.device_cache = Some(DeviceCache {
+                device_worker: None,
+                pool: Arc::clone(&res),
+                uploader: None,
+                device: dev.clone(),
+                timing: Default::default(),
+            });
+            Ok(m)
+        };
+        let (on, off) = (cached()?, cached()?);
+        let swap_any = CacheAwareRouting { window: 4, min_ratio: 0.0, keep: 1, max_tokens: 64 };
+        on.cache_aware.set(Some(swap_any));
+        off.cache_aware.set(None);
+
+        // A decode row whose exact second pick misses the cache.
+        let resident = |e: u32| e == 1 || e == 2;
+        let ids = |(idx, _): (Tensor, Tensor)| -> Result<Vec<u32>> { idx.flatten_all()?.to_vec1() };
+        let mut row = None;
+        for _ in 0..500 {
+            let x = Tensor::randn(0f32, 1f32, (1, 8), &dev)?;
+            let exact = ids(base.route(&x, false)?)?;
+            // At most one resident expert is picked, so another is free to stand in.
+            if !resident(exact[1]) {
+                row = Some((x, exact));
+                break;
+            }
+        }
+        let (x, exact) = row.expect("no decode row missed the cache");
+
+        let rerouted = ids(on.route(&x, false)?)?;
+        assert_eq!(rerouted[0], exact[0], "the top pick is never swapped");
+        assert!(resident(rerouted[1]), "enabled model kept a miss: {rerouted:?}");
+        assert_eq!(ids(off.route(&x, false)?)?, exact, "disabled model followed the other's setting");
+
+        on.cache_aware.set(None);
+        assert_eq!(ids(on.route(&x, false)?)?, exact, "disabling did not restore exact routing");
         Ok(())
     }
 

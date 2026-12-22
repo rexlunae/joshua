@@ -24,8 +24,11 @@
 //! is off unless the operator turns it on; with no device expert cache it is
 //! a no-op.
 //!
-//! The setting is process-wide (one CLI, one policy) and read per routed
-//! layer, so a server loading several models shares it.
+//! The setting belongs to one loaded model ([`Policy`], set from that
+//! engine's [`crate::EngineOptions::cache_aware_routing`]) and is read per
+//! routed layer, so models loaded side by side in one process (several
+//! embedded servers, say) each keep their own.  Only the counters below are
+//! process-wide.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
@@ -55,13 +58,30 @@ impl Default for CacheAwareRouting {
     }
 }
 
-static SETTING: RwLock<Option<CacheAwareRouting>> = RwLock::new(None);
 static ROWS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 static SWAPS: AtomicU64 = AtomicU64::new(0);
 
-/// Turn cache-aware routing on (`Some`) or off (`None`) for this process.
-pub fn set(setting: Option<CacheAwareRouting>) {
+/// One model's cache-aware routing setting, shared by its routed layers:
+/// `Some` reroutes near-tied cache misses, `None` (the default) keeps exact
+/// routing.
+#[derive(Debug, Default)]
+pub struct Policy(RwLock<Option<CacheAwareRouting>>);
+
+impl Policy {
+    /// Turn cache-aware routing on (`Some`) or off (`None`) for this model.
+    pub fn set(&self, setting: Option<CacheAwareRouting>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = setting;
+    }
+
+    /// This model's current setting.
+    pub fn get(&self) -> Option<CacheAwareRouting> {
+        *self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Log a model's setting once at load.
+pub(crate) fn log_setting(setting: Option<CacheAwareRouting>) {
     if let Some(s) = setting {
         tracing::info!(
             "cache-aware expert routing on: window {}, min score ratio {}, keep top {}, rows <= {} tokens \
@@ -69,12 +89,6 @@ pub fn set(setting: Option<CacheAwareRouting>) {
             s.window, s.min_ratio, s.keep.max(1), s.max_tokens
         );
     }
-    *SETTING.write().unwrap_or_else(|e| e.into_inner()) = setting;
-}
-
-/// The current process-wide setting.
-pub fn get() -> Option<CacheAwareRouting> {
-    *SETTING.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Cumulative counters since start: rows rerouted, non-resident picks seen
