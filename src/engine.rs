@@ -8262,7 +8262,7 @@ struct VramCachePlacement {
 
 fn backend_matches_device(cb: ComputeBackend, dev: &Device) -> bool {
     match cb {
-        ComputeBackend::Auto => !dev.is_cpu(),
+        ComputeBackend::Auto => false,
         ComputeBackend::Cpu => dev.is_cpu(),
         ComputeBackend::Cuda => dev.is_cuda(),
         ComputeBackend::Metal => dev.is_metal(),
