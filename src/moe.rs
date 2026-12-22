@@ -756,7 +756,7 @@ impl SplitTiming {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record(
+    pub(crate) fn record(
         &self,
         decode: bool,
         t: [std::time::Instant; 5],
@@ -951,6 +951,119 @@ impl Drop for SplitDeviceWorker {
 pub fn split_device_thread() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("JOSHUA_SPLIT_DEVICE_THREAD").is_ok_and(|v| v == "1"))
+}
+
+/// [`dispatch_decode_split`] across two exclusive VRAM expert caches (Tier-1
+/// and Tier-2 overflow) plus host CPU misses. Both GPUs run asynchronously
+/// while the CPU runs any remaining misses; outputs are read back once per GPU
+/// and reassembled in exact route order.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_decode_two_tier(
+    arch: &str,
+    n_experts: usize,
+    expert_device: &Device,
+    x2: &Tensor,
+    topk_idx: &Tensor,
+    weights: &Tensor,
+    k: usize,
+    tier1: &SplitExperts<'_>,
+    tier2: &SplitExperts<'_>,
+    host: impl FnOnce(&Tensor, &[u32]) -> Result<Vec<Tensor>>,
+) -> Result<(Tensor, Vec<u32>)> {
+    dispatch_decode_rows(arch, n_experts, x2, topk_idx, weights, k, |ids| {
+        let t0 = std::time::Instant::now();
+        let mut choice: Vec<Option<(bool, Arc<dyn Expert + Send + Sync>)>> =
+            Vec::with_capacity(ids.len());
+        let mut misses = Vec::with_capacity(ids.len());
+        for &e in ids {
+            if let Some(hit) = (tier1.lookup)(e as usize) {
+                choice.push(Some((true, hit)));
+            } else if let Some(hit) = (tier2.lookup)(e as usize) {
+                choice.push(Some((false, hit)));
+            } else {
+                choice.push(None);
+                misses.push(e);
+            }
+        }
+        let x_host = if misses.is_empty() {
+            None
+        } else {
+            Some(on_device(x2, expert_device)?)
+        };
+        let t1 = std::time::Instant::now();
+
+        let mut t1_outs = Vec::new();
+        let t1_has = choice.iter().any(|c| matches!(c, Some((true, _))));
+        if t1_has {
+            let x = on_device(x2, tier1.device)?;
+            let experts: Vec<_> = choice
+                .iter()
+                .filter_map(|c| match c {
+                    Some((true, r)) => Some(r.clone()),
+                    _ => None,
+                })
+                .collect();
+            t1_outs = forward_device_row(&x, &experts, tier1.group.as_ref())?;
+        }
+        let mut t2_outs = Vec::new();
+        let t2_has = choice.iter().any(|c| matches!(c, Some((false, _))));
+        let t2_launch_start = std::time::Instant::now();
+        if t2_has {
+            let x = on_device(x2, tier2.device)?;
+            let experts: Vec<_> = choice
+                .iter()
+                .filter_map(|c| match c {
+                    Some((false, r)) => Some(r.clone()),
+                    _ => None,
+                })
+                .collect();
+            t2_outs = forward_device_row(&x, &experts, tier2.group.as_ref())?;
+        }
+        let t2 = std::time::Instant::now();
+
+        let host_outs = match &x_host {
+            Some(x) => host(x.as_ref(), &misses)?,
+            None => Vec::new(),
+        };
+        let t3 = std::time::Instant::now();
+        if host_outs.len() != misses.len() {
+            candle_core::bail!(
+                "{arch}: {} host expert outputs for {} routes",
+                host_outs.len(),
+                misses.len()
+            );
+        }
+        let t1_host = read_back(&t1_outs, expert_device)?;
+        let t1_readback_end = std::time::Instant::now();
+        let t2_host = read_back(&t2_outs, expert_device)?;
+        let t4 = std::time::Instant::now();
+
+        if let Some(timing) = tier1.timing {
+            timing.record(true, [t0, t1, t2_launch_start, t3, t1_readback_end], t1_host.len(), misses.len());
+        }
+        if let Some(timing) = tier2.timing {
+            timing.record(
+                true,
+                [t0, t2_launch_start, t2, t1_readback_end, t4],
+                t2_host.len(),
+                misses.len(),
+            );
+        }
+        let (mut t1_it, mut t2_it, mut h_it) = (
+            t1_host.into_iter(),
+            t2_host.into_iter(),
+            host_outs.into_iter(),
+        );
+        choice
+            .into_iter()
+            .map(|c| match c {
+                Some((true, _)) => t1_it.next(),
+                Some((false, _)) => t2_it.next(),
+                None => h_it.next(),
+            }
+            .ok_or_else(|| candle_core::Error::Msg(format!("{arch}: missing expert output"))))
+            .collect()
+    })
 }
 
 /// Bring a decode row's device outputs to `device` with one transfer (it
@@ -1751,6 +1864,44 @@ mod tests {
         let w = Tensor::randn(0f32, 1f32, (tokens, k), &dev)?;
         let (a, ia) = dispatch_prefill_with("t", &host, &dev, &xs, &idx, &w, tokens, k, Some(&seq))?;
         let (b, ib) = dispatch_prefill_split("t", &host, &dev, &xs, &idx, &w, tokens, k, &split)?;
+        assert_eq!(ia, ib);
+        assert_eq!(a.flatten_all()?.to_vec1::<f32>()?, b.flatten_all()?.to_vec1::<f32>()?);
+        Ok(())
+    }
+
+    #[test]
+    fn two_tier_split_dispatch_matches_sequential_exactly() -> Result<()> {
+        struct Scaled(Arc<Linear>, f64);
+        impl Expert for Scaled {
+            fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+                self.0.forward(xs)?.affine(self.1, 0.0)
+            }
+        }
+        let dev = Device::Cpu;
+        let (n, h, k) = (6usize, 32usize, 4usize);
+        let ex: Vec<Arc<Linear>> = experts(n, h)?.into_iter().map(Arc::new).collect();
+        let host: Vec<Linear> = experts(n, h)?;
+        let t1_lookup = |e: usize| -> Option<Arc<dyn Expert + Send + Sync>> {
+            (e == 1).then(|| Arc::new(Scaled(ex[e].clone(), 2.0)) as Arc<dyn Expert + Send + Sync>)
+        };
+        let t2_lookup = |e: usize| -> Option<Arc<dyn Expert + Send + Sync>> {
+            [3usize, 4].contains(&e)
+                .then(|| Arc::new(Scaled(ex[e].clone(), 3.0)) as Arc<dyn Expert + Send + Sync>)
+        };
+        let seq = |e: usize, x: &Tensor| match t1_lookup(e).or_else(|| t2_lookup(e)) {
+            Some(r) => r.forward(x),
+            None => host[e].forward(x),
+        };
+        let t1 = SplitExperts { device: &dev, lookup: &t1_lookup, timing: None, device_worker: None, group: None };
+        let t2 = SplitExperts { device: &dev, lookup: &t2_lookup, timing: None, device_worker: None, group: None };
+        let host_rows = |x: &Tensor, ids: &[u32]| -> Result<Vec<Tensor>> {
+            ids.iter().map(|&e| host[e as usize].forward(x)).collect()
+        };
+        let row = Tensor::randn(0f32, 1f32, (1, h), &dev)?;
+        let idx = Tensor::new(&[[4u32, 0, 1, 3]], &dev)?;
+        let w = Tensor::new(&[[0.4f32, 0.2, 0.25, 0.15]], &dev)?;
+        let (a, ia) = dispatch_decode_with("t", &host, &dev, &row, &idx, &w, k, Some(&seq))?;
+        let (b, ib) = dispatch_decode_two_tier("t", n, &dev, &row, &idx, &w, k, &t1, &t2, host_rows)?;
         assert_eq!(ia, ib);
         assert_eq!(a.flatten_all()?.to_vec1::<f32>()?, b.flatten_all()?.to_vec1::<f32>()?);
         Ok(())

@@ -260,6 +260,23 @@ pub enum ComputeBackend {
     Sycl,
 }
 
+/// Backend plus optional device ordinal (e.g. `cuda:1`), used by
+/// `--overflow-expert-cache-device`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceSelector {
+    pub backend: ComputeBackend,
+    pub ordinal: Option<usize>,
+}
+
+impl From<ComputeBackend> for DeviceSelector {
+    fn from(backend: ComputeBackend) -> Self {
+        Self {
+            backend,
+            ordinal: None,
+        }
+    }
+}
+
 /// Construction options for [`Engine`].
 ///
 /// Use [`Engine::with_options`] for full control; [`Engine::new`] and
@@ -411,6 +428,12 @@ pub struct EngineOptions {
     /// (`--expert-cache-device`, e.g., `--device sycl --expert-cache-device cuda`).
     /// `None` keeps the cache on `--device`.
     pub device_expert_cache_backend: Option<ComputeBackend>,
+    /// Optional distinct secondary GPU hosting a Tier-2 overflow VRAM expert
+    /// cache alongside Tier-1 (`--overflow-expert-cache-device`).
+    pub overflow_expert_cache_backend: Option<DeviceSelector>,
+    /// Byte budget policy for the Tier-2 overflow VRAM expert cache
+    /// (`--overflow-vram-expert-cache`).
+    pub overflow_expert_cache: VramExpertCache,
     /// Tier-3 NVMe/SSD staging slab over the routed experts (`--ssd-expert-cache`):
     /// a bounded host-RAM slab that `pread(2)`-streams a hot subset of the
     /// routed experts off the SSD (see [`crate::residency::NvmeResidency`]).
@@ -740,6 +763,20 @@ impl EngineOptions {
         self
     }
 
+    /// Place a Tier-2 overflow VRAM expert cache on a distinct secondary GPU.
+    /// See [`EngineOptions::overflow_expert_cache_backend`].
+    pub fn overflow_expert_cache_backend(mut self, backend: Option<DeviceSelector>) -> Self {
+        self.overflow_expert_cache_backend = backend;
+        self
+    }
+
+    /// Set the Tier-2 overflow VRAM expert-cache budget setting.
+    /// See [`EngineOptions::overflow_expert_cache`].
+    pub fn overflow_expert_cache(mut self, setting: VramExpertCache) -> Self {
+        self.overflow_expert_cache = setting;
+        self
+    }
+
     /// Set the cache-aware routing policy.  See
     /// [`EngineOptions::cache_aware_routing`].
     pub fn cache_aware_routing(mut self, setting: Option<crate::moe::cache_aware::CacheAwareRouting>) -> Self {
@@ -1051,6 +1088,9 @@ pub struct Engine {
     /// Separate accelerator hosting the VRAM expert cache when distinct from
     /// `dense_device` (see [`EngineOptions::device_expert_cache_backend`]).
     cache_device: Option<Device>,
+    /// Optional Tier-2 overflow VRAM expert cache `(device, budget_bytes)` on
+    /// a distinct physical GPU (see [`EngineOptions::overflow_expert_cache_backend`]).
+    overflow_cache: Option<(Device, u64)>,
     /// The Tier-3 `--ssd-expert-cache` policy the loader resolves into an NVMe
     /// staging-slab budget at load (see [`EngineOptions::ssd_expert_cache`]).
     ssd_expert_cache: crate::placement::SsdExpertCache,
@@ -3105,6 +3145,88 @@ impl Engine {
         if expert_on_device_from_cache {
             expert_device = device.clone();
         }
+        let overflow_cache = match options.overflow_expert_cache_backend {
+            Some(sel) => {
+                if sel.backend == ComputeBackend::Cpu {
+                    return Err(JoshuaError::ModelLoad(
+                        "--overflow-expert-cache-device requires an accelerator GPU, not CPU"
+                            .into(),
+                    ));
+                }
+                let ordinal = match sel.ordinal {
+                    Some(ord) => ord,
+                    None => {
+                        let used: Vec<usize> = [&device, &dense_device]
+                            .into_iter()
+                            .chain(explicit_cache_device.as_ref())
+                            .filter(|d| backend_matches_device(sel.backend, d))
+                            .filter_map(device_ordinal)
+                            .collect();
+                        (0usize..).find(|o| !used.contains(o)).unwrap_or(0)
+                    }
+                };
+                let candidate = Self::resolve_device_ordinal(sel.backend, ordinal)?;
+                if candidate.is_cpu() || candidate.is_sycl_cpu() {
+                    return Err(JoshuaError::ModelLoad(
+                        "--overflow-expert-cache-device requires an accelerator GPU, not CPU"
+                            .into(),
+                    ));
+                }
+                let primary_cache_dev = explicit_cache_device.as_ref().unwrap_or(&device);
+                if same_physical_device(&candidate, primary_cache_dev)
+                    || same_physical_device(&candidate, &device)
+                    || same_physical_device(&candidate, &dense_device)
+                {
+                    return Err(JoshuaError::ModelLoad(
+                        "--overflow-expert-cache-device must be a distinct physical GPU from \
+                         --device and --expert-cache-device"
+                            .into(),
+                    ));
+                }
+                let overflow_capable = device_expert_cache.is_some_and(|b| b > 0)
+                    && expert_bytes > 0
+                    && arch.is_some_and(|a| a.is_qwen_loader())
+                    && expert_device.is_cpu()
+                    && crate::quantized_qwen::supports_whole_expert_cache(&raw, &candidate);
+                let ov_budget_info =
+                    crate::placement::device_memory_info(&candidate).map(|(free, _)| free);
+                let ov_free_measured = crate::placement::device_reports_free_memory(&candidate);
+                let ov_budget = resolve_secondary_cache_plan(
+                    overflow_capable,
+                    ov_budget_info,
+                    ov_free_measured,
+                    options.overflow_expert_cache,
+                )?;
+                if let Some(b) = ov_budget {
+                    tracing::info!(
+                        "tier-2 overflow VRAM expert cache on {candidate:?}: {:.2} GiB (budget {:?}, free_measured={ov_free_measured})",
+                        b as f64 / 2f64.powi(30),
+                        ov_budget_info.map(|v| format!("{:.2} GiB", v as f64 / 2f64.powi(30))),
+                    );
+                    Some((candidate, b))
+                } else {
+                    if !overflow_capable {
+                        tracing::warn!(
+                            "--overflow-expert-cache-device {candidate:?} ignored: requires a Qwen \
+                             MoE model with an active Tier-1 VRAM expert cache and uploadable layers"
+                        );
+                    } else if !ov_free_measured
+                        && matches!(
+                            options.overflow_expert_cache,
+                            crate::placement::VramExpertCache::Auto
+                                | crate::placement::VramExpertCache::Unset
+                        )
+                    {
+                        tracing::warn!(
+                            "--overflow-expert-cache-device {candidate:?} cannot probe live free \
+                             VRAM; pass an explicit --overflow-vram-expert-cache <MiB> budget"
+                        );
+                    }
+                    None
+                }
+            }
+            None => None,
+        };
         if !device.is_cpu() && dense_device.is_cpu() {
             if !dense_fits && options.dense_placement == crate::placement::DensePlacement::Auto {
                 if !expert_device.is_cpu() {
@@ -3402,6 +3524,7 @@ impl Engine {
             expert_cache_auto,
             device_expert_cache,
             cache_device: explicit_cache_device,
+            overflow_cache,
             ssd_expert_cache: options.ssd_expert_cache,
             engram_tier: options.engram_tier,
             prefill_chunk,
@@ -3533,6 +3656,7 @@ impl Engine {
             expert_cache_auto: false,
             device_expert_cache: None,
             cache_device: None,
+            overflow_cache: None,
             ssd_expert_cache: options.ssd_expert_cache,
             engram_tier: options.engram_tier,
             prefill_chunk: DEFAULT_PREFILL_CHUNK,
@@ -3904,15 +4028,19 @@ impl Engine {
     /// initialise the device — or a build without the matching cargo feature —
     /// is a load error, never a silent CPU fallback.
     fn resolve_device(backend: ComputeBackend) -> Result<Device> {
+        Self::resolve_device_ordinal(backend, 0)
+    }
+
+    fn resolve_device_ordinal(backend: ComputeBackend, ordinal: usize) -> Result<Device> {
         match backend {
             ComputeBackend::Auto => Ok(Self::default_device()),
             ComputeBackend::Cpu => Ok(Device::Cpu),
             ComputeBackend::Metal => {
                 #[cfg(feature = "metal")]
                 {
-                    Device::new_metal(0).map_err(|e| {
+                    Device::new_metal(ordinal).map_err(|e| {
                         JoshuaError::ModelLoad(format!(
-                            "Metal device requested but unavailable: {e}. \
+                            "Metal device {ordinal} requested but unavailable: {e}. \
                              Build with `--features metal` and run on a Metal-capable Mac, \
                              or pass --device cpu / auto."
                         ))
@@ -3920,6 +4048,7 @@ impl Engine {
                 }
                 #[cfg(not(feature = "metal"))]
                 {
+                    let _ = ordinal;
                     Err(JoshuaError::ModelLoad(
                         "Metal device requested but this build has no `metal` feature. \
                          Rebuild with `cargo build --features metal`, or pass --device cpu / auto."
@@ -3930,9 +4059,9 @@ impl Engine {
             ComputeBackend::Cuda => {
                 #[cfg(feature = "cuda")]
                 {
-                    Device::new_cuda(0).map_err(|e| {
+                    Device::new_cuda(ordinal).map_err(|e| {
                         JoshuaError::ModelLoad(format!(
-                            "CUDA device requested but unavailable: {e}. \
+                            "CUDA device {ordinal} requested but unavailable: {e}. \
                              Build with `--features cuda` and a CUDA toolkit, \
                              or pass --device cpu / auto."
                         ))
@@ -3940,6 +4069,7 @@ impl Engine {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
+                    let _ = ordinal;
                     Err(JoshuaError::ModelLoad(
                         "CUDA device requested but this build has no `cuda` feature. \
                          Rebuild with `cargo build --features cuda`, or pass --device cpu / auto."
@@ -3950,9 +4080,9 @@ impl Engine {
             ComputeBackend::OpenCl => {
                 #[cfg(feature = "opencl")]
                 {
-                    let device = Device::new_opencl(0).map_err(|e| {
+                    let device = Device::new_opencl(ordinal).map_err(|e| {
                         JoshuaError::ModelLoad(format!(
-                            "OpenCL device requested but unavailable: {e}. \
+                            "OpenCL device {ordinal} requested but unavailable: {e}. \
                              Build with `--features opencl` on a host with libOpenCL \
                              (Intel iGPU/Arc, NVIDIA ICD, ...), or pass --device cpu / auto."
                         ))
@@ -3962,6 +4092,7 @@ impl Engine {
                 }
                 #[cfg(not(feature = "opencl"))]
                 {
+                    let _ = ordinal;
                     Err(JoshuaError::ModelLoad(
                         "OpenCL device requested but this build has no `opencl` feature. \
                          Rebuild with `cargo build --features opencl`, or pass --device cpu / auto."
@@ -3972,9 +4103,9 @@ impl Engine {
             ComputeBackend::Vulkan => {
                 #[cfg(feature = "vulkan")]
                 {
-                    let device = Device::new_vulkan(0).map_err(|e| {
+                    let device = Device::new_vulkan(ordinal).map_err(|e| {
                         JoshuaError::ModelLoad(format!(
-                            "Vulkan device requested but unavailable: {e}. \
+                            "Vulkan device {ordinal} requested but unavailable: {e}. \
                              Build with `--features vulkan` on a host with libvulkan.so \
                              (AMD RADV, Intel ANV, ...), or pass --device cpu / auto."
                         ))
@@ -3984,6 +4115,7 @@ impl Engine {
                 }
                 #[cfg(not(feature = "vulkan"))]
                 {
+                    let _ = ordinal;
                     Err(JoshuaError::ModelLoad(
                         "Vulkan device requested but this build has no `vulkan` feature. \
                          Rebuild with `cargo build --features vulkan`, or pass --device cpu / auto."
@@ -3994,9 +4126,9 @@ impl Engine {
             ComputeBackend::Sycl => {
                 #[cfg(feature = "sycl")]
                 {
-                    let device = Device::new_sycl(0).map_err(|e| {
+                    let device = Device::new_sycl(ordinal).map_err(|e| {
                         JoshuaError::ModelLoad(format!(
-                            "SYCL device requested but unavailable: {e}. \
+                            "SYCL device {ordinal} requested but unavailable: {e}. \
                              Build `--features sycl` and point JOSHUA_SYCL_LIBRARY at the built \
                              libjoshua_sycl (SYCL 2020 oneAPI/LLVM bridge), or pass --device cpu / auto."
                         ))
@@ -4006,6 +4138,7 @@ impl Engine {
                 }
                 #[cfg(not(feature = "sycl"))]
                 {
+                    let _ = ordinal;
                     Err(JoshuaError::ModelLoad(
                         "SYCL device requested but this build has no `sycl` feature. \
                          Rebuild with `cargo build --features sycl`, or pass --device cpu / auto."
@@ -4791,6 +4924,22 @@ impl Engine {
         let template = self.weights_template.lock().unwrap_or_else(|p| p.into_inner());
         let model = template.as_ref()?;
         let report = model.device_expert_cache()?;
+        let overflow = model.overflow_expert_cache().map(|ov| {
+            serde_json::json!({
+                "slots": ov.slots,
+                "budget_bytes": ov.budget_bytes,
+                "resident": ov.resident,
+                "hits": ov.stats.hits,
+                "misses": ov.stats.misses,
+                "uploads": ov.stats.uploads,
+                "evictions": ov.stats.evictions,
+                "upload_failures": ov.stats.upload_failures,
+                "refused": ov.stats.refused,
+                "upload_requests": ov.upload_requests,
+                "upload_drops": ov.upload_drops,
+                "split_timing": model.overflow_split_timing(),
+            })
+        });
         Some(serde_json::json!({
             "slots": report.slots,
             "budget_bytes": report.budget_bytes,
@@ -4804,6 +4953,7 @@ impl Engine {
             "upload_requests": report.upload_requests,
             "upload_drops": report.upload_drops,
             "split_timing": model.split_timing(),
+            "overflow": overflow,
         }))
     }
 
@@ -8008,7 +8158,7 @@ impl Engine {
         // Hand the loader the mapping so architectures Joshua implements
         // itself can borrow weights in place rather than copying them.
         let load = || {
-            QuantizedModel::from_gguf_mmap_placed_with_cache_device(
+            QuantizedModel::from_gguf_mmap_placed_with_cache_devices(
                 gguf,
                 &mut cursor,
                 &self.dense_device,
@@ -8018,6 +8168,7 @@ impl Engine {
                 self.n_ctx as usize,
                 self.device_expert_cache,
                 self.cache_device.as_ref(),
+                self.overflow_cache.as_ref().map(|(d, b)| (d, *b)),
                 self.engram_tier,
                 self.ssd_expert_cache,
                 extra_shards,
@@ -8036,6 +8187,12 @@ impl Engine {
             self.pin_hot_experts
         };
         if let Some(cache) = model.device_expert_cache() {
+            let overflow_hot = model
+                .overflow_expert_cache()
+                .map(|ov| {
+                    ov.slots * crate::residency::HOT_SET_SHARE.0 / crate::residency::HOT_SET_SHARE.1
+                })
+                .unwrap_or(0);
             tracing::info!(
                 "vram expert cache: {} slots ({:.2} GiB); {}",
                 cache.slots,
@@ -8048,10 +8205,17 @@ impl Engine {
             );
             if budget == 0 {
                 // With a device pool the hot set is what stays resident
-                // under churn; size it to the pool's protected share so the
-                // frequency policy runs without an explicit host budget.
-                budget = cache.slots * crate::residency::HOT_SET_SHARE.0
-                    / crate::residency::HOT_SET_SHARE.1;
+                // under churn; size it to the pool's protected share (plus
+                // overflow Tier-2's share when attached) so the frequency
+                // policy runs without an explicit host budget.
+                budget = if overflow_hot > 0 {
+                    cache.slots + overflow_hot
+                } else {
+                    cache.slots * crate::residency::HOT_SET_SHARE.0
+                        / crate::residency::HOT_SET_SHARE.1
+                };
+            } else if overflow_hot > 0 && !self.expert_cache_auto && self.pin_hot_experts == 0 {
+                budget = budget.max(cache.slots + overflow_hot);
             }
         }
         // Tier 3: the SSD staging slab's engaged budget, alongside the VRAM
@@ -8272,8 +8436,26 @@ fn backend_matches_device(cb: ComputeBackend, dev: &Device) -> bool {
     }
 }
 
+fn device_ordinal(dev: &Device) -> Option<usize> {
+    match dev.location() {
+        candle_core::DeviceLocation::Cpu => None,
+        candle_core::DeviceLocation::Cuda { gpu_id }
+        | candle_core::DeviceLocation::Metal { gpu_id }
+        | candle_core::DeviceLocation::OpenCl { gpu_id }
+        | candle_core::DeviceLocation::Vulkan { gpu_id }
+        | candle_core::DeviceLocation::Sycl { gpu_id } => Some(gpu_id),
+    }
+}
+
 fn adapter_name(dev: &Device) -> Option<String> {
     match dev {
+        #[cfg(feature = "cuda")]
+        Device::Cuda(d) => d
+            .cuda_stream()
+            .context()
+            .name()
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase()),
         #[cfg(feature = "opencl")]
         Device::OpenCl(d) => Some(d.name().trim().to_ascii_lowercase()),
         #[cfg(feature = "sycl")]
@@ -8284,11 +8466,47 @@ fn adapter_name(dev: &Device) -> Option<String> {
     }
 }
 
-fn same_physical_device(a: &Device, b: &Device) -> bool {
-    if a.location() == b.location() {
+fn same_physical_device_from_meta(
+    same_location: bool,
+    same_backend: bool,
+    name_a: Option<&str>,
+    name_b: Option<&str>,
+) -> bool {
+    if same_location {
         return true;
     }
-    matches!((adapter_name(a), adapter_name(b)), (Some(na), Some(nb)) if !na.is_empty() && na == nb)
+    if same_backend {
+        // Distinct ordinals on the same backend (e.g. Cuda(0) vs Cuda(1))
+        // are distinct physical cards even when they share the same model name.
+        return false;
+    }
+    let norm = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+    };
+    match (name_a.map(norm), name_b.map(norm)) {
+        (Some(na), Some(nb)) if !na.is_empty() && !nb.is_empty() => {
+            na == nb || na.contains(&nb) || nb.contains(&na)
+        }
+        // Cross-backend identities cannot be compared: refuse to treat two
+        // runtimes as distinct GPUs to prevent double-budgeting VRAM.
+        _ => true,
+    }
+}
+
+fn same_physical_device(a: &Device, b: &Device) -> bool {
+    if a.is_cpu() || b.is_cpu() {
+        return a.is_cpu() && b.is_cpu();
+    }
+    let loc_a = a.location();
+    let loc_b = b.location();
+    let same_location = loc_a == loc_b;
+    let same_backend = std::mem::discriminant(&loc_a) == std::mem::discriminant(&loc_b);
+    let na = adapter_name(a);
+    let nb = adapter_name(b);
+    same_physical_device_from_meta(same_location, same_backend, na.as_deref(), nb.as_deref())
 }
 
 /// Budget the VRAM expert cache when placed on a separate accelerator from
@@ -13937,6 +14155,40 @@ mod tests {
         assert!(backend_matches_device(ComputeBackend::Cpu, &Device::Cpu));
         assert!(!backend_matches_device(ComputeBackend::Auto, &Device::Cpu));
         assert!(!backend_matches_device(ComputeBackend::Cuda, &Device::Cpu));
+    }
+
+    #[test]
+    fn same_physical_device_guards_cross_backend_and_allows_distinct_ordinals() {
+        assert!(same_physical_device_from_meta(true, true, None, None));
+        // Two identical cards on the same backend with different ordinals.
+        assert!(!same_physical_device_from_meta(
+            false,
+            true,
+            Some("NVIDIA GeForce RTX 5060 Ti"),
+            Some("NVIDIA GeForce RTX 5060 Ti"),
+        ));
+        // Same card seen through two runtimes with slightly different prefixes.
+        assert!(same_physical_device_from_meta(
+            false,
+            false,
+            Some("NVIDIA GeForce RTX 5060 Ti"),
+            Some("GeForce RTX 5060 Ti"),
+        ));
+        // Distinct physical cards across runtimes.
+        assert!(!same_physical_device_from_meta(
+            false,
+            false,
+            Some("NVIDIA GeForce RTX 5060 Ti"),
+            Some("Intel(R) Arc(TM) Pro B50 Graphics"),
+        ));
+        // Missing or empty cross-backend adapter name fails closed.
+        assert!(same_physical_device_from_meta(
+            false,
+            false,
+            None,
+            Some("NVIDIA GeForce RTX 5060 Ti"),
+        ));
+        assert!(same_physical_device_from_meta(false, false, Some(""), Some("foo")));
     }
 }
 
