@@ -411,6 +411,12 @@ pub struct EngineOptions {
     /// (`--expert-cache-device`, e.g., `--device sycl --expert-cache-device cuda`).
     /// `None` keeps the cache on `--device`.
     pub device_expert_cache_backend: Option<ComputeBackend>,
+    /// Optional distinct secondary GPU hosting a Tier-2 overflow VRAM expert
+    /// cache alongside Tier-1 (`--overflow-expert-cache-device`).
+    pub overflow_expert_cache_backend: Option<ComputeBackend>,
+    /// Byte budget policy for the Tier-2 overflow VRAM expert cache
+    /// (`--overflow-vram-expert-cache`).
+    pub overflow_expert_cache: VramExpertCache,
     /// Tier-3 NVMe/SSD staging slab over the routed experts (`--ssd-expert-cache`):
     /// a bounded host-RAM slab that `pread(2)`-streams a hot subset of the
     /// routed experts off the SSD (see [`crate::residency::NvmeResidency`]).
@@ -740,6 +746,20 @@ impl EngineOptions {
         self
     }
 
+    /// Place a Tier-2 overflow VRAM expert cache on a distinct secondary GPU.
+    /// See [`EngineOptions::overflow_expert_cache_backend`].
+    pub fn overflow_expert_cache_backend(mut self, backend: Option<ComputeBackend>) -> Self {
+        self.overflow_expert_cache_backend = backend;
+        self
+    }
+
+    /// Set the Tier-2 overflow VRAM expert-cache budget setting.
+    /// See [`EngineOptions::overflow_expert_cache`].
+    pub fn overflow_expert_cache(mut self, setting: VramExpertCache) -> Self {
+        self.overflow_expert_cache = setting;
+        self
+    }
+
     /// Set the cache-aware routing policy.  See
     /// [`EngineOptions::cache_aware_routing`].
     pub fn cache_aware_routing(mut self, setting: Option<crate::moe::cache_aware::CacheAwareRouting>) -> Self {
@@ -1051,6 +1071,9 @@ pub struct Engine {
     /// Separate accelerator hosting the VRAM expert cache when distinct from
     /// `dense_device` (see [`EngineOptions::device_expert_cache_backend`]).
     cache_device: Option<Device>,
+    /// Optional Tier-2 overflow VRAM expert cache `(device, budget_bytes)` on
+    /// a distinct physical GPU (see [`EngineOptions::overflow_expert_cache_backend`]).
+    overflow_cache: Option<(Device, u64)>,
     /// The Tier-3 `--ssd-expert-cache` policy the loader resolves into an NVMe
     /// staging-slab budget at load (see [`EngineOptions::ssd_expert_cache`]).
     ssd_expert_cache: crate::placement::SsdExpertCache,
@@ -3105,6 +3128,74 @@ impl Engine {
         if expert_on_device_from_cache {
             expert_device = device.clone();
         }
+        let overflow_cache = match options.overflow_expert_cache_backend {
+            Some(cb) => {
+                let candidate = if backend_matches_device(cb, &device) {
+                    device.clone()
+                } else {
+                    Self::resolve_device(cb)?
+                };
+                if candidate.is_cpu() || candidate.is_sycl_cpu() {
+                    return Err(JoshuaError::ModelLoad(
+                        "--overflow-expert-cache-device requires an accelerator GPU, not CPU"
+                            .into(),
+                    ));
+                }
+                let primary_cache_dev = explicit_cache_device.as_ref().unwrap_or(&device);
+                if same_physical_device(&candidate, primary_cache_dev)
+                    || same_physical_device(&candidate, &device)
+                    || same_physical_device(&candidate, &dense_device)
+                {
+                    return Err(JoshuaError::ModelLoad(
+                        "--overflow-expert-cache-device must be a distinct physical GPU from \
+                         --device and --expert-cache-device"
+                            .into(),
+                    ));
+                }
+                let overflow_capable = device_expert_cache.is_some_and(|b| b > 0)
+                    && expert_bytes > 0
+                    && arch.is_some_and(|a| a.is_qwen_loader())
+                    && expert_device.is_cpu()
+                    && crate::quantized_qwen::supports_whole_expert_cache(&raw, &candidate);
+                let ov_budget_info =
+                    crate::placement::device_memory_info(&candidate).map(|(free, _)| free);
+                let ov_free_measured = crate::placement::device_reports_free_memory(&candidate);
+                let ov_budget = resolve_secondary_cache_plan(
+                    overflow_capable,
+                    ov_budget_info,
+                    ov_free_measured,
+                    options.overflow_expert_cache,
+                )?;
+                if let Some(b) = ov_budget {
+                    tracing::info!(
+                        "tier-2 overflow VRAM expert cache on {candidate:?}: {:.2} GiB (budget {:?}, free_measured={ov_free_measured})",
+                        b as f64 / 2f64.powi(30),
+                        ov_budget_info.map(|v| format!("{:.2} GiB", v as f64 / 2f64.powi(30))),
+                    );
+                    Some((candidate, b))
+                } else {
+                    if !overflow_capable {
+                        tracing::warn!(
+                            "--overflow-expert-cache-device {candidate:?} ignored: requires a Qwen \
+                             MoE model with an active Tier-1 VRAM expert cache and uploadable layers"
+                        );
+                    } else if !ov_free_measured
+                        && matches!(
+                            options.overflow_expert_cache,
+                            crate::placement::VramExpertCache::Auto
+                                | crate::placement::VramExpertCache::Unset
+                        )
+                    {
+                        tracing::warn!(
+                            "--overflow-expert-cache-device {candidate:?} cannot probe live free \
+                             VRAM; pass an explicit --overflow-vram-expert-cache <MiB> budget"
+                        );
+                    }
+                    None
+                }
+            }
+            None => None,
+        };
         if !device.is_cpu() && dense_device.is_cpu() {
             if !dense_fits && options.dense_placement == crate::placement::DensePlacement::Auto {
                 if !expert_device.is_cpu() {
@@ -3402,6 +3493,7 @@ impl Engine {
             expert_cache_auto,
             device_expert_cache,
             cache_device: explicit_cache_device,
+            overflow_cache,
             ssd_expert_cache: options.ssd_expert_cache,
             engram_tier: options.engram_tier,
             prefill_chunk,
@@ -3533,6 +3625,7 @@ impl Engine {
             expert_cache_auto: false,
             device_expert_cache: None,
             cache_device: None,
+            overflow_cache: None,
             ssd_expert_cache: options.ssd_expert_cache,
             engram_tier: options.engram_tier,
             prefill_chunk: DEFAULT_PREFILL_CHUNK,
@@ -4791,6 +4884,22 @@ impl Engine {
         let template = self.weights_template.lock().unwrap_or_else(|p| p.into_inner());
         let model = template.as_ref()?;
         let report = model.device_expert_cache()?;
+        let overflow = model.overflow_expert_cache().map(|ov| {
+            serde_json::json!({
+                "slots": ov.slots,
+                "budget_bytes": ov.budget_bytes,
+                "resident": ov.resident,
+                "hits": ov.stats.hits,
+                "misses": ov.stats.misses,
+                "uploads": ov.stats.uploads,
+                "evictions": ov.stats.evictions,
+                "upload_failures": ov.stats.upload_failures,
+                "refused": ov.stats.refused,
+                "upload_requests": ov.upload_requests,
+                "upload_drops": ov.upload_drops,
+                "split_timing": model.overflow_split_timing(),
+            })
+        });
         Some(serde_json::json!({
             "slots": report.slots,
             "budget_bytes": report.budget_bytes,
@@ -4804,6 +4913,7 @@ impl Engine {
             "upload_requests": report.upload_requests,
             "upload_drops": report.upload_drops,
             "split_timing": model.split_timing(),
+            "overflow": overflow,
         }))
     }
 
@@ -8008,7 +8118,7 @@ impl Engine {
         // Hand the loader the mapping so architectures Joshua implements
         // itself can borrow weights in place rather than copying them.
         let load = || {
-            QuantizedModel::from_gguf_mmap_placed_with_cache_device(
+            QuantizedModel::from_gguf_mmap_placed_with_cache_devices(
                 gguf,
                 &mut cursor,
                 &self.dense_device,
@@ -8018,6 +8128,7 @@ impl Engine {
                 self.n_ctx as usize,
                 self.device_expert_cache,
                 self.cache_device.as_ref(),
+                self.overflow_cache.as_ref().map(|(d, b)| (d, *b)),
                 self.engram_tier,
                 self.ssd_expert_cache,
                 extra_shards,

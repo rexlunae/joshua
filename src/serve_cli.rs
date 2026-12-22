@@ -372,6 +372,26 @@ pub struct ModelLoadArgs {
         value_enum
     )]
     pub expert_cache_device: Option<DeviceArg>,
+    /// Optional secondary GPU hosting a Tier-2 overflow VRAM expert cache
+    /// alongside Tier-1 on `--device` (or `--expert-cache-device`).
+    /// Must be a distinct physical GPU from both `--device` and Tier-1.
+    #[arg(
+        help_heading = "Placement and caches",
+        long,
+        env = "JOSHUA_OVERFLOW_EXPERT_CACHE_DEVICE",
+        value_enum
+    )]
+    pub overflow_expert_cache_device: Option<DeviceArg>,
+    /// Size the Tier-2 overflow VRAM expert cache (`--overflow-expert-cache-device`):
+    /// `auto` uses live free VRAM minus reserves on backends that report free
+    /// memory (CUDA); a number fixes the MiB budget; `0` disables.
+    #[arg(
+        help_heading = "Placement and caches",
+        long,
+        env = "JOSHUA_OVERFLOW_VRAM_EXPERT_CACHE",
+        default_value = "auto"
+    )]
+    pub overflow_vram_expert_cache: ExpertCacheSizeArg,
     /// Size the Tier-3 NVMe/SSD expert staging slab (`--ssd-expert-cache`):
     /// a bounded host-RAM slab that `pread(2)`-streams a hot subset of the
     /// routed experts off the SSD (see `NvmeResidency`).  `auto` derives the
@@ -607,6 +627,11 @@ impl ModelLoadArgs {
             ExpertCacheSizeArg::MiB(0) => VramExpertCache::Disabled,
             ExpertCacheSizeArg::MiB(n) => VramExpertCache::Bytes(mib_to_bytes(n as u64)),
         };
+        let overflow_vram_cache = match self.overflow_vram_expert_cache {
+            ExpertCacheSizeArg::Auto => VramExpertCache::Auto,
+            ExpertCacheSizeArg::MiB(0) => VramExpertCache::Disabled,
+            ExpertCacheSizeArg::MiB(n) => VramExpertCache::Bytes(mib_to_bytes(n as u64)),
+        };
         let ssd_cache = match self.ssd_expert_cache {
             Some(ExpertCacheSizeArg::Auto) => SsdExpertCache::Auto, // engine sizes at load
             Some(ExpertCacheSizeArg::MiB(n)) => SsdExpertCache::Bytes(mib_to_bytes(n as u64)),
@@ -621,6 +646,8 @@ impl ModelLoadArgs {
             .expert_cache_auto(expert_cache_auto)
             .vram_expert_cache(vram_cache)
             .vram_expert_cache_backend(self.expert_cache_device.map(Into::into))
+            .overflow_expert_cache_backend(self.overflow_expert_cache_device.map(Into::into))
+            .overflow_expert_cache(overflow_vram_cache)
             .ssd_expert_cache(ssd_cache)
             .cache_aware_routing(self.cache_aware_routing.then(|| {
                 crate::moe::cache_aware::CacheAwareRouting {
@@ -1895,6 +1922,36 @@ mod tests {
         let run = RunLike::try_parse_from(["run", "--cache-aware-routing", "Tell me a joke"]).unwrap();
         assert!(run.load.cache_aware_routing);
         assert_eq!(run.prompt, "Tell me a joke");
+    }
+
+    #[test]
+    fn overflow_expert_cache_flags_parse() {
+        let args = parse_flags(
+            [
+                "--model-dir",
+                "/m",
+                "--overflow-expert-cache-device",
+                "sycl",
+                "--overflow-vram-expert-cache",
+                "12288",
+            ],
+            false,
+        )
+        .unwrap();
+        let opts = args.load.engine_options(None);
+        assert_eq!(opts.overflow_expert_cache_backend, Some(ComputeBackend::Sycl));
+        assert_eq!(
+            opts.overflow_expert_cache,
+            VramExpertCache::Bytes(12288 * 1024 * 1024)
+        );
+        let disabled = parse_flags(
+            ["--model-dir", "/m", "--overflow-vram-expert-cache", "0"],
+            false,
+        )
+        .unwrap()
+        .load
+        .engine_options(None);
+        assert_eq!(disabled.overflow_expert_cache, VramExpertCache::Disabled);
     }
 
     #[test]

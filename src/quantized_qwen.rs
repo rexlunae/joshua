@@ -1568,15 +1568,41 @@ impl DeviceCache {
         }
         None
     }
+
+    /// Overflow (Tier-2) lookup: always serves already-resident hits, and
+    /// only requests background uploads once Tier-1 has filled its capacity.
+    fn lookup_overflow(
+        &self,
+        layer: u32,
+        e: u32,
+        tier1_full: bool,
+    ) -> Option<Arc<dyn crate::moe::Expert + Send + Sync>> {
+        if let Some(hit) = self.pool.lookup(layer, e) {
+            return Some(hit);
+        }
+        if tier1_full {
+            if let Some(uploader) = &self.uploader {
+                use crate::residency::ExpertResidency as _;
+                let pool = &self.pool;
+                if pool.admits(layer, e)
+                    && (pool.resident() < pool.capacity() || pool.is_hot(layer, e))
+                {
+                    uploader.request(layer, e);
+                }
+            }
+        }
+        None
+    }
 }
 
-/// Build the VRAM expert cache over `layers`' host experts on `device` and
-/// hand it to every MoE block. `None` when no expert can be uploaded there or
-/// the budget holds no slot.
+/// Build a whole-expert VRAM cache over `layers`' host experts on `device`.
+/// When `overflow_of` is `Some(tier1_contains)`, the pool acts as an exclusive
+/// Tier-2 overflow cache and refuses to admit experts already resident in Tier-1.
 fn attach_device_cache(
     layers: &mut [Layer],
     device: &Device,
     budget: u64,
+    overflow_of: Option<Arc<dyn Fn(u32, u32) -> bool + Send + Sync>>,
 ) -> Option<Arc<crate::residency::DeviceResidency<DeviceExpert>>> {
     use crate::residency::ExpertResidency as _;
     let mut host: Vec<Vec<Mlp>> = Vec::with_capacity(layers.len());
@@ -1613,15 +1639,22 @@ fn attach_device_cache(
         let mlp = m.to_device(&target)?;
         Some(Arc::new(DeviceExpert { mlp, bytes }))
     });
+    let is_overflow = overflow_of.is_some();
     let admit = Arc::new(move |l: u32, e: u32| {
-        uploadable.get(l as usize).and_then(|v| v.get(e as usize)).copied().unwrap_or(false)
+        let ok = uploadable
+            .get(l as usize)
+            .and_then(|v| v.get(e as usize))
+            .copied()
+            .unwrap_or(false);
+        ok && !overflow_of.as_ref().is_some_and(|t1| t1(l, e))
     });
     let pool = Arc::new(
         crate::residency::DeviceResidency::new(budget, slot_bytes, upload).with_admission(admit),
     );
     let uploader = Arc::new(crate::residency::ExpertUploader::spawn(pool.clone()));
     tracing::info!(
-        "vram expert cache: {} slots of {:.1} MiB on {device:?}; cached experts run there alongside the host misses",
+        "vram expert cache{}: {} slots of {:.1} MiB on {device:?}; cached experts run there alongside the host misses",
+        if is_overflow { " (tier-2 overflow)" } else { "" },
         pool.capacity(),
         slot_bytes as f64 / 2f64.powi(20),
     );
@@ -1637,7 +1670,11 @@ fn attach_device_cache(
     };
     for layer in layers {
         if let FeedForward::Moe(m) = &mut layer.ffn {
-            m.device_cache = Some(cache.clone());
+            if is_overflow {
+                m.overflow_cache = Some(cache.clone());
+            } else {
+                m.device_cache = Some(cache.clone());
+            }
         }
     }
     Some(pool)
@@ -1697,6 +1734,9 @@ struct Moe {
     /// device while the host runs the rest. `None` (the default) keeps the
     /// all-host or all-device path byte-for-byte.
     device_cache: Option<DeviceCache>,
+    /// Optional exclusive Tier-2 overflow VRAM expert cache on a second GPU
+    /// (`--overflow-expert-cache-device`).
+    overflow_cache: Option<DeviceCache>,
 }
 
 impl Moe {
@@ -1746,16 +1786,23 @@ impl Moe {
         #[cfg(feature = "cuda")]
         if self.gate_up_cache.is_some() {
             let cache = self.gate_up_dispatch(_n_tokens, _verify)?;
-            return Some(Box::new(move |e: u32| cache.contains(layer, e)));
+            let overflow = self.overflow_cache.as_ref();
+            return Some(Box::new(move |e: u32| {
+                cache.contains(layer, e) || overflow.is_some_and(|t2| t2.pool.contains(layer, e))
+            }));
         }
         // Single-token decode and verification only: a prefill keeps exact
         // routing.
         if _n_tokens > 1 && !_verify {
             return None;
         }
-        self.device_cache
-            .as_ref()
-            .map(|cache| Box::new(move |e: u32| cache.pool.contains(layer, e)) as Box<dyn Fn(u32) -> bool + '_>)
+        let overflow = self.overflow_cache.as_ref();
+        self.device_cache.as_ref().map(|cache| {
+            Box::new(move |e: u32| {
+                cache.pool.contains(layer, e)
+                    || overflow.is_some_and(|t2| t2.pool.contains(layer, e))
+            }) as Box<dyn Fn(u32) -> bool + '_>
+        })
     }
 
     /// The shared CUDA gate/up cache when [`Self::dispatch`] runs this batch
@@ -1882,6 +1929,41 @@ impl Moe {
             );
         }
         let parallel = self.parallel_decode && !crate::activation_trace::enabled();
+        let host_fn = |x: &Tensor, ids: &[u32]| {
+            if parallel {
+                use rayon::prelude::*;
+                crate::simd::in_matmul_pool(|| {
+                    ids.par_iter().map(|&e| self.experts[e as usize].forward(x)).collect()
+                })
+            } else {
+                ids.iter().map(|&e| self.experts[e as usize].forward(x)).collect()
+            }
+        };
+        if let Some(t2) = &self.overflow_cache {
+            let t1_full = {
+                use crate::residency::ExpertResidency as _;
+                cache.pool.resident() >= cache.pool.capacity()
+            };
+            let t2_lookup = |e: usize| t2.lookup_overflow(self.layer, e as u32, t1_full);
+            let t2_split = crate::moe::SplitExperts {
+                device: &t2.device,
+                lookup: &t2_lookup,
+                timing: Some(&t2.timing),
+                device_worker: t2.device_worker.as_deref(),
+            };
+            return crate::moe::dispatch_decode_two_tier(
+                self.arch,
+                self.experts.len(),
+                &self.expert_device,
+                x2,
+                topk_idx,
+                weights,
+                self.n_expert_used,
+                &split,
+                &t2_split,
+                host_fn,
+            );
+        }
         crate::moe::dispatch_decode_split(
             self.arch,
             self.experts.len(),
@@ -1891,16 +1973,7 @@ impl Moe {
             weights,
             self.n_expert_used,
             &split,
-            |x, ids| {
-                if parallel {
-                    use rayon::prelude::*;
-                    crate::simd::in_matmul_pool(|| {
-                        ids.par_iter().map(|&e| self.experts[e as usize].forward(x)).collect()
-                    })
-                } else {
-                    ids.iter().map(|&e| self.experts[e as usize].forward(x)).collect()
-                }
-            },
+            host_fn,
         )
     }
 }
@@ -1916,7 +1989,11 @@ impl Moe {
             return cache.draft_cached(self, e);
         }
         if let Some(cache) = &self.device_cache {
-            return cache.pool.contains(self.layer, e as u32);
+            return cache.pool.contains(self.layer, e as u32)
+                || self
+                    .overflow_cache
+                    .as_ref()
+                    .is_some_and(|t2| t2.pool.contains(self.layer, e as u32));
         }
         if !self.expert_device.is_cpu() {
             // Paged expert weights are uploaded tile by tile on use, which
@@ -1951,47 +2028,55 @@ impl Moe {
         if let Some(cache) = &self.device_cache {
             // Take each handle when the route is kept, so a background upload
             // that evicts the slot afterwards cannot fail the draft.
-            let picked: std::cell::RefCell<Vec<(usize, Arc<DeviceExpert>)>> = Default::default();
-            let held: std::cell::RefCell<Vec<Arc<DeviceExpert>>> = Default::default();
+            let picked: std::cell::RefCell<Vec<(usize, Device, Arc<DeviceExpert>)>> =
+                Default::default();
+            let held: std::cell::RefCell<Vec<(Device, Arc<DeviceExpert>)>> = Default::default();
             let result = crate::moe::dispatch_cached_decode(
                 self.arch,
                 self.experts.len(),
                 x2,
                 topk_idx,
                 weights,
-                |e| match cache.pool.peek(self.layer, e as u32) {
-                    Some(dev) => {
-                        picked.borrow_mut().push((e, dev));
+                |e| {
+                    if let Some(dev) = cache.pool.peek(self.layer, e as u32) {
+                        picked.borrow_mut().push((e, cache.device.clone(), dev));
                         true
+                    } else if let Some((dev_device, dev)) = self.overflow_cache.as_ref().and_then(|t2| {
+                        t2.pool
+                            .peek(self.layer, e as u32)
+                            .map(|dev| (t2.device.clone(), dev))
+                    }) {
+                        picked.borrow_mut().push((e, dev_device, dev));
+                        true
+                    } else {
+                        false
                     }
-                    None => false,
                 },
                 |e, x| {
-                    let dev = picked
+                    let (dev_device, dev) = picked
                         .borrow()
                         .iter()
-                        .find(|(p, _)| *p == e)
-                        .map(|(_, d)| d.clone())
+                        .find(|(p, _, _)| *p == e)
+                        .map(|(_, d_dev, d)| (d_dev.clone(), d.clone()))
                         .ok_or_else(|| {
                             candle_core::Error::Msg(format!(
                                 "{}: cached draft expert {e} was not selected",
                                 self.arch
                             ))
                         })?;
-                    let xd = crate::moe::on_device(x, &cache.device)?;
+                    let xd = crate::moe::on_device(x, &dev_device)?;
                     let out = dev.mlp.forward(&xd)?;
-                    held.borrow_mut().push(dev);
+                    held.borrow_mut().push((dev_device, dev));
                     Ok(out)
                 },
             );
             // `DeviceExpert::held_through_readback` frees evicted slots as soon
             // as our handle drops; wait for in-flight device kernels when the
-            // caller kept outputs on `cache.device` without a blocking readback.
-            if !held.borrow().is_empty()
-                && !cache.device.is_cpu()
-                && cache.device.same_device(x2.device())
+            // caller kept outputs on `x2.device()` without a blocking readback.
+            if !x2.device().is_cpu()
+                && held.borrow().iter().any(|(d, _)| d.same_device(x2.device()))
             {
-                let _ = cache.device.synchronize();
+                let _ = x2.device().synchronize();
             }
             return result;
         }
@@ -2878,6 +2963,7 @@ fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result
         arch: rd.arch,
         expert_device: rd.expert_device.clone(),
         device_cache: None,
+        overflow_cache: None,
     })
 }
 
@@ -3198,6 +3284,35 @@ impl ModelWeights {
         engram_tier: crate::placement::EngramTier,
         extra_shards: Vec<crate::tensor_source::ExtraShard>,
     ) -> Result<Self> {
+        Self::from_gguf_mmap_placed_with_cache_devices(
+            ct,
+            raw,
+            reader,
+            device,
+            expert_device,
+            mmap,
+            device_expert_cache_bytes,
+            cache_device,
+            None,
+            engram_tier,
+            extra_shards,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_gguf_mmap_placed_with_cache_devices<R: Read + Seek>(
+        ct: gguf_file::Content,
+        raw: Option<GgufHeader>,
+        reader: &mut R,
+        device: &Device,
+        expert_device: &Device,
+        mmap: Option<Arc<memmap2::Mmap>>,
+        device_expert_cache_bytes: Option<u64>,
+        cache_device: Option<&Device>,
+        overflow_cache: Option<(&Device, u64)>,
+        engram_tier: crate::placement::EngramTier,
+        extra_shards: Vec<crate::tensor_source::ExtraShard>,
+    ) -> Result<Self> {
         let parts = load_parts(
             ct,
             raw,
@@ -3207,6 +3322,7 @@ impl ModelWeights {
             mmap,
             device_expert_cache_bytes,
             cache_device,
+            overflow_cache,
             engram_tier,
             extra_shards,
             None,
@@ -3250,6 +3366,23 @@ impl ModelWeights {
                     crate::residency::DeviceCacheReport::of(&c.pool, c.uploader.as_deref())
                 })
             }
+            FeedForward::Dense(_) => None,
+        })
+    }
+
+    pub(crate) fn overflow_expert_cache(&self) -> Option<crate::residency::DeviceCacheReport> {
+        self.weights().layers.iter().find_map(|l| match &l.ffn {
+            FeedForward::Moe(moe) => moe
+                .overflow_cache
+                .as_ref()
+                .map(|c| crate::residency::DeviceCacheReport::of(&c.pool, c.uploader.as_deref())),
+            FeedForward::Dense(_) => None,
+        })
+    }
+
+    pub(crate) fn overflow_split_timing(&self) -> Option<crate::moe::SplitTimingReport> {
+        self.weights().layers.iter().find_map(|l| match &l.ffn {
+            FeedForward::Moe(moe) => moe.overflow_cache.as_ref().map(|c| c.timing.report()),
             FeedForward::Dense(_) => None,
         })
     }
@@ -3307,6 +3440,7 @@ fn load_parts<R: Read + Seek>(
     mmap: Option<Arc<memmap2::Mmap>>,
     device_expert_cache_bytes: Option<u64>,
     cache_device: Option<&Device>,
+    overflow_cache: Option<(&Device, u64)>,
     engram_tier: crate::placement::EngramTier,
     extra_shards: Vec<crate::tensor_source::ExtraShard>,
     range: Option<std::ops::Range<usize>>,
@@ -3533,7 +3667,7 @@ fn load_parts<R: Read + Seek>(
         let residency: Arc<dyn crate::residency::ExpertResidency> = match (cuda_budget, cache_budget) {
             #[cfg(feature = "cuda")]
             (Some(budget), _) if rd.src.mmap.is_some() => cuda::attach(&mut layers, device, budget, cpu),
-            (None, Some(budget)) => match attach_device_cache(&mut layers, target_cache_device, budget) {
+            (None, Some(budget)) => match attach_device_cache(&mut layers, target_cache_device, budget, None) {
                 Some(pool) => {
                     let uploader = layers.iter().find_map(|l| match &l.ffn {
                         FeedForward::Moe(m) => m.device_cache.as_ref()?.uploader.clone(),
@@ -3548,6 +3682,32 @@ fn load_parts<R: Read + Seek>(
             },
             _ => Arc::new(cpu),
         };
+        if let Some((ov_dev, ov_budget)) = overflow_cache.filter(|&(_, b)| b > 0) {
+            let tier1_contains: Option<Arc<dyn Fn(u32, u32) -> bool + Send + Sync>> =
+                layers.iter().find_map(|l| match &l.ffn {
+                    FeedForward::Moe(m) => {
+                        #[cfg(feature = "cuda")]
+                        if let Some(c) = &m.gate_up_cache {
+                            let c = c.clone();
+                            return Some(Arc::new(move |layer, e| c.contains(layer, e))
+                                as Arc<dyn Fn(u32, u32) -> bool + Send + Sync>);
+                        }
+                        m.device_cache.as_ref().map(|c| {
+                            let pool = c.pool.clone();
+                            Arc::new(move |layer, e| pool.contains(layer, e))
+                                as Arc<dyn Fn(u32, u32) -> bool + Send + Sync>
+                        })
+                    }
+                    FeedForward::Dense(_) => None,
+                });
+            if tier1_contains.is_some() {
+                let _ = attach_device_cache(&mut layers, ov_dev, ov_budget, tier1_contains);
+            } else {
+                tracing::warn!(
+                    "--overflow-expert-cache-device {ov_dev:?} ignored because no Tier-1 VRAM expert cache attached"
+                );
+            }
+        }
         Ok(LoadedParts {
             arch: cfg.arch,
             tok_embeddings,
@@ -3642,6 +3802,7 @@ impl CpuPipelineWeights {
             mmap,
             None,
             None,
+            None,
             crate::placement::EngramTier::Auto,
             Vec::new(),
             Some(range),
@@ -3732,6 +3893,7 @@ mod tests {
             arch: "qwen3moe",
             expert_device: dev.clone(),
             device_cache: None,
+            overflow_cache: None,
         })
     }
 
@@ -3825,6 +3987,7 @@ mod tests {
                 device: dev.clone(),
                 timing: Default::default(),
             }),
+            overflow_cache: None,
         };
         let _ = &res;
 

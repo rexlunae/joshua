@@ -355,7 +355,10 @@ impl GateUpCache {
     /// host `down` projection it still runs has all its pages in RAM.
     pub(super) fn draft_cached(&self, moe: &Moe, e: usize) -> bool {
         if !self.uploader.pool().contains(moe.layer, e as u32) {
-            return false;
+            return moe
+                .overflow_cache
+                .as_ref()
+                .is_some_and(|t2| t2.pool.contains(moe.layer, e as u32));
         }
         self.full
             || moe
@@ -371,27 +374,37 @@ impl GateUpCache {
     /// pool without refreshing recency and requests no uploads.
     pub(super) fn decode_with(&self, moe: &Moe, ids: &[u32], x: &Tensor, draft: bool) -> Result<Vec<Tensor>> {
         let pool = self.uploader.pool();
+        let t1_full = pool.resident() >= pool.capacity();
         let mut hits = Vec::with_capacity(ids.len());
+        let mut t2_hits = Vec::with_capacity(ids.len());
         let mut misses = Vec::with_capacity(ids.len());
         for (slot, &id) in ids.iter().enumerate() {
             let hit = if draft { pool.peek(moe.layer, id) } else { pool.lookup(moe.layer, id) };
             if let Some(weights) = hit {
                 hits.push((slot, weights));
-            } else {
-                misses.push(slot);
-                if draft {
+                continue;
+            }
+            if !draft && (!t1_full || pool.is_hot(moe.layer, id)) {
+                self.uploader.request(moe.layer, id);
+            }
+            if let Some(t2) = &moe.overflow_cache {
+                let t2_hit = if draft {
+                    t2.pool
+                        .peek(moe.layer, id)
+                        .map(|d| d as Arc<dyn crate::moe::Expert + Send + Sync>)
+                } else {
+                    t2.lookup_overflow(moe.layer, id, t1_full)
+                };
+                if let Some(dev) = t2_hit {
+                    t2_hits.push((slot, dev));
                     continue;
                 }
-                // Fill free space from actual routes, then admit only hot
-                // replacements rather than streaming every miss over PCIe.
-                if pool.resident() < pool.capacity() || pool.is_hot(moe.layer, id) {
-                    self.uploader.request(moe.layer, id);
-                }
             }
+            misses.push(slot);
         }
         let mut out = vec![None; ids.len()];
         crate::simd::in_matmul_pool(|| -> Result<()> {
-            let (gpu, cpu) = rayon::join(
+            let (gpu, rest) = rayon::join(
                 || -> Result<Vec<_>> {
                     if hits.is_empty() {
                         return Ok(Vec::new());
@@ -421,21 +434,62 @@ impl GateUpCache {
                         })
                         .collect()
                 },
-                || {
-                    if misses.is_empty() {
-                        return Ok(Vec::new());
+                || -> Result<Vec<_>> {
+                    if t2_hits.is_empty() {
+                        if misses.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        let host = crate::moe::on_device(x, &Device::Cpu)?;
+                        return misses
+                            .par_iter()
+                            .map(|&slot| {
+                                let y = moe.experts[ids[slot] as usize].forward(&host)?;
+                                Ok((slot, y))
+                            })
+                            .collect::<Result<Vec<_>>>();
                     }
-                    let host = crate::moe::on_device(x, &Device::Cpu)?;
-                    misses
-                        .par_iter()
-                        .map(|&slot| {
-                            let y = moe.experts[ids[slot] as usize].forward(&host)?;
-                            Ok((slot, y))
-                        })
-                        .collect::<Result<Vec<_>>>()
+                    let t2 = moe.overflow_cache.as_ref().expect("t2_hits implies overflow_cache");
+                    let t0 = std::time::Instant::now();
+                    let host = if misses.is_empty() {
+                        None
+                    } else {
+                        Some(crate::moe::on_device(x, &Device::Cpu)?)
+                    };
+                    let t1 = std::time::Instant::now();
+                    let x_t2 = crate::moe::on_device(x, &t2.device)?;
+                    let mut t2_outs = Vec::with_capacity(t2_hits.len());
+                    for (_, dev) in &t2_hits {
+                        t2_outs.push(dev.forward(&x_t2)?);
+                    }
+                    let t2_t = std::time::Instant::now();
+                    let mut combined = match &host {
+                        Some(h) => misses
+                            .par_iter()
+                            .map(|&slot| {
+                                let y = moe.experts[ids[slot] as usize].forward(h)?;
+                                Ok((slot, y))
+                            })
+                            .collect::<Result<Vec<_>>>()?,
+                        None => Vec::with_capacity(t2_hits.len()),
+                    };
+                    let t3 = std::time::Instant::now();
+                    let rows = Tensor::cat(&t2_outs, 0)?;
+                    let rows = crate::moe::on_device(&rows, &Device::Cpu)?;
+                    let mut start = 0usize;
+                    for (i, (slot, _)) in t2_hits.iter().enumerate() {
+                        let n = t2_outs[i].dim(0)?;
+                        combined.push((*slot, rows.narrow(0, start, n)?));
+                        start += n;
+                    }
+                    let t4 = std::time::Instant::now();
+                    if !draft {
+                        t2.timing
+                            .record(true, [t0, t1, t2_t, t3, t4], t2_hits.len(), misses.len());
+                    }
+                    Ok(combined)
                 },
             );
-            for (slot, y) in gpu?.into_iter().chain(cpu?) {
+            for (slot, y) in gpu?.into_iter().chain(rest?) {
                 out[slot] = Some(y);
             }
             Ok(())
