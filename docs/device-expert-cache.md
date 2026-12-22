@@ -38,8 +38,9 @@ token's top-k includes an expert outside the device cache, and a resident
 expert sits just below the top-k (within `--cache-aware-window` ranks, default
 2) with a router score at least `--cache-aware-min-ratio` (default 0.75) of
 the miss's, the router picks the resident one instead.  The top-1 pick is
-never swapped, weights are recomputed from the final picks, and batches over
-64 tokens (prefill chunks) keep exact routing.  It changes outputs slightly, so it
+never swapped, weights are recomputed from the final picks, and prefill
+keeps exact routing (only decode steps, plus Qwen verification blocks, are
+rerouted).  It changes outputs slightly, so it
 is off by default (arXiv 2412.00099, CECAR arXiv 2611.20119).  Wired for the
 qwen, deepseek2 and deepseek4 loaders' device pools; the deepseek4 debug log
 reports rows, misses and swaps.  See `src/moe/cache_aware.rs`.

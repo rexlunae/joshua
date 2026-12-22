@@ -1748,6 +1748,11 @@ impl Moe {
             let cache = self.gate_up_dispatch(_n_tokens, _verify)?;
             return Some(Box::new(move |e: u32| cache.contains(layer, e)));
         }
+        // Single-token decode and verification only: a prefill keeps exact
+        // routing.
+        if _n_tokens > 1 && !_verify {
+            return None;
+        }
         self.device_cache
             .as_ref()
             .map(|cache| Box::new(move |e: u32| cache.pool.contains(layer, e)) as Box<dyn Fn(u32) -> bool + '_>)
