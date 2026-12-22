@@ -262,8 +262,7 @@ async fn answer(
                 }
             })
         };
-        let error =
-            json!({"error": {"code": 500, "message": "generation failed", "type": "server_error"}});
+        let error = crate::server::llama_error_value(500, "generation failed", "server_error");
         return Ok(stream_all(
             engine,
             jobs,

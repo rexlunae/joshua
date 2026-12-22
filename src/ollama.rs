@@ -101,7 +101,7 @@ pub async fn error_shape(req: Request, next: Next) -> Response {
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    (parts, Json(json!({ "error": message }))).into_response()
+    (parts, Json(crate::server::ollama_error_value(&message))).into_response()
 }
 
 /// The message in an error body: an OpenAI envelope's `error.message`, an
@@ -1310,11 +1310,8 @@ fn stream_turn(
         };
         // The entries released so far, when any is an answer token's.
         let take_logprobs = || {
-            let entries = sink.as_ref()?.take();
-            entries
-                .iter()
-                .any(|e| !split || e.answer)
-                .then(|| ollama_logprobs(&engine, &entries, split))
+            crate::server::take_answer_logprobs(&engine, sink.as_ref()?, split)
+                .map(|mut value| value["content"].take())
         };
         let result = plan.stream(&engine, &flag, &mut |thinking, text| {
             if text.is_empty() {
@@ -1345,7 +1342,7 @@ fn stream_turn(
                 let extra = Extra { logprobs: sink.as_ref().map(|_| take_logprobs().unwrap_or_else(|| json!([]))), ..Default::default() };
                 send(wire.done(&id, "", extra, &end));
             }
-            Err(e) => send(json!({ "error": e.to_string() })),
+            Err(e) => send(crate::server::ollama_error_value(&e.to_string())),
         }
         drop(plan);
         drop(engine);
@@ -1366,17 +1363,7 @@ pub(crate) fn ndjson<G: Send + 'static>(
     rx: tokio::sync::mpsc::UnboundedReceiver<Value>,
     guard: G,
 ) -> Response {
-    let stream = futures_util::stream::unfold((rx, guard), |(mut rx, guard)| async move {
-        rx.recv().await.map(|line| {
-            (Ok::<String, std::convert::Infallible>(format!("{line}\n")), (rx, guard))
-        })
-    });
-    let mut response = axum::body::Body::from_stream(stream).into_response();
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/x-ndjson"),
-    );
-    response
+    crate::server::ndjson_response(rx, guard)
 }
 
 // ─── /api/chat ──────────────────────────────────────────────────────────────
