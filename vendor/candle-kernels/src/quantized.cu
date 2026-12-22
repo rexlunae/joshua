@@ -997,6 +997,32 @@ extern "C" __global__ void routed_q6k_f32(
     }
     store_routed(acc, out, blockIdx.y * rows + row);
 }
+
+extern "C" __global__ void routed_silu_mul_f32(
+    const float *pairs, float *acts, size_t rows, size_t n_hits) {
+    const size_t total = n_hits * rows;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (size_t)blockDim.x * gridDim.x) {
+        const size_t h = idx / rows;
+        const size_t r = idx % rows;
+        const float g = pairs[(2 * h) * rows + r];
+        const float u = pairs[(2 * h + 1) * rows + r];
+        const float e = (float)exp((double)(-g));
+        acts[idx] = __fmul_rn(__fdiv_rn(g, __fadd_rn(1.0f, e)), u);
+    }
+}
+
+extern "C" __global__ void routed_weighted_sum_f32(
+    const float *down, const float *weights, float *out, size_t hidden, size_t n_hits) {
+    for (size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x; c < hidden;
+         c += (size_t)blockDim.x * gridDim.x) {
+        float acc = 0.0f;
+        for (size_t h = 0; h < n_hits; ++h) {
+            acc = __fadd_rn(acc, __fmul_rn(down[h * hidden + c], weights[h]));
+        }
+        out[c] = acc;
+    }
+}
 #endif
 
 template<typename dst_t>

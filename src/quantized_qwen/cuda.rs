@@ -7,14 +7,15 @@ use crate::residency::{
 };
 use crate::simd::{simd_level, SimdLevel};
 use candle_core::cuda_backend::cudarc::driver::{
-    CudaSlice, CudaView, DeviceRepr, LaunchConfig, PushKernelArg,
+    CudaSlice, CudaView, CudaViewMut, DeviceRepr, LaunchConfig, PushKernelArg,
 };
 use candle_core::cuda_backend::{kernels, WrapErr};
 use candle_core::op::BackpropOp;
 use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
-use candle_core::{CudaStorage, Device, Layout, Result, Storage, Tensor};
+use candle_core::{CudaDevice, CudaStorage, DType, Device, Layout, Result, Storage, Tensor};
 use rayon::prelude::*;
-use std::sync::Arc;
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Mutex};
 
 fn view<'a>(storage: &'a Storage, layout: &Layout) -> Result<CudaView<'a, f32>> {
     let Storage::Cuda(s) = storage else {
@@ -122,7 +123,8 @@ pub(super) fn delta_rule(
     Ok(output)
 }
 
-// SwiGLU stays on the host for exact expf rounding.
+// Full slots run SwiGLU (`routed_silu_mul_f32`) and all-hit reduction on-device;
+// gate/up-only slots run SwiGLU on the host alongside the host down projection.
 struct GateUp {
     weights: [QStorage; 2],
     down: Option<(GgmlDType, QStorage)>,
@@ -146,11 +148,65 @@ fn full_slots_default(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_none_or(|v| v != "0")
 }
 
+struct Scratch {
+    pairs: CudaSlice<f32>,
+    acts: CudaSlice<f32>,
+    down: CudaSlice<f32>,
+}
+
+impl Scratch {
+    fn new(dev: &CudaDevice, rows: usize, hidden: usize) -> Result<Self> {
+        // SAFETY: written completely before any read on the CUDA stream.
+        Ok(Self {
+            pairs: unsafe { dev.alloc::<f32>(2 * MAX_CACHED_ROUTES * rows)? },
+            acts: unsafe { dev.alloc::<f32>(MAX_CACHED_ROUTES * rows)? },
+            down: unsafe { dev.alloc::<f32>(MAX_CACHED_ROUTES * hidden)? },
+        })
+    }
+}
+
+struct ScratchGuard<'a> {
+    cache: &'a GateUpCache,
+    buf: Option<Scratch>,
+}
+
+impl Deref for ScratchGuard<'_> {
+    type Target = Scratch;
+    fn deref(&self) -> &Self::Target {
+        self.buf.as_ref().expect("scratch present until Drop")
+    }
+}
+
+impl DerefMut for ScratchGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.buf.as_mut().expect("scratch present until Drop")
+    }
+}
+
+impl Drop for ScratchGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            if let Ok(mut slot) = self.cache.scratch.lock() {
+                if slot.is_none() {
+                    *slot = Some(buf);
+                }
+            }
+        }
+    }
+}
+
+type RoutedPartition = (
+    Vec<(usize, Arc<GateUp>)>,
+    Vec<(usize, Arc<dyn crate::moe::Expert + Send + Sync>)>,
+    Vec<usize>,
+);
+
 pub(super) struct GateUpCache {
     uploader: Arc<ExpertUploader<GateUp>>,
     rows: usize,
     hidden: usize,
     pub(super) full: bool,
+    scratch: Mutex<Option<Scratch>>,
 }
 
 #[repr(C)]
@@ -263,6 +319,10 @@ impl GateUpCache {
         if bytes > budget {
             return None;
         }
+        let scratch = device
+            .as_cuda_device()
+            .ok()
+            .and_then(|d| Scratch::new(d, rows, hidden).ok());
         let device = device.clone();
         let upload = move |l: u32, e: u32| {
             let ([gate, up], down) = projections.get(l as usize)?.get(e as usize)?;
@@ -294,6 +354,7 @@ impl GateUpCache {
             rows,
             hidden,
             full,
+            scratch: Mutex::new(scratch),
         })
     }
 
@@ -389,9 +450,23 @@ impl GateUpCache {
                 .is_none_or(|(resident, total)| resident == total)
     }
 
-    /// [`Self::decode`]; `draft` (a cached-experts draft pass) reads the
-    /// pool without refreshing recency and requests no uploads.
-    pub(super) fn decode_with(&self, moe: &Moe, ids: &[u32], x: &Tensor, draft: bool) -> Result<Vec<Tensor>> {
+    fn acquire_scratch(&self, dev: &CudaDevice) -> Result<ScratchGuard<'_>> {
+        let buf = self
+            .scratch
+            .lock()
+            .ok()
+            .and_then(|mut s| s.take());
+        let buf = match buf {
+            Some(b) => b,
+            None => Scratch::new(dev, self.rows, self.hidden)?,
+        };
+        Ok(ScratchGuard {
+            cache: self,
+            buf: Some(buf),
+        })
+    }
+
+    fn partition_routes(&self, moe: &Moe, ids: &[u32], draft: bool) -> RoutedPartition {
         let pool = self.uploader.pool();
         let t1_full = pool.resident() >= pool.capacity();
         let mut hits = Vec::with_capacity(ids.len());
@@ -430,6 +505,92 @@ impl GateUpCache {
             }
             misses.push(slot);
         }
+        (hits, t2_hits, misses)
+    }
+
+    /// Decode a single MoE row directly against `topk_idx` and `weights`.
+    /// When every active expert hits full Tier-1 CUDA slots, SwiGLU and the
+    /// weighted reduction stay on-device with zero DtoH/HtoD transfers.
+    pub(super) fn decode_row(
+        &self,
+        moe: &Moe,
+        x: &Tensor,
+        topk_idx: &Tensor,
+        weights: &Tensor,
+    ) -> Result<(Tensor, Vec<u32>)> {
+        let ids: Vec<u32> = topk_idx.flatten_all()?.to_vec1()?;
+        for (s, &e) in ids.iter().enumerate() {
+            crate::moe::check_expert_id(moe.arch, e as usize, moe.experts.len(), 0, s)?;
+        }
+        let (hits, t2_hits, misses) = self.partition_routes(moe, &ids, false);
+        if self.full
+            && !hits.is_empty()
+            && hits.len() <= MAX_CACHED_ROUTES
+            && misses.is_empty()
+            && t2_hits.is_empty()
+            && x.device().is_cuda()
+            && x.dtype() == DType::F32
+            && x.dims() == [1, self.hidden]
+            && x.is_contiguous()
+            && weights.device().is_cuda()
+            && weights.dtype() == DType::F32
+            && weights.elem_count() == hits.len()
+        {
+            let dev = x.device().as_cuda_device()?;
+            let mut scratch = self.acquire_scratch(dev)?;
+            let (xs, xl) = x.storage_and_layout();
+            let xv = view(&xs, xl)?;
+            let n_hits = hits.len();
+            self.run_full_on_device(dev, &hits, &xv, &mut scratch)?;
+            let w_contig = weights.contiguous()?;
+            let (ws, wl) = w_contig.storage_and_layout();
+            let wv = view(&ws, wl)?;
+            let down_v = scratch.down.slice(0..n_hits * self.hidden);
+            // SAFETY: kernel writes every element in 0..self.hidden before use.
+            let mut out_buf = unsafe { dev.alloc::<f32>(self.hidden)? };
+            let func = dev.get_or_load_func("routed_weighted_sum_f32", &kernels::QUANTIZED)?;
+            let cfg = LaunchConfig::for_num_elems(self.hidden as u32);
+            let mut args = func.builder();
+            args.arg(&down_v)
+                .arg(&wv)
+                .arg(&mut out_buf)
+                .arg(&self.hidden)
+                .arg(&n_hits);
+            unsafe { args.launch(cfg) }.w()?;
+            let out_tensor = Tensor::from_storage(
+                Storage::Cuda(CudaStorage::wrap_cuda_slice(out_buf, dev.clone())),
+                candle_core::Shape::from((1, self.hidden)),
+                BackpropOp::none(),
+                false,
+            );
+            return Ok((out_tensor, ids));
+        }
+        let outs = self.run_partitioned(moe, &ids, hits, t2_hits, misses, x, false)?;
+        let out = Tensor::stack(&outs, 0)?;
+        let out = crate::moe::on_device(&out, x.device())?;
+        let w = weights.reshape((moe.n_expert_used, 1, 1))?;
+        let y = out.broadcast_mul(&w)?.sum(0)?;
+        Ok((y, ids))
+    }
+
+    /// [`Self::decode`]; `draft` (a cached-experts draft pass) reads the
+    /// pool without refreshing recency and requests no uploads.
+    pub(super) fn decode_with(&self, moe: &Moe, ids: &[u32], x: &Tensor, draft: bool) -> Result<Vec<Tensor>> {
+        let (hits, t2_hits, misses) = self.partition_routes(moe, ids, draft);
+        self.run_partitioned(moe, ids, hits, t2_hits, misses, x, draft)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_partitioned(
+        &self,
+        moe: &Moe,
+        ids: &[u32],
+        hits: Vec<(usize, Arc<GateUp>)>,
+        t2_hits: Vec<(usize, Arc<dyn crate::moe::Expert + Send + Sync>)>,
+        misses: Vec<usize>,
+        x: &Tensor,
+        draft: bool,
+    ) -> Result<Vec<Tensor>> {
         let mut out = vec![None; ids.len()];
         crate::simd::in_matmul_pool(|| -> Result<()> {
             let (gpu, rest) = rayon::join(
@@ -437,23 +598,22 @@ impl GateUpCache {
                     if hits.is_empty() {
                         return Ok(Vec::new());
                     }
-                    let pairs = self.project(&hits, x, false)?;
                     if self.full {
-                        let mut acts = vec![0f32; hits.len() * self.rows];
-                        for (pair, dst) in pairs
-                            .chunks_exact(2 * self.rows)
-                            .zip(acts.chunks_exact_mut(self.rows))
-                        {
-                            let (gate, up) = pair.split_at(self.rows);
-                            crate::simd::fused_swiglu_into(gate, up, dst);
+                        let dev = x.device().as_cuda_device()?;
+                        if x.dims() != [1, self.hidden] || !x.is_contiguous() {
+                            candle_core::bail!("invalid CUDA gate/up decode layout");
                         }
-                        let acts = Tensor::from_vec(acts, (hits.len(), self.rows), x.device())?;
-                        let ys = self.project(&hits, &acts, true)?;
+                        let mut scratch = self.acquire_scratch(dev)?;
+                        let (xs, xl) = x.storage_and_layout();
+                        let xv = view(&xs, xl)?;
+                        self.run_full_on_device(dev, &hits, &xv, &mut scratch)?;
+                        let ys = dev.clone_dtoh(&scratch.down.slice(0..hits.len() * self.hidden))?;
                         let ys = Tensor::from_vec(ys, (hits.len(), self.hidden), &Device::Cpu)?;
                         return hits.iter().enumerate()
                             .map(|(i, (slot, _))| Ok((*slot, ys.narrow(0, i, 1)?)))
                             .collect();
                     }
+                    let pairs = self.project(&hits, x, false)?;
                     hits.par_iter()
                         .zip(pairs.par_chunks_exact(2 * self.rows))
                         .map(|(&(slot, _), pair)| {
@@ -562,20 +722,22 @@ impl GateUpCache {
             .collect())
     }
 
-    fn project(&self, hits: &[(usize, Arc<GateUp>)], x: &Tensor, down: bool) -> Result<Vec<f32>> {
-        let (rows, cols, inputs, stride) = if down {
-            (self.hidden, self.rows, hits.len(), self.rows)
+    fn launch_routed(
+        &self,
+        dev: &CudaDevice,
+        hits: &[(usize, Arc<GateUp>)],
+        x: &CudaView<'_, f32>,
+        out: &mut CudaViewMut<'_, f32>,
+        down: bool,
+    ) -> Result<()> {
+        let (rows, cols, stride) = if down {
+            (self.hidden, self.rows, self.rows)
         } else {
-            (self.rows, self.hidden, 1, 0)
+            (self.rows, self.hidden, 0)
         };
-        if hits.is_empty()
-            || hits.len() > MAX_CACHED_ROUTES
-            || x.dims() != [inputs, cols]
-            || !x.is_contiguous()
-        {
+        if hits.is_empty() || hits.len() > MAX_CACHED_ROUTES {
             candle_core::bail!("invalid CUDA gate/up decode layout");
         }
-        let dev = x.device().as_cuda_device()?;
         let stream = dev.cuda_stream();
         let mut pairs = Pairs([0; 2 * MAX_CACHED_ROUTES]);
         let mut guards = Vec::with_capacity(2 * hits.len());
@@ -596,8 +758,6 @@ impl GateUpCache {
                 guards.push(guard);
             }
         }
-        let (s, l) = x.storage_and_layout();
-        let x = view(&s, l)?;
         let blocks = cols / 256;
         let cfg = LaunchConfig {
             grid_dim: (
@@ -609,18 +769,74 @@ impl GateUpCache {
             shared_mem_bytes: 0,
         };
         let func = dev.get_or_load_func(kernel, &kernels::QUANTIZED)?;
-        // SAFETY: every half warp writes one row, all weights have the same
-        // checked shape and dtype per layer and stay live through the readback.
-        let mut out = unsafe { dev.alloc::<f32>(guards.len() * rows)? };
         let mut args = func.builder();
         args.arg(&pairs)
-            .arg(&x)
-            .arg(&mut out)
+            .arg(x)
+            .arg(out)
             .arg(&rows)
             .arg(&blocks)
             .arg(&stride);
+        // SAFETY: every half warp writes one row; guards keep weights live
+        // through kernel launch on the ordered CUDA stream.
         unsafe { args.launch(cfg) }.w()?;
-        dev.clone_dtoh(&out)
+        Ok(())
+    }
+
+    fn run_full_on_device(
+        &self,
+        dev: &CudaDevice,
+        hits: &[(usize, Arc<GateUp>)],
+        x: &CudaView<'_, f32>,
+        scratch: &mut Scratch,
+    ) -> Result<()> {
+        let n_hits = hits.len();
+        {
+            let mut pairs_out = scratch.pairs.slice_mut(0..2 * n_hits * self.rows);
+            self.launch_routed(dev, hits, x, &mut pairs_out, false)?;
+        }
+        {
+            let pairs_in = scratch.pairs.slice(0..2 * n_hits * self.rows);
+            let mut acts_out = scratch.acts.slice_mut(0..n_hits * self.rows);
+            let func = dev.get_or_load_func("routed_silu_mul_f32", &kernels::QUANTIZED)?;
+            let cfg = LaunchConfig::for_num_elems((n_hits * self.rows) as u32);
+            let mut args = func.builder();
+            args.arg(&pairs_in)
+                .arg(&mut acts_out)
+                .arg(&self.rows)
+                .arg(&n_hits);
+            // SAFETY: equal lengths sized from n_hits * rows on the ordered stream.
+            unsafe { args.launch(cfg) }.w()?;
+        }
+        {
+            let acts_in = scratch.acts.slice(0..n_hits * self.rows);
+            let mut down_out = scratch.down.slice_mut(0..n_hits * self.hidden);
+            self.launch_routed(dev, hits, &acts_in, &mut down_out, true)?;
+        }
+        Ok(())
+    }
+
+    fn project(&self, hits: &[(usize, Arc<GateUp>)], x: &Tensor, down: bool) -> Result<Vec<f32>> {
+        let (rows, cols, inputs) = if down {
+            (self.hidden, self.rows, hits.len())
+        } else {
+            (self.rows, self.hidden, 1)
+        };
+        if hits.is_empty()
+            || hits.len() > MAX_CACHED_ROUTES
+            || x.dims() != [inputs, cols]
+            || !x.is_contiguous()
+        {
+            candle_core::bail!("invalid CUDA gate/up decode layout");
+        }
+        let dev = x.device().as_cuda_device()?;
+        let n_weights = if down { hits.len() } else { 2 * hits.len() };
+        let (s, l) = x.storage_and_layout();
+        let xv = view(&s, l)?;
+        let mut scratch = self.acquire_scratch(dev)?;
+        let out_slice = if down { &mut scratch.down } else { &mut scratch.pairs };
+        let mut out_view = out_slice.slice_mut(0..n_weights * rows);
+        self.launch_routed(dev, hits, &xv, &mut out_view, down)?;
+        dev.clone_dtoh(&out_slice.slice(0..n_weights * rows))
     }
 }
 
@@ -635,5 +851,99 @@ mod tests {
         assert!(full_slots_default(Some(OsStr::new("1"))));
         assert!(full_slots_default(Some(OsStr::new(""))));
         assert!(!full_slots_default(Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn routed_silu_mul_matches_host_bitwise() -> candle_core::Result<()> {
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle_core::cuda_backend::{kernels, WrapErr};
+        let Ok(dev) = candle_core::Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let cuda = dev.as_cuda_device()?;
+        let rows = 16usize;
+        let n_hits = 2usize;
+        let vals: Vec<f32> = vec![
+            0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 10.0, -10.0,
+            25.0, -25.0, 88.0, -88.0, 1e-6, -1e-6, 1e-37, -1e-37,
+        ];
+        let mut pairs = Vec::with_capacity(2 * n_hits * rows);
+        for h in 0..n_hits {
+            for r in 0..rows {
+                pairs.push(vals[(r + h * 3) % vals.len()]);
+            }
+            for r in 0..rows {
+                pairs.push(vals[(r * 5 + h + 1) % vals.len()] * 0.75 + 0.125);
+            }
+        }
+        let mut expected = vec![0f32; n_hits * rows];
+        for h in 0..n_hits {
+            let g = &pairs[(2 * h) * rows..(2 * h + 1) * rows];
+            let u = &pairs[(2 * h + 1) * rows..(2 * h + 2) * rows];
+            let dst = &mut expected[h * rows..(h + 1) * rows];
+            crate::simd::fused_swiglu_into(g, u, dst);
+        }
+        let d_pairs_t = candle_core::Tensor::from_vec(pairs, (n_hits * 2, rows), &dev)?;
+        let (ps, pl) = d_pairs_t.storage_and_layout();
+        let d_pairs = super::view(&ps, pl)?;
+        let mut d_acts = unsafe { cuda.alloc::<f32>(n_hits * rows)? };
+        let func = cuda.get_or_load_func("routed_silu_mul_f32", &kernels::QUANTIZED)?;
+        let cfg = LaunchConfig::for_num_elems((n_hits * rows) as u32);
+        let mut args = func.builder();
+        args.arg(&d_pairs).arg(&mut d_acts).arg(&rows).arg(&n_hits);
+        unsafe { args.launch(cfg) }.w()?;
+        let got = cuda.clone_dtoh(&d_acts)?;
+        for (i, (a, b)) in got.iter().zip(&expected).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "idx {i}: gpu={a} cpu={b}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn routed_weighted_sum_matches_broadcast_mul_sum_bitwise() -> candle_core::Result<()> {
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle_core::cuda_backend::{kernels, WrapErr};
+        let Ok(dev) = candle_core::Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let cuda = dev.as_cuda_device()?;
+        let (n_hits, hidden) = (4usize, 256usize);
+        let down_data: Vec<f32> = (0..n_hits * hidden)
+            .map(|i| ((i as f32) * 0.173 + 0.5).sin() * 2.0)
+            .collect();
+        let w_data = vec![0.43f32, 0.29, 0.19, 0.09];
+        let down_t = candle_core::Tensor::from_vec(down_data.clone(), (n_hits, hidden), &dev)?;
+        let w_t = candle_core::Tensor::from_vec(w_data.clone(), n_hits, &dev)?;
+        // Bit-exact against the sequential `dispatch_decode_rows` order (`0..n_hits`).
+        let mut seq_want = vec![0f32; hidden];
+        for h in 0..n_hits {
+            let w = w_data[h];
+            for c in 0..hidden {
+                seq_want[c] += down_data[h * hidden + c] * w;
+            }
+        }
+        // Within 1e-6 of Candle's CUDA `sum(0)` (which may reduce in tree order).
+        let tree_want = down_t
+            .reshape((n_hits, 1, hidden))?
+            .broadcast_mul(&w_t.reshape((n_hits, 1, 1))?)?
+            .sum(0)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let (ds, dl) = down_t.storage_and_layout();
+        let dv = super::view(&ds, dl)?;
+        let (ws, wl) = w_t.storage_and_layout();
+        let wv = super::view(&ws, wl)?;
+        let mut d_out = unsafe { cuda.alloc::<f32>(hidden)? };
+        let func = cuda.get_or_load_func("routed_weighted_sum_f32", &kernels::QUANTIZED)?;
+        let cfg = LaunchConfig::for_num_elems(hidden as u32);
+        let mut args = func.builder();
+        args.arg(&dv).arg(&wv).arg(&mut d_out).arg(&hidden).arg(&n_hits);
+        unsafe { args.launch(cfg) }.w()?;
+        let got = cuda.clone_dtoh(&d_out)?;
+        for (i, ((a, b), t)) in got.iter().zip(&seq_want).zip(&tree_want).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "seq mismatch idx {i}: gpu={a} ref={b}");
+            assert!((a - t).abs() <= 1e-6, "tree mismatch idx {i}: gpu={a} tree={t}");
+        }
+        Ok(())
     }
 }

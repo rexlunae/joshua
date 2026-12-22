@@ -2361,6 +2361,13 @@ impl Moe {
         shared: Option<&SharedExpert>,
     ) -> Result<(Tensor, Vec<u32>, Option<Tensor>)> {
         use rayon::prelude::*;
+        #[cfg(feature = "cuda")]
+        if shared.is_none() {
+            if let Some(cache) = &self.gate_up_cache {
+                let (out, ids) = cache.decode_row(self, x2, topk_idx, weights)?;
+                return Ok((out, ids, None));
+            }
+        }
         let mut shared_out = None;
         let (out, ids) = crate::moe::dispatch_decode_rows(
             self.arch,
@@ -4881,12 +4888,32 @@ mod tests {
         let cache = Arc::new(cuda::GateUpCache::new(&layers, &dev, slot, full).unwrap());
         let FeedForward::Moe(m) = &mut layers[0].ffn else { unreachable!() };
         m.gate_up_cache = Some(cache.clone());
+        let assert_close = |got: &Tensor, want: &Tensor, tol: f32| -> Result<()> {
+            let g = got.to_vec2::<f32>()?;
+            let w = want.to_vec2::<f32>()?;
+            assert_eq!(g.len(), w.len(), "row count mismatch");
+            for (r, (gr, wr)) in g.iter().zip(&w).enumerate() {
+                assert_eq!(gr.len(), wr.len(), "col count mismatch at row {r}");
+                for (c, (&gv, &wv)) in gr.iter().zip(wr).enumerate() {
+                    assert!(
+                        (gv - wv).abs() <= tol,
+                        "mismatch at ({r}, {c}): {gv} vs {wv} (diff {}, tol {tol})",
+                        (gv - wv).abs()
+                    );
+                }
+            }
+            Ok(())
+        };
+        // Full-slot CUDA SwiGLU runs on-device via `routed_silu_mul_f32` using
+        // `(float)exp((double)(-g))`, which can differ from glibc `f32::exp` by
+        // 1 ULP on midpoint inputs.
+        let tol = if full { 1e-6 } else { 0.0 };
         assert_eq!(cache.report().slots, 1);
         for id in [3, 1] {
             cache.acquire(0, id);
             let (actual, got) = m.dispatch(&x, &ids, &w, 1, false)?;
             assert_eq!(got, routes);
-            assert_eq!(actual.to_vec2::<f32>()?, expected.to_vec2::<f32>()?);
+            assert_close(&actual, &expected, tol)?;
         }
         let report = cache.report();
         assert!(report.resident_bytes <= report.budget_bytes);
@@ -4896,7 +4923,7 @@ mod tests {
 
         // Every route can now use the same resident pair without a host input.
         let (actual, _) = m.dispatch(&x, &same, &w, 1, false)?;
-        assert_eq!(actual.to_vec2::<f32>()?, all_hits.to_vec2::<f32>()?);
+        assert_close(&actual, &all_hits, tol)?;
         assert_eq!(cache.report().stats.hits, 7);
         let batch = Tensor::cat(&[&x, &x.neg()?], 0)?;
         let ids = Tensor::cat(&[&ids, &same], 0)?;
@@ -4904,7 +4931,7 @@ mod tests {
         let (plain, expected) = m.dispatch(&batch, &ids, &weights, 2, false)?;
         let (verified, got) = m.dispatch(&batch, &ids, &weights, 2, true)?;
         assert_eq!(got, expected);
-        assert_eq!(plain.to_vec2::<f32>()?, verified.to_vec2::<f32>()?);
+        assert_close(&plain, &verified, tol)?;
         assert_eq!(cache.report().stats.hits, if full { 12 } else { 7 });
         Ok(())
     }
