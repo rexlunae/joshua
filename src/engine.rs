@@ -417,6 +417,12 @@ pub struct EngineOptions {
     /// fixes the budget, and [`SsdExpertCache::Disabled`] (`--ssd-expert-cache 0`)
     /// is the explicit opt-out.
     pub ssd_expert_cache: SsdExpertCache,
+    /// Opt-in cache-aware expert routing (`--cache-aware-routing`): on a
+    /// near tie, route to an expert already in the VRAM expert cache.
+    /// Changes outputs slightly; `None` (the default) keeps exact routing.
+    /// Process-wide: applied when the engine loads.  See
+    /// [`crate::moe::cache_aware`].
+    pub cache_aware_routing: Option<crate::moe::cache_aware::CacheAwareRouting>,
     /// Tokens per prefill chunk; `0` selects [`DEFAULT_PREFILL_CHUNK`].
     ///
     /// A prompt is prefilled in chunks of this many tokens.  The chunk bounds
@@ -707,6 +713,13 @@ impl EngineOptions {
     /// [`EngineOptions::device_expert_cache`].
     pub fn vram_expert_cache(mut self, setting: VramExpertCache) -> Self {
         self.device_expert_cache = setting;
+        self
+    }
+
+    /// Set the cache-aware routing policy.  See
+    /// [`EngineOptions::cache_aware_routing`].
+    pub fn cache_aware_routing(mut self, setting: Option<crate::moe::cache_aware::CacheAwareRouting>) -> Self {
+        self.cache_aware_routing = setting;
         self
     }
 
@@ -2307,6 +2320,7 @@ impl Engine {
 
     /// Load a GGUF model or SLLM descriptor with full [`EngineOptions`].
     pub fn with_options(model_path: impl AsRef<Path>, options: EngineOptions) -> Result<Self> {
+        crate::moe::cache_aware::set(options.cache_aware_routing);
         let raw_path = if model_path.as_ref().is_dir() {
             find_model_in_dir_excluding(model_path.as_ref(), options.ple_path.as_deref())?
         } else {

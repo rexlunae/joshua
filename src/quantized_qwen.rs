@@ -1582,13 +1582,18 @@ impl Moe {
     /// [`crate::moe::route`]).
     fn route(&self, x2: &Tensor) -> Result<(Tensor, Tensor)> {
         let scores = self.gating.scores(&x2.matmul(&self.gate_t)?)?; // [n_tokens, n_expert]
-        crate::moe::route(
+        let resident = self.residency.as_ref().map(|pool| {
+            let layer = self.layer;
+            move |e: u32| pool.contains(layer, e)
+        });
+        crate::moe::route_cached(
             &scores,
             self.gate_bias.as_ref(),
             self.n_expert_used,
             self.weights_norm,
             self.weights_scale,
             Ok,
+            resident.as_ref().map(|f| f as &dyn Fn(u32) -> bool),
         )
     }
 
