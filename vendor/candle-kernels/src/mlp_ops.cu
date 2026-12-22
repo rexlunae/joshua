@@ -27,9 +27,7 @@ extern "C" __global__ void mul_sigmoid_f32(
     }
 }
 
-// Append one single-token KV row (`b == 1, seq == 1`) across all `n_kv` heads
-// in a single launch, replacing `2 * n_kv` separate memcpy_dtod calls.
-extern "C" __global__ void kv_append_f32(
+static __device__ __forceinline__ void kv_append_impl(
     const float * __restrict__ k_src,
     const float * __restrict__ v_src,
     float * __restrict__ k_dst,
@@ -54,13 +52,76 @@ extern "C" __global__ void kv_append_f32(
     }
 }
 
-// Single-token (`b == 1, seq_len == 1, mask == None`) FlashDecoding split-K
-// GQA decode attention over `[1, n_kv, cap, dk/dv]` KV caches.
-// Supports `dk <= 256, dv <= 256`; uses `float4` loads when aligned.
-// When `n_splits == 1`, writes normalized output directly to `out`
-// (`[1, 1, n_head * dv]`); otherwise writes per-split `(m, l)` and unnormalized
-// weighted sums to `partial_ml` / `partial_v` for `gqa_decode_reduce_f32`.
-extern "C" __global__ void gqa_decode_split_f32(
+// Append one single-token KV row (`b == 1, seq == 1`) across all `n_kv` heads
+// in a single launch, replacing `2 * n_kv` separate memcpy_dtod calls.
+extern "C" __global__ void kv_append_f32(
+    const float * __restrict__ k_src,
+    const float * __restrict__ v_src,
+    float * __restrict__ k_dst,
+    float * __restrict__ v_dst,
+    size_t n_kv,
+    size_t cap,
+    size_t dst_row,
+    size_t dk,
+    size_t dv) {
+    kv_append_impl(k_src, v_src, k_dst, v_dst, n_kv, cap, dst_row, dk, dv);
+}
+
+// Device-position-indirect variant for CUDA Graph capture/replay.
+extern "C" __global__ void kv_append_pos_f32(
+    const float * __restrict__ k_src,
+    const float * __restrict__ v_src,
+    float * __restrict__ k_dst,
+    float * __restrict__ v_dst,
+    size_t n_kv,
+    size_t cap,
+    const unsigned int * __restrict__ pos_ptr,
+    size_t dk,
+    size_t dv) {
+    kv_append_impl(k_src, v_src, k_dst, v_dst, n_kv, cap, (size_t)(*pos_ptr), dk, dv);
+}
+
+// Device-position-indirect single-token RoPE (`[1, n_head, 1, hd]`) rotating
+// the leading `n_rot` dims and passing `n_rot..hd` through untouched.
+extern "C" __global__ void rope_single_pos_f32(
+    const float * __restrict__ x,
+    const float * __restrict__ cos_table,
+    const float * __restrict__ sin_table,
+    const unsigned int * __restrict__ pos_ptr,
+    float * __restrict__ out,
+    size_t n_head,
+    size_t hd,
+    size_t n_rot,
+    int interleaved) {
+    const size_t pos = (size_t)(*pos_ptr);
+    const size_t half = n_rot >> 1;
+    const float *c = cos_table + pos * half;
+    const float *s = sin_table + pos * half;
+    const size_t total = n_head * hd;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (size_t)blockDim.x * gridDim.x) {
+        const size_t h = idx / hd;
+        const size_t d = idx % hd;
+        const float *xr = x + h * hd;
+        if (d >= n_rot) {
+            out[idx] = xr[d];
+        } else if (interleaved) {
+            const size_t j = d >> 1;
+            const float cv = c[j];
+            const float sv = s[j];
+            const float x0 = xr[j * 2];
+            const float x1 = xr[j * 2 + 1];
+            out[idx] = ((d & 1) == 0) ? (x0 * cv - x1 * sv) : (x0 * sv + x1 * cv);
+        } else if (d < half) {
+            out[idx] = xr[d] * c[d] - xr[d + half] * s[d];
+        } else {
+            const size_t j = d - half;
+            out[idx] = xr[j] * s[j] + xr[d] * c[j];
+        }
+    }
+}
+
+static __device__ __forceinline__ void gqa_decode_split_impl(
     const float * __restrict__ q,
     const float * __restrict__ k_cache,
     const float * __restrict__ v_cache,
@@ -258,6 +319,49 @@ extern "C" __global__ void gqa_decode_split_f32(
             pv_row[d] = val;
         }
     }
+}
+
+// Single-token (`b == 1, seq_len == 1, mask == None`) FlashDecoding split-K
+// GQA decode attention over `[1, n_kv, cap, dk/dv]` KV caches.
+extern "C" __global__ void gqa_decode_split_f32(
+    const float * __restrict__ q,
+    const float * __restrict__ k_cache,
+    const float * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_total,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, seq_total, cap, dk, dv, n_splits, scale);
+}
+
+// Device-position-indirect variant for CUDA Graph capture/replay.
+extern "C" __global__ void gqa_decode_split_pos_f32(
+    const float * __restrict__ q,
+    const float * __restrict__ k_cache,
+    const float * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    const unsigned int * __restrict__ pos_ptr,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, (size_t)(*pos_ptr) + 1, cap, dk, dv, n_splits, scale);
 }
 
 extern "C" __global__ void gqa_decode_reduce_f32(

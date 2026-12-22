@@ -19,6 +19,26 @@ pub struct QCudaStorage {
     device: CudaDevice,
 }
 
+impl Drop for QCudaStorage {
+    fn drop(&mut self) {
+        if !self.device.is_event_tracking() {
+            let compute = self.device.cuda_stream();
+            let alloc_stream = self.data.inner.stream();
+            if !std::sync::Arc::ptr_eq(&compute, alloc_stream) {
+                // Keep transfer-stream deallocation ordered after compute-stream
+                // reads when cudarc's per-slice event tracking is disabled.
+                if let Ok(ev) = compute.record_event(None) {
+                    if alloc_stream.wait(&ev).is_err() {
+                        let _ = self.device.synchronize();
+                    }
+                } else {
+                    let _ = self.device.synchronize();
+                }
+            }
+        }
+    }
+}
+
 pub(crate) static FORCE_DMMV: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 

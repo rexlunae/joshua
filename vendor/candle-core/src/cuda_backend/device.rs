@@ -25,18 +25,38 @@ impl DeviceId {
     }
 }
 
-struct CudaRng(cudarc::curand::CudaRng);
+struct CudaRng(Option<cudarc::curand::CudaRng>);
 unsafe impl Send for CudaRng {}
+
+impl Drop for CudaRng {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            let _gate = CUDA_CAPTURE_MODULE_GATE
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            self.0 = None;
+        }
+    }
+}
 
 const CUDA_GRAPH_HTOD_CACHE_MAX_BYTES: usize = 4096;
 
-type CudaGraphHtodCacheKey = (DeviceId, TypeId, Vec<u8>);
+type CudaGraphHtodCacheKey = (DeviceId, usize, TypeId, Vec<u8>);
 type CudaGraphHtodCache = HashMap<CudaGraphHtodCacheKey, Box<dyn Any>>;
+type CudaCaptureOverride = (
+    DeviceId,
+    Arc<cudarc::driver::CudaStream>,
+    Arc<cudarc::cublas::CudaBlas>,
+);
+
+static CUDA_CAPTURE_MODULE_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 thread_local! {
     static CUDA_GRAPH_HTOD_CACHE: RefCell<CudaGraphHtodCache> =
         RefCell::new(HashMap::new());
     static CUDA_GRAPH_HTOD_CACHE_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static CUDA_GRAPH_CAPTURE_OVERRIDE: RefCell<Option<CudaCaptureOverride>> =
+        const { RefCell::new(None) };
 }
 
 #[must_use]
@@ -51,8 +71,46 @@ impl Drop for CudaGraphHtodCacheGuard {
     }
 }
 
+#[must_use]
+pub struct CudaCaptureStreamGuard {
+    prev: Option<CudaCaptureOverride>,
+}
+
+impl Drop for CudaCaptureStreamGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        CUDA_GRAPH_CAPTURE_OVERRIDE.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
 pub struct ModuleStore {
     mdls: [Option<Arc<cudarc::driver::CudaModule>>; kernels::ALL_IDS.len()],
+}
+
+impl Drop for ModuleStore {
+    fn drop(&mut self) {
+        let _gate = CUDA_CAPTURE_MODULE_GATE
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        for slot in &mut self.mdls {
+            *slot = None;
+        }
+    }
+}
+
+struct CustomModuleStore(HashMap<String, Arc<cudarc::driver::CudaModule>>);
+
+impl Drop for CustomModuleStore {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let _gate = CUDA_CAPTURE_MODULE_GATE
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            self.0.clear();
+        }
+    }
 }
 
 #[cfg(feature = "sycl")]
@@ -115,7 +173,7 @@ pub struct CudaDevice {
     peer_access: Arc<Mutex<Vec<(Weak<cudarc::driver::CudaContext>, bool)>>>,
     context: Arc<cudarc::driver::CudaContext>,
     modules: Arc<std::sync::RwLock<ModuleStore>>,
-    custom_modules: Arc<std::sync::RwLock<HashMap<String, Arc<cudarc::driver::CudaModule>>>>,
+    custom_modules: Arc<std::sync::RwLock<CustomModuleStore>>,
     stream: Arc<cudarc::driver::CudaStream>,
     transfer_stream: Arc<Mutex<Option<Arc<cudarc::driver::CudaStream>>>>,
     pub(crate) blas: Arc<cudarc::cublas::CudaBlas>,
@@ -130,19 +188,57 @@ impl std::fmt::Debug for CudaDevice {
 }
 
 impl CudaDevice {
+    fn active_stream(&self) -> Arc<cudarc::driver::CudaStream> {
+        CUDA_GRAPH_CAPTURE_OVERRIDE.with(|slot| {
+            if let Some((id, stream, _)) = slot.borrow().as_ref() {
+                if *id == self.id {
+                    return stream.clone();
+                }
+            }
+            self.stream.clone()
+        })
+    }
+
+    pub fn push_capture_stream(
+        &self,
+        stream: Arc<cudarc::driver::CudaStream>,
+        blas: Arc<cudarc::cublas::CudaBlas>,
+    ) -> CudaCaptureStreamGuard {
+        let prev = CUDA_GRAPH_CAPTURE_OVERRIDE
+            .with(|slot| slot.borrow_mut().replace((self.id, stream, blas)));
+        CudaCaptureStreamGuard { prev }
+    }
+
+    /// Block cold CUDA module/library loads (`cuModuleLoadData`, `cublasCreate`,
+    /// `curandCreate`) on the shared primary context while a CUDA Graph is capturing.
+    pub fn acquire_capture_gate(&self) -> std::sync::RwLockWriteGuard<'static, ()> {
+        CUDA_CAPTURE_MODULE_GATE
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn new_cublas_for_stream(
+        stream: Arc<cudarc::driver::CudaStream>,
+    ) -> Result<Arc<cudarc::cublas::CudaBlas>> {
+        let _gate = CUDA_CAPTURE_MODULE_GATE
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        Ok(Arc::new(cudarc::cublas::CudaBlas::new(stream).w()?))
+    }
+
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn alloc<T: cudarc::driver::DeviceRepr>(
         &self,
         len: usize,
     ) -> Result<cudarc::driver::CudaSlice<T>> {
-        self.stream.alloc::<T>(len).w()
+        self.active_stream().alloc::<T>(len).w()
     }
 
     pub fn alloc_zeros<T: cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZeroBits>(
         &self,
         len: usize,
     ) -> Result<cudarc::driver::CudaSlice<T>> {
-        self.stream.alloc_zeros::<T>(len).w()
+        self.active_stream().alloc_zeros::<T>(len).w()
     }
 
     pub fn enable_cuda_graph_htod_cache(&self) -> CudaGraphHtodCacheGuard {
@@ -162,7 +258,7 @@ impl CudaDevice {
         if cuda_graph_htod_cache_enabled() && !src.is_empty() {
             return self.memcpy_htod_capture_cached(src, dst);
         }
-        self.stream.memcpy_htod(src, dst).w()
+        self.active_stream().memcpy_htod(src, dst).w()
     }
 
     pub fn clone_dtoh<T: cudarc::driver::DeviceRepr, Src: cudarc::driver::DevicePtr<T>>(
@@ -170,7 +266,7 @@ impl CudaDevice {
         src: &Src,
     ) -> Result<Vec<T>> {
         self.check_capture_copy("clone_dtoh")?;
-        self.stream.clone_dtoh(src).w()
+        self.active_stream().clone_dtoh(src).w()
     }
 
     pub fn memcpy_dtod<
@@ -182,7 +278,7 @@ impl CudaDevice {
         src: &Src,
         dst: &mut Dst,
     ) -> Result<()> {
-        self.stream.memcpy_dtod(src, dst).w()
+        self.active_stream().memcpy_dtod(src, dst).w()
     }
 
     pub fn memcpy_dtoh<
@@ -195,7 +291,7 @@ impl CudaDevice {
         dst: &mut Dst,
     ) -> Result<()> {
         self.check_capture_copy("memcpy_dtoh")?;
-        self.stream.memcpy_dtoh(src, dst).w()
+        self.active_stream().memcpy_dtoh(src, dst).w()
     }
 
     pub fn clone_htod<
@@ -208,7 +304,7 @@ impl CudaDevice {
         if cuda_graph_htod_cache_enabled() && !src.is_empty() {
             return self.clone_htod_capture_cached(src);
         }
-        self.stream.clone_htod(src).w()
+        self.active_stream().clone_htod(src).w()
     }
 
     fn check_capture_copy(&self, op: &str) -> Result<()> {
@@ -234,10 +330,11 @@ impl CudaDevice {
         dst: &mut Dst,
     ) -> Result<()> {
         assert!(dst.len() >= src.len());
-        if let Some(cached) = self.cached_htod_slice(src)? {
-            return self.stream.memcpy_dtod(&cached, dst).w();
+        let stream = self.active_stream();
+        if let Some(cached) = self.cached_htod_slice(&stream, src)? {
+            return stream.memcpy_dtod(&cached, dst).w();
         }
-        self.stream.memcpy_htod(src, dst).w()
+        stream.memcpy_htod(src, dst).w()
     }
 
     fn clone_htod_capture_cached<
@@ -247,10 +344,11 @@ impl CudaDevice {
         &self,
         src: &Src,
     ) -> Result<cudarc::driver::CudaSlice<T>> {
-        if let Some(cached) = self.cached_htod_slice(src)? {
+        let stream = self.active_stream();
+        if let Some(cached) = self.cached_htod_slice(&stream, src)? {
             return Ok(cached);
         }
-        self.stream.clone_htod(src).w()
+        stream.clone_htod(src).w()
     }
 
     fn cached_htod_slice<
@@ -258,9 +356,10 @@ impl CudaDevice {
         Src: cudarc::driver::HostSlice<T> + ?Sized,
     >(
         &self,
+        stream: &Arc<cudarc::driver::CudaStream>,
         src: &Src,
     ) -> Result<Option<cudarc::driver::CudaSlice<T>>> {
-        let (src_slice, _sync) = unsafe { src.stream_synced_slice(&self.stream) };
+        let (src_slice, _sync) = unsafe { src.stream_synced_slice(stream) };
         let byte_len = std::mem::size_of_val(src_slice);
         if byte_len > CUDA_GRAPH_HTOD_CACHE_MAX_BYTES {
             if self.cuda_graph_capture_active() {
@@ -272,7 +371,7 @@ impl CudaDevice {
         let bytes =
             unsafe { std::slice::from_raw_parts(src_slice.as_ptr().cast::<u8>(), byte_len) }
                 .to_vec();
-        let key = (self.id, TypeId::of::<T>(), bytes);
+        let key = (self.id, stream.cu_stream() as usize, TypeId::of::<T>(), bytes);
         if let Some(cached) = CUDA_GRAPH_HTOD_CACHE.with(|cache| {
             cache.borrow().get(&key).and_then(|cached| {
                 cached
@@ -286,7 +385,7 @@ impl CudaDevice {
             crate::bail!("CUDA graph capture missing cached host data");
         }
 
-        let cached = self.stream.clone_htod(src).w()?;
+        let cached = stream.clone_htod(src).w()?;
         CUDA_GRAPH_HTOD_CACHE.with(|cache| {
             cache.borrow_mut().insert(key, Box::new(cached.clone()));
         });
@@ -295,7 +394,7 @@ impl CudaDevice {
 
     fn cuda_graph_capture_active(&self) -> bool {
         matches!(
-            self.stream.capture_status(),
+            self.active_stream().capture_status(),
             Ok(status) if status != cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
         )
     }
@@ -342,7 +441,7 @@ impl CudaFunc {
 
 impl CudaDevice {
     pub fn cuda_stream(&self) -> Arc<cudarc::driver::CudaStream> {
-        self.stream.clone()
+        self.active_stream()
     }
 
     #[cfg(feature = "sycl")]
@@ -452,7 +551,10 @@ impl CudaDevice {
         if let Some(stream) = stream.as_ref() {
             return Ok(stream.clone());
         }
-        let created = self.context.new_stream().w()?;
+        // Fork from `self.stream` rather than `context.new_stream()` so creating
+        // the background upload stream never calls `cuCtxSynchronize()` against
+        // another stream's active CUDA Graph capture.
+        let created = self.stream.fork().w()?;
         *stream = Some(created.clone());
         Ok(created)
     }
@@ -495,11 +597,14 @@ impl CudaDevice {
             ..Default::default()
         };
         let ptx = cudarc::nvrtc::safe::compile_ptx_with_opts(cuda_code, opts).w()?;
+        let _gate = CUDA_CAPTURE_MODULE_GATE
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let module = self.context.load_module(ptx).w()?;
         let func = module.load_function(func_name).w()?;
         Ok(CudaFunc {
             func,
-            stream: self.stream.clone(),
+            stream: self.active_stream(),
         })
     }
 
@@ -514,21 +619,32 @@ impl CudaDevice {
         ptx: &str,
     ) -> Result<CudaFunc> {
         let ms = self.custom_modules.read().unwrap();
-        if let Some(mdl) = ms.get(module_name).as_ref() {
+        if let Some(mdl) = ms.0.get(module_name).as_ref() {
             let func = mdl.load_function(fn_name).w()?;
             return Ok(CudaFunc {
                 func,
-                stream: self.stream.clone(),
+                stream: self.active_stream(),
             });
         }
         drop(ms);
+        if self.cuda_graph_capture_active() {
+            crate::bail!("cannot load CUDA module '{module_name}' during CUDA graph capture");
+        }
+        let _gate = CUDA_CAPTURE_MODULE_GATE
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let mut ms = self.custom_modules.write().unwrap();
-        let cuda_module = self.context.load_module(ptx.into()).w()?;
-        ms.insert(module_name.to_string(), cuda_module.clone());
+        let cuda_module = if let Some(mdl) = ms.0.get(module_name) {
+            mdl.clone()
+        } else {
+            let mdl = self.context.load_module(ptx.into()).w()?;
+            ms.0.insert(module_name.to_string(), mdl.clone());
+            mdl
+        };
         let func = cuda_module.load_function(fn_name).w()?;
         Ok(CudaFunc {
             func,
-            stream: self.stream.clone(),
+            stream: self.active_stream(),
         })
     }
 
@@ -538,22 +654,40 @@ impl CudaDevice {
             let func = mdl.load_function(fn_name).w()?;
             return Ok(CudaFunc {
                 func,
-                stream: self.stream.clone(),
+                stream: self.active_stream(),
             });
         }
         drop(ms);
+        if self.cuda_graph_capture_active() {
+            crate::bail!("cannot load CUDA module '{}' during CUDA graph capture", mdl.index());
+        }
+        let _gate = CUDA_CAPTURE_MODULE_GATE
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let mut ms = self.modules.write().unwrap();
-        let cuda_module = self.context.load_module(mdl.ptx().into()).w()?;
-        ms.mdls[mdl.index()] = Some(cuda_module.clone());
+        let cuda_module = if let Some(existing) = ms.mdls[mdl.index()].as_ref() {
+            existing.clone()
+        } else {
+            let loaded = self.context.load_module(mdl.ptx().into()).w()?;
+            ms.mdls[mdl.index()] = Some(loaded.clone());
+            loaded
+        };
         let func = cuda_module.load_function(fn_name).w()?;
         Ok(CudaFunc {
             func,
-            stream: self.stream.clone(),
+            stream: self.active_stream(),
         })
     }
 
     pub fn cublas_handle(&self) -> Arc<cudarc::cublas::CudaBlas> {
-        self.blas.clone()
+        CUDA_GRAPH_CAPTURE_OVERRIDE.with(|slot| {
+            if let Some((id, _, blas)) = slot.borrow().as_ref() {
+                if *id == self.id {
+                    return blas.clone();
+                }
+            }
+            self.blas.clone()
+        })
     }
 }
 
@@ -591,7 +725,13 @@ impl CudaDevice {
     pub fn new_with_stream(ordinal: usize) -> Result<Self> {
         require_libraries()?;
         let context = cudarc::driver::CudaContext::new(ordinal).w()?;
+        // The fresh context handle has submitted no work yet; temporarily
+        // disable event tracking around `new_stream()` so cudarc skips
+        // `cuCtxSynchronize()`, which collides with concurrent graph captures
+        // on the shared primary context.
+        unsafe { context.disable_event_tracking() };
         let stream = context.new_stream().w()?;
+        unsafe { context.enable_event_tracking() };
         Self::from_context_and_stream(context, stream)
     }
 
@@ -599,6 +739,9 @@ impl CudaDevice {
         context: Arc<cudarc::driver::CudaContext>,
         stream: Arc<cudarc::driver::CudaStream>,
     ) -> Result<Self> {
+        let _gate = CUDA_CAPTURE_MODULE_GATE
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let blas = cudarc::cublas::CudaBlas::new(stream.clone()).w()?;
         let curand = cudarc::curand::CudaRng::new(299792458, stream.clone()).w()?;
         let module_store = ModuleStore {
@@ -613,9 +756,9 @@ impl CudaDevice {
             stream,
             transfer_stream: Arc::new(Mutex::new(None)),
             blas: Arc::new(blas),
-            curand: Arc::new(Mutex::new(CudaRng(curand))),
+            curand: Arc::new(Mutex::new(CudaRng(Some(curand)))),
             modules: Arc::new(std::sync::RwLock::new(module_store)),
-            custom_modules: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            custom_modules: Arc::new(std::sync::RwLock::new(CustomModuleStore(HashMap::new()))),
             seed_value: Arc::new(RwLock::new(299792458)),
         })
     }
@@ -634,8 +777,11 @@ impl BackendDevice for CudaDevice {
     fn set_seed(&self, seed: u64) -> Result<()> {
         // We do not call set_seed but instead create a new curand object. This ensures that the
         // state will be identical and the same random numbers will be generated.
+        let _gate = CUDA_CAPTURE_MODULE_GATE
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         let mut curand = self.curand.lock().unwrap();
-        curand.0 = cudarc::curand::CudaRng::new(seed, self.stream.clone()).w()?;
+        curand.0 = Some(cudarc::curand::CudaRng::new(seed, self.stream.clone()).w()?);
         *self.seed_value.write().unwrap() = seed;
         Ok(())
     }
@@ -728,12 +874,12 @@ impl BackendDevice for CudaDevice {
             .w()?,
             DType::F32 => {
                 let mut data = unsafe { self.alloc::<f32>(elem_count)? };
-                curand.0.fill_with_uniform(&mut data).w()?;
+                curand.0.as_ref().unwrap().fill_with_uniform(&mut data).w()?;
                 CudaStorageSlice::F32(data)
             }
             DType::F64 => {
                 let mut data = unsafe { self.alloc::<f64>(elem_count)? };
-                curand.0.fill_with_uniform(&mut data).w()?;
+                curand.0.as_ref().unwrap().fill_with_uniform(&mut data).w()?;
                 CudaStorageSlice::F64(data)
             }
             DType::F8E4M3 | DType::F6E2M3 | DType::F6E3M2 | DType::F4 | DType::F8E8M0 => {
@@ -785,13 +931,15 @@ impl BackendDevice for CudaDevice {
                 let mut data = unsafe { self.alloc::<f32>(elem_count_round)? };
                 curand
                     .0
+                    .as_ref()
+                    .unwrap()
                     .fill_with_normal(&mut data, mean as f32, std as f32)
                     .w()?;
                 CudaStorageSlice::F32(data)
             }
             DType::F64 => {
                 let mut data = unsafe { self.alloc::<f64>(elem_count_round)? };
-                curand.0.fill_with_normal(&mut data, mean, std).w()?;
+                curand.0.as_ref().unwrap().fill_with_normal(&mut data, mean, std).w()?;
                 CudaStorageSlice::F64(data)
             }
             DType::F8E4M3 | DType::F6E2M3 | DType::F6E3M2 | DType::F4 | DType::F8E8M0 => {
@@ -1041,7 +1189,7 @@ impl BackendDevice for CudaDevice {
     }
 
     fn synchronize(&self) -> Result<()> {
-        self.stream.synchronize().map_err(crate::Error::wrap)?;
+        self.active_stream().synchronize().map_err(crate::Error::wrap)?;
         Ok(())
     }
 }
