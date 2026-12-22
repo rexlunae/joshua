@@ -809,14 +809,21 @@ pub fn dispatch_decode_split(
         {
             // Enqueue and read back the device experts on their own thread, so neither
             // a blocking launch nor the read-back holds up the host experts.
-            let (device_outs, host_outs) = std::thread::scope(|scope| {
-                let device = scope.spawn(|| launch().and_then(|outs| read_back(&outs, expert_device)));
-                let host_outs = run_host(Box::new(host));
-                let device_outs = device
-                    .join()
-                    .unwrap_or_else(|_| Err(candle_core::Error::Msg(format!("{arch}: device expert thread panicked"))));
-                (device_outs, host_outs)
+            // One long-lived worker: a thread's exit drains every device
+            // queue (its fault slot is recycled), which a thread per layer
+            // would pay at every MoE block.
+            let device_outs = std::sync::Mutex::new(None);
+            let host_outs = split_device_worker().in_place_scope(|scope| {
+                scope.spawn(|_| {
+                    let outs = launch().and_then(|outs| read_back(&outs, expert_device));
+                    *device_outs.lock().unwrap_or_else(|p| p.into_inner()) = Some(outs);
+                });
+                run_host(Box::new(host))
             });
+            let device_outs = device_outs
+                .into_inner()
+                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(|| Err(candle_core::Error::Msg(format!("{arch}: device expert worker did not run"))));
             let t = std::time::Instant::now();
             (device_outs?, host_outs?, t1, t)
         } else {
@@ -847,6 +854,19 @@ pub fn dispatch_decode_split(
                     .ok_or_else(|| candle_core::Error::Msg(format!("{arch}: missing expert output")))
             })
             .collect()
+    })
+}
+
+/// The single long-lived thread that runs a split decode's device experts
+/// when [`SplitExperts::device_thread`] is set.
+fn split_device_worker() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .thread_name(|_| "joshua-split-device".into())
+            .build()
+            .expect("split device worker")
     })
 }
 
