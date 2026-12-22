@@ -194,6 +194,35 @@ pub fn topk_indices(t: &Tensor, k: usize) -> Result<Tensor> {
         .contiguous()
 }
 
+/// The f32 values of a contiguous CPU tensor, borrowed for `f`; `None` for
+/// any other tensor.
+pub(crate) fn with_cpu_f32<T>(t: &Tensor, f: impl FnOnce(&[f32]) -> T) -> Option<T> {
+    if t.dtype() != DType::F32 || !t.device().is_cpu() || !t.is_contiguous() {
+        return None;
+    }
+    let (storage, layout) = t.storage_and_layout();
+    let candle_core::Storage::Cpu(candle_core::CpuStorage::F32(v)) = &*storage else {
+        return None;
+    };
+    let start = layout.start_offset();
+    Some(f(&v[start..start + layout.shape().elem_count()]))
+}
+
+/// Router logits `x2[n_tokens, h] · gate_t[h, n_expert]`. A decode row on the
+/// CPU takes [`crate::simd::vecmat_f32`], which returns the same bits as the
+/// plain matmul.
+pub fn router_logits(x2: &Tensor, gate_t: &Tensor) -> Result<Tensor> {
+    let (rows, h) = x2.dims2()?;
+    let (k, n) = gate_t.dims2()?;
+    if rows == 1 && h == k {
+        let y = with_cpu_f32(x2, |x| with_cpu_f32(gate_t, |g| crate::simd::vecmat_f32(x, g, n)));
+        if let Some(Some(Some(y))) = y {
+            return Tensor::from_vec(y, (1, n), x2.device());
+        }
+    }
+    x2.matmul(gate_t)
+}
+
 /// Numerically stable `log(1 + exp(x))`.
 pub fn softplus(x: &Tensor) -> Result<Tensor> {
     let e = x.abs()?.neg()?.exp()?;
@@ -2013,6 +2042,26 @@ mod tests {
         let kept = cached_routes(&[1, 2], &[2.0, 1.0], |e| e == 1);
         assert_eq!(kept, vec![(1, 3.0)]);
         assert!(cached_routes(&[1, 2], &[0.6, 0.4], |_| false).is_empty());
+    }
+
+    #[test]
+    fn router_logits_match_matmul_bitwise() -> Result<()> {
+        let dev = Device::Cpu;
+        // Whole column blocks, a partial last block, and both sides of the
+        // serial / threaded cut.
+        for (h, n) in [(32, 5), (96, 64), (128, 100), (2048, 256), (1536, 160)] {
+            let gate = Tensor::randn(0f32, 1f32, (h, n), &dev)?;
+            for rows in [1usize, 3] {
+                let x = Tensor::randn(0f32, 1f32, (rows, h), &dev)?;
+                let bits = |t: Tensor| -> Result<Vec<u32>> {
+                    Ok(t.flatten_all()?.to_vec1::<f32>()?.into_iter().map(f32::to_bits).collect())
+                };
+                let got = router_logits(&x, &gate)?;
+                assert_eq!(got.dims(), [rows, n]);
+                assert_eq!(bits(got)?, bits(x.matmul(&gate)?)?, "h={h} n={n} rows={rows}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

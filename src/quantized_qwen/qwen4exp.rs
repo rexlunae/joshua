@@ -117,6 +117,7 @@ impl HyperMix {
     /// `[1, t, n]`, plus the pre-scaled scatter logits `[1, t, hc]` (already
     /// divided by `hc`, matching llama.cpp `build_hc_mix`) for [`Self::combine`].
     pub(super) fn mix(&self, res: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
+        let _p = super::prof::Phase::start(super::prof::Slot::Mix);
         let (b, t, wide) = res.dims3()?;
         let n = wide / self.hc;
         #[cfg(feature = "cuda")]
@@ -148,9 +149,11 @@ impl HyperMix {
             }
         };
         let gate = self.up.forward(&lo)?;
-        let mixed = (xn * sigmoid(&gate)?)?
-            .reshape((b, t, self.hc, n))?
-            .mean(2)?;
+        let open = sigmoid(&gate)?;
+        let mixed = match gated_mean_row(&xn, &open, self.hc, n) {
+            Some(row) => Tensor::from_vec(row, (b, t, n), res.device())?,
+            None => (xn * open)?.reshape((b, t, self.hc, n))?.mean(2)?,
+        };
         Ok((mixed, inject))
     }
 
@@ -158,6 +161,7 @@ impl HyperMix {
     /// scaled per stream by `2·sigmoid(inject)` (`inject` is already scaled by
     /// `1/hc` in [`Self::mix`]) — a zero injection is a plain residual add.
     pub(super) fn combine(&self, res: &Tensor, out: &Tensor, inject: &Tensor) -> Result<Tensor> {
+        let _p = super::prof::Phase::start(super::prof::Slot::Mix);
         let (b, t, wide) = res.dims3()?;
         let n = wide / self.hc;
         #[cfg(feature = "cuda")]
@@ -211,6 +215,34 @@ impl HyperMix {
         )?; // [b*t, n]
         Ok(Some((mixed.reshape((b, t, n))?, inject)))
     }
+}
+
+/// The mean over `hc` streams of `x · gate` for one host row (`[1, 1, hc·n]`
+/// each). Same operations in the same order as `(x * gate).mean(streams)`,
+/// so the same bits, walking each stream once. `None` for more than one row
+/// or tensors that are not contiguous host f32.
+fn gated_mean_row(x: &Tensor, gate: &Tensor, hc: usize, n: usize) -> Option<Vec<f32>> {
+    use crate::moe::with_cpu_f32;
+    if n == 0 || x.elem_count() != hc * n || gate.elem_count() != hc * n {
+        return None;
+    }
+    with_cpu_f32(x, |x| {
+        with_cpu_f32(gate, |gate| {
+            let mut sum = vec![0f32; n];
+            for (x, gate) in x.chunks_exact(n).zip(gate.chunks_exact(n)) {
+                for ((s, &x), &g) in sum.iter_mut().zip(x).zip(gate) {
+                    *s += x * g;
+                }
+            }
+            // `mean` scales through an affine op, `v * scale + 0`.
+            let scale = (1f64 / hc as f64) as f32;
+            for s in &mut sum {
+                *s = *s * scale + 0.0;
+            }
+            sum
+        })
+    })
+    .flatten()
 }
 
 // ─── PLE n-gram hash embeddings ──────────────────────────────────────────────
@@ -1289,6 +1321,24 @@ mod tests {
                 want_c.flatten_all()?.to_vec1::<f32>()?,
                 "combine n={n}"
             );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod host_row_tests {
+    use super::*;
+
+    #[test]
+    fn gated_mean_row_matches_the_tensor_path_bitwise() -> Result<()> {
+        let dev = Device::Cpu;
+        for (hc, n) in [(4usize, 33usize), (3, 64), (1, 8)] {
+            let x = Tensor::randn(0f32, 1f32, (1, 1, hc * n), &dev)?;
+            let gate = sigmoid(&Tensor::randn(0f32, 1f32, (1, 1, hc * n), &dev)?)?;
+            let want = (&x * &gate)?.reshape((1, 1, hc, n))?.mean(2)?;
+            let got = gated_mean_row(&x, &gate, hc, n).expect("host f32");
+            assert_eq!(got, want.flatten_all()?.to_vec1::<f32>()?, "hc={hc} n={n}");
         }
         Ok(())
     }

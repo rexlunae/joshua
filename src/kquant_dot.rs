@@ -1750,6 +1750,61 @@ unsafe fn fused_row_q5k(
 // constant-8 / tail prefill loop (8 `zmm` accumulators, zero stack spills).
 // Every output runs the exact same 16-lane FMA chain in ascending block order.
 
+/// Rows [`decode_rows_interleaved`] advances together.
+#[cfg(target_arch = "x86_64")]
+const DECODE_ROWS: usize = 4;
+
+/// Hint every cache line of `*block` into L1. The hardware streamer follows
+/// one sequential walk per page, which interleaved rows are not.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn prefetch_block<B>(block: *const B) {
+    use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+    for line in (0..std::mem::size_of::<B>()).step_by(64) {
+        // SAFETY: a prefetch hint never faults, whatever the address.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(block.cast::<i8>().wrapping_add(line)) };
+    }
+}
+
+/// The `m == 1` row loop of the AVX-512 k-quant kernels. `$body` adds block
+/// `$b` of row `$row` to the accumulator `$acc`.
+///
+/// One row is a single chain of dependent FMAs, so on its own it runs at one
+/// vector per FMA *latency*. Advancing [`DECODE_ROWS`] rows a block at a time
+/// lets their independent chains overlap. Each row keeps its own accumulator
+/// and visits its blocks in the same order, so every output is bit-identical
+/// to the one-row loop.
+#[cfg(target_arch = "x86_64")]
+macro_rules! decode_rows_interleaved {
+    ($rows:expr, $dst:expr, |$row:ident, $b:ident, $acc:ident| $body:block, $bpr:expr, $n_blocks:expr) => {{
+        let rows: std::ops::Range<usize> = $rows;
+        assert!(rows.is_empty() || rows.end * $bpr <= $n_blocks);
+        let mut first = rows.start;
+        while first + DECODE_ROWS <= rows.end {
+            let mut accs = [_mm512_setzero_ps(); DECODE_ROWS];
+            for $b in 0..$bpr {
+                for (r, slot) in accs.iter_mut().enumerate() {
+                    let $row = first + r;
+                    let mut $acc = *slot;
+                    $body
+                    *slot = $acc;
+                }
+            }
+            for (r, &acc) in accs.iter().enumerate() {
+                $dst.write(first + r, crate::simd::hsum512(acc));
+            }
+            first += DECODE_ROWS;
+        }
+        for $row in first..rows.end {
+            let mut $acc = _mm512_setzero_ps();
+            for $b in 0..$bpr {
+                $body
+            }
+            $dst.write($row, crate::simd::hsum512($acc));
+        }
+    }};
+}
+
 /// Dedicated `m == 1` decode kernel for Q8_0 on AVX-512 (zero spill frame).
 ///
 /// # Safety
@@ -1969,37 +2024,34 @@ unsafe fn fused_decode_q4k_avx512(
     use std::arch::x86_64::*;
     let mf = _mm256_set1_epi8(0x0F);
     let x_ptr = lhs.as_ptr();
-    for row in rows {
-        let row_blocks = &blocks[row * bpr..(row + 1) * bpr];
-        let mut acc = _mm512_setzero_ps();
-        for (b, block) in row_blocks.iter().enumerate() {
-            let d = crate::simd::f16_to_f32_f16c(block.d);
-            let dmin = crate::simd::f16_to_f32_f16c(block.dmin);
-            let (sc, mn) = q4k_scales_mins(&block.scales);
-            let base = b * QK_K;
-            for c in 0..4usize {
-                let x = _mm256_loadu_si256(block.qs.as_ptr().add(c * 32) as *const __m256i);
-                let lo = _mm256_and_si256(x, mf);
-                let hi = _mm256_and_si256(_mm256_srli_epi16(x, 4), mf);
+    decode_rows_interleaved!(rows, dst, |row, b, acc| {
+        let block = blocks.get_unchecked(row * bpr + b);
+        prefetch_block(blocks.as_ptr().wrapping_add((row + DECODE_ROWS) * bpr + b));
+        let d = crate::simd::f16_to_f32_f16c(block.d);
+        let dmin = crate::simd::f16_to_f32_f16c(block.dmin);
+        let (sc, mn) = q4k_scales_mins(&block.scales);
+        let base = b * QK_K;
+        for c in 0..4usize {
+            let x = _mm256_loadu_si256(block.qs.as_ptr().add(c * 32) as *const __m256i);
+            let lo = _mm256_and_si256(x, mf);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(x, 4), mf);
 
-                let d0 = _mm512_set1_ps(d * sc[2 * c] as f32);
-                let m0v = _mm512_set1_ps(dmin * mn[2 * c] as f32);
-                let w0 = _mm512_fmsub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_castsi256_si128(lo))), d0, m0v);
-                let w1 = _mm512_fmsub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_extracti128_si256(lo, 1))), d0, m0v);
-                let p0 = x_ptr.add(base + 64 * c);
-                acc = _mm512_fmadd_ps(_mm512_loadu_ps(p0), w0, acc);
-                acc = _mm512_fmadd_ps(_mm512_loadu_ps(p0.add(16)), w1, acc);
+            let d0 = _mm512_set1_ps(d * sc[2 * c] as f32);
+            let m0v = _mm512_set1_ps(dmin * mn[2 * c] as f32);
+            let w0 = _mm512_fmsub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_castsi256_si128(lo))), d0, m0v);
+            let w1 = _mm512_fmsub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_extracti128_si256(lo, 1))), d0, m0v);
+            let p0 = x_ptr.add(base + 64 * c);
+            acc = _mm512_fmadd_ps(_mm512_loadu_ps(p0), w0, acc);
+            acc = _mm512_fmadd_ps(_mm512_loadu_ps(p0.add(16)), w1, acc);
 
-                let d1 = _mm512_set1_ps(d * sc[2 * c + 1] as f32);
-                let m1v = _mm512_set1_ps(dmin * mn[2 * c + 1] as f32);
-                let w2 = _mm512_fmsub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_castsi256_si128(hi))), d1, m1v);
-                let w3 = _mm512_fmsub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_extracti128_si256(hi, 1))), d1, m1v);
-                acc = _mm512_fmadd_ps(_mm512_loadu_ps(p0.add(32)), w2, acc);
-                acc = _mm512_fmadd_ps(_mm512_loadu_ps(p0.add(48)), w3, acc);
-            }
+            let d1 = _mm512_set1_ps(d * sc[2 * c + 1] as f32);
+            let m1v = _mm512_set1_ps(dmin * mn[2 * c + 1] as f32);
+            let w2 = _mm512_fmsub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_castsi256_si128(hi))), d1, m1v);
+            let w3 = _mm512_fmsub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_extracti128_si256(hi, 1))), d1, m1v);
+            acc = _mm512_fmadd_ps(_mm512_loadu_ps(p0.add(32)), w2, acc);
+            acc = _mm512_fmadd_ps(_mm512_loadu_ps(p0.add(48)), w3, acc);
         }
-        dst.write(row, crate::simd::hsum512(acc));
-    }
+    }, bpr, blocks.len());
 }
 
 /// # Safety
@@ -2091,56 +2143,53 @@ unsafe fn fused_decode_q6k_avx512(
     let m2 = _mm256_set1_epi8(3);
     let bias8 = _mm256_set1_epi8(32);
     let x_ptr = lhs.as_ptr();
-    for row in rows {
-        let row_blocks = &blocks[row * bpr..(row + 1) * bpr];
-        let mut acc = _mm512_setzero_ps();
-        for (b, block) in row_blocks.iter().enumerate() {
-            let d = crate::simd::f16_to_f32_f16c(block.d);
-            let base = b * QK_K;
-            for sg in 0..2usize {
-                let ql0 = _mm256_loadu_si256(block.ql.as_ptr().add(sg * 64) as *const __m256i);
-                let ql1 = _mm256_loadu_si256(block.ql.as_ptr().add(sg * 64 + 32) as *const __m256i);
-                let qh = _mm256_loadu_si256(block.qh.as_ptr().add(sg * 32) as *const __m256i);
-                let qv = [
-                    _mm256_sub_epi8(
-                        _mm256_or_si256(_mm256_and_si256(ql0, m4), _mm256_slli_epi16(_mm256_and_si256(qh, m2), 4)),
-                        bias8,
+    decode_rows_interleaved!(rows, dst, |row, b, acc| {
+        let block = blocks.get_unchecked(row * bpr + b);
+        prefetch_block(blocks.as_ptr().wrapping_add((row + DECODE_ROWS) * bpr + b));
+        let d = crate::simd::f16_to_f32_f16c(block.d);
+        let base = b * QK_K;
+        for sg in 0..2usize {
+            let ql0 = _mm256_loadu_si256(block.ql.as_ptr().add(sg * 64) as *const __m256i);
+            let ql1 = _mm256_loadu_si256(block.ql.as_ptr().add(sg * 64 + 32) as *const __m256i);
+            let qh = _mm256_loadu_si256(block.qh.as_ptr().add(sg * 32) as *const __m256i);
+            let qv = [
+                _mm256_sub_epi8(
+                    _mm256_or_si256(_mm256_and_si256(ql0, m4), _mm256_slli_epi16(_mm256_and_si256(qh, m2), 4)),
+                    bias8,
+                ),
+                _mm256_sub_epi8(
+                    _mm256_or_si256(
+                        _mm256_and_si256(ql1, m4),
+                        _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh, 2), m2), 4),
                     ),
-                    _mm256_sub_epi8(
-                        _mm256_or_si256(
-                            _mm256_and_si256(ql1, m4),
-                            _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh, 2), m2), 4),
-                        ),
-                        bias8,
+                    bias8,
+                ),
+                _mm256_sub_epi8(
+                    _mm256_or_si256(
+                        _mm256_and_si256(_mm256_srli_epi16(ql0, 4), m4),
+                        _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh, 4), m2), 4),
                     ),
-                    _mm256_sub_epi8(
-                        _mm256_or_si256(
-                            _mm256_and_si256(_mm256_srli_epi16(ql0, 4), m4),
-                            _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh, 4), m2), 4),
-                        ),
-                        bias8,
+                    bias8,
+                ),
+                _mm256_sub_epi8(
+                    _mm256_or_si256(
+                        _mm256_and_si256(_mm256_srli_epi16(ql1, 4), m4),
+                        _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh, 6), m2), 4),
                     ),
-                    _mm256_sub_epi8(
-                        _mm256_or_si256(
-                            _mm256_and_si256(_mm256_srli_epi16(ql1, 4), m4),
-                            _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh, 6), m2), 4),
-                        ),
-                        bias8,
-                    ),
-                ];
-                for (j, &q) in qv.iter().enumerate() {
-                    let s0 = _mm512_set1_ps(d * block.scales[sg * 8 + 2 * j] as f32);
-                    let s1 = _mm512_set1_ps(d * block.scales[sg * 8 + 2 * j + 1] as f32);
-                    let w0 = _mm512_mul_ps(s0, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(q))));
-                    let w1 = _mm512_mul_ps(s1, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(q, 1))));
-                    let p = x_ptr.add(base + sg * 128 + 32 * j);
-                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(p), w0, acc);
-                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(p.add(16)), w1, acc);
-                }
+                    bias8,
+                ),
+            ];
+            for (j, &q) in qv.iter().enumerate() {
+                let s0 = _mm512_set1_ps(d * block.scales[sg * 8 + 2 * j] as f32);
+                let s1 = _mm512_set1_ps(d * block.scales[sg * 8 + 2 * j + 1] as f32);
+                let w0 = _mm512_mul_ps(s0, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(q))));
+                let w1 = _mm512_mul_ps(s1, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(q, 1))));
+                let p = x_ptr.add(base + sg * 128 + 32 * j);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(p), w0, acc);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(p.add(16)), w1, acc);
             }
         }
-        dst.write(row, crate::simd::hsum512(acc));
-    }
+    }, bpr, blocks.len());
 }
 
 /// Q6_K dequantization follows candle's `(d * scale) * signed_value`,
@@ -2616,6 +2665,38 @@ mod tests {
     use candle_core::quantized::k_quants::{BlockQ2K, BlockQ4K, BlockQ5K, BlockQ8_0, GgmlType};
     use candle_core::quantized::{GgmlDType, QTensor};
     use candle_core::{Device, Tensor};
+
+    /// Interleaving rows must not change a bit: a lone row takes the plain
+    /// loop, so compare each against its value inside a longer range.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn interleaved_decode_rows_match_lone_rows_bitwise() {
+        if !crate::simd::avx512_available() {
+            return;
+        }
+        fn check<B>(dtype: GgmlDType, kernel: DecodeKernelAvx512<B>) {
+            let (k, n) = (768usize, 2 * DECODE_ROWS + 3);
+            let bytes = quantized_block_bytes(n, k, dtype);
+            assert_eq!(bytes.len() % std::mem::size_of::<B>(), 0);
+            let blocks = unsafe {
+                std::slice::from_raw_parts(bytes.as_ptr() as *const B, bytes.len() / std::mem::size_of::<B>())
+            };
+            let x: Vec<f32> = (0..k).map(|i| ((i * 7919) % 1000) as f32 / 333.0 - 1.4).collect();
+            let run = |ranges: &[std::ops::Range<usize>]| -> Vec<u32> {
+                let mut out = vec![0f32; n];
+                let dst = crate::simd::DstPtr::new(&mut out);
+                for r in ranges {
+                    unsafe { kernel(&x, blocks, k / QK_K, r.clone(), &dst) };
+                }
+                out.iter().map(|v| v.to_bits()).collect()
+            };
+            let lone: Vec<_> = (0..n).map(|r| r..r + 1).collect();
+            assert_eq!(run(&[0..n]), run(&lone), "{dtype:?}");
+            assert_eq!(run(&[0..5, 5..n]), run(&lone), "{dtype:?} split");
+        }
+        check::<BlockQ4KRaw>(GgmlDType::Q4K, fused_decode_q4k_avx512);
+        check::<BlockQ6KRaw>(GgmlDType::Q6K, fused_decode_q6k_avx512);
+    }
 
     /// Quantize a random `[n, k]` f32 tensor with `dtype` and return the raw
     /// block bytes (mirrors `quant_matmul`'s test helper).

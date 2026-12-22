@@ -1382,6 +1382,99 @@ unsafe fn axpy_neon(dst: &mut [f32], alpha: f32, x: &[f32]) {
     }
 }
 
+/// Output columns [`vecmat_f32`] keeps in registers at once.
+const VECMAT_COLS: usize = 64;
+
+/// `x[1, k] · mat[k, n]` for one row against a contiguous row-major matrix,
+/// bit-identical to the `gemm` crate's single-row path that `Tensor::matmul`
+/// takes: every output is `x[0]·mat[0][j]` followed by one fused multiply-add
+/// per further `k`, in order. That path runs on one thread and reloads and
+/// stores the whole output row for every `k`; this one holds a block of
+/// outputs in registers across all of `k` and spreads the blocks over the
+/// matmul pool. `None` below the AVX2 / NEON level, where `gemm` does not
+/// fuse.
+pub(crate) fn vecmat_f32(x: &[f32], mat: &[f32], n: usize) -> Option<Vec<f32>> {
+    let k = x.len();
+    if k == 0 || n == 0 || mat.len() != k * n {
+        return None;
+    }
+    let level = simd_level();
+    if level == SimdLevel::Scalar {
+        return None;
+    }
+    let mut out = vec![0f32; n];
+    let dst = DstPtr::new(&mut out);
+    let block = |b: usize| {
+        let cols = b * VECMAT_COLS..((b + 1) * VECMAT_COLS).min(n);
+        // SAFETY: the level was detected on this CPU, `mat` is `k * n`, and
+        // each block writes only its own output columns.
+        unsafe {
+            match level {
+                #[cfg(target_arch = "x86_64")]
+                SimdLevel::Avx512 => vecmat_cols_avx512(x, mat, n, cols, &dst),
+                #[cfg(target_arch = "x86_64")]
+                SimdLevel::Avx2 => vecmat_cols_avx2(x, mat, n, cols, &dst),
+                _ => vecmat_cols(x, mat, n, cols, &dst),
+            }
+        }
+    };
+    let blocks = n.div_ceil(VECMAT_COLS);
+    // Waking the pool costs more than a small product.
+    if blocks == 1 || k * n < 1 << 17 {
+        (0..blocks).for_each(block);
+    } else {
+        use rayon::prelude::*;
+        POOL.install(|| (0..blocks).into_par_iter().for_each(block));
+    }
+    Some(out)
+}
+
+/// One block of [`vecmat_f32`]'s output columns.
+///
+/// # Safety
+/// `mat` holds `x.len() * n` elements, `cols` is a non-empty range within
+/// `0..n` of at most [`VECMAT_COLS`], and no other caller writes `cols`.
+#[inline(always)]
+unsafe fn vecmat_cols(x: &[f32], mat: &[f32], n: usize, cols: Range<usize>, dst: &DstPtr) {
+    let w = cols.len();
+    if w == VECMAT_COLS {
+        let row = |i: usize| -> &[f32; VECMAT_COLS] { &*mat.as_ptr().add(i * n + cols.start).cast() };
+        let mut acc = *row(0);
+        for a in &mut acc {
+            *a *= x[0];
+        }
+        for (i, &xi) in x.iter().enumerate().skip(1) {
+            let r = row(i);
+            for j in 0..VECMAT_COLS {
+                acc[j] = r[j].mul_add(xi, acc[j]);
+            }
+        }
+        for (j, a) in acc.into_iter().enumerate() {
+            dst.write(cols.start + j, a);
+        }
+        return;
+    }
+    for j in cols {
+        let mut a = x[0] * mat[j];
+        for (i, &xi) in x.iter().enumerate().skip(1) {
+            a = mat[i * n + j].mul_add(xi, a);
+        }
+        dst.write(j, a);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma")]
+unsafe fn vecmat_cols_avx512(x: &[f32], mat: &[f32], n: usize, cols: Range<usize>, dst: &DstPtr) {
+    vecmat_cols(x, mat, n, cols, dst)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vecmat_cols_avx2(x: &[f32], mat: &[f32], n: usize, cols: Range<usize>, dst: &DstPtr) {
+    vecmat_cols(x, mat, n, cols, dst)
+}
+
 /// Fused decay + dot step for Gated DeltaNet: for each `j`,
 /// `row[j] *= decay; u[j] += row[j] * ki`.
 pub(crate) fn delta_decay_dot(row: &mut [f32], decay: f32, ki: f32, u: &mut [f32]) {
