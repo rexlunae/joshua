@@ -2727,7 +2727,7 @@ impl Engine {
             requested_placement,
             crate::placement::DeviceProfile {
                 is_cpu: device.is_cpu(),
-                dense_only: device.is_opencl() || device.is_vulkan(),
+                dense_only: device.is_opencl() || device.is_vulkan() || device.is_sycl_cpu(),
                 free_bytes: device_budget,
             },
             dense_device_bytes,

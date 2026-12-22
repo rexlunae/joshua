@@ -374,3 +374,43 @@ fn deepseek4_sycl_cpu_device_skips_auto_vram_cache_and_keeps_explicit_on_cpu() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn qwen3moe_sycl_cpu_device_keeps_auto_experts_on_host_with_cpu_dense() {
+    use joshua::{ComputeBackend, DensePlacement, Engine, EngineOptions, GenerationOptions};
+    let Some(dev) = sycl_or_skip() else { return };
+    if !dev.is_sycl_cpu() {
+        eprintln!("SKIP: SYCL device 0 is a GPU, not a CPU runtime");
+        return;
+    }
+
+    let dir = common::model_dir("sycl-cpu-qwen3moe-placement");
+    common::write_tiny_qwen3moe_gguf(&dir.join("model.gguf"));
+    let cpu = Engine::with_options(
+        &dir,
+        EngineOptions::with_n_ctx(64).backend(ComputeBackend::Cpu),
+    )
+    .unwrap();
+    let sycl_cpu = Engine::with_options(
+        &dir,
+        EngineOptions::with_n_ctx(64)
+            .backend(ComputeBackend::Sycl)
+            .dense_placement(DensePlacement::Cpu),
+    )
+    .unwrap();
+    assert!(sycl_cpu.device().is_sycl_cpu());
+    assert!(sycl_cpu.dense_device().is_cpu());
+    assert!(sycl_cpu.expert_device().is_cpu());
+
+    let gen = GenerationOptions {
+        max_tokens: 4,
+        temperature: 0.,
+        ..Default::default()
+    };
+    let (expected, expected_usage, _, _) = cpu.complete_raw("hello a", &gen).unwrap();
+    let (actual, usage, _, _) = sycl_cpu.complete_raw("hello a", &gen).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(usage.completion_tokens, expected_usage.completion_tokens);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
