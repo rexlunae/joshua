@@ -186,3 +186,113 @@ fn deepseek4_sycl_vram_cache_keeps_mxfp4_experts_on_host() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn deepseek4_sycl_engine_places_vram_cache_on_sycl_with_cpu_dense() {
+    use joshua::{
+        ComputeBackend, DensePlacement, Engine, EngineOptions, ExpertPlacement, GenerationOptions,
+        VramExpertCache,
+    };
+    let Some(_) = sycl_or_skip() else { return };
+    let dir = common::model_dir("sycl-ds4-engine-cache-placement");
+    common::write_tiny_deepseek4_gguf(&dir.join("model.gguf"));
+    let cpu = Engine::with_options(
+        &dir,
+        EngineOptions::with_n_ctx(64).backend(ComputeBackend::Cpu),
+    )
+    .unwrap();
+    let gen = GenerationOptions {
+        max_tokens: 4,
+        temperature: 0.,
+        ..Default::default()
+    };
+    let (expected, expected_usage, _, _) = cpu.complete_raw("hello a", &gen).unwrap();
+
+    // 1. Default Auto/Auto/Auto: never silently builds the cache on CPU.
+    let auto_all = Engine::with_options(
+        &dir,
+        EngineOptions::with_n_ctx(64)
+            .backend(ComputeBackend::Sycl)
+            .dense_placement(DensePlacement::Auto)
+            .expert_placement(ExpertPlacement::Auto),
+    )
+    .unwrap();
+    assert!(auto_all.device().is_sycl());
+    assert!(auto_all.expert_device().is_sycl());
+    assert!(auto_all.device_expert_cache().is_some_and(|b| b > 0));
+    let (actual, usage, _, _) = auto_all.complete_raw("hello a", &gen).unwrap();
+    assert_eq!(actual, expected, "auto/auto/auto greedy mismatch");
+    assert_eq!(usage.completion_tokens, expected_usage.completion_tokens);
+
+    // 2. Dense Cpu + Expert Auto + Cache Auto: dense stays on CPU, cache on SYCL.
+    let cpu_dense_auto = Engine::with_options(
+        &dir,
+        EngineOptions::with_n_ctx(64)
+            .backend(ComputeBackend::Sycl)
+            .dense_placement(DensePlacement::Cpu)
+            .expert_placement(ExpertPlacement::Auto)
+            .vram_expert_cache(VramExpertCache::Auto),
+    )
+    .unwrap();
+    assert!(cpu_dense_auto.dense_device().is_cpu());
+    assert!(cpu_dense_auto.expert_device().is_sycl());
+    assert!(cpu_dense_auto.device_expert_cache().is_some_and(|b| b > 0));
+    let (actual, usage, _, _) = cpu_dense_auto.complete_raw("hello a", &gen).unwrap();
+    assert_eq!(actual, expected, "cpu dense + auto cache greedy mismatch");
+    assert_eq!(usage.completion_tokens, expected_usage.completion_tokens);
+
+    // 3. Dense Cpu + Expert Host + Cache Auto: stays fully on CPU.
+    let cpu_dense_host_auto = Engine::with_options(
+        &dir,
+        EngineOptions::with_n_ctx(64)
+            .backend(ComputeBackend::Sycl)
+            .dense_placement(DensePlacement::Cpu)
+            .expert_placement(ExpertPlacement::Host)
+            .vram_expert_cache(VramExpertCache::Auto),
+    )
+    .unwrap();
+    assert!(cpu_dense_host_auto.dense_device().is_cpu());
+    assert!(cpu_dense_host_auto.expert_device().is_cpu());
+    assert_eq!(cpu_dense_host_auto.device_expert_cache(), None);
+
+    // 4. Dense Cpu + Expert Host + explicit Bytes: cache still runs on SYCL.
+    let cpu_dense_host_fixed = Engine::with_options(
+        &dir,
+        EngineOptions::with_n_ctx(64)
+            .backend(ComputeBackend::Sycl)
+            .dense_placement(DensePlacement::Cpu)
+            .expert_placement(ExpertPlacement::Host)
+            .vram_expert_cache(VramExpertCache::Bytes(3 * SLOT_BYTES)),
+    )
+    .unwrap();
+    assert!(cpu_dense_host_fixed.dense_device().is_cpu());
+    assert!(cpu_dense_host_fixed.expert_device().is_sycl());
+    assert_eq!(
+        cpu_dense_host_fixed.device_expert_cache(),
+        Some(3 * SLOT_BYTES)
+    );
+    let (actual, usage, _, _) = cpu_dense_host_fixed.complete_raw("hello a", &gen).unwrap();
+    assert_eq!(actual, expected, "cpu dense + fixed cache greedy mismatch");
+    assert_eq!(usage.completion_tokens, expected_usage.completion_tokens);
+
+    // 5. Dense Cpu + oversized explicit Bytes: rejected against remaining budget
+    // (2 GiB − 1 GiB headroom − 512 MiB CPU-dense scratch = 0.50 GiB).
+    let oversized = match Engine::with_options(
+        &dir,
+        EngineOptions::with_n_ctx(64)
+            .backend(ComputeBackend::Sycl)
+            .dense_placement(DensePlacement::Cpu)
+            .expert_placement(ExpertPlacement::Host)
+            .device_memory_budget(Some(2 << 30))
+            .vram_expert_cache(VramExpertCache::Bytes(1 << 30)),
+    ) {
+        Err(err) => err.to_string(),
+        Ok(_) => panic!("oversized explicit cache budget must be rejected"),
+    };
+    assert!(
+        oversized.contains("only 0.50 GiB is available"),
+        "expected remaining allowance error, got: {oversized}"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
