@@ -4686,6 +4686,29 @@ impl Engine {
         self.device_expert_cache
     }
 
+    /// Counters of the loaded model's device expert cache and, for a Qwen
+    /// whole-expert cache, the split dispatch's phase timing (diagnostics;
+    /// `None` without a cache or before a weight-sharing model is loaded).
+    pub fn expert_cache_diagnostics(&self) -> Option<serde_json::Value> {
+        let template = self.weights_template.lock().unwrap_or_else(|p| p.into_inner());
+        let model = template.as_ref()?;
+        let report = model.device_expert_cache()?;
+        Some(serde_json::json!({
+            "slots": report.slots,
+            "budget_bytes": report.budget_bytes,
+            "resident": report.resident,
+            "hits": report.stats.hits,
+            "misses": report.stats.misses,
+            "uploads": report.stats.uploads,
+            "evictions": report.stats.evictions,
+            "upload_failures": report.stats.upload_failures,
+            "refused": report.stats.refused,
+            "upload_requests": report.upload_requests,
+            "upload_drops": report.upload_drops,
+            "split_timing": model.split_timing(),
+        }))
+    }
+
     /// Number of sessions currently sharing the loaded weights of a
     /// weight-sharing architecture (the template counts as one), or 0 when
     /// no such template has been loaded.  Diagnostics.

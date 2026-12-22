@@ -1540,17 +1540,22 @@ impl crate::moe::Expert for DeviceExpert {
 /// uploader for a slot in the background.
 #[derive(Clone)]
 struct DeviceCache {
+    // Declared before `pool` and `device` so dropping the cache joins the
+    // worker (releasing backend thread-local kernel pools) before context teardown.
+    device_worker: Option<Arc<crate::moe::SplitDeviceWorker>>,
     pool: Arc<crate::residency::DeviceResidency<DeviceExpert>>,
     /// `None` in tests that fill the pool by hand.
     uploader: Option<Arc<crate::residency::ExpertUploader<DeviceExpert>>>,
     device: Device,
+    /// Phase timing of the split dispatches, shared by every block.
+    timing: Arc<crate::moe::SplitTiming>,
 }
 
 impl DeviceCache {
     /// The resident form of `(layer, e)`. On a miss, fill free space from
     /// actual routes and otherwise admit only hot experts, rather than
     /// streaming every miss over the bus.
-    fn lookup(&self, layer: u32, e: u32) -> Option<Arc<dyn crate::moe::Expert>> {
+    fn lookup(&self, layer: u32, e: u32) -> Option<Arc<dyn crate::moe::Expert + Send + Sync>> {
         if let Some(hit) = self.pool.lookup(layer, e) {
             return Some(hit);
         }
@@ -1620,7 +1625,16 @@ fn attach_device_cache(
         pool.capacity(),
         slot_bytes as f64 / 2f64.powi(20),
     );
-    let cache = DeviceCache { pool: pool.clone(), uploader: Some(uploader), device: device.clone() };
+    let cache = DeviceCache {
+        device_worker: crate::moe::split_device_thread()
+            .then(|| crate::moe::SplitDeviceWorker::spawn().ok())
+            .flatten()
+            .map(Arc::new),
+        pool: pool.clone(),
+        uploader: Some(uploader),
+        device: device.clone(),
+        timing: Default::default(),
+    };
     for layer in layers {
         if let FeedForward::Moe(m) = &mut layer.ffn {
             m.device_cache = Some(cache.clone());
@@ -1843,7 +1857,12 @@ impl Moe {
         n_tokens: usize,
     ) -> Result<(Tensor, Vec<u32>)> {
         let lookup = |e: usize| cache.lookup(self.layer, e as u32);
-        let split = crate::moe::SplitExperts { device: &cache.device, lookup: &lookup };
+        let split = crate::moe::SplitExperts {
+            device: &cache.device,
+            lookup: &lookup,
+            timing: Some(&cache.timing),
+            device_worker: cache.device_worker.as_deref(),
+        };
         if n_tokens > 1 {
             return crate::moe::dispatch_prefill_split(
                 self.arch,
@@ -3178,6 +3197,15 @@ impl ModelWeights {
         ))
     }
 
+    /// Phase timing of the whole-expert cache's split dispatches, when the
+    /// model has that cache.
+    pub(crate) fn split_timing(&self) -> Option<crate::moe::SplitTimingReport> {
+        self.weights().layers.iter().find_map(|l| match &l.ffn {
+            FeedForward::Moe(moe) => moe.device_cache.as_ref().map(|c| c.timing.report()),
+            FeedForward::Dense(_) => None,
+        })
+    }
+
     pub(crate) fn device_expert_cache(&self) -> Option<crate::residency::DeviceCacheReport> {
         self.weights().layers.iter().find_map(|l| match &l.ffn {
             FeedForward::Moe(moe) => {
@@ -3688,7 +3716,7 @@ mod tests {
             2048, 1024, upload,
         ));
         res.acquire(0, 1);
-        moe.device_cache = Some(DeviceCache { pool: res.clone(), uploader: None, device: dev.clone() });
+        moe.device_cache = Some(DeviceCache { device_worker: None, pool: res.clone(), uploader: None, device: dev.clone(), timing: Default::default() });
         let xs = Tensor::randn(0f32, 1f32, (1, 1, 8), &dev)?;
         {
             let _draft = crate::moe::CachedDraftScope::enter();
@@ -3747,9 +3775,11 @@ mod tests {
             arch: moe.arch,
             expert_device: moe.expert_device.clone(),
             device_cache: Some(DeviceCache {
+                device_worker: None,
                 pool: std::sync::Arc::clone(&res),
                 uploader: None,
                 device: dev.clone(),
+                timing: Default::default(),
             }),
         };
         let _ = &res;

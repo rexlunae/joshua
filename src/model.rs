@@ -991,6 +991,14 @@ impl QuantizedModel {
         }
     }
 
+    /// Phase timing of a Qwen whole-expert VRAM cache's split dispatches.
+    pub fn split_timing(&self) -> Option<crate::moe::SplitTimingReport> {
+        match self {
+            Self::Qwen(m) => m.split_timing(),
+            _ => None,
+        }
+    }
+
     /// The Tier-3 SSD staging slab's budget, occupancy and counters
     /// (`deepseek4` when `--ssd-expert-cache` engaged one), for diagnostics.
     pub fn ssd_expert_cache(&self) -> Option<crate::quantized_deepseek4::SsdCacheReport> {
