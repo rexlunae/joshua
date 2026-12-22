@@ -1276,6 +1276,53 @@ impl QMatMul {
         Ok(None)
     }
 
+    /// `xs @ W_g^T` for every weight `ws[g]` in as few launches as the
+    /// backend allows, on backends with a grouped matvec (SYCL): `xs` is one
+    /// `[m, k]` input shared by every weight, or (`shared` false) `G` inputs
+    /// stacked `[G * m, k]`.  The result is `[G * m, n]`, group by group, and
+    /// each group's rows are bitwise what `ws[g].forward` returns for its rows.
+    /// `Ok(None)` when the weights or the input do not fit (another backend,
+    /// mixed dtypes or shapes, too many rows, an older kernel library), so the
+    /// caller runs the weights one by one.
+    pub fn grouped_matvec(ws: &[&QMatMul], xs: &Tensor, shared: bool) -> Result<Option<Tensor>> {
+        #[cfg(feature = "sycl")]
+        {
+            let mut qs = Vec::with_capacity(ws.len());
+            for w in ws {
+                match w {
+                    Self::QTensor(t) => match &t.storage {
+                        QStorage::Sycl(s) => qs.push((s, &t.shape)),
+                        _ => return Ok(None),
+                    },
+                    _ => return Ok(None),
+                }
+            }
+            if qs.is_empty() || !sycl_native() || !matches!(xs.device(), crate::Device::Sycl(_)) {
+                return Ok(None);
+            }
+            let (storage, layout) = xs.storage_and_layout();
+            let crate::Storage::Sycl(x) = &*storage else { return Ok(None) };
+            return match crate::QSyclStorage::fwd_grouped(&qs, x, layout, shared) {
+                Ok(Some((out, shape))) => {
+                    let none = crate::op::BackpropOp::none();
+                    Ok(Some(crate::tensor::from_storage(crate::Storage::Sycl(out), shape, none, false)))
+                }
+                Ok(None) => Ok(None),
+                // An older kernel library without the grouped kernels, or a
+                // launch it refused: the caller's one-by-one path still works.
+                Err(e) => {
+                    sycl_note_fallback("qmatmul_grouped", Some(&e));
+                    Ok(None)
+                }
+            };
+        }
+        #[cfg(not(feature = "sycl"))]
+        {
+            let _ = (ws, xs, shared);
+            Ok(None)
+        }
+    }
+
     pub fn forward_via_f16(&self, xs: &Tensor) -> Result<Tensor> {
         let w = self.dequantize_f16()?;
         let in_dtype = xs.dtype();

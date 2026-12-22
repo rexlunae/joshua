@@ -1451,6 +1451,43 @@ struct Kernels {
     }
 
     }
+    // Grouped decode GEMVs: work-group dim 0 picks one of up to eight weight
+    // matrices of the same shape and type (e.g. the cached experts of one MoE
+    // layer), so G matvecs take one launch.  Each group runs the one-matrix
+    // kernel's code unchanged, so its output is bitwise the separate launch's.
+    // Group g reads X at xbase + g * xstride and writes C from cbase + g * M * N.
+    static const uchar* pick_w(int g, const uchar* w0, const uchar* w1, const uchar* w2, const uchar* w3,
+                               const uchar* w4, const uchar* w5, const uchar* w6, const uchar* w7) {
+        switch (g) {
+            case 0: return w0; case 1: return w1; case 2: return w2; case 3: return w3;
+            case 4: return w4; case 5: return w5; case 6: return w6; default: return w7;
+        }
+    }
+    static uint64_t pick_off(int g, uint64_t o0, uint64_t o1, uint64_t o2, uint64_t o3,
+                             uint64_t o4, uint64_t o5, uint64_t o6, uint64_t o7) {
+        switch (g) {
+            case 0: return o0; case 1: return o1; case 2: return o2; case 3: return o3;
+            case 4: return o4; case 5: return o5; case 6: return o6; default: return o7;
+        }
+    }
+    void k_qgemv_g(const float* X, float* C, int N, int K, int qt, int qk, int bsz, int xbase, int xstride, int cbase, int M,
+                   const uchar* w0, const uchar* w1, const uchar* w2, const uchar* w3,
+                   const uchar* w4, const uchar* w5, const uchar* w6, const uchar* w7,
+                   uint64_t o0, uint64_t o1, uint64_t o2, uint64_t o3,
+                   uint64_t o4, uint64_t o5, uint64_t o6, uint64_t o7) const {
+    int g = item.get_group(0);
+    k_qgemv(X, pick_w(g, w0, w1, w2, w3, w4, w5, w6, w7), C, N, K, qt, qk, bsz,
+            pick_off(g, o0, o1, o2, o3, o4, o5, o6, o7), xbase + g * xstride, cbase + g * M * N, M);
+    }
+    void k_qgemv_mr_g(const float* X, float* C, int N, int K, int qt, int bsz, int xbase, int xstride, int cbase, int M, int cols,
+                      const uchar* w0, const uchar* w1, const uchar* w2, const uchar* w3,
+                      const uchar* w4, const uchar* w5, const uchar* w6, const uchar* w7,
+                      uint64_t o0, uint64_t o1, uint64_t o2, uint64_t o3,
+                      uint64_t o4, uint64_t o5, uint64_t o6, uint64_t o7) const {
+    int g = item.get_group(0);
+    k_qgemv_mr(X, pick_w(g, w0, w1, w2, w3, w4, w5, w6, w7), C, N, K, qt, bsz,
+               pick_off(g, o0, o1, o2, o3, o4, o5, o6, o7), xbase + g * xstride, cbase + g * M * N, M, cols);
+    }
     void k_hgemv(const float* X, const uchar* W, float* C,
              int N, int K, int is_bf16, uint64_t woff, int xoff, int coff, int M) const {
     auto &sh = *reinterpret_cast<float (*)[WG]>(scratch + (0));

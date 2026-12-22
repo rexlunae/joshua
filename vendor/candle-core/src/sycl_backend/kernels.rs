@@ -719,6 +719,49 @@ pub fn run_qgemv(c: &Ctx, dtype: crate::quantized::GgmlDType, x: usize, w: usize
     kn.run(&[n * wg, m], Some(&[wg, 1]))
 }
 
+/// Matrices one grouped launch takes (`k_qgemv_g` / `k_qgemv_mr_g`).
+pub const QGEMV_GROUP_MAX: usize = 8;
+
+/// [`run_qgemv`] over up to [`QGEMV_GROUP_MAX`] block-quantized weights of
+/// the same dtype and `[n, k]` shape, in one launch: group `g` multiplies the
+/// `m` rows of `X` at element `xoff + g * xstride` (`xstride` 0 shares one
+/// input) by `ws[g] = (buffer, byte offset)` into rows `[g * m, (g + 1) * m)`
+/// of `out` past element `coff`.  Each group runs the kernel [`run_qgemv`] would pick for it, so
+/// its rows are bitwise the separate launch's.
+#[allow(clippy::too_many_arguments)]
+pub fn run_qgemv_grouped(c: &Ctx, dtype: crate::quantized::GgmlDType, x: usize, ws: &[(usize, u64)], out: usize, m: usize, n: usize, k: usize, xoff: usize, xstride: usize, coff: usize) -> Result<()> {
+    check_block_k(k, dtype.block_size(), "qgemv_grouped")?;
+    let g = ws.len();
+    if g == 0 || g > QGEMV_GROUP_MAX {
+        crate::bail!("sycl: grouped qgemv takes 1..={QGEMV_GROUP_MAX} matrices, got {g}");
+    }
+    to_i32(coff + g * m * n)?;
+    to_i32(xoff + g.saturating_sub(1) * xstride + m * k)?;
+    let pad = |i: usize| ws.get(i).copied().unwrap_or(ws[0]);
+    let mr = m <= QGEMV_MR_MAX_ROWS && qgemv_multirow(dtype)
+        && !(c.canonical_quantized && matches!(dtype, crate::quantized::GgmlDType::Q4K | crate::quantized::GgmlDType::Q6K));
+    let mut kn = c.kernel(if mr { "k_qgemv_mr_g" } else { "k_qgemv_g" })?;
+    let wg = kn.wg;
+    kn.buf(x)?.buf(out)?.val(to_i32(n)?)?.val(to_i32(k)?)?.val(qtype_code(dtype))?;
+    let cols = qgemv_mr_cols(k, wg);
+    if mr {
+        kn.val(to_i32(dtype.type_size())?)?.val(to_i32(xoff)?)?.val(to_i32(xstride)?)?.val(to_i32(coff)?)?.val(to_i32(m)?)?.val(to_i32(cols)?)?;
+    } else {
+        kn.val(to_i32(dtype.block_size())?)?.val(to_i32(dtype.type_size())?)?.val(to_i32(xoff)?)?.val(to_i32(xstride)?)?.val(to_i32(coff)?)?.val(to_i32(m)?)?;
+    }
+    for i in 0..QGEMV_GROUP_MAX {
+        kn.buf(pad(i).0)?;
+    }
+    for i in 0..QGEMV_GROUP_MAX {
+        kn.val(pad(i).1)?;
+    }
+    if mr {
+        kn.run(&[n.div_ceil(cols) * wg, 1, g], Some(&[wg, 1, 1]))
+    } else {
+        kn.run(&[n * wg, m, g], Some(&[wg, 1, 1]))
+    }
+}
+
 /// `C[m, n] = sum_k X[m, k] * W[n, k]` over f16 / bf16 `W`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_hgemv(c: &Ctx, bf16: bool, x: usize, w: usize, out: usize, m: usize, n: usize, k: usize, woff: u64, xoff: usize) -> Result<()> {

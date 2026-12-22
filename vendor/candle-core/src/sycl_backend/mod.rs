@@ -1339,6 +1339,48 @@ impl QSyclStorage {
         Ok((nan_checked("qmatmul", out), dst_shape))
     }
 
+    /// `x @ W_g^T` for several `[n, k]` weights of one block-quantized dtype
+    /// in one launch per [`kernels::QGEMV_GROUP_MAX`] weights: `x` holds `m`
+    /// rows of `k` (one input shared by every weight) or `G * m` rows (group
+    /// `g` reads rows `[g * m, (g + 1) * m)`), and the result is `[G * m, n]`,
+    /// group by group.  Each group's rows are bitwise what [`Self::fwd`]
+    /// returns for that weight.  `Ok(None)` when the weights or the input do
+    /// not fit the grouped kernels (mixed dtypes or shapes, a dense or
+    /// half-precision weight, more rows than a matvec takes, an input at an
+    /// offset), so the caller runs the weights one by one.
+    pub fn fwd_grouped(ws: &[(&QSyclStorage, &Shape)], x: &SyclStorage, layout: &Layout, shared: bool) -> Result<Option<(SyclStorage, Shape)>> {
+        let Some(&(first, shape)) = ws.first() else { return Ok(None) };
+        let (n, k) = shape.dims2()?;
+        let dtype = first.dtype;
+        if matches!(dtype, GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16)
+            || x.dtype != DType::F32
+            || ws.iter().any(|(w, s)| w.dtype != dtype || *s != shape || w.device.queue() != first.device.queue())
+            || x.device.queue() != first.device.queue()
+        {
+            return Ok(None);
+        }
+        let Some((0, _)) = layout.contiguous_offsets() else { return Ok(None) };
+        // (An input at an offset takes the one-by-one path.)
+        let g = ws.len();
+        let rows = layout.shape().elem_count() / k;
+        if layout.shape().elem_count() % k != 0 || layout.shape().dims().last() != Some(&k) {
+            return Ok(None);
+        }
+        let m = if shared { rows } else if rows % g == 0 { rows / g } else { return Ok(None) };
+        if m == 0 || m > qgemv_max_rows(dtype) {
+            return Ok(None);
+        }
+        let out = first.device.alloc(DType::F32, g * m * n)?;
+        let c = first.device.ctx();
+        let xstride = if shared { 0 } else { m * k };
+        for (i, chunk) in ws.chunks(kernels::QGEMV_GROUP_MAX).enumerate() {
+            let base = i * kernels::QGEMV_GROUP_MAX;
+            let wbufs: Vec<(usize, u64)> = chunk.iter().map(|(w, _)| (w.buffer, w.byte_offset)).collect();
+            kernels::run_qgemv_grouped(&c, dtype, x.buffer, &wbufs, out.buffer, m, n, k, base * xstride, xstride, base * m * n)?;
+        }
+        Ok(Some((nan_checked("qmatmul_grouped", out), Shape::from((g * m, n)))))
+    }
+
     /// Gather rows `ids` of this `[rows, hidden]` table as f32 `[n_ids, hidden]`.
     pub fn embedding(&self, rows: usize, hidden: usize, ids: &SyclStorage, ids_l: &Layout) -> Result<SyclStorage> {
         let (ids_s, ids_off) = ids.ids_u32(ids_l)?;
