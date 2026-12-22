@@ -12,13 +12,16 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
+use candle_core::cuda_backend::cudarc::cublas::CudaBlas;
 use candle_core::cuda_backend::cudarc::driver::sys::{
     CUgraphInstantiate_flags_enum, CUstreamCaptureMode,
 };
-use candle_core::cuda_backend::cudarc::driver::{CudaGraph, CudaSlice, DevicePtr};
+use candle_core::cuda_backend::cudarc::driver::{
+    result as cuda_result, CudaGraph, CudaSlice, CudaStream, DevicePtr, DriverError,
+};
 use candle_core::cuda_backend::WrapErr;
 use candle_core::op::BackpropOp;
 use candle_core::quantized::QMatMul;
@@ -60,11 +63,13 @@ struct Captured {
 }
 
 struct GraphState {
-    // Keep `captured` first so `CudaGraph` is always dropped before the fixed
-    // device buffers referenced by its nodes.
+    // Keep `captured` first so `CudaGraph` is always dropped before the capture
+    // stream and the fixed device buffers referenced by its nodes.
     captured: Option<Captured>,
     disabled: bool,
     warmed_threads: HashSet<ThreadId>,
+    capture_stream: Arc<CudaStream>,
+    capture_blas: Arc<CudaBlas>,
     pos_dev: CudaSlice<u32>,
     input_tensor: Tensor,
     logits_buf: CudaSlice<f32>,
@@ -74,6 +79,22 @@ struct GraphState {
     vocab: usize,
     max_n_head: usize,
     max_pos: usize,
+}
+
+fn is_transient_capture_invalidation(err: &candle_core::Error) -> bool {
+    err.to_string().contains("CUDA_ERROR_STREAM_CAPTURE_INVALIDATED")
+}
+
+fn upload_on_stream(graph: &CudaGraph, stream: &CudaStream) -> std::result::Result<(), DriverError> {
+    stream.context().bind_to_thread()?;
+    // SAFETY: `graph` stays alive for the call and targets `stream` on the same context.
+    unsafe { cuda_result::graph::upload(graph.cu_graph_exec(), stream.cu_stream()) }
+}
+
+fn launch_on_stream(graph: &CudaGraph, stream: &CudaStream) -> std::result::Result<(), DriverError> {
+    stream.context().bind_to_thread()?;
+    // SAFETY: caller ensures referenced buffers stay valid until `stream` completes.
+    unsafe { cuda_result::graph::launch(graph.cu_graph_exec(), stream.cu_stream()) }
 }
 
 /// Captures and replays a full dense Qwen decode step as one CUDA Graph.
@@ -124,6 +145,10 @@ impl CudaDecodeGraph {
         if dev.is_event_tracking() {
             return None;
         }
+        // Keep stream capture on a private non-blocking stream so concurrent
+        // requests sharing `dev`'s main stream never hit capture-mode errors.
+        let capture_stream = dev.cuda_stream().context().new_stream().ok()?;
+        let capture_blas = CudaDevice::new_cublas_for_stream(capture_stream.clone()).ok()?;
         let pos_dev = dev.alloc_zeros::<u32>(1).ok()?;
         let input_buf = dev.alloc_zeros::<f32>(hidden).ok()?;
         let input_tensor = Tensor::from_storage(
@@ -157,6 +182,8 @@ impl CudaDecodeGraph {
                 captured: None,
                 disabled: false,
                 warmed_threads: HashSet::new(),
+                capture_stream,
+                capture_blas,
                 pos_dev,
                 input_tensor,
                 logits_buf,
@@ -209,7 +236,7 @@ impl CudaDecodeGraph {
             }
         }
         let dev = weights.device.as_cuda_device()?;
-        let stream = dev.cuda_stream();
+        let main_stream = dev.cuda_stream();
 
         let mut kv_sig = Vec::with_capacity(states.len());
         for s in states.iter_mut() {
@@ -219,13 +246,13 @@ impl CudaDecodeGraph {
             let k_ptr = {
                 let (ks, _) = c.k().storage_and_layout();
                 let Storage::Cuda(ks) = &*ks else { unreachable!() };
-                let (p, _g) = ks.as_cuda_slice::<f32>()?.device_ptr(&stream);
+                let (p, _g) = ks.as_cuda_slice::<f32>()?.device_ptr(&main_stream);
                 p
             };
             let v_ptr = {
                 let (vs, _) = c.v().storage_and_layout();
                 let Storage::Cuda(vs) = &*vs else { unreachable!() };
-                let (p, _g) = vs.as_cuda_slice::<f32>()?.device_ptr(&stream);
+                let (p, _g) = vs.as_cuda_slice::<f32>()?.device_ptr(&main_stream);
                 p
             };
             kv_sig.push((k_ptr, v_ptr, cap));
@@ -239,32 +266,46 @@ impl CudaDecodeGraph {
         let key = GraphKey { kv: kv_sig, n_splits };
 
         // Update device-side position and copy input into the fixed-address buffer.
-        stream.memcpy_htod(&[offset as u32], &mut st.pos_dev).w()?;
+        main_stream.memcpy_htod(&[offset as u32], &mut st.pos_dev).w()?;
         copy_tensor_to_tensor(dev, xs, &st.input_tensor, st.hidden)?;
 
         let tid = std::thread::current().id();
         if st.captured.as_ref().is_some_and(|c| c.key == key) {
             let graph = &st.captured.as_ref().unwrap().graph;
-            graph.launch().w()?;
+            launch_on_stream(graph, &main_stream).w()?;
             self.replays.fetch_add(1, Ordering::Relaxed);
         } else if !st.warmed_threads.contains(&tid) {
-            // Run one eager decode step with the thread-local H2D param cache
-            // enabled so all layout/stride parameter vectors and cuBLAS handles
-            // exist on this thread before capture.
+            // Order the private capture stream after `main_stream` so `pos_dev`,
+            // `input_tensor`, and KV writes are visible to warmup kernels.
+            let ev = main_stream.record_event(None).w()?;
+            st.capture_stream.wait(&ev).w()?;
+            // Run one eager decode step on the private capture stream with the
+            // thread-local H2D param cache enabled so layout/stride vectors and
+            // cuBLAS workspace exist on this thread/stream before capture.
+            let cap_stream = st.capture_stream.clone();
+            let cap_blas = st.capture_blas.clone();
+            let _stream_guard = dev.push_capture_stream(cap_stream.clone(), cap_blas);
             let _htod_guard = dev.enable_cuda_graph_htod_cache();
             self.run_forward(dev, weights, states, &mut st, n_splits)?;
-            stream.synchronize().w()?;
+            cap_stream.synchronize().w()?;
             st.warmed_threads.insert(tid);
         } else {
             // Finish any previous graph replay before destroying and capturing
             // over the same buffers.
-            stream.synchronize().w()?;
-            st.captured = None;
+            if st.captured.is_some() {
+                main_stream.synchronize().w()?;
+                st.captured = None;
+            }
 
-            let captured = self.capture(dev, weights, states, &mut st, n_splits);
+            let mut captured = self.capture(dev, weights, states, &mut st, n_splits);
+            if matches!(&captured, Err(e) if is_transient_capture_invalidation(e)) {
+                captured = self.capture(dev, weights, states, &mut st, n_splits);
+            }
             match captured {
                 Ok(Some(graph)) => {
-                    if let Err(e) = graph.upload().and_then(|()| graph.launch()) {
+                    if let Err(e) = upload_on_stream(&graph, &main_stream)
+                        .and_then(|()| launch_on_stream(&graph, &main_stream))
+                    {
                         tracing::warn!("CUDA Graph upload/launch failed, disabling: {e}");
                         st.disabled = true;
                         return Ok(None);
@@ -306,10 +347,14 @@ impl CudaDecodeGraph {
         st: &mut GraphState,
         n_splits: usize,
     ) -> Result<Option<CudaGraph>> {
-        let stream = dev.cuda_stream();
+        let cap_stream = st.capture_stream.clone();
+        let cap_blas = st.capture_blas.clone();
+        let _cap_gate = dev.acquire_capture_gate();
+        let _stream_guard = dev.push_capture_stream(cap_stream.clone(), cap_blas);
         let _htod_guard = dev.enable_cuda_graph_htod_cache();
 
-        if let Err(e) = stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+        if let Err(e) =
+            cap_stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
         {
             tracing::warn!("CUDA Graph begin_capture failed (non-capturable stream?): {e}");
             st.disabled = true;
@@ -319,7 +364,12 @@ impl CudaDecodeGraph {
         let body = self.run_forward(dev, weights, states, st, n_splits);
 
         let flags = CUgraphInstantiate_flags_enum::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH;
-        let ended = stream.end_capture(flags);
+        let ended = cap_stream.end_capture(flags);
+        if body.is_err() || !matches!(ended, Ok(Some(_))) {
+            // Drain any stashed error recorded by Drop/SyncOnDrop during the
+            // aborted capture so it does not poison subsequent CUDA calls.
+            let _ = cap_stream.context().check_err();
+        }
         match (body, ended) {
             (Ok(()), Ok(Some(graph))) => Ok(Some(graph)),
             (Err(e), _) => Err(e),
