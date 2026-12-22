@@ -435,6 +435,7 @@ async fn main() -> anyhow::Result<()> {
                 "completion_tokens": total_completion,
                 "mean_prefill_tps": mean(&prefill_tps),
                 "mean_decode_tps": mean(&decode_tps),
+                "expert_cache": engine.expert_cache_diagnostics(),
                 "results": rows,
             });
             if json {
@@ -457,6 +458,9 @@ async fn main() -> anyhow::Result<()> {
                     mean(&prefill_tps),
                     mean(&decode_tps)
                 );
+                if let Some(cache) = &report["expert_cache"].as_object() {
+                    println!("expert_cache={}", serde_json::Value::Object((*cache).clone()));
+                }
                 println!(
                     "{:>4} {:>4} {:>10} {:>8} {:>10} {:>10}",
                     "p", "run", "latency_ms", "prompt", "prefill", "decode"
