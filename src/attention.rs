@@ -1361,6 +1361,79 @@ mod tests {
         assert_eq!(head_diff.to_scalar::<f32>()?, 0.0);
         Ok(())
     }
+
+    fn run_multi_chunk_kv(dev: &Device) -> Result<(Tensor, Tensor, Vec<Tensor>)> {
+        let cpu = Device::Cpu;
+        let (b, n_head, n_kv, d) = (1usize, 16usize, 8usize, 16usize);
+        let chunks = [16usize, 12usize, 16usize];
+        let total: usize = chunks.iter().sum();
+        // Deterministic inputs built on CPU so both backends see identical bits.
+        let make_tensor = |shape: (usize, usize, usize, usize), seed: f32| -> Result<Tensor> {
+            let len = shape.0 * shape.1 * shape.2 * shape.3;
+            let data: Vec<f32> = (0..len)
+                .map(|i| ((i as f32) * 0.13 + seed).sin() * 0.5)
+                .collect();
+            Tensor::from_vec(data, shape, &cpu)?.to_device(dev)
+        };
+        let q_all = make_tensor((b, n_head, total, d), 1.0)?;
+        let k_all = make_tensor((b, n_kv, total, d), 2.0)?;
+        let v_all = make_tensor((b, n_kv, total, d), 3.0)?;
+        let scale = 1.0 / (d as f64).sqrt();
+
+        let mut kv: KvCache = None;
+        let mut outs = Vec::with_capacity(chunks.len());
+        let mut pos = 0usize;
+        for &len in &chunks {
+            let q = q_all.narrow(2, pos, len)?;
+            let k = k_all.narrow(2, pos, len)?;
+            let v = v_all.narrow(2, pos, len)?;
+            let mask = crate::moe::causal_mask(len, pos, dev)?;
+            let out = cached_attention(&mut kv, &q, k, v, Some(&mask), scale)?;
+            outs.push(out.to_device(&cpu)?);
+            pos += len;
+        }
+        let cache = kv.expect("kv populated");
+        let k_fin = cache.k().narrow(2, 0, cache.len())?.contiguous()?.to_device(&cpu)?;
+        let v_fin = cache.v().narrow(2, 0, cache.len())?.contiguous()?.to_device(&cpu)?;
+        Ok((k_fin, v_fin, outs))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn max_abs_diff(a: &Tensor, b: &Tensor) -> Result<f32> {
+        (a - b)?.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()
+    }
+
+    #[test]
+    fn kv_cache_multi_chunk_append_and_grow_cpu() -> Result<()> {
+        let (k, v, outs) = run_multi_chunk_kv(&Device::Cpu)?;
+        assert_eq!(k.dims(), &[1, 8, 44, 16]);
+        assert_eq!(v.dims(), &[1, 8, 44, 16]);
+        assert_eq!(outs.len(), 3);
+        Ok(())
+    }
+
+    /// Regression test for contiguous CUDA `copy_strided_src` overrunning
+    /// past `src_l.shape().elem_count()` into adjacent KV-cache heads:
+    /// chunk 1 (16 rows -> cap 32), chunk 2 (12 rows; 8 * 12 = 96 > 16),
+    /// chunk 3 (16 rows -> triggers `grow()`).
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn kv_cache_multi_chunk_append_and_grow_matches_cpu_on_cuda() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let (k_cpu, v_cpu, outs_cpu) = run_multi_chunk_kv(&Device::Cpu)?;
+        let (k_gpu, v_gpu, outs_gpu) = run_multi_chunk_kv(&dev)?;
+        let dk = max_abs_diff(&k_cpu, &k_gpu)?;
+        let dv = max_abs_diff(&v_cpu, &v_gpu)?;
+        assert!(dk < 1e-4, "cached K max_abs_diff={dk}");
+        assert!(dv < 1e-4, "cached V max_abs_diff={dv}");
+        for (i, (oc, og)) in outs_cpu.iter().zip(outs_gpu.iter()).enumerate() {
+            let d = max_abs_diff(oc, og)?;
+            assert!(d < 1e-4, "chunk {i} attn out max_abs_diff={d}");
+        }
+        Ok(())
+    }
 }
 
 /// Project each head group with its diagonal block of a packed weight matrix.
