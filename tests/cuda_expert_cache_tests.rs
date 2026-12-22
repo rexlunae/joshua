@@ -57,6 +57,17 @@ fn automatic_cache_requires_a_device_consumer_and_spare_memory() {
         budget(options.clone().dense_placement(DensePlacement::Cpu)),
         None
     );
+    let cpu_dense_auto = Engine::with_options(
+        &dir,
+        options
+            .clone()
+            .dense_placement(DensePlacement::Cpu)
+            .expert_placement(ExpertPlacement::Auto),
+    )
+    .unwrap();
+    assert!(cpu_dense_auto.dense_device().is_cpu());
+    assert!(cpu_dense_auto.expert_device().is_cuda());
+    assert!(cpu_dense_auto.device_expert_cache().is_some_and(|b| b > 0));
     let oversized = match Engine::with_options(
         &dir,
         options
