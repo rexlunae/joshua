@@ -19,6 +19,7 @@ use candle_core::{DType, Device, Result, Tensor, D};
 use memmap2::Mmap;
 
 use crate::mmap_tensor::MmapPrefetch;
+pub mod cache_aware;
 #[cfg(feature = "cuda")]
 mod mlp_cuda;
 #[cfg(feature = "cuda")]
@@ -286,11 +287,35 @@ pub fn route(
     scale: f64,
     select: impl FnOnce(Tensor) -> Result<Tensor>,
 ) -> Result<(Tensor, Tensor)> {
+    route_cached(scores, bias, k, norm, scale, select, None)
+}
+
+/// [`route`] with opt-in cache-aware rerouting ([`cache_aware`]): when the
+/// process enabled `--cache-aware-routing` and `resident` (this layer's
+/// "is expert `e` in the device expert cache") is given, a near-tied pick
+/// that misses the cache may be swapped for a resident expert just below
+/// the top-k.  The weights then come from the final picks.  With the
+/// setting off or no `resident`, identical to [`route`].
+pub fn route_cached(
+    scores: &Tensor,
+    bias: Option<&Tensor>,
+    k: usize,
+    norm: bool,
+    scale: f64,
+    select: impl FnOnce(Tensor) -> Result<Tensor>,
+    resident: Option<&dyn Fn(u32) -> bool>,
+) -> Result<(Tensor, Tensor)> {
     let selection = match bias {
         Some(b) => scores.broadcast_add(&b.reshape((1, ()))?)?,
         None => scores.clone(),
     };
-    let idx = topk_indices(&select(selection)?, k)?;
+    let selection = select(selection)?;
+    let mut idx = topk_indices(&selection, k)?;
+    if let (Some(cfg), Some(resident)) = (cache_aware::get(), resident) {
+        if let Some(rerouted) = cache_aware::reroute(&cfg, &selection, scores, &idx, resident)? {
+            idx = rerouted;
+        }
+    }
     let weights = routing_weights(scores, &idx, norm, scale)?;
     Ok((idx, weights))
 }

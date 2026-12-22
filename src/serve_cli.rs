@@ -374,6 +374,30 @@ pub struct ModelLoadArgs {
         env = "JOSHUA_SSD_EXPERT_CACHE"
     )]
     pub ssd_expert_cache: Option<ExpertCacheSizeArg>,
+    /// Cache-aware expert routing (opt-in; changes outputs slightly): on a
+    /// near tie, route a decode token to an expert already in the VRAM
+    /// expert cache instead of one that would run on the host.  The top-1
+    /// pick is never swapped.  No effect without a VRAM expert cache.
+    #[arg(
+        help_heading = "Placement and caches",
+        long,
+        env = "JOSHUA_CACHE_AWARE_ROUTING",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        default_value = "false",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub cache_aware_routing: bool,
+    /// With --cache-aware-routing: how many ranks below the top-k a
+    /// resident substitute may come from.
+    #[arg(help_heading = "Placement and caches", long, env = "JOSHUA_CACHE_AWARE_WINDOW", default_value_t = 2)]
+    pub cache_aware_window: usize,
+    /// With --cache-aware-routing: a substitute's router score must be at
+    /// least this fraction (0 to 1) of the score of the expert it replaces.
+    #[arg(help_heading = "Placement and caches", long, env = "JOSHUA_CACHE_AWARE_MIN_RATIO", default_value_t = 0.75, value_parser = parse_unit_ratio)]
+    pub cache_aware_min_ratio: f32,
     /// Tokens per prefill chunk (default 1024).  Bounds the per-layer
     /// prefill workspace and sets how many prompt rows each routed expert
     /// sees per matmul; the joshua-native MoE loaders read each layer's
@@ -531,6 +555,15 @@ pub struct ModelLoadArgs {
     pub skip_placement_bench: bool,
 }
 
+fn parse_unit_ratio(s: &str) -> Result<f32, String> {
+    let v: f32 = s.parse().map_err(|e| format!("{e}"))?;
+    if (0.0..=1.0).contains(&v) {
+        Ok(v)
+    } else {
+        Err(format!("{v} is not between 0 and 1"))
+    }
+}
+
 impl ModelLoadArgs {
     /// The [`EngineOptions`] these flags describe for `model`.  The page-cache
     /// defaults (`--pin-hot-weights`, `--prefetch-model`) depend on the model
@@ -561,6 +594,13 @@ impl ModelLoadArgs {
             .expert_cache_auto(expert_cache_auto)
             .vram_expert_cache(vram_cache)
             .ssd_expert_cache(ssd_cache)
+            .cache_aware_routing(self.cache_aware_routing.then(|| {
+                crate::moe::cache_aware::CacheAwareRouting {
+                    window: self.cache_aware_window,
+                    min_ratio: self.cache_aware_min_ratio,
+                    ..Default::default()
+                }
+            }))
             .prefill_chunk(self.prefill_chunk)
             .prefill_budget_ms(self.prefill_budget_ms)
             .speculative(speculative_config(self.speculative))
@@ -1800,6 +1840,32 @@ mod tests {
         let args = parse_flags(["--model-dir", "/m", "--expert-placement=gpu"], false).unwrap();
         assert_eq!(args.load.expert_placement, ExpertPlacement::Device);
         assert!(parse_flags(["--model-dir", "/m", "--engram-tier=nope"], false).is_err());
+    }
+
+    #[test]
+    fn cache_aware_routing_is_off_by_default_and_opts_in() {
+        let load = |extra: &[&str]| {
+            let mut argv = vec!["--model-dir", "/m"];
+            argv.extend_from_slice(extra);
+            parse_flags(argv, false).unwrap().load.engine_options(None).cache_aware_routing
+        };
+        assert_eq!(load(&[]), None);
+        let on = load(&["--cache-aware-routing", "--cache-aware-window", "4", "--cache-aware-min-ratio", "0.5"])
+            .expect("--cache-aware-routing turns it on");
+        assert_eq!((on.window, on.min_ratio, on.keep), (4, 0.5, 1));
+        assert_eq!(load(&["--cache-aware-routing=0"]), None);
+        assert!(parse_flags(["--model-dir", "/m", "--cache-aware-min-ratio", "1.5"], false).is_err());
+        // The bare switch never swallows a positional that follows it (the
+        // prompt of `joshua run`).
+        #[derive(Parser)]
+        struct RunLike {
+            #[command(flatten)]
+            load: ModelLoadArgs,
+            prompt: String,
+        }
+        let run = RunLike::try_parse_from(["run", "--cache-aware-routing", "Tell me a joke"]).unwrap();
+        assert!(run.load.cache_aware_routing);
+        assert_eq!(run.prompt, "Tell me a joke");
     }
 
     #[test]

@@ -301,6 +301,12 @@ impl GateUpCache {
         DeviceCacheReport::of(self.uploader.pool(), Some(&self.uploader))
     }
 
+    /// Whether `(layer, id)` has a slot, without touching recency or the
+    /// hit/miss counters (cache-aware routing's residency check).
+    pub(super) fn contains(&self, layer: u32, id: u32) -> bool {
+        self.uploader.pool().contains(layer, id)
+    }
+
     #[cfg(test)]
     pub(super) fn acquire(&self, layer: u32, id: u32) {
         self.uploader.pool().acquire(layer, id);
