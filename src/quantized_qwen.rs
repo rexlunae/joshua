@@ -1787,6 +1787,11 @@ impl Moe {
             let cache = self.gate_up_dispatch(_n_tokens, _verify)?;
             return Some(Box::new(move |e: u32| cache.contains(layer, e)));
         }
+        // Single-token decode and verification only: a prefill keeps exact
+        // routing.
+        if _n_tokens > 1 && !_verify {
+            return None;
+        }
         self.device_cache
             .as_ref()
             .map(|cache| Box::new(move |e: u32| cache.pool.contains(layer, e)) as Box<dyn Fn(u32) -> bool + '_>)
@@ -3206,6 +3211,33 @@ impl ModelWeights {
         engram_tier: crate::placement::EngramTier,
         extra_shards: Vec<crate::tensor_source::ExtraShard>,
     ) -> Result<Self> {
+        Self::from_gguf_mmap_placed_with_cache_device(
+            ct,
+            raw,
+            reader,
+            device,
+            expert_device,
+            mmap,
+            device_expert_cache_bytes,
+            None,
+            engram_tier,
+            extra_shards,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_gguf_mmap_placed_with_cache_device<R: Read + Seek>(
+        ct: gguf_file::Content,
+        raw: Option<GgufHeader>,
+        reader: &mut R,
+        device: &Device,
+        expert_device: &Device,
+        mmap: Option<Arc<memmap2::Mmap>>,
+        device_expert_cache_bytes: Option<u64>,
+        cache_device: Option<&Device>,
+        engram_tier: crate::placement::EngramTier,
+        extra_shards: Vec<crate::tensor_source::ExtraShard>,
+    ) -> Result<Self> {
         let parts = load_parts(
             ct,
             raw,
@@ -3214,6 +3246,7 @@ impl ModelWeights {
             expert_device,
             mmap,
             device_expert_cache_bytes,
+            cache_device,
             engram_tier,
             extra_shards,
             None,
@@ -3313,6 +3346,7 @@ fn load_parts<R: Read + Seek>(
     expert_device: &Device,
     mmap: Option<Arc<memmap2::Mmap>>,
     device_expert_cache_bytes: Option<u64>,
+    cache_device: Option<&Device>,
     engram_tier: crate::placement::EngramTier,
     extra_shards: Vec<crate::tensor_source::ExtraShard>,
     range: Option<std::ops::Range<usize>>,
@@ -3429,18 +3463,27 @@ fn load_parts<R: Read + Seek>(
             }
             _ => None,
         };
-        // CUDA host experts use one model-wide budget, not a pool per layer.
-        let cuda_budget = if cfg.arch == "qwen4exp" && device.is_cuda() && expert_device.is_cpu() {
+        let target_cache_device = cache_device.unwrap_or(device);
+        // CUDA host experts use one model-wide budget, not a pool per layer,
+        // when the cache shares the dense CUDA device.
+        let cuda_budget = if cfg.arch == "qwen4exp"
+            && device.is_cuda()
+            && target_cache_device.same_device(device)
+            && expert_device.is_cpu()
+        {
             device_expert_cache_bytes.filter(|&bytes| bytes > 0)
         } else {
             None
         };
-        // Any other accelerator with host experts: one model-wide cache of
-        // whole experts on the dense device. Experts already on the device,
-        // or a CPU-only model, have nothing to cache.
+        // Any other accelerator (or a separate secondary GPU) with host experts:
+        // one model-wide cache of whole experts on `target_cache_device`.
         let cache_budget = device_expert_cache_bytes
             .filter(|&bytes| bytes > 0 && cuda_budget.is_none())
-            .filter(|_| !device.is_cpu() && !device.is_sycl_cpu() && expert_device.is_cpu());
+            .filter(|_| {
+                !target_cache_device.is_cpu()
+                    && !target_cache_device.is_sycl_cpu()
+                    && expert_device.is_cpu()
+            });
         // The Content owns metadata; move it into our reader together with the
         // underlying file handle (borrowed for the lifetime of the load).
         let mut rd = Reader {
@@ -3530,7 +3573,7 @@ fn load_parts<R: Read + Seek>(
         let residency: Arc<dyn crate::residency::ExpertResidency> = match (cuda_budget, cache_budget) {
             #[cfg(feature = "cuda")]
             (Some(budget), _) if rd.src.mmap.is_some() => cuda::attach(&mut layers, device, budget, cpu),
-            (None, Some(budget)) => match attach_device_cache(&mut layers, device, budget) {
+            (None, Some(budget)) => match attach_device_cache(&mut layers, target_cache_device, budget) {
                 Some(pool) => {
                     let uploader = layers.iter().find_map(|l| match &l.ffn {
                         FeedForward::Moe(m) => m.device_cache.as_ref()?.uploader.clone(),
@@ -3637,6 +3680,7 @@ impl CpuPipelineWeights {
             &Device::Cpu,
             &Device::Cpu,
             mmap,
+            None,
             None,
             crate::placement::EngramTier::Auto,
             Vec::new(),

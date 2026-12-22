@@ -2839,7 +2839,9 @@ impl Moe {
                 .to_dtype(DType::U32)?; // [n_tokens, k]
             (crate::moe::routing_weights(&probs, &idx, true, self.weights_scale)?, idx)
         } else {
-            let resident = self.device_pool.as_ref().map(|p| {
+            // Decode steps only: a prefill (and a verification block, which
+            // runs as one) keeps exact routing.
+            let resident = self.device_pool.as_ref().filter(|_| ctx.decode).map(|p| {
                 let layer = self.layer;
                 move |e: u32| p.pool.contains(layer, e)
             });
