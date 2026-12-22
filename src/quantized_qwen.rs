@@ -1389,6 +1389,44 @@ fn gated_delta_rule(
 
     let (dk, dv, nk, nv) = (c.head_k_dim, c.head_v_dim, c.n_k_heads, c.n_v_heads);
     let scale = 1.0 / (dk as f32).sqrt();
+    if t == 1 {
+        let mut o = vec![0f32; nv * dv];
+        state
+            .par_chunks_mut(dk * dv)
+            .zip(o.par_chunks_mut(dv))
+            .enumerate()
+            .for_each(|(h, (s, out))| {
+                let kh = c.key_head(h);
+                let qv = &q[kh * dk..][..dk];
+                let kv = &k[kh * dk..][..dk];
+                let vv = &v[h * dv..][..dv];
+                let decay = g[h].exp();
+                let b = beta[h];
+                let mut u_stack = [0f32; 256];
+                let mut u_heap;
+                let u: &mut [f32] = if dv <= u_stack.len() {
+                    &mut u_stack[..dv]
+                } else {
+                    u_heap = vec![0f32; dv];
+                    &mut u_heap[..dv]
+                };
+                // Decay, then Sᵀk.
+                for (i, &ki) in kv.iter().enumerate() {
+                    let row = &mut s[i * dv..(i + 1) * dv];
+                    crate::simd::delta_decay_dot(row, decay, ki, u);
+                }
+                for (j, uj) in u.iter_mut().enumerate() {
+                    *uj = b * (vv[j] - *uj);
+                }
+                // Rank-1 update, then Sᵀq.
+                for i in 0..dk {
+                    let (ki, qi) = (kv[i], qv[i] * scale);
+                    let row = &mut s[i * dv..(i + 1) * dv];
+                    crate::simd::delta_rank1_dot(row, ki, qi, u, out);
+                }
+            });
+        return o;
+    }
     let per_head: Vec<Vec<f32>> = state
         .par_chunks_mut(dk * dv)
         .enumerate()

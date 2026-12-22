@@ -716,6 +716,42 @@ pub(crate) fn dispatch_decode_rows(
         check_expert_id(arch, e as usize, n_experts, 0, s)?;
     }
     let outs = rows(&ids)?;
+    if x2.device().is_cpu()
+        && weights.device().is_cpu()
+        && weights.dtype() == candle_core::DType::F32
+        && weights.is_contiguous()
+        && outs.len() == k
+        && k > 0
+        && outs.iter().all(|t| {
+            t.device().is_cpu()
+                && t.dtype() == candle_core::DType::F32
+                && t.is_contiguous()
+        })
+    {
+        if let Ok((1, h)) = outs[0].dims2() {
+            if outs.iter().all(|t| t.dims() == [1, h]) && weights.elem_count() == k {
+                let (w_storage, w_layout) = weights.storage_and_layout();
+                let candle_core::Storage::Cpu(w_cs) = &*w_storage else {
+                    unreachable!("checked weights.device().is_cpu()");
+                };
+                let ws = &w_cs.as_slice::<f32>()?[w_layout.start_offset()..][..k];
+                let mut acc = vec![0f32; h];
+                for (slot, t) in outs.iter().enumerate() {
+                    let w = ws[slot];
+                    let (storage, layout) = t.storage_and_layout();
+                    let candle_core::Storage::Cpu(cs) = &*storage else {
+                        unreachable!("checked is_cpu");
+                    };
+                    let src = &cs.as_slice::<f32>()?[layout.start_offset()..][..h];
+                    for (dst, &val) in acc.iter_mut().zip(src) {
+                        *dst += val * w;
+                    }
+                }
+                let y = Tensor::from_vec(acc, (1, h), x2.device())?;
+                return Ok((y, ids));
+            }
+        }
+    }
     let out = Tensor::stack(&outs, 0)?; // [k, 1, h]
     let out = on_device(&out, x2.device())?;
     let w = weights.reshape((k, 1, 1))?; // [k, 1, 1]
@@ -1117,12 +1153,22 @@ pub fn dispatch_decode_two_tier(
 /// waits for the launches that produce them) and split them into one row per
 /// expert (a grouped output holds several).
 fn read_back(outs: &[Tensor], device: &Device) -> Result<Vec<Tensor>> {
-    if outs.is_empty() {
-        return Ok(Vec::new());
+    match outs {
+        [] => Ok(Vec::new()),
+        [one] => {
+            let rows = on_device(one, device)?;
+            let n = rows.dim(0)?;
+            if n == 1 {
+                return Ok(vec![rows.into_owned()]);
+            }
+            (0..n).map(|i| rows.narrow(0, i, 1)).collect()
+        }
+        many => {
+            let rows = Tensor::cat(many, 0)?;
+            let rows = on_device(&rows, device)?;
+            (0..rows.dim(0)?).map(|i| rows.narrow(0, i, 1)).collect()
+        }
     }
-    let rows = Tensor::cat(outs, 0)?;
-    let rows = on_device(&rows, device)?;
-    (0..rows.dim(0)?).map(|i| rows.narrow(0, i, 1)).collect()
 }
 
 /// [`dispatch_prefill`] over a [`SplitExperts`] cache, for a host expert pool
@@ -2318,6 +2364,44 @@ mod tests {
                 "mul_sigmoid t={t} n={n}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_decode_rows_cpu_fast_path_matches_stack_reduce_bitwise() -> Result<()> {
+        let dev = Device::Cpu;
+        let x2 = Tensor::zeros((1, 8), candle_core::DType::F32, &dev)?;
+        let topk = Tensor::new(&[[2u32, 0, 2, 1]], &dev)?;
+        let weights = Tensor::new(&[[0.4f32, 0.3, 0.2, 0.1]], &dev)?;
+        let rows: Vec<Tensor> = (0..4)
+            .map(|s| {
+                let data: Vec<f32> = (0..8).map(|i| ((s * 13 + i * 7) as f32 * 0.19).sin()).collect();
+                Tensor::from_vec(data, (1, 8), &dev)
+            })
+            .collect::<Result<_>>()?;
+        let (got, ids) = super::dispatch_decode_rows("test", 4, &x2, &topk, &weights, 4, |_| {
+            Ok(rows.clone())
+        })?;
+        assert_eq!(ids, vec![2, 0, 2, 1]);
+        let want = Tensor::stack(&rows, 0)?
+            .broadcast_mul(&weights.reshape((4, 1, 1))?)?
+            .sum(0)?;
+        let got_v = got.flatten_all()?.to_vec1::<f32>()?;
+        let want_v = want.flatten_all()?.to_vec1::<f32>()?;
+        for (i, (&g, &w)) in got_v.iter().zip(&want_v).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "bit mismatch at {i}: {g} vs {w}");
+        }
+        // Single-row read_back fast path preserves shape and bits.
+        let one = super::read_back(&rows[..1], &dev)?;
+        assert_eq!(one.len(), 1);
+        assert_eq!(
+            one[0].flatten_all()?.to_vec1::<f32>()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            rows[0].flatten_all()?.to_vec1::<f32>()?.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        );
+        // Multi-row read_back path matches concatenation order.
+        let many = super::read_back(&rows[..2], &dev)?;
+        assert_eq!(many.len(), 2);
+        assert_eq!(many[1].flatten_all()?.to_vec1::<f32>()?, rows[1].flatten_all()?.to_vec1::<f32>()?);
         Ok(())
     }
 }

@@ -246,8 +246,18 @@ pub fn try_fast_cpu_qmatmul(qt: &QTensor, xs: &Tensor) -> Option<Result<Tensor>>
         return None;
     }
 
-    let mut out_shape = xs_dims[..xs_dims.len() - 1].to_vec();
-    out_shape.push(n);
+    let rank = xs_dims.len();
+    let out_shape = if rank <= 4 {
+        let mut dims = [0usize; 4];
+        dims[..rank - 1].copy_from_slice(&xs_dims[..rank - 1]);
+        dims[rank - 1] = n;
+        candle_core::Shape::from_dims(&dims[..rank])
+    } else {
+        let mut dims = Vec::with_capacity(rank);
+        dims.extend_from_slice(&xs_dims[..rank - 1]);
+        dims.push(n);
+        candle_core::Shape::from_dims(&dims)
+    };
     Some(Tensor::from_vec(dst, out_shape, &Device::Cpu))
 }
 

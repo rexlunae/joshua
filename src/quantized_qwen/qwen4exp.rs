@@ -105,7 +105,7 @@ impl HyperMix {
             }
         };
         Ok(Self {
-            norm: stream_gamma(rd, &format!("{prefix}_norm.weight"), hc, n_embd)?,
+            norm: stream_gamma(rd, &format!("{prefix}_norm.weight"), hc, n_embd)?.contiguous()?,
             down,
             up: rd.qmatmul(&format!("{prefix}_up.weight"))?,
             hc,
@@ -190,8 +190,7 @@ impl HyperMix {
         let (hc, n) = (self.hc, wide / self.hc);
         let rows = b * t * hc;
         let inv_hc = (1.0f64 / hc as f64) as f32;
-        let norm = self.norm.contiguous()?;
-        let xn = super::hc_cuda::rms_w(&res.reshape((rows, n))?, &norm, hc, self.eps as f32)?;
+        let xn = super::hc_cuda::rms_w(&res.reshape((rows, n))?, &self.norm, hc, self.eps as f32)?;
         let (lo, inject) = match &self.down {
             HyperDown::Merged { w, low_rank } => {
                 let both = w.forward(&xn.reshape((b, t, wide))?)?; // [b, t, low_rank + hc]
@@ -924,20 +923,18 @@ impl Qsa {
         let q = self.q_proj.forward(xs)?.reshape((1, t, self.n_heads, d))?;
         let q = self.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?; // [1, heads, t, d]
         let q = self.rope.apply_leading(&q, offset)?.squeeze(0)?; // [heads, t, d]
-        let scores = q
+        let scores_tensor = q
             .broadcast_matmul(pooled_t)? // [heads, t, blocks]
             .relu()?
-            .sum(0)?
-            .to_vec2::<f32>()?;
-
+            .sum(0)?;
         let mut mask = vec![f32::NEG_INFINITY; t * len];
         let mut order: Vec<usize> = Vec::with_capacity(n_blocks);
-        for (i, score) in scores.iter().enumerate() {
+        let fill_row = |i: usize, score: &[f32], mask: &mut [f32], order: &mut Vec<usize>| {
             let q_pos = offset + i;
             let row = &mut mask[i * len..(i + 1) * len];
             if q_pos < width {
                 row[..=q_pos].fill(0.0);
-                continue;
+                return;
             }
             let tail = (q_pos + 1) / r * r;
             row[tail..=q_pos].fill(0.0);
@@ -967,7 +964,7 @@ impl Qsa {
                 // the full sort.
                 order.sort_by(cmp);
                 let mut left = budget;
-                for &b in &order {
+                for &b in order.iter() {
                     if left == 0 {
                         break;
                     }
@@ -975,6 +972,15 @@ impl Qsa {
                     row[b * r..b * r + take].fill(0.0);
                     left -= take;
                 }
+            }
+        };
+        if t == 1 {
+            let score = scores_tensor.squeeze(0)?.to_vec1::<f32>()?;
+            fill_row(0, &score, &mut mask, &mut order);
+        } else {
+            let scores = scores_tensor.to_vec2::<f32>()?;
+            for (i, score) in scores.iter().enumerate() {
+                fill_row(i, score, &mut mask, &mut order);
             }
         }
         Ok(Some(Tensor::from_vec(mask, (1, 1, t, len), dev)?))
