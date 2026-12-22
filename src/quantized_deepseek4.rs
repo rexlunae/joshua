@@ -3250,7 +3250,14 @@ impl Moe {
                     pool.uploader.note_resident(self.layer, e as u32);
                 }
             }
-            match pool.pool.lookup(self.layer, e as u32) {
+            // A cached-experts draft reads the pool without refreshing
+            // recency, so drafts never decide what gets evicted.
+            let slot = if crate::moe::cached_draft() {
+                pool.pool.peek(self.layer, e as u32)
+            } else {
+                pool.pool.lookup(self.layer, e as u32)
+            };
+            match slot {
                 Some(slot) => hits.push((e, slot)),
                 None => {
                     misses.push(e);
@@ -5096,7 +5103,11 @@ impl ModelWeights {
         // additionally needs the model file handle, so loads that supply a
         // mapping but no file (public `from_gguf_mmap(..., Some(mmap), None)`)
         // keep the hints and just skip the thread.
-        let prefetch_layers = seq_len >= PREFETCH_AHEAD_MIN
+        // A verification pass (`!last_only`) scores a handful of draft rows:
+        // its routed experts are read through the dispatch like a decode
+        // step's, never by streaming whole layers.
+        let prefetch_layers = last_only
+            && seq_len >= PREFETCH_AHEAD_MIN
             && !self.shared.layer_expert_ranges.is_empty()
             && self.shared.mmap.is_some();
         let prefetch_thread = prefetch_layers && self.shared.file.is_some();

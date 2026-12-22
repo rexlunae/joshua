@@ -1374,6 +1374,15 @@ struct Mlp {
 }
 
 impl Mlp {
+    /// Whether any projection is paged onto the device on demand
+    /// ([`Weight::Paged`]).
+    fn is_paged(&self) -> bool {
+        [self.gate.as_ref(), Some(&self.up), Some(&self.down)]
+            .into_iter()
+            .flatten()
+            .any(|w| matches!(w, Weight::Paged(_)))
+    }
+
     fn load<R: Read + Seek>(rd: &mut Reader<R>, p: &str, suffix: &str) -> Result<Self> {
         Ok(Self {
             gate: rd.qmatmul_opt(&format!("{p}.ffn_gate{suffix}.weight")),
@@ -1693,9 +1702,17 @@ impl Moe {
     /// cache when there is one; otherwise every expert on an accelerator
     /// pool, and on a host pool those whose pages are all in RAM.
     fn draft_cached(&self, e: usize) -> bool {
+        #[cfg(feature = "cuda")]
+        if let Some(cache) = &self.gate_up_cache {
+            return cache.draft_cached(self, e);
+        }
         match &self.residency {
             Some(res) => res.contains(self.layer, e as u32),
-            None if !self.expert_device.is_cpu() => true,
+            // Paged expert weights are uploaded tile by tile on use, which
+            // would let a draft fill and evict the weight cache.
+            None if !self.expert_device.is_cpu() => {
+                self.experts.get(e).is_some_and(|m| !m.is_paged())
+            }
             None => crate::moe::host_expert_cached(
                 self.experts.get(e).and_then(|m| m.prefetch.as_ref()),
             ),
@@ -1706,6 +1723,21 @@ impl Moe {
     /// experts run, on their fast form, and nothing is uploaded or counted
     /// as a cache hit or miss.
     fn dispatch_cached(&self, x2: &Tensor, topk_idx: &Tensor, weights: &Tensor) -> Result<(Tensor, Vec<u32>)> {
+        #[cfg(feature = "cuda")]
+        if let Some(cache) = &self.gate_up_cache {
+            return crate::moe::dispatch_cached_decode(
+                self.arch,
+                self.experts.len(),
+                x2,
+                topk_idx,
+                weights,
+                |e| cache.draft_cached(self, e),
+                |e, x| {
+                    let mut out = cache.decode_with(self, &[e as u32], x, true)?;
+                    Ok(out.remove(0))
+                },
+            );
+        }
         crate::moe::dispatch_cached_decode(
             self.arch,
             self.experts.len(),
