@@ -1052,6 +1052,94 @@ pub fn session_device_geometry(header: &crate::gguf_ext::GgufHeader) -> Option<S
     })
 }
 
+/// Policy controlling the lookup order between a Tier-2 overflow GPU cache and
+/// host RAM for experts that miss Tier-1 VRAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverflowTierOrder {
+    /// Choose at load time by comparing measured single-expert CPU RAM latency
+    /// against overflow-GPU round-trip latency.
+    #[default]
+    Auto,
+    /// Always consult the overflow GPU before falling back to host RAM.
+    BeforeRam,
+    /// Check host RAM (`mincore`) first; only consult the overflow GPU when the
+    /// expert is not fully resident in host RAM.
+    AfterRam,
+}
+
+impl std::str::FromStr for OverflowTierOrder {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "before-ram" | "before_ram" | "gpu-first" | "before" => Ok(Self::BeforeRam),
+            "after-ram" | "after_ram" | "ram-first" | "after" => Ok(Self::AfterRam),
+            other => Err(format!(
+                "unknown overflow tier order `{other}` (expected auto, before-ram or after-ram)"
+            )),
+        }
+    }
+}
+
+/// Resolved overflow lookup order: [`OverflowTierOrder`] minus `Auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedOverflowTierOrder {
+    /// Consult the overflow GPU before host RAM.
+    BeforeRam,
+    /// Check host RAM residency before consulting the overflow GPU.
+    AfterRam,
+}
+
+impl ResolvedOverflowTierOrder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BeforeRam => "before-ram",
+            Self::AfterRam => "after-ram",
+        }
+    }
+}
+
+/// Resolve [`OverflowTierOrder`] from optional measured single-expert median
+/// latencies (in microseconds).
+///
+/// * Explicit `BeforeRam` / `AfterRam` policies are honored as-is.
+/// * `Auto` picks `AfterRam` when both measurements are finite and
+///   `cpu_ram_us <= overflow_gpu_us` (so RAM-resident experts skip a slower
+///   or equal bus round-trip); otherwise `BeforeRam` (preserving the original
+///   GPU-first behavior when no probe is available or the overflow GPU wins).
+pub fn resolve_overflow_tier_order(
+    policy: OverflowTierOrder,
+    cpu_ram_us: Option<f64>,
+    overflow_gpu_us: Option<f64>,
+) -> ResolvedOverflowTierOrder {
+    match policy {
+        OverflowTierOrder::BeforeRam => ResolvedOverflowTierOrder::BeforeRam,
+        OverflowTierOrder::AfterRam => ResolvedOverflowTierOrder::AfterRam,
+        OverflowTierOrder::Auto => match (cpu_ram_us, overflow_gpu_us) {
+            (Some(cpu), Some(gpu)) if cpu.is_finite() && gpu.is_finite() && cpu <= gpu => {
+                ResolvedOverflowTierOrder::AfterRam
+            }
+            _ => ResolvedOverflowTierOrder::BeforeRam,
+        },
+    }
+}
+
+/// Whether the routed experts that do not fit in Tier-1 VRAM exceed available
+/// host RAM (meaning releasing Tier-2-resident experts' host pages helps avoid
+/// double-caching and page-cache pressure). Returns `false` when RAM is
+/// unknown.
+pub fn host_ram_overcommitted_for_experts(
+    total_expert_bytes: u64,
+    tier1_budget_bytes: u64,
+    available_ram_bytes: Option<u64>,
+) -> bool {
+    let Some(avail) = available_ram_bytes else {
+        return false;
+    };
+    total_expert_bytes.saturating_sub(tier1_budget_bytes) > avail
+}
+
 /// Device bytes the VRAM expert-cache auto sizing must leave clear for a live
 /// session: the full-context KV/indexer state, one prefill chunk's attention
 /// workspace, and never less than `floor_bytes` (the fixed KV reserve).
@@ -1702,5 +1790,68 @@ mod session_device_reserve_tests {
         assert_eq!(g.kv_elements_per_token, 2 * 2 * 64);
         assert_eq!(g.indexer_layers, 0);
         assert_eq!(g.query_heads_per_token, 8);
+    }
+
+    #[test]
+    fn overflow_tier_order_parses_and_resolves() {
+        assert_eq!("auto".parse::<OverflowTierOrder>().unwrap(), OverflowTierOrder::Auto);
+        assert_eq!(
+            "before-ram".parse::<OverflowTierOrder>().unwrap(),
+            OverflowTierOrder::BeforeRam
+        );
+        assert_eq!(
+            "after_ram".parse::<OverflowTierOrder>().unwrap(),
+            OverflowTierOrder::AfterRam
+        );
+        assert!("sideways".parse::<OverflowTierOrder>().is_err());
+
+        assert_eq!(ResolvedOverflowTierOrder::BeforeRam.as_str(), "before-ram");
+        assert_eq!(ResolvedOverflowTierOrder::AfterRam.as_str(), "after-ram");
+
+        // Explicit policies override probes.
+        assert_eq!(
+            resolve_overflow_tier_order(OverflowTierOrder::BeforeRam, Some(10.0), Some(1000.0)),
+            ResolvedOverflowTierOrder::BeforeRam
+        );
+        assert_eq!(
+            resolve_overflow_tier_order(OverflowTierOrder::AfterRam, Some(1000.0), Some(10.0)),
+            ResolvedOverflowTierOrder::AfterRam
+        );
+
+        // Auto picks AfterRam when CPU RAM is faster or tied, BeforeRam when GPU-2 wins or unknown.
+        assert_eq!(
+            resolve_overflow_tier_order(OverflowTierOrder::Auto, Some(80.0), Some(150.0)),
+            ResolvedOverflowTierOrder::AfterRam
+        );
+        assert_eq!(
+            resolve_overflow_tier_order(OverflowTierOrder::Auto, Some(100.0), Some(100.0)),
+            ResolvedOverflowTierOrder::AfterRam
+        );
+        assert_eq!(
+            resolve_overflow_tier_order(OverflowTierOrder::Auto, Some(200.0), Some(90.0)),
+            ResolvedOverflowTierOrder::BeforeRam
+        );
+        assert_eq!(
+            resolve_overflow_tier_order(OverflowTierOrder::Auto, None, None),
+            ResolvedOverflowTierOrder::BeforeRam
+        );
+        assert_eq!(
+            resolve_overflow_tier_order(OverflowTierOrder::Auto, Some(f64::NAN), Some(90.0)),
+            ResolvedOverflowTierOrder::BeforeRam
+        );
+        assert_eq!(
+            resolve_overflow_tier_order(OverflowTierOrder::Auto, Some(90.0), Some(f64::INFINITY)),
+            ResolvedOverflowTierOrder::BeforeRam
+        );
+    }
+
+    #[test]
+    fn host_ram_overcommit_check_accounts_for_tier1() {
+        const G: u64 = 1 << 30;
+        assert!(!host_ram_overcommitted_for_experts(100 * G, 20 * G, None));
+        assert!(host_ram_overcommitted_for_experts(100 * G, 20 * G, Some(60 * G)));
+        assert!(!host_ram_overcommitted_for_experts(100 * G, 20 * G, Some(80 * G)));
+        assert!(!host_ram_overcommitted_for_experts(100 * G, 20 * G, Some(100 * G)));
+        assert!(!host_ram_overcommitted_for_experts(16 * G, 24 * G, Some(1 * G)));
     }
 }

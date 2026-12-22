@@ -407,12 +407,21 @@ impl GateUpCache {
                 self.uploader.request(moe.layer, id);
             }
             if let Some(t2) = &moe.overflow_cache {
+                let handles = moe.experts.get(id as usize).and_then(|m| m.prefetch.as_ref());
                 let t2_hit = if draft {
-                    t2.pool
-                        .peek(moe.layer, id)
-                        .map(|d| d as Arc<dyn crate::moe::Expert + Send + Sync>)
+                    if t2.tier_order == crate::placement::ResolvedOverflowTierOrder::AfterRam
+                        && crate::moe::host_expert_cached(handles)
+                    {
+                        t2.ram_hits
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        None
+                    } else {
+                        t2.pool
+                            .peek(moe.layer, id)
+                            .map(|d| d as Arc<dyn crate::moe::Expert + Send + Sync>)
+                    }
                 } else {
-                    t2.lookup_overflow(moe.layer, id, t1_full)
+                    t2.lookup_overflow(moe.layer, id, t1_full, handles)
                 };
                 if let Some(dev) = t2_hit {
                     t2_hits.push((slot, dev));
@@ -459,6 +468,10 @@ impl GateUpCache {
                             return Ok(Vec::new());
                         }
                         let host = crate::moe::on_device(x, &Device::Cpu)?;
+                        let _busy = moe
+                            .overflow_cache
+                            .as_ref()
+                            .and_then(|t2| t2.busy_guard_indexed(moe.layer, ids, &misses));
                         return misses
                             .par_iter()
                             .map(|&slot| {
@@ -482,13 +495,16 @@ impl GateUpCache {
                     }
                     let t2_t = std::time::Instant::now();
                     let mut combined = match &host {
-                        Some(h) => misses
-                            .par_iter()
-                            .map(|&slot| {
-                                let y = moe.experts[ids[slot] as usize].forward(h)?;
-                                Ok((slot, y))
-                            })
-                            .collect::<Result<Vec<_>>>()?,
+                        Some(h) => {
+                            let _busy = t2.busy_guard_indexed(moe.layer, ids, &misses);
+                            misses
+                                .par_iter()
+                                .map(|&slot| {
+                                    let y = moe.experts[ids[slot] as usize].forward(h)?;
+                                    Ok((slot, y))
+                                })
+                                .collect::<Result<Vec<_>>>()?
+                        }
                         None => Vec::with_capacity(t2_hits.len()),
                     };
                     let t3 = std::time::Instant::now();
