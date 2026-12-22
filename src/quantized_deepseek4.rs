@@ -767,19 +767,6 @@ struct Ds4DevicePool {
     /// later.  A count, not a set: two sessions missing the same expert
     /// must both finish before its pages may go.
     busy: Arc<BusyExperts>,
-    /// Per `(layer, expert)`: whether the expert may take a slot at all
-    /// (see `HostExpert::device_ok`).  The rest always run on the host.
-    cacheable: Arc<Vec<Vec<bool>>>,
-}
-
-impl Ds4DevicePool {
-    fn cacheable(&self, layer: u32, expert: u32) -> bool {
-        self.cacheable
-            .get(layer as usize)
-            .and_then(|row| row.get(expert as usize))
-            .copied()
-            .unwrap_or(false)
-    }
 }
 
 /// Reference counts of the experts under host kernels (see
@@ -983,18 +970,11 @@ fn build_device_pool(
             .collect(),
     );
     let host = Arc::new(host);
-    let cacheable = Arc::new(cacheable);
     let dev2 = dev.clone();
     let upload_one = move |l: u32, e: u32| -> Result<Option<Ds4DeviceExpert>> {
         let Some(ex) = host.get(l as usize).and_then(|row| row.get(e as usize)) else {
             return Ok(None);
         };
-        if !share_host && !ex.device_ok {
-            // Never uploaded (see `cacheable`): the bytes would be read
-            // as the placeholder dtype.  Dispatch does not ask for these;
-            // this covers a hot-set pin.
-            return Ok(None);
-        }
         if share_host {
             return Ok(Some(Ds4DeviceExpert {
                 gate: QMatMul::from_arc(Arc::clone(&ex.gate))?,
@@ -1033,9 +1013,17 @@ fn build_device_pool(
                 None
             }
         });
-    let pool = Arc::new(crate::residency::DeviceResidency::new(
-        budget, per_slot, upload,
-    ));
+    let admit = move |l: u32, e: u32| {
+        cacheable
+            .get(l as usize)
+            .and_then(|row| row.get(e as usize))
+            .copied()
+            .unwrap_or(false)
+    };
+    let pool = Arc::new(
+        crate::residency::DeviceResidency::new(budget, per_slot, upload)
+            .with_admission(Arc::new(admit)),
+    );
     // On a real device the host pages of an uploaded expert are released
     // (exclusive tiers).  With the CPU as the "device" the slot *is* the
     // host tensor, so there is nothing to release.
@@ -1113,7 +1101,6 @@ fn build_device_pool(
         miss,
         host_pages,
         busy,
-        cacheable,
     }))
 }
 
@@ -3217,7 +3204,8 @@ impl Moe {
             if bucket.is_empty() {
                 continue;
             }
-            if !pool.cacheable(self.layer, e as u32) {
+            if !pool.pool.admits(self.layer, e as u32) {
+                // Host-only format: not a cache miss, never uploaded.
                 misses.push(e);
                 continue;
             }
@@ -3242,9 +3230,7 @@ impl Moe {
         }
         if !decode && ctx.seed_prefill {
             for &e in last_row_ids {
-                if pool.cacheable(self.layer, e) {
-                    pool.uploader.request(self.layer, e);
-                }
+                pool.uploader.request(self.layer, e);
             }
         }
 
