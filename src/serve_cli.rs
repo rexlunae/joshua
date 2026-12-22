@@ -362,6 +362,16 @@ pub struct ModelLoadArgs {
         default_value = "auto"
     )]
     pub vram_expert_cache: ExpertCacheSizeArg,
+    /// Place the VRAM expert cache on a separate accelerator from `--device`
+    /// (e.g., `--device cuda --expert-cache-device sycl` or `--device sycl --expert-cache-device cuda`).
+    /// Defaults to `--device` when omitted.
+    #[arg(
+        help_heading = "Placement and caches",
+        long,
+        env = "JOSHUA_EXPERT_CACHE_DEVICE",
+        value_enum
+    )]
+    pub expert_cache_device: Option<DeviceArg>,
     /// Size the Tier-3 NVMe/SSD expert staging slab (`--ssd-expert-cache`):
     /// a bounded host-RAM slab that `pread(2)`-streams a hot subset of the
     /// routed experts off the SSD (see `NvmeResidency`).  `auto` derives the
@@ -610,6 +620,7 @@ impl ModelLoadArgs {
             .pin_hot_experts(pin_hot_experts)
             .expert_cache_auto(expert_cache_auto)
             .vram_expert_cache(vram_cache)
+            .vram_expert_cache_backend(self.expert_cache_device.map(Into::into))
             .ssd_expert_cache(ssd_cache)
             .cache_aware_routing(self.cache_aware_routing.then(|| {
                 crate::moe::cache_aware::CacheAwareRouting {
