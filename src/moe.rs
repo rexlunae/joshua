@@ -2047,6 +2047,14 @@ mod tests {
     #[test]
     fn router_logits_match_matmul_bitwise() -> Result<()> {
         let dev = Device::Cpu;
+        // A sum that cancels to 0 when each step rounds and to -2^-46 when
+        // the last one is fused: whatever `matmul` does here, so must we.
+        let (mut x, mut gate) = (vec![0f32; 32], vec![0f32; 32 * 5]);
+        (x[0], x[1]) = (1.0, 1.0 + f32::EPSILON);
+        (gate[0], gate[5]) = (-1.0, 1.0 - f32::EPSILON);
+        let x = Tensor::from_vec(x, (1, 32), &dev)?;
+        let gate = Tensor::from_vec(gate, (32, 5), &dev)?;
+        assert_eq!(router_logits(&x, &gate)?.to_vec2::<f32>()?, x.matmul(&gate)?.to_vec2::<f32>()?);
         // Whole column blocks, a partial last block, and both sides of the
         // serial / threaded cut.
         for (h, n) in [(32, 5), (96, 64), (128, 100), (2048, 256), (1536, 160)] {

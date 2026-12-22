@@ -1391,15 +1391,16 @@ const VECMAT_COLS: usize = 64;
 /// per further `k`, in order. That path runs on one thread and reloads and
 /// stores the whole output row for every `k`; this one holds a block of
 /// outputs in registers across all of `k` and spreads the blocks over the
-/// matmul pool. `None` below the AVX2 / NEON level, where `gemm` does not
-/// fuse.
+/// matmul pool. `None` off x86 and below the AVX2 level: there `gemm` rounds
+/// the product and the sum separately (its NEON build included), so fusing
+/// them would change bits.
 pub(crate) fn vecmat_f32(x: &[f32], mat: &[f32], n: usize) -> Option<Vec<f32>> {
     let k = x.len();
     if k == 0 || n == 0 || mat.len() != k * n {
         return None;
     }
     let level = simd_level();
-    if level == SimdLevel::Scalar {
+    if !matches!(level, SimdLevel::Avx2 | SimdLevel::Avx512) {
         return None;
     }
     let mut out = vec![0f32; n];
