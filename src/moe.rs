@@ -953,7 +953,7 @@ pub fn split_device_thread() -> bool {
     *ON.get_or_init(|| std::env::var("JOSHUA_SPLIT_DEVICE_THREAD").is_ok_and(|v| v == "1"))
 }
 
-/// Whether a multi-token prefill also runs its cached experts on the device.
+/// Whether a prompt pass also runs its cached experts on the device.
 /// Off by default: a prompt routes through nearly every expert, which churns
 /// the cache with experts the decode that follows does not want, and on a B50
 /// next to a 9950X the round trips cost more than the device saves (Qwen4-35B
@@ -963,6 +963,13 @@ pub fn split_device_thread() -> bool {
 pub fn split_prefill_on_device() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("JOSHUA_SPLIT_PREFILL").is_ok_and(|v| v == "device"))
+}
+
+/// Whether a batch of `n_tokens` rows is prompt work rather than a decode
+/// step: any pass inside a [`PromptScope`] (whatever its size), and any
+/// multi-row pass that is not a speculative verification block.
+pub fn prompt_pass(n_tokens: usize, verify: bool) -> bool {
+    PROMPT.with(|c| c.get()) || (n_tokens > 1 && !verify)
 }
 
 /// [`dispatch_decode_split`] across two exclusive VRAM expert caches (Tier-1
@@ -1173,6 +1180,38 @@ pub fn dispatch_prefill_split<E: Expert>(
     }
     let y = Tensor::from_vec(y, (n_tokens, h), expert_device)?;
     Ok((on_device(&y, &out_device)?.into_owned(), routing.ids))
+}
+
+thread_local! {
+    /// Whether this thread is ingesting or scoring a prompt (see
+    /// [`PromptScope`]).
+    static PROMPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the forward passes run while it lives as **prompt passes** (prefill
+/// or prompt scoring).  The batch shape alone cannot tell: a prompt's last
+/// chunk may hold one token, like a decode step, and scoring asks for every
+/// position's logits, like a verification block.
+///
+/// A thread-local for the same reason as [`CachedDraftScope`]; scopes nest.
+#[must_use = "the scope ends when the guard drops"]
+pub struct PromptScope {
+    prev: bool,
+}
+
+impl PromptScope {
+    /// Start a prompt scope on this thread.
+    pub fn enter() -> Self {
+        Self {
+            prev: PROMPT.with(|c| c.replace(true)),
+        }
+    }
+}
+
+impl Drop for PromptScope {
+    fn drop(&mut self) {
+        PROMPT.with(|c| c.set(self.prev));
+    }
 }
 
 // ─── Cached-experts drafting ─────────────────────────────────────────────────
@@ -1974,6 +2013,22 @@ mod tests {
         let kept = cached_routes(&[1, 2], &[2.0, 1.0], |e| e == 1);
         assert_eq!(kept, vec![(1, 3.0)]);
         assert!(cached_routes(&[1, 2], &[0.6, 0.4], |_| false).is_empty());
+    }
+
+    #[test]
+    fn prompt_scope_marks_every_batch_shape() {
+        assert!(!prompt_pass(1, false));
+        assert!(!prompt_pass(4, true));
+        assert!(prompt_pass(4, false));
+        {
+            let _outer = PromptScope::enter();
+            {
+                let _inner = PromptScope::enter();
+                assert!(prompt_pass(1, false));
+            }
+            assert!(prompt_pass(1, false) && prompt_pass(4, true));
+        }
+        assert!(!prompt_pass(1, false));
     }
 
     #[test]
