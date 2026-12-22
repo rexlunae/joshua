@@ -1775,11 +1775,13 @@ impl Moe {
                 return cache.verify(self, x2, topk_idx, weights);
             }
         }
-        if let Some(cache) = &self.device_cache {
-            return self.dispatch_split(cache, x2, topk_idx, weights, n_tokens);
-        }
+        // A cached-experts draft row runs only what is already resident and
+        // never queues uploads, so it goes before the split dispatch.
         if n_tokens == 1 && crate::moe::cached_draft() {
             return self.dispatch_cached(x2, topk_idx, weights);
+        }
+        if let Some(cache) = &self.device_cache {
+            return self.dispatch_split(cache, x2, topk_idx, weights, n_tokens);
         }
         if n_tokens == 1 {
             // One handoff per layer instead of three per expert. Indexed
@@ -2713,7 +2715,13 @@ pub(crate) fn supports_whole_expert_cache(header: &crate::gguf_ext::GgufHeader) 
         header
             .tensors
             .get(name)
-            .and_then(|t| crate::gguf_ext::ggml_dtype_from_id(t.dtype))
+            .and_then(|t| match t.dtype {
+                // Kept off candle's CPU loader, but a mapped IQ2_XXS expert is
+                // held as `GgmlDType::Iq2Xxs` storage and is admitted to the
+                // cache like any other device-decodable format.
+                crate::iq2xxs::GGML_TYPE_IQ2_XXS => Some(GgmlDType::Iq2Xxs),
+                id => crate::gguf_ext::ggml_dtype_from_id(id),
+            })
             .is_some_and(|d| !matches!(d, GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16))
     };
     header.tensors.keys().any(|name| {
@@ -3637,6 +3645,40 @@ mod tests {
     /// so the assertion exercises the dispatch *partition* (per-expert lookup /
     /// hit-vs-miss routing), not real device math — the actual VRAM copy and
     /// GPU matmul still need a real accelerator to validate (issue #62).
+    /// A cached-experts draft row on a model with a VRAM expert cache runs
+    /// only the resident experts: it never goes through the split dispatch,
+    /// whose lookups count hits and misses and queue uploads.
+    #[test]
+    fn cached_draft_bypasses_the_split_dispatch() -> Result<()> {
+        let dev = Device::Cpu;
+        let mut moe = tiny_moe(&dev, false)?;
+        let experts: Vec<Mlp> = moe.experts.clone();
+        let upload: std::sync::Arc<
+            dyn Fn(u32, u32) -> Option<std::sync::Arc<DeviceExpert>> + Send + Sync,
+        > = std::sync::Arc::new(move |_, e| {
+            experts
+                .get(e as usize)
+                .map(|m| std::sync::Arc::new(DeviceExpert { mlp: m.clone(), bytes: 1024 }))
+        });
+        let res = std::sync::Arc::new(crate::residency::DeviceResidency::<DeviceExpert>::new(
+            2048, 1024, upload,
+        ));
+        res.acquire(0, 1);
+        moe.device_cache = Some(DeviceCache { pool: res.clone(), uploader: None, device: dev.clone() });
+        let xs = Tensor::randn(0f32, 1f32, (1, 1, 8), &dev)?;
+        {
+            let _draft = crate::moe::CachedDraftScope::enter();
+            moe.forward(&xs, None, false)?;
+        }
+        let stats = res.stats();
+        assert_eq!((stats.hits, stats.misses), (0, 0), "draft went through lookups: {stats:?}");
+        // An ordinary decode row does use the split dispatch.
+        moe.forward(&xs, None, false)?;
+        let stats = res.stats();
+        assert_eq!(stats.hits + stats.misses, moe.n_expert_used as u64);
+        Ok(())
+    }
+
     #[test]
     fn mixed_residency_dispatch_matches_all_host() -> Result<()> {
         let dev = Device::Cpu;
@@ -4445,6 +4487,12 @@ mod tests {
         assert!(!super::supports_whole_expert_cache(&header(&[
             ("blk.0.ffn_gate_exps.weight", 0),
             ("blk.0.ffn_up_exps.weight", 12),
+            ("blk.0.ffn_down_exps.weight", 12),
+        ])));
+        // IQ2_XXS (16) gate/up with a Q4_K down -> eligible.
+        assert!(super::supports_whole_expert_cache(&header(&[
+            ("blk.0.ffn_gate_exps.weight", 16),
+            ("blk.0.ffn_up_exps.weight", 16),
             ("blk.0.ffn_down_exps.weight", 12),
         ])));
         // Mixed-format model with at least one fully uploadable layer -> true.
