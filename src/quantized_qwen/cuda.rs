@@ -307,10 +307,19 @@ impl GateUpCache {
         self.uploader.pool().contains(layer, id)
     }
 
-    pub(super) fn is_full(&self) -> bool {
-        use crate::residency::ExpertResidency as _;
-        let pool = self.uploader.pool();
-        pool.resident() >= pool.capacity()
+    /// "Is `(layer, id)` resident" over the slot pool alone, for a Tier-2
+    /// overflow cache's admission check: unlike the cache, the pool does not
+    /// own Tier-1's uploader, so Tier-2 never keeps that alive.
+    pub(super) fn pool_contains(&self) -> Arc<dyn Fn(u32, u32) -> bool + Send + Sync> {
+        let pool = Arc::clone(self.uploader.pool());
+        Arc::new(move |layer, id| pool.contains(layer, id))
+    }
+
+    /// "Is every slot taken" over the slot pool alone (see
+    /// [`Self::pool_contains`]).
+    pub(super) fn pool_full(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let pool = Arc::clone(self.uploader.pool());
+        Arc::new(move || pool.resident() >= pool.capacity())
     }
 
     pub(super) fn set_on_publish(&self, cb: Arc<dyn Fn(u32, u32) + Send + Sync>) {

@@ -3886,9 +3886,11 @@ fn load_parts<R: Read + Seek>(
                     FeedForward::Moe(m) => {
                         #[cfg(feature = "cuda")]
                         if let Some(c) = &m.gate_up_cache {
-                            let c = c.clone();
-                            return Some(Arc::new(move |layer, e| c.contains(layer, e))
-                                as Arc<dyn Fn(u32, u32) -> bool + Send + Sync>);
+                            // The pool only: the cache also owns Tier-1's
+                            // uploader, and Tier-2 must not keep that alive
+                            // (its last reference could then drop on the
+                            // uploader's own thread, which joins itself).
+                            return Some(c.pool_contains());
                         }
                         m.device_cache.as_ref().map(|c| {
                             let pool = c.pool.clone();
@@ -3903,9 +3905,7 @@ fn load_parts<R: Read + Seek>(
                     FeedForward::Moe(m) => {
                         #[cfg(feature = "cuda")]
                         if let Some(c) = &m.gate_up_cache {
-                            let c = c.clone();
-                            return Some(Arc::new(move || c.is_full())
-                                as Arc<dyn Fn() -> bool + Send + Sync>);
+                            return Some(c.pool_full());
                         }
                         m.device_cache.as_ref().map(|c| {
                             let pool = c.pool.clone();

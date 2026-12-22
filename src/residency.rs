@@ -2961,4 +2961,60 @@ mod composite_nvme_tests {
         assert!(w2.upgrade().is_none(), "Tier-2 pool outlived the model");
         assert!(w1.upgrade().is_none(), "Tier-1 pool outlived the model");
     }
+
+    /// Unloading while Tier-1's upload worker is inside the publish
+    /// callback, holding Tier-2 (as an upgraded weak reference does): the
+    /// last Tier-2 reference then drops on that worker, which must not own a
+    /// path to any uploader (dropping one there would join its own thread).
+    /// The unload waits for the workers, and both pools are gone after it.
+    #[test]
+    fn two_tier_teardown_with_a_publish_in_flight() {
+        struct Slot(u64);
+        impl DeviceExpertSlot for Slot {
+            fn device_bytes(&self) -> u64 {
+                self.0
+            }
+        }
+        let upload = || -> Arc<dyn Fn(u32, u32) -> Option<Arc<Slot>> + Send + Sync> {
+            Arc::new(|_, _| Some(Arc::new(Slot(10))))
+        };
+        let t1 = Arc::new(DeviceResidency::new(20, 10, upload()));
+        let t1_up = ExpertUploader::spawn(Arc::clone(&t1));
+        // Admission captures Tier-1's pool alone, never its uploader.
+        let t1_for_admit = Arc::clone(&t1);
+        let t2 = Arc::new(
+            DeviceResidency::new(20, 10, upload())
+                .with_admission(Arc::new(move |l, e| !t1_for_admit.contains(l, e))),
+        );
+        let t2_up = ExpertUploader::spawn(Arc::clone(&t2));
+        t2_up.request(0, 1);
+        t2_up.wait_idle();
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        let (ent, res) = (Arc::clone(&entered), Arc::clone(&resume));
+        let weak_t2 = Arc::downgrade(&t2);
+        t1.set_on_publish(Arc::new(move |l, e| {
+            let held = weak_t2.upgrade();
+            ent.wait();
+            res.wait();
+            if let Some(t2) = held {
+                t2.unmark_hot(l, e);
+                ExpertResidency::release(&*t2, l, e);
+            }
+        }));
+        t1_up.request(0, 1);
+        entered.wait();
+
+        // Unload: drop everything the model holds while the callback runs.
+        let (w1, w2) = (Arc::downgrade(&t1), Arc::downgrade(&t2));
+        drop(t2_up);
+        drop(t2);
+        drop(t1);
+        assert!(w2.upgrade().is_some(), "the in-flight callback holds Tier-2");
+        resume.wait();
+        drop(t1_up); // joins Tier-1's worker, where Tier-2's last reference drops
+        assert!(w2.upgrade().is_none(), "Tier-2 pool outlived the unload");
+        assert!(w1.upgrade().is_none(), "Tier-1 pool outlived the unload");
+    }
 }
