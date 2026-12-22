@@ -27,6 +27,7 @@ struct SyclContext {
     fault: usize,
     name: String,
     canonical_quantized: bool,
+    is_cpu: bool,
     memory: u64,
     scratch: std::sync::Mutex<Scratch>,
 }
@@ -114,7 +115,8 @@ under /opt/intel/oneapi/{{umf,tcm}}/<ver>/lib."))
         // Negotiate the numerical contract with ABI-1 bridges. Older
         // bridges retain their original quantized dispatch.
         let canonical_quantized = bridge::numerics_version() == 1 && bridge::canonical_quantized(context);
-        let inner = Arc::new(SyclContext { context, fault, name, canonical_quantized, memory, scratch: Default::default() });
+        let is_cpu = bridge::is_cpu(context);
+        let inner = Arc::new(SyclContext { context, fault, name, canonical_quantized, is_cpu, memory, scratch: Default::default() });
         guard.active = false;
         let zeros = vec![0u8; crate::fault_slot::BYTES];
         unsafe { write_buffer(context, fault, zeros.len(), zeros.as_ptr()) }?;
@@ -131,6 +133,8 @@ under /opt/intel/oneapi/{{umf,tcm}}/<ver>/lib."))
     pub fn global_mem_size(&self) -> Option<u64> { Some(self.inner.memory) }
     /// This backend uses explicit device USM allocations, including on iGPUs.
     pub fn host_unified_memory(&self) -> bool { false }
+    /// True when the opened SYCL device is a CPU runtime (no GPU visible).
+    pub fn is_cpu_device(&self) -> bool { self.inner.is_cpu }
     pub(crate) fn context(&self) -> usize { self.inner.context }
     pub(crate) fn queue(&self) -> usize { self.inner.context }
     pub(crate) fn transfer_queue(&self) -> usize { self.inner.context }

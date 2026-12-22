@@ -411,7 +411,10 @@ Self::Qwen
     /// force host experts.
     pub fn experts_always_on_host_for(&self, device: &Device) -> bool {
         self.is_deepseek4()
-            && !(device.is_opencl() || device.is_sycl() || device.is_vulkan() || device.is_cuda())
+            && !(device.is_opencl()
+                || (device.is_sycl() && !device.is_sycl_cpu())
+                || device.is_vulkan()
+                || device.is_cuda())
     }
 
     /// Whether this architecture's "experts on the device" form is a bounded
@@ -423,7 +426,10 @@ Self::Qwen
     /// (see `--vram-expert-cache`).
     pub fn device_experts_are_a_cache(&self, device: &Device) -> bool {
         self.is_deepseek4()
-            && (device.is_opencl() || device.is_sycl() || device.is_vulkan() || device.is_cuda())
+            && (device.is_opencl()
+                || (device.is_sycl() && !device.is_sycl_cpu())
+                || device.is_vulkan()
+                || device.is_cuda())
     }
 
     pub fn is_known_llama_cpp_arch(name: &str) -> bool {

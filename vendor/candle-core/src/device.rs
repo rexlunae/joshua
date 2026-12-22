@@ -397,6 +397,11 @@ impl Device {
         matches!(self, Self::Sycl(_))
     }
 
+    /// True when this is a SYCL CPU runtime (not a discrete/integrated GPU).
+    pub fn is_sycl_cpu(&self) -> bool {
+        matches!(self, Self::Sycl(d) if d.is_cpu_device())
+    }
+
     pub fn is_vulkan(&self) -> bool {
         matches!(self, Self::Vulkan(_))
     }

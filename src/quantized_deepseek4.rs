@@ -4060,27 +4060,28 @@ impl ModelWeights {
         // before the (long) load, and so the streamed path — which decodes
         // the experts to f32 on the model device — never pretends to cache.
         let cache_bytes = device_expert_cache_bytes.unwrap_or(0);
+        let is_accel = |d: &Device| {
+            d.is_opencl() || (d.is_sycl() && !d.is_sycl_cpu()) || d.is_vulkan() || d.is_cuda()
+        };
         let pool_device: Option<Device> = if mmap.is_none() {
             None
         } else if cache_bytes == 0 {
-            if expert_device.is_opencl() || expert_device.is_sycl() || expert_device.is_vulkan() || expert_device.is_cuda() {
+            if is_accel(expert_device) {
                 tracing::warn!(
                     "deepseek4: expert placement `device` requested without a VRAM expert-cache budget \
                      (--vram-expert-cache); the routed experts stay on the host"
                 );
             }
             None
-        } else if expert_device.is_opencl()
-            || expert_device.is_sycl()
-            || expert_device.is_vulkan()
-            || expert_device.is_cuda()
-        {
+        } else if is_accel(expert_device) {
             // The B50 configuration: dense set on the CPU (or the device),
             // routed experts cached on the card.
             Some(expert_device.clone())
-        } else if device.is_opencl() || device.is_sycl() || device.is_vulkan() || device.is_cuda() {
+        } else if is_accel(device) {
             Some(device.clone())
-        } else if device.is_cpu() && expert_device.is_cpu() {
+        } else if (device.is_cpu() || device.is_sycl_cpu())
+            && (expert_device.is_cpu() || expert_device.is_sycl_cpu())
+        {
             Some(Device::Cpu)
         } else {
             tracing::info!(

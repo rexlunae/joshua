@@ -915,7 +915,8 @@ pub fn instances_for_memory(free_bytes: u64, instance_bytes: u64, headroom_bytes
 ///   "global memory" is system RAM, which the caller already budgets.
 /// * SYCL: the device's global memory as both figures, as for a discrete
 ///   OpenCL device (the backend allocates explicit device USM even on an
-///   iGPU, so its global memory is the right budget).
+///   iGPU, so its global memory is the right budget). A SYCL CPU runtime
+///   reports system RAM, so it returns `None` like OpenCL CPU runtimes.
 /// * CPU / Vulkan: `None`.
 pub fn device_memory_info(device: &candle_core::Device) -> Option<(u64, u64)> {
     match device {
@@ -931,6 +932,9 @@ pub fn device_memory_info(device: &candle_core::Device) -> Option<(u64, u64)> {
         }
         #[cfg(feature = "sycl")]
         candle_core::Device::Sycl(dev) => {
+            if dev.is_cpu_device() {
+                return None;
+            }
             let total = dev.global_mem_size()?;
             (total > 0).then_some((total, total))
         }

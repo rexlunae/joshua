@@ -127,6 +127,7 @@ api! {
     optional {
         numerics_version() -> u32;
         canonical_quantized(usize) -> u32;
+        is_cpu(usize) -> u32;
         mega_new(usize, *const MegaModelDesc, *const MegaLayerDesc, *mut usize) -> i32;
         mega_free(usize) -> i32;
         mega_groups(usize) -> i32;
@@ -143,6 +144,11 @@ pub fn numerics_version() -> u32 {
 
 pub fn canonical_quantized(context: usize) -> bool {
     api().ok().and_then(|a| a.canonical_quantized)
+        .is_some_and(|f| unsafe { f(context) == 1 })
+}
+
+pub fn is_cpu(context: usize) -> bool {
+    api().ok().and_then(|a| a.is_cpu)
         .is_some_and(|f| unsafe { f(context) == 1 })
 }
 

@@ -106,6 +106,16 @@ API uint32_t joshua_sycl_canonical_quantized(uintptr_t h) noexcept {
 #endif
     return 0;
 }
+// Optional ABI-1 query: 1 when the opened SYCL device is a CPU runtime.
+// Older bridges omit it and return 0.
+API uint32_t joshua_sycl_is_cpu(uintptr_t h) noexcept {
+    try {
+        std::lock_guard lock(runtime_mutex);
+        return context(h).queue.get_device().is_cpu() ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
 API const char* joshua_sycl_error() noexcept { return last_error.c_str(); }
 API int joshua_sycl_open(size_t ordinal, uintptr_t* out) noexcept {
     return guard([&] {
