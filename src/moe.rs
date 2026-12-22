@@ -953,6 +953,13 @@ pub fn split_device_thread() -> bool {
     *ON.get_or_init(|| std::env::var("JOSHUA_SPLIT_DEVICE_THREAD").is_ok_and(|v| v == "1"))
 }
 
+/// `JOSHUA_SPLIT_PREFILL=host`: keep a prefill's experts on the host and use
+/// the device cache for decode only (a measurement mode).
+pub fn split_prefill_on_host() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("JOSHUA_SPLIT_PREFILL").is_ok_and(|v| v == "host"))
+}
+
 /// [`dispatch_decode_split`] across two exclusive VRAM expert caches (Tier-1
 /// and Tier-2 overflow) plus host CPU misses. Both GPUs run asynchronously
 /// while the CPU runs any remaining misses; outputs are read back once per GPU

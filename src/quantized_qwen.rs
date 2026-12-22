@@ -1889,7 +1889,10 @@ impl Moe {
             return self.dispatch_cached(x2, topk_idx, weights);
         }
         if let Some(cache) = &self.device_cache {
-            return self.dispatch_split(cache, x2, topk_idx, weights, n_tokens);
+            // A verification block is a decode step: it keeps the cache.
+            if n_tokens == 1 || _verify || !crate::moe::split_prefill_on_host() {
+                return self.dispatch_split(cache, x2, topk_idx, weights, n_tokens);
+            }
         }
         if n_tokens == 1 {
             // One handoff per layer instead of three per expert. Indexed
