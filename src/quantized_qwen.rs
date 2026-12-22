@@ -2068,17 +2068,18 @@ impl Moe {
                     return cache.decode(self, ids, x2);
                 }
                 let x = crate::moe::on_device(x2, &self.expert_device)?;
+                let run_routed = || {
+                    ids.par_iter()
+                        .map(|&e| self.experts[e as usize].forward(&x))
+                        .collect::<Result<Vec<_>>>()
+                };
+                let Some(shared) = shared else {
+                    return crate::simd::in_matmul_pool(run_routed);
+                };
                 let (routed, extra) = crate::simd::in_matmul_pool(|| {
-                    rayon::join(
-                        || {
-                            ids.par_iter()
-                                .map(|&e| self.experts[e as usize].forward(&x))
-                                .collect::<Result<Vec<_>>>()
-                        },
-                        || shared.map(|s| s.forward(x2, None)).transpose(),
-                    )
+                    rayon::join(run_routed, || shared.forward(x2, None))
                 });
-                shared_out = extra?;
+                shared_out = Some(extra?);
                 routed
             },
         )?;
