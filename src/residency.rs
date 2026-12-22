@@ -754,6 +754,13 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
         }
     }
 
+    /// The device-resident form of `(layer, expert)`, like [`Self::lookup`]
+    /// but without touching recency or the hit/miss counters: for reads that
+    /// should not steer the cache (a cached-experts draft pass).
+    pub fn peek(&self, layer: u32, expert: u32) -> Option<Arc<T>> {
+        self.lock().slots.get(&(layer, expert)).map(|s| Arc::clone(&s.payload))
+    }
+
     /// Whether `(layer, expert)` is resident, without touching recency or
     /// the hit/miss counters.
     pub fn contains(&self, layer: u32, expert: u32) -> bool {

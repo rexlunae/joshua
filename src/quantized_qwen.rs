@@ -1370,6 +1370,15 @@ struct Mlp {
 }
 
 impl Mlp {
+    /// Whether any projection is paged onto the device on demand
+    /// ([`Weight::Paged`]).
+    fn is_paged(&self) -> bool {
+        [self.gate.as_ref(), Some(&self.up), Some(&self.down)]
+            .into_iter()
+            .flatten()
+            .any(|w| matches!(w, Weight::Paged(_)))
+    }
+
     fn load<R: Read + Seek>(rd: &mut Reader<R>, p: &str, suffix: &str) -> Result<Self> {
         Ok(Self {
             gate: rd.qmatmul_opt(&format!("{p}.ffn_gate{suffix}.weight")),
@@ -1769,6 +1778,9 @@ impl Moe {
         if let Some(cache) = &self.device_cache {
             return self.dispatch_split(cache, x2, topk_idx, weights, n_tokens);
         }
+        if n_tokens == 1 && crate::moe::cached_draft() {
+            return self.dispatch_cached(x2, topk_idx, weights);
+        }
         if n_tokens == 1 {
             // One handoff per layer instead of three per expert. Indexed
             // collection keeps route order; traces need the caller's TLS.
@@ -1862,6 +1874,97 @@ impl Moe {
                 } else {
                     ids.iter().map(|&e| self.experts[e as usize].forward(x)).collect()
                 }
+            },
+        )
+    }
+}
+
+impl Moe {
+    /// Whether routed expert `e` is cached for a cached-experts draft pass
+    /// (see [`crate::moe::CachedDraftScope`]): resident in the VRAM expert
+    /// cache when there is one; otherwise every expert on an accelerator
+    /// pool, and on a host pool those whose pages are all in RAM.
+    fn draft_cached(&self, e: usize) -> bool {
+        #[cfg(feature = "cuda")]
+        if let Some(cache) = &self.gate_up_cache {
+            return cache.draft_cached(self, e);
+        }
+        if let Some(cache) = &self.device_cache {
+            return cache.pool.contains(self.layer, e as u32);
+        }
+        if !self.expert_device.is_cpu() {
+            // Paged expert weights are uploaded tile by tile on use, which
+            // would let a draft fill and evict the weight cache.
+            self.experts.get(e).is_some_and(|m| !m.is_paged())
+        } else {
+            crate::moe::host_expert_cached(
+                self.experts.get(e).and_then(|m| m.prefetch.as_ref()),
+            )
+        }
+    }
+
+    /// The decode row of a cached-experts draft pass: only the cached
+    /// experts run, on their fast form, and nothing is uploaded or counted
+    /// as a cache hit or miss.
+    fn dispatch_cached(&self, x2: &Tensor, topk_idx: &Tensor, weights: &Tensor) -> Result<(Tensor, Vec<u32>)> {
+        #[cfg(feature = "cuda")]
+        if let Some(cache) = &self.gate_up_cache {
+            return crate::moe::dispatch_cached_decode(
+                self.arch,
+                self.experts.len(),
+                x2,
+                topk_idx,
+                weights,
+                |e| cache.draft_cached(self, e),
+                |e, x| {
+                    let mut out = cache.decode_with(self, &[e as u32], x, true)?;
+                    Ok(out.remove(0))
+                },
+            );
+        }
+        if let Some(cache) = &self.device_cache {
+            let held: std::cell::RefCell<Vec<Arc<DeviceExpert>>> = Default::default();
+            let result = crate::moe::dispatch_cached_decode(
+                self.arch,
+                self.experts.len(),
+                x2,
+                topk_idx,
+                weights,
+                |e| cache.pool.contains(self.layer, e as u32),
+                |e, x| {
+                    let dev = cache.pool.peek(self.layer, e as u32).ok_or_else(|| {
+                        candle_core::Error::Msg(format!(
+                            "{}: cached draft expert {e} evicted before forward",
+                            self.arch
+                        ))
+                    })?;
+                    let xd = crate::moe::on_device(x, &cache.device)?;
+                    let out = dev.mlp.forward(&xd)?;
+                    held.borrow_mut().push(dev);
+                    Ok(out)
+                },
+            );
+            // `DeviceExpert::held_through_readback` frees evicted slots as soon
+            // as our handle drops; wait for in-flight device kernels when the
+            // caller kept outputs on `cache.device` without a blocking readback.
+            if !held.borrow().is_empty()
+                && !cache.device.is_cpu()
+                && cache.device.same_device(x2.device())
+            {
+                let _ = cache.device.synchronize();
+            }
+            return result;
+        }
+        crate::moe::dispatch_cached_decode(
+            self.arch,
+            self.experts.len(),
+            x2,
+            topk_idx,
+            weights,
+            |e| self.draft_cached(e),
+            |e, x| {
+                let xe = crate::moe::on_device(x, &self.expert_device)?;
+                self.experts[e].forward(&xe)
             },
         )
     }
@@ -2602,6 +2705,28 @@ const MAX_CACHED_ROUTES: usize = 8;
 
 /// Check the merged header before assigning an automatic budget. The loader
 /// still validates the actual tensor shapes and slot size before uploading.
+/// Whether a GGUF header has at least one MoE layer whose routed projections
+/// can all be uploaded as a whole-expert VRAM cache slot.
+pub(crate) fn supports_whole_expert_cache(header: &crate::gguf_ext::GgufHeader) -> bool {
+    use candle_core::quantized::GgmlDType;
+    let uploadable = |name: &str| {
+        header
+            .tensors
+            .get(name)
+            .and_then(|t| crate::gguf_ext::ggml_dtype_from_id(t.dtype))
+            .is_some_and(|d| !matches!(d, GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16))
+    };
+    header.tensors.keys().any(|name| {
+        let Some(prefix) = name.strip_suffix(".ffn_up_exps.weight") else {
+            return false;
+        };
+        let gate_name = format!("{prefix}.ffn_gate_exps.weight");
+        let down_name = format!("{prefix}.ffn_down_exps.weight");
+        let gate_ok = !header.tensors.contains_key(&gate_name) || uploadable(&gate_name);
+        gate_ok && uploadable(name) && uploadable(&down_name)
+    })
+}
+
 pub(crate) fn supports_gate_up_cache(header: &crate::gguf_ext::GgufHeader) -> bool {
     use candle_core::quantized::GgmlDType;
     let meta = Meta::new(&header.metadata, "qwen4exp");
@@ -4286,5 +4411,55 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn supports_whole_expert_cache_checks_uploadable_routed_layers() {
+        use crate::gguf_ext::{GgufHeader, RawTensorInfo};
+        let header = |tensors: &[(&str, u32)]| GgufHeader {
+            version: 3,
+            metadata: Default::default(),
+            tensors: tensors
+                .iter()
+                .map(|&(name, dtype)| {
+                    (
+                        name.to_string(),
+                        RawTensorInfo { dtype, dims: vec![4, 256, 256], offset: 0 },
+                    )
+                })
+                .collect(),
+            tensor_data_offset: 0,
+        };
+        // Q4_K (12) gate/up/down -> eligible.
+        assert!(super::supports_whole_expert_cache(&header(&[
+            ("blk.0.ffn_gate_exps.weight", 12),
+            ("blk.0.ffn_up_exps.weight", 12),
+            ("blk.0.ffn_down_exps.weight", 12),
+        ])));
+        // All layers have a host-only (MXFP4 = 39) or unquantized (F32 = 0) projection -> false.
+        assert!(!super::supports_whole_expert_cache(&header(&[
+            ("blk.0.ffn_gate_exps.weight", 39),
+            ("blk.0.ffn_up_exps.weight", 12),
+            ("blk.0.ffn_down_exps.weight", 12),
+        ])));
+        assert!(!super::supports_whole_expert_cache(&header(&[
+            ("blk.0.ffn_gate_exps.weight", 0),
+            ("blk.0.ffn_up_exps.weight", 12),
+            ("blk.0.ffn_down_exps.weight", 12),
+        ])));
+        // Mixed-format model with at least one fully uploadable layer -> true.
+        assert!(super::supports_whole_expert_cache(&header(&[
+            ("blk.0.ffn_gate_exps.weight", 39),
+            ("blk.0.ffn_up_exps.weight", 12),
+            ("blk.0.ffn_down_exps.weight", 12),
+            ("blk.1.ffn_gate_exps.weight", 12),
+            ("blk.1.ffn_up_exps.weight", 12),
+            ("blk.1.ffn_down_exps.weight", 12),
+        ])));
+        // Dense-only header -> false.
+        assert!(!super::supports_whole_expert_cache(&header(&[
+            ("blk.0.ffn_up.weight", 12),
+            ("blk.0.ffn_down.weight", 12),
+        ])));
     }
 }

@@ -308,6 +308,7 @@ impl DraftSession<'_> {
                 &request.tokens[..count],
                 self.offset,
                 &self.engine.dense_device,
+                true,
             )?
         };
         let mut kept = 0;

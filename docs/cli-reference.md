@@ -300,6 +300,11 @@ Speculative decoding:
           
           [env: JOSHUA_MTP=]
 
+      --draft-cached <DRAFT_CACHED>
+          Cached-experts drafting: draft up to N tokens per step (at most 8) by running this model with only the routed experts it already holds in fast memory (the VRAM expert cache, or on a host-only model the experts whose pages are in RAM), and verify them with the full model in one forward pass.  Output is unchanged.  For MoE models larger than VRAM or RAM, where a full step waits on expert reads a draft step skips.  Applies to MoE models on the qwen, deepseek2 and deepseek4 loaders; --draft-model and --mtp take its place.  `0` (the default) disables it
+          
+          [env: JOSHUA_DRAFT_CACHED=]
+
       --draft-model <DRAFT_MODEL>
           Draft-model speculative decoding: a small GGUF that shares this model's tokenizer (e.g. Qwen3-0.6B for a Qwen3 MoE) drafts up to --draft-max tokens per step, verified in one forward pass of this model.  Greedy output is unchanged; sampled output is verified against the draft's own distribution, so it is distributed as plain sampling.  The draft must be an attention-only model of a joshua-native loader (qwen3, qwen3moe, glm4, deepseek2, …) and runs on the dense device.  Takes the place of --speculative's prompt lookup and of --mtp
           
@@ -804,6 +809,11 @@ Speculative decoding:
           
           [env: JOSHUA_MTP=]
 
+      --draft-cached <DRAFT_CACHED>
+          Cached-experts drafting: draft up to N tokens per step (at most 8) by running this model with only the routed experts it already holds in fast memory (the VRAM expert cache, or on a host-only model the experts whose pages are in RAM), and verify them with the full model in one forward pass.  Output is unchanged.  For MoE models larger than VRAM or RAM, where a full step waits on expert reads a draft step skips.  Applies to MoE models on the qwen, deepseek2 and deepseek4 loaders; --draft-model and --mtp take its place.  `0` (the default) disables it
+          
+          [env: JOSHUA_DRAFT_CACHED=]
+
       --draft-model <DRAFT_MODEL>
           Draft-model speculative decoding: a small GGUF that shares this model's tokenizer (e.g. Qwen3-0.6B for a Qwen3 MoE) drafts up to --draft-max tokens per step, verified in one forward pass of this model.  Greedy output is unchanged; sampled output is verified against the draft's own distribution, so it is distributed as plain sampling.  The draft must be an attention-only model of a joshua-native loader (qwen3, qwen3moe, glm4, deepseek2, …) and runs on the dense device.  Takes the place of --speculative's prompt lookup and of --mtp
           
@@ -1034,6 +1044,11 @@ Speculative decoding:
           
           [env: JOSHUA_MTP=]
 
+      --draft-cached <DRAFT_CACHED>
+          Cached-experts drafting: draft up to N tokens per step (at most 8) by running this model with only the routed experts it already holds in fast memory (the VRAM expert cache, or on a host-only model the experts whose pages are in RAM), and verify them with the full model in one forward pass.  Output is unchanged.  For MoE models larger than VRAM or RAM, where a full step waits on expert reads a draft step skips.  Applies to MoE models on the qwen, deepseek2 and deepseek4 loaders; --draft-model and --mtp take its place.  `0` (the default) disables it
+          
+          [env: JOSHUA_DRAFT_CACHED=]
+
       --draft-model <DRAFT_MODEL>
           Draft-model speculative decoding: a small GGUF that shares this model's tokenizer (e.g. Qwen3-0.6B for a Qwen3 MoE) drafts up to --draft-max tokens per step, verified in one forward pass of this model.  Greedy output is unchanged; sampled output is verified against the draft's own distribution, so it is distributed as plain sampling.  The draft must be an attention-only model of a joshua-native loader (qwen3, qwen3moe, glm4, deepseek2, …) and runs on the dense device.  Takes the place of --speculative's prompt lookup and of --mtp
           
@@ -1256,6 +1271,11 @@ Speculative decoding:
           MTP drafting: draft up to N tokens per step (at most 7) with the model's own NextN / MTP block, which GLM-4.5+ and Qwen3.5/3.6 GGUFs carry, and verify them in one forward pass.  Output is unchanged.  Replaces --speculative's prompt lookup on a model with the block and is ignored with a warning on one without.  Every forward pass also runs through the block (one more layer).  `0` (the default) disables it and skips loading the block
           
           [env: JOSHUA_MTP=]
+
+      --draft-cached <DRAFT_CACHED>
+          Cached-experts drafting: draft up to N tokens per step (at most 8) by running this model with only the routed experts it already holds in fast memory (the VRAM expert cache, or on a host-only model the experts whose pages are in RAM), and verify them with the full model in one forward pass.  Output is unchanged.  For MoE models larger than VRAM or RAM, where a full step waits on expert reads a draft step skips.  Applies to MoE models on the qwen, deepseek2 and deepseek4 loaders; --draft-model and --mtp take its place.  `0` (the default) disables it
+          
+          [env: JOSHUA_DRAFT_CACHED=]
 
       --draft-model <DRAFT_MODEL>
           Draft-model speculative decoding: a small GGUF that shares this model's tokenizer (e.g. Qwen3-0.6B for a Qwen3 MoE) drafts up to --draft-max tokens per step, verified in one forward pass of this model.  Greedy output is unchanged; sampled output is verified against the draft's own distribution, so it is distributed as plain sampling.  The draft must be an attention-only model of a joshua-native loader (qwen3, qwen3moe, glm4, deepseek2, …) and runs on the dense device.  Takes the place of --speculative's prompt lookup and of --mtp

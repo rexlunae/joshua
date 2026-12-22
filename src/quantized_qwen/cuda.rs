@@ -347,14 +347,41 @@ impl GateUpCache {
     }
 
     pub(super) fn decode(&self, moe: &Moe, ids: &[u32], x: &Tensor) -> Result<Vec<Tensor>> {
+        self.decode_with(moe, ids, x, false)
+    }
+
+    /// Whether expert `e` of `moe` counts as cached for a cached-experts
+    /// draft pass: its slot is resident, and with gate/up-only slots the
+    /// host `down` projection it still runs has all its pages in RAM.
+    pub(super) fn draft_cached(&self, moe: &Moe, e: usize) -> bool {
+        if !self.uploader.pool().contains(moe.layer, e as u32) {
+            return false;
+        }
+        self.full
+            || moe
+                .experts
+                .get(e)
+                .and_then(|m| m.prefetch.as_ref())
+                .and_then(|h| crate::mmap_tensor::MmapPrefetch::mapped_range(&*h.down))
+                .and_then(|r| r.resident_pages())
+                .is_none_or(|(resident, total)| resident == total)
+    }
+
+    /// [`Self::decode`]; `draft` (a cached-experts draft pass) reads the
+    /// pool without refreshing recency and requests no uploads.
+    pub(super) fn decode_with(&self, moe: &Moe, ids: &[u32], x: &Tensor, draft: bool) -> Result<Vec<Tensor>> {
         let pool = self.uploader.pool();
         let mut hits = Vec::with_capacity(ids.len());
         let mut misses = Vec::with_capacity(ids.len());
         for (slot, &id) in ids.iter().enumerate() {
-            if let Some(weights) = pool.lookup(moe.layer, id) {
+            let hit = if draft { pool.peek(moe.layer, id) } else { pool.lookup(moe.layer, id) };
+            if let Some(weights) = hit {
                 hits.push((slot, weights));
             } else {
                 misses.push(slot);
+                if draft {
+                    continue;
+                }
                 // Fill free space from actual routes, then admit only hot
                 // replacements rather than streaming every miss over PCIe.
                 if pool.resident() < pool.capacity() || pool.is_hot(moe.layer, id) {

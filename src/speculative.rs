@@ -52,6 +52,11 @@ pub const DEFAULT_MAX_DRAFT: usize = 8;
 /// Most MTP drafts per step: each chained draft is one more sequential pass
 /// through the block, and its acceptance falls with depth.
 pub const MAX_MTP_DRAFT: usize = 7;
+/// Most cached-experts drafts per step (see
+/// [`crate::engine::EngineOptions::cached_draft`]): each draft is one more
+/// sequential pass of the whole model, and the drafts drift from the full
+/// model's picks with depth.
+pub const MAX_CACHED_DRAFT: usize = 8;
 /// Default longest n-gram the drafter tries to match.
 pub const DEFAULT_MAX_NGRAM: usize = 4;
 /// Default shortest n-gram the drafter accepts as a match.
