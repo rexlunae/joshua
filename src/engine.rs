@@ -2921,11 +2921,18 @@ impl Engine {
             && dense_device.is_cuda()
             && expert_device.is_cpu()
             && crate::quantized_qwen::supports_gate_up_cache(&raw);
+        let qwen_host_cache_capable = expert_bytes > 0
+            && arch.is_some_and(|a| a.is_qwen_loader())
+            && !dense_device.is_cpu()
+            && !dense_device.is_sycl_cpu()
+            && expert_device.is_cpu()
+            && crate::quantized_qwen::supports_whole_expert_cache(&raw, &dense_device);
         let cache_plan = resolve_vram_cache_placement(&VramCachePlacementInput {
             requested_placement,
             placement,
             cache_capable,
             qwen4_cuda_cache_capable,
+            qwen_host_cache_capable,
             dense_on_cpu: dense_device.is_cpu(),
             expert_on_cpu: expert_device.is_cpu(),
             expert_bytes,
@@ -8100,6 +8107,10 @@ struct VramCachePlacementInput {
     placement: crate::placement::ResolvedPlacement,
     cache_capable: bool,
     qwen4_cuda_cache_capable: bool,
+    /// The Qwen loader's whole-expert cache can run (dense set on the
+    /// accelerator, experts on the host). Auto never engages it, but an
+    /// explicit budget is held to the leftover.
+    qwen_host_cache_capable: bool,
     dense_on_cpu: bool,
     expert_on_cpu: bool,
     expert_bytes: u64,
@@ -8240,7 +8251,7 @@ fn resolve_vram_cache_placement(
             )
         });
     }
-    if can_cache || device_cache_target {
+    if can_cache || device_cache_target || input.qwen_host_cache_capable {
         if let (Some(requested), Some(available)) = (device_expert_cache, leftover) {
             if requested > available {
                 return Err(JoshuaError::ModelLoad(format!(
@@ -13515,6 +13526,45 @@ mod tests {
     }
 
     #[test]
+    fn vram_cache_placement_bounds_explicit_qwen_host_cache() {
+        const GIB: u64 = 1 << 30;
+        let base = VramCachePlacementInput {
+            requested_placement: ExpertPlacement::Host,
+            placement: crate::placement::ResolvedPlacement::Host,
+            cache_capable: false,
+            qwen4_cuda_cache_capable: false,
+            qwen_host_cache_capable: true,
+            dense_on_cpu: false,
+            expert_on_cpu: true,
+            expert_bytes: 40 * GIB,
+            dense_upper: 4 * GIB,
+            device_budget: Some(12 * GIB),
+            device_budget_explicit: true,
+            session_reserve: GIB,
+            probe_decode_speedup: None,
+            setting: crate::placement::VramExpertCache::Bytes(2 * GIB),
+        };
+        // A budget that fits is passed through; auto still leaves it off.
+        let fits = resolve_vram_cache_placement(&base).unwrap();
+        assert_eq!(fits.device_expert_cache, Some(2 * GIB));
+        let auto = resolve_vram_cache_placement(&VramCachePlacementInput {
+            setting: crate::placement::VramExpertCache::Auto,
+            ..base
+        })
+        .unwrap();
+        assert_eq!(auto.device_expert_cache, None);
+        // One larger than the VRAM left after dense weights and reserves is
+        // refused rather than crowding out the session.
+        let err = resolve_vram_cache_placement(&VramCachePlacementInput {
+            setting: crate::placement::VramExpertCache::Bytes(11 * GIB),
+            ..base
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--vram-expert-cache requests 11.00 GiB"), "got: {err}");
+    }
+
+    #[test]
     fn vram_cache_placement_keeps_ds4_cache_on_accelerator_with_cpu_dense() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
@@ -13523,6 +13573,7 @@ mod tests {
             placement: crate::placement::ResolvedPlacement::Host,
             cache_capable: true,
             qwen4_cuda_cache_capable: false,
+            qwen_host_cache_capable: false,
             dense_on_cpu: true,
             expert_on_cpu: true,
             expert_bytes: 72 * GIB,

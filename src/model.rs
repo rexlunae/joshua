@@ -351,6 +351,29 @@ impl Architecture {
         self.is_deepseek4()
     }
 
+    /// The architectures the `quantized_qwen` loader serves. With host
+    /// experts and an accelerator for the dense set it can run a whole-expert
+    /// VRAM cache from an explicit `--vram-expert-cache` budget.
+    pub fn is_qwen_loader(&self) -> bool {
+        matches!(
+            self,
+            Self::Qwen
+                | Self::Qwen3
+                | Self::Qwen2Moe
+                | Self::Qwen2Vl
+                | Self::Qwen3Moe
+                | Self::Qwen3Vl
+                | Self::Qwen3VlMoe
+                | Self::Qwen3Next
+                | Self::Qwen35
+                | Self::Qwen35Moe
+                | Self::Qwen4Exp
+                | Self::ChatGlm
+                | Self::Glm4
+                | Self::Glm4Moe
+        )
+    }
+
     /// DeepSeek-V4 or V4.1 — the architectures the `deepseek4` loader serves.
     pub fn is_deepseek4(&self) -> bool {
         matches!(self, Self::DeepSeek4 | Self::DeepSeek41)
@@ -963,7 +986,6 @@ impl QuantizedModel {
     pub fn device_expert_cache(&self) -> Option<crate::residency::DeviceCacheReport> {
         match self {
             Self::DeepSeek4(m) => m.device_expert_cache(),
-            #[cfg(feature = "cuda")]
             Self::Qwen(m) => m.device_expert_cache(),
             _ => None,
         }

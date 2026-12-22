@@ -480,10 +480,6 @@ struct Reader<R: Read + Seek> {
     /// [`crate::placement::ExpertPlacement`]) — each expert is then borrowed
     /// from the mapping and [`Moe::dispatch`] hops the activations across.
     expert_device: Device,
-    /// Bytes of the bounded VRAM expert cache (#62) to build for each MoE
-    /// block (`None` / `Some(0)` disables).  `load_moe` reads this to construct
-    /// the per-layer `DeviceResidency`.
-    device_expert_cache_bytes: Option<u64>,
     /// When present, quantized weights are bound straight into the mapping
     /// via a no-copy Metal buffer (see [`crate::zero_copy_metal`]) instead of
     /// being uploaded.  `None` on CPU, without a mapping, or when the
@@ -1471,6 +1467,23 @@ impl Mlp {
         names.map(|p| crate::lora::slot(layer, p))
     }
 
+    /// Bytes of this expert's quantized blocks when every weight can be
+    /// uploaded to `device` as is (see [`Weight::to_uploadable`]); `None`
+    /// for a host-only or backend-unsupported format.
+    fn uploadable_bytes(&self, device: &Device) -> Option<u64> {
+        let bytes = |w: &Weight| match w {
+            Weight::Candle(QMatMul::QTensor(q)) if crate::moe::device_decodable_on(q, device) => {
+                Some(q.storage_size_in_bytes() as u64)
+            }
+            _ => None,
+        };
+        let gate = match &self.gate {
+            Some(g) => bytes(g)?,
+            None => 0,
+        };
+        Some(gate + bytes(&self.up)? + bytes(&self.down)?)
+    }
+
     /// This expert with every weight re-uploaded onto `device` (see
     /// [`Weight::to_uploadable`]); `None` when a weight has no standalone
     /// quantized form.
@@ -1507,6 +1520,113 @@ impl crate::residency::DeviceExpertSlot for DeviceExpert {
     fn device_bytes(&self) -> u64 {
         self.bytes
     }
+
+    // The split dispatch holds each hit's handle until its output is read
+    // back, so an evicted slot can be freed as soon as that handle drops.
+    fn held_through_readback() -> bool {
+        true
+    }
+}
+
+impl crate::moe::Expert for DeviceExpert {
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        self.mlp.forward(xs)
+    }
+}
+
+/// The bounded VRAM expert cache shared by every MoE block of a model whose
+/// routed experts stay in host RAM (#62). Hits run on `device` while the
+/// misses run on the host (see [`crate::moe::SplitExperts`]); a miss asks the
+/// uploader for a slot in the background.
+#[derive(Clone)]
+struct DeviceCache {
+    pool: Arc<crate::residency::DeviceResidency<DeviceExpert>>,
+    /// `None` in tests that fill the pool by hand.
+    uploader: Option<Arc<crate::residency::ExpertUploader<DeviceExpert>>>,
+    device: Device,
+}
+
+impl DeviceCache {
+    /// The resident form of `(layer, e)`. On a miss, fill free space from
+    /// actual routes and otherwise admit only hot experts, rather than
+    /// streaming every miss over the bus.
+    fn lookup(&self, layer: u32, e: u32) -> Option<Arc<dyn crate::moe::Expert>> {
+        if let Some(hit) = self.pool.lookup(layer, e) {
+            return Some(hit);
+        }
+        if let Some(uploader) = &self.uploader {
+            use crate::residency::ExpertResidency as _;
+            let pool = &self.pool;
+            if pool.admits(layer, e) && (pool.resident() < pool.capacity() || pool.is_hot(layer, e)) {
+                uploader.request(layer, e);
+            }
+        }
+        None
+    }
+}
+
+/// Build the VRAM expert cache over `layers`' host experts on `device` and
+/// hand it to every MoE block. `None` when no expert can be uploaded there or
+/// the budget holds no slot.
+fn attach_device_cache(
+    layers: &mut [Layer],
+    device: &Device,
+    budget: u64,
+) -> Option<Arc<crate::residency::DeviceResidency<DeviceExpert>>> {
+    use crate::residency::ExpertResidency as _;
+    let mut host: Vec<Vec<Mlp>> = Vec::with_capacity(layers.len());
+    let mut uploadable: Vec<Vec<bool>> = Vec::with_capacity(layers.len());
+    let mut slot_bytes = 0u64;
+    for (i, layer) in layers.iter().enumerate() {
+        match &layer.ffn {
+            FeedForward::Moe(m) if m.layer as usize == i => {
+                let ok: Vec<bool> = m.experts.iter().map(|x| x.uploadable_bytes(device).is_some()).collect();
+                for x in &m.experts {
+                    slot_bytes = slot_bytes.max(x.uploadable_bytes(device).unwrap_or(0));
+                }
+                host.push(m.experts.clone());
+                uploadable.push(ok);
+            }
+            FeedForward::Moe(_) => return None,
+            FeedForward::Dense(_) => {
+                host.push(Vec::new());
+                uploadable.push(Vec::new());
+            }
+        }
+    }
+    if slot_bytes == 0 || slot_bytes > budget {
+        tracing::warn!(
+            "vram expert cache: no routed expert can be uploaded to {device:?} within {:.2} GiB; running every expert on the host",
+            budget as f64 / 2f64.powi(30)
+        );
+        return None;
+    }
+    let target = device.clone();
+    let upload = Arc::new(move |l: u32, e: u32| {
+        let m = host.get(l as usize)?.get(e as usize)?;
+        let bytes = m.uploadable_bytes(&target)?;
+        let mlp = m.to_device(&target)?;
+        Some(Arc::new(DeviceExpert { mlp, bytes }))
+    });
+    let admit = Arc::new(move |l: u32, e: u32| {
+        uploadable.get(l as usize).and_then(|v| v.get(e as usize)).copied().unwrap_or(false)
+    });
+    let pool = Arc::new(
+        crate::residency::DeviceResidency::new(budget, slot_bytes, upload).with_admission(admit),
+    );
+    let uploader = Arc::new(crate::residency::ExpertUploader::spawn(pool.clone()));
+    tracing::info!(
+        "vram expert cache: {} slots of {:.1} MiB on {device:?}; cached experts run there alongside the host misses",
+        pool.capacity(),
+        slot_bytes as f64 / 2f64.powi(20),
+    );
+    let cache = DeviceCache { pool: pool.clone(), uploader: Some(uploader), device: device.clone() };
+    for layer in layers {
+        if let FeedForward::Moe(m) = &mut layer.ffn {
+            m.device_cache = Some(cache.clone());
+        }
+    }
+    Some(pool)
 }
 
 /// An always-on shared expert, optionally scaled per token by
@@ -1558,13 +1678,11 @@ struct Moe {
     /// accelerator (see [`crate::placement::ExpertPlacement`]).  `dispatch`
     /// moves the block's input across once and its result back once.
     expert_device: Device,
-    /// Bounded VRAM expert cache (#62): `Some` when a device-resident subset of
-    /// the routed experts is enabled.  `dispatch`/`dispatch_decode` call
-    /// [`crate::residency::DeviceResidency::lookup`] per expert and run the
-    /// resident device form on `expert_device`, falling back to the host
-    /// `experts[e]` on a miss.  `None` (the default) keeps today's all-host or
-    /// all-device path byte-for-byte.
-    residency: Option<std::sync::Arc<crate::residency::DeviceResidency<DeviceExpert>>>,
+    /// Bounded VRAM expert cache (#62) over a host expert pool, shared by
+    /// every block: `dispatch` runs the resident experts on the cache's
+    /// device while the host runs the rest. `None` (the default) keeps the
+    /// all-host or all-device path byte-for-byte.
+    device_cache: Option<DeviceCache>,
 }
 
 impl Moe {
@@ -1616,9 +1734,9 @@ impl Moe {
             let cache = self.gate_up_dispatch(_n_tokens, _verify)?;
             return Some(Box::new(move |e: u32| cache.contains(layer, e)));
         }
-        self.residency
+        self.device_cache
             .as_ref()
-            .map(|pool| Box::new(move |e: u32| pool.contains(layer, e)) as Box<dyn Fn(u32) -> bool + '_>)
+            .map(|cache| Box::new(move |e: u32| cache.pool.contains(layer, e)) as Box<dyn Fn(u32) -> bool + '_>)
     }
 
     /// The shared CUDA gate/up cache when [`Self::dispatch`] runs this batch
@@ -1657,25 +1775,14 @@ impl Moe {
                 return cache.verify(self, x2, topk_idx, weights);
             }
         }
+        // A cached-experts draft row runs only what is already resident and
+        // never queues uploads, so it goes before the split dispatch.
         if n_tokens == 1 && crate::moe::cached_draft() {
             return self.dispatch_cached(x2, topk_idx, weights);
         }
-        // Residency-aware per-expert forward: on a `DeviceResidency` hit run the
-        // device-resident (uploaded) weights, moving the activation to that
-        // expert's device; on a miss run the host form. `None` residency keeps
-        // today's single-device path byte-for-byte (`dispatch_decode`/`_prefill`).
-        let fwd: crate::moe::ResidencyForward<'_> = match &self.residency {
-            Some(res) => Some(&(|e: usize, x: &Tensor| {
-                if let Some(dev) = res.lookup(self.layer, e as u32) {
-                    let xd = crate::moe::on_device(x, &self.expert_device)?;
-                    let out = dev.mlp.forward(&xd)?;
-                    crate::moe::on_device(&out, x.device()).map(|c| c.into_owned())
-                } else {
-                    self.experts[e].forward(x)
-                }
-            })),
-            None => None,
-        };
+        if let Some(cache) = &self.device_cache {
+            return self.dispatch_split(cache, x2, topk_idx, weights, n_tokens);
+        }
         if n_tokens == 1 {
             // One handoff per layer instead of three per expert. Indexed
             // collection keeps route order; traces need the caller's TLS.
@@ -1702,7 +1809,7 @@ impl Moe {
                     },
                 );
             }
-            crate::moe::dispatch_decode_with(
+            crate::moe::dispatch_decode(
                 self.arch,
                 &self.experts,
                 &self.expert_device,
@@ -1710,10 +1817,9 @@ impl Moe {
                 topk_idx,
                 weights,
                 self.n_expert_used,
-                fwd,
             )
         } else {
-            crate::moe::dispatch_prefill_with(
+            crate::moe::dispatch_prefill(
                 self.arch,
                 &self.experts,
                 &self.expert_device,
@@ -1722,9 +1828,56 @@ impl Moe {
                 weights,
                 n_tokens,
                 self.n_expert_used,
-                fwd,
             )
         }
+    }
+
+    /// [`Self::dispatch`] with a VRAM expert cache: the cached experts run on
+    /// the cache's device at the same time as the host runs the misses.
+    fn dispatch_split(
+        &self,
+        cache: &DeviceCache,
+        x2: &Tensor,
+        topk_idx: &Tensor,
+        weights: &Tensor,
+        n_tokens: usize,
+    ) -> Result<(Tensor, Vec<u32>)> {
+        let lookup = |e: usize| cache.lookup(self.layer, e as u32);
+        let split = crate::moe::SplitExperts { device: &cache.device, lookup: &lookup };
+        if n_tokens > 1 {
+            return crate::moe::dispatch_prefill_split(
+                self.arch,
+                &self.experts,
+                &self.expert_device,
+                x2,
+                topk_idx,
+                weights,
+                n_tokens,
+                self.n_expert_used,
+                &split,
+            );
+        }
+        let parallel = self.parallel_decode && !crate::activation_trace::enabled();
+        crate::moe::dispatch_decode_split(
+            self.arch,
+            self.experts.len(),
+            &self.expert_device,
+            x2,
+            topk_idx,
+            weights,
+            self.n_expert_used,
+            &split,
+            |x, ids| {
+                if parallel {
+                    use rayon::prelude::*;
+                    crate::simd::in_matmul_pool(|| {
+                        ids.par_iter().map(|&e| self.experts[e as usize].forward(x)).collect()
+                    })
+                } else {
+                    ids.iter().map(|&e| self.experts[e as usize].forward(x)).collect()
+                }
+            },
+        )
     }
 }
 
@@ -1738,16 +1891,17 @@ impl Moe {
         if let Some(cache) = &self.gate_up_cache {
             return cache.draft_cached(self, e);
         }
-        match &self.residency {
-            Some(res) => res.contains(self.layer, e as u32),
+        if let Some(cache) = &self.device_cache {
+            return cache.pool.contains(self.layer, e as u32);
+        }
+        if !self.expert_device.is_cpu() {
             // Paged expert weights are uploaded tile by tile on use, which
             // would let a draft fill and evict the weight cache.
-            None if !self.expert_device.is_cpu() => {
-                self.experts.get(e).is_some_and(|m| !m.is_paged())
-            }
-            None => crate::moe::host_expert_cached(
+            self.experts.get(e).is_some_and(|m| !m.is_paged())
+        } else {
+            crate::moe::host_expert_cached(
                 self.experts.get(e).and_then(|m| m.prefetch.as_ref()),
-            ),
+            )
         }
     }
 
@@ -1770,6 +1924,53 @@ impl Moe {
                 },
             );
         }
+        if let Some(cache) = &self.device_cache {
+            // Take each handle when the route is kept, so a background upload
+            // that evicts the slot afterwards cannot fail the draft.
+            let picked: std::cell::RefCell<Vec<(usize, Arc<DeviceExpert>)>> = Default::default();
+            let held: std::cell::RefCell<Vec<Arc<DeviceExpert>>> = Default::default();
+            let result = crate::moe::dispatch_cached_decode(
+                self.arch,
+                self.experts.len(),
+                x2,
+                topk_idx,
+                weights,
+                |e| match cache.pool.peek(self.layer, e as u32) {
+                    Some(dev) => {
+                        picked.borrow_mut().push((e, dev));
+                        true
+                    }
+                    None => false,
+                },
+                |e, x| {
+                    let dev = picked
+                        .borrow()
+                        .iter()
+                        .find(|(p, _)| *p == e)
+                        .map(|(_, d)| d.clone())
+                        .ok_or_else(|| {
+                            candle_core::Error::Msg(format!(
+                                "{}: cached draft expert {e} was not selected",
+                                self.arch
+                            ))
+                        })?;
+                    let xd = crate::moe::on_device(x, &cache.device)?;
+                    let out = dev.mlp.forward(&xd)?;
+                    held.borrow_mut().push(dev);
+                    Ok(out)
+                },
+            );
+            // `DeviceExpert::held_through_readback` frees evicted slots as soon
+            // as our handle drops; wait for in-flight device kernels when the
+            // caller kept outputs on `cache.device` without a blocking readback.
+            if !held.borrow().is_empty()
+                && !cache.device.is_cpu()
+                && cache.device.same_device(x2.device())
+            {
+                let _ = cache.device.synchronize();
+            }
+            return result;
+        }
         crate::moe::dispatch_cached_decode(
             self.arch,
             self.experts.len(),
@@ -1778,10 +1979,6 @@ impl Moe {
             weights,
             |e| self.draft_cached(e),
             |e, x| {
-                if let Some(dev) = self.residency.as_ref().and_then(|r| r.peek(self.layer, e as u32)) {
-                    let xd = crate::moe::on_device(x, &self.expert_device)?;
-                    return dev.mlp.forward(&xd);
-                }
                 let xe = crate::moe::on_device(x, &self.expert_device)?;
                 self.experts[e].forward(&xe)
             },
@@ -2524,6 +2721,44 @@ const MAX_CACHED_ROUTES: usize = 8;
 
 /// Check the merged header before assigning an automatic budget. The loader
 /// still validates the actual tensor shapes and slot size before uploading.
+/// Whether a GGUF header has at least one MoE layer whose routed projections
+/// can all be uploaded as a whole-expert VRAM cache slot on `device`.
+pub(crate) fn supports_whole_expert_cache(
+    header: &crate::gguf_ext::GgufHeader,
+    device: &Device,
+) -> bool {
+    supports_whole_expert_cache_on(header, device.is_metal())
+}
+
+fn supports_whole_expert_cache_on(header: &crate::gguf_ext::GgufHeader, is_metal: bool) -> bool {
+    use candle_core::quantized::GgmlDType;
+    let uploadable = |name: &str| {
+        header
+            .tensors
+            .get(name)
+            .and_then(|t| match t.dtype {
+                // Kept off candle's CPU loader, but a mapped IQ2_XXS expert is
+                // held as `GgmlDType::Iq2Xxs` storage and is admitted to the
+                // cache on backends whose `QStorage::from_data` supports it.
+                crate::iq2xxs::GGML_TYPE_IQ2_XXS => Some(GgmlDType::Iq2Xxs),
+                id => crate::gguf_ext::ggml_dtype_from_id(id),
+            })
+            .is_some_and(|d| {
+                !matches!(d, GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16)
+                    && crate::moe::device_supports_quantized_dtype(d, is_metal)
+            })
+    };
+    header.tensors.keys().any(|name| {
+        let Some(prefix) = name.strip_suffix(".ffn_up_exps.weight") else {
+            return false;
+        };
+        let gate_name = format!("{prefix}.ffn_gate_exps.weight");
+        let down_name = format!("{prefix}.ffn_down_exps.weight");
+        let gate_ok = !header.tensors.contains_key(&gate_name) || uploadable(&gate_name);
+        gate_ok && uploadable(name) && uploadable(&down_name)
+    })
+}
+
 pub(crate) fn supports_gate_up_cache(header: &crate::gguf_ext::GgufHeader) -> bool {
     use candle_core::quantized::GgmlDType;
     let meta = Meta::new(&header.metadata, "qwen4exp");
@@ -2577,39 +2812,6 @@ fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result
         .and_then(|id| id.parse::<u32>().ok())
         .unwrap_or(0);
 
-    // The whole-expert cache follows the expert device. Qwen4 with CUDA
-    // dense layers and host experts instead attaches a shared gate/up cache
-    // after all layers have loaded.
-    let residency = match rd.device_expert_cache_bytes {
-        Some(cap_bytes) if cap_bytes > 0 => {
-            let host = experts.clone(); // fallback / CPU-parity source
-            // Per-slot uploaded size estimate; used only by `capacity()`.
-            let per_slot = crate::moe::EXPERT_SLOT_BYTES_ESTIMATE;
-            let expert_dev = rd.expert_device.clone();
-            let upload: std::sync::Arc<
-                dyn Fn(u32, u32) -> Option<std::sync::Arc<DeviceExpert>> + Send + Sync,
-            > = std::sync::Arc::new(move |l, e| {
-                if l != layer {
-                    return None;
-                }
-                let m: &Mlp = host.get(e as usize)?;
-                // On a non-CPU expert device, upload each weight's quantized
-                // blocks onto that device so a residency hit runs for real on
-                // the accelerator (#62; backend-generic via QStorage::from_data).
-                // On the CPU we keep sharing the host weights — a hit is
-                // numerically the host path, which the parity tests assert.
-                let mlp = if expert_dev.is_cpu() { m.clone() } else { m.to_device(&expert_dev)? };
-                Some(std::sync::Arc::new(DeviceExpert { mlp, bytes: per_slot }))
-            });
-            Some(std::sync::Arc::new(crate::residency::DeviceResidency::<DeviceExpert>::new(
-                cap_bytes,
-                per_slot,
-                upload,
-            )))
-        }
-        _ => None,
-    };
-
     let shared = if rd.has(&format!("{p}.ffn_up_shexp.weight")) {
         let gate = rd
             .f32_opt(&format!("{p}.ffn_gate_inp_shexp.weight"))?
@@ -2621,7 +2823,8 @@ fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result
     };
 
     // Q4_K_M's three stacked projections use Joshua's row pool on x86.
-    // Keep Candle fallbacks, device work and residency callbacks serial.
+    // Keep Candle fallbacks and device work serial; with a VRAM expert cache
+    // the pool runs only the host misses.
     let pooled = |w: &Weight| {
         use candle_core::quantized::GgmlDType;
         matches!(w, Weight::Candle(QMatMul::QTensor(q))
@@ -2629,7 +2832,6 @@ fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result
     };
     let parallel_decode = cfg!(target_arch = "x86_64")
         && rd.expert_device.is_cpu()
-        && residency.is_none()
         && cfg.n_expert_used > 1
         && experts.first().is_some_and(|m| {
             m.gate.as_ref().is_some_and(pooled) && pooled(&m.up) && pooled(&m.down)
@@ -2651,7 +2853,7 @@ fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result
         layer,
         arch: rd.arch,
         expert_device: rd.expert_device.clone(),
-        residency,
+        device_cache: None,
     })
 }
 
@@ -2976,10 +3178,17 @@ impl ModelWeights {
         ))
     }
 
-    #[cfg(feature = "cuda")]
     pub(crate) fn device_expert_cache(&self) -> Option<crate::residency::DeviceCacheReport> {
         self.weights().layers.iter().find_map(|l| match &l.ffn {
-            FeedForward::Moe(moe) => moe.gate_up_cache.as_ref().map(|cache| cache.report()),
+            FeedForward::Moe(moe) => {
+                #[cfg(feature = "cuda")]
+                if let Some(cache) = &moe.gate_up_cache {
+                    return Some(cache.report());
+                }
+                moe.device_cache.as_ref().map(|c| {
+                    crate::residency::DeviceCacheReport::of(&c.pool, c.uploader.as_deref())
+                })
+            }
             FeedForward::Dense(_) => None,
         })
     }
@@ -3158,6 +3367,12 @@ fn load_parts<R: Read + Seek>(
         } else {
             None
         };
+        // Any other accelerator with host experts: one model-wide cache of
+        // whole experts on the dense device. Experts already on the device,
+        // or a CPU-only model, have nothing to cache.
+        let cache_budget = device_expert_cache_bytes
+            .filter(|&bytes| bytes > 0 && cuda_budget.is_none())
+            .filter(|_| !device.is_cpu() && !device.is_sycl_cpu() && expert_device.is_cpu());
         // The Content owns metadata; move it into our reader together with the
         // underlying file handle (borrowed for the lifetime of the load).
         let mut rd = Reader {
@@ -3171,7 +3386,6 @@ fn load_parts<R: Read + Seek>(
                 extra: extra_shards,
             },
             expert_device: expert_device.clone(),
-            device_expert_cache_bytes: device_expert_cache_bytes.filter(|_| cuda_budget.is_none()),
             zc,
             zc_extra,
             gpu_cache,
@@ -3245,9 +3459,22 @@ fn load_parts<R: Read + Seek>(
                 })
                 .collect(),
         );
-        let residency: Arc<dyn crate::residency::ExpertResidency> = match cuda_budget {
+        let residency: Arc<dyn crate::residency::ExpertResidency> = match (cuda_budget, cache_budget) {
             #[cfg(feature = "cuda")]
-            Some(budget) if rd.src.mmap.is_some() => cuda::attach(&mut layers, device, budget, cpu),
+            (Some(budget), _) if rd.src.mmap.is_some() => cuda::attach(&mut layers, device, budget, cpu),
+            (None, Some(budget)) => match attach_device_cache(&mut layers, device, budget) {
+                Some(pool) => {
+                    let uploader = layers.iter().find_map(|l| match &l.ffn {
+                        FeedForward::Moe(m) => m.device_cache.as_ref()?.uploader.clone(),
+                        FeedForward::Dense(_) => None,
+                    });
+                    match uploader {
+                        Some(u) => Arc::new(crate::residency::CompositeResidency::with_device_pool(cpu, pool, u)),
+                        None => Arc::new(cpu),
+                    }
+                }
+                None => Arc::new(cpu),
+            },
             _ => Arc::new(cpu),
         };
         Ok(LoadedParts {
@@ -3432,7 +3659,7 @@ mod tests {
             layer: 0,
             arch: "qwen3moe",
             expert_device: dev.clone(),
-            residency: None,
+            device_cache: None,
         })
     }
 
@@ -3442,6 +3669,40 @@ mod tests {
     /// so the assertion exercises the dispatch *partition* (per-expert lookup /
     /// hit-vs-miss routing), not real device math — the actual VRAM copy and
     /// GPU matmul still need a real accelerator to validate (issue #62).
+    /// A cached-experts draft row on a model with a VRAM expert cache runs
+    /// only the resident experts: it never goes through the split dispatch,
+    /// whose lookups count hits and misses and queue uploads.
+    #[test]
+    fn cached_draft_bypasses_the_split_dispatch() -> Result<()> {
+        let dev = Device::Cpu;
+        let mut moe = tiny_moe(&dev, false)?;
+        let experts: Vec<Mlp> = moe.experts.clone();
+        let upload: std::sync::Arc<
+            dyn Fn(u32, u32) -> Option<std::sync::Arc<DeviceExpert>> + Send + Sync,
+        > = std::sync::Arc::new(move |_, e| {
+            experts
+                .get(e as usize)
+                .map(|m| std::sync::Arc::new(DeviceExpert { mlp: m.clone(), bytes: 1024 }))
+        });
+        let res = std::sync::Arc::new(crate::residency::DeviceResidency::<DeviceExpert>::new(
+            2048, 1024, upload,
+        ));
+        res.acquire(0, 1);
+        moe.device_cache = Some(DeviceCache { pool: res.clone(), uploader: None, device: dev.clone() });
+        let xs = Tensor::randn(0f32, 1f32, (1, 1, 8), &dev)?;
+        {
+            let _draft = crate::moe::CachedDraftScope::enter();
+            moe.forward(&xs, None, false)?;
+        }
+        let stats = res.stats();
+        assert_eq!((stats.hits, stats.misses), (0, 0), "draft went through lookups: {stats:?}");
+        // An ordinary decode row does use the split dispatch.
+        moe.forward(&xs, None, false)?;
+        let stats = res.stats();
+        assert_eq!(stats.hits + stats.misses, moe.n_expert_used as u64);
+        Ok(())
+    }
+
     #[test]
     fn mixed_residency_dispatch_matches_all_host() -> Result<()> {
         let dev = Device::Cpu;
@@ -3485,7 +3746,11 @@ mod tests {
             layer: moe.layer,
             arch: moe.arch,
             expert_device: moe.expert_device.clone(),
-            residency: Some(std::sync::Arc::clone(&res)),
+            device_cache: Some(DeviceCache {
+                pool: std::sync::Arc::clone(&res),
+                uploader: None,
+                device: dev.clone(),
+            }),
         };
         let _ = &res;
 
@@ -4212,5 +4477,95 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn supports_whole_expert_cache_checks_uploadable_routed_layers() {
+        use crate::gguf_ext::{GgufHeader, RawTensorInfo};
+        let header = |tensors: &[(&str, u32)]| GgufHeader {
+            version: 3,
+            metadata: Default::default(),
+            tensors: tensors
+                .iter()
+                .map(|&(name, dtype)| {
+                    (
+                        name.to_string(),
+                        RawTensorInfo { dtype, dims: vec![4, 256, 256], offset: 0 },
+                    )
+                })
+                .collect(),
+            tensor_data_offset: 0,
+        };
+        // Q4_K (12) gate/up/down -> eligible.
+        assert!(super::supports_whole_expert_cache(
+            &header(&[
+                ("blk.0.ffn_gate_exps.weight", 12),
+                ("blk.0.ffn_up_exps.weight", 12),
+                ("blk.0.ffn_down_exps.weight", 12),
+            ]),
+            &Device::Cpu,
+        ));
+        // All layers have a host-only (MXFP4 = 39) or unquantized (F32 = 0) projection -> false.
+        assert!(!super::supports_whole_expert_cache(
+            &header(&[
+                ("blk.0.ffn_gate_exps.weight", 39),
+                ("blk.0.ffn_up_exps.weight", 12),
+                ("blk.0.ffn_down_exps.weight", 12),
+            ]),
+            &Device::Cpu,
+        ));
+        assert!(!super::supports_whole_expert_cache(
+            &header(&[
+                ("blk.0.ffn_gate_exps.weight", 0),
+                ("blk.0.ffn_up_exps.weight", 12),
+                ("blk.0.ffn_down_exps.weight", 12),
+            ]),
+            &Device::Cpu,
+        ));
+        // IQ2_XXS (16) gate/up with a Q4_K down -> eligible off Metal, rejected on Metal.
+        let iq2_only = header(&[
+            ("blk.0.ffn_gate_exps.weight", 16),
+            ("blk.0.ffn_up_exps.weight", 16),
+            ("blk.0.ffn_down_exps.weight", 12),
+        ]);
+        assert!(super::supports_whole_expert_cache(&iq2_only, &Device::Cpu));
+        assert!(super::supports_whole_expert_cache_on(&iq2_only, false));
+        assert!(!super::supports_whole_expert_cache_on(&iq2_only, true));
+        // Mixed IQ2_XXS + Q4_K layers -> eligible on Metal via the Q4_K layer.
+        let iq2_mixed = header(&[
+            ("blk.0.ffn_gate_exps.weight", 16),
+            ("blk.0.ffn_up_exps.weight", 16),
+            ("blk.0.ffn_down_exps.weight", 12),
+            ("blk.1.ffn_gate_exps.weight", 12),
+            ("blk.1.ffn_up_exps.weight", 12),
+            ("blk.1.ffn_down_exps.weight", 12),
+        ]);
+        assert!(super::supports_whole_expert_cache_on(&iq2_mixed, true));
+        #[cfg(not(feature = "metal"))]
+        {
+            let metal = Device::Metal(candle_core::MetalDevice);
+            assert!(!super::supports_whole_expert_cache(&iq2_only, &metal));
+            assert!(super::supports_whole_expert_cache(&iq2_mixed, &metal));
+        }
+        // Mixed-format model with at least one fully uploadable layer -> true.
+        assert!(super::supports_whole_expert_cache(
+            &header(&[
+                ("blk.0.ffn_gate_exps.weight", 39),
+                ("blk.0.ffn_up_exps.weight", 12),
+                ("blk.0.ffn_down_exps.weight", 12),
+                ("blk.1.ffn_gate_exps.weight", 12),
+                ("blk.1.ffn_up_exps.weight", 12),
+                ("blk.1.ffn_down_exps.weight", 12),
+            ]),
+            &Device::Cpu,
+        ));
+        // Dense-only header -> false.
+        assert!(!super::supports_whole_expert_cache(
+            &header(&[
+                ("blk.0.ffn_up.weight", 12),
+                ("blk.0.ffn_down.weight", 12),
+            ]),
+            &Device::Cpu,
+        ));
     }
 }
