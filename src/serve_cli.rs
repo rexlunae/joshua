@@ -2018,6 +2018,39 @@ mod tests {
                 ordinal: None,
             })
         );
+        let metal_bare = parse_flags(
+            ["--model-dir", "/m", "--overflow-expert-cache-device", "metal"],
+            false,
+        )
+        .unwrap()
+        .load
+        .engine_options(None);
+        assert_eq!(
+            metal_bare.overflow_expert_cache_backend,
+            Some(DeviceSelector {
+                backend: ComputeBackend::Metal,
+                ordinal: None,
+            })
+        );
+        let metal_ord = parse_flags(
+            [
+                "--model-dir",
+                "/m",
+                "--overflow-expert-cache-device",
+                "metal:1",
+            ],
+            false,
+        )
+        .unwrap()
+        .load
+        .engine_options(None);
+        assert_eq!(
+            metal_ord.overflow_expert_cache_backend,
+            Some(DeviceSelector {
+                backend: ComputeBackend::Metal,
+                ordinal: Some(1),
+            })
+        );
         assert!(parse_flags(
             ["--model-dir", "/m", "--overflow-expert-cache-device", "cuda:abc"],
             false,

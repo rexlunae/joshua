@@ -2023,7 +2023,15 @@ impl BackendDevice for MetalDevice {
     type Storage = MetalStorage;
 
     fn new(ordinal: usize) -> Result<Self> {
-        let device = Device::all().swap_remove(ordinal);
+        let mut devices = Device::all();
+        let count = devices.len();
+        if ordinal >= count {
+            return Err(MetalError::Message(format!(
+                "Metal device ordinal {ordinal} out of range ({count} device(s) available)"
+            ))
+            .into());
+        }
+        let device = devices.swap_remove(ordinal);
         let command_queue = device.new_command_queue().map_err(MetalError::from)?;
         #[cfg(feature = "metal-debug-labels")]
         command_queue.setLabel(Some(&NSString::from_str("candle-metal")));
