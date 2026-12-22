@@ -4685,13 +4685,7 @@ mod tests {
         let cached = || -> Result<Moe> {
             let mut m = tiny_moe(&dev, false)?;
             m.gate_t = base.gate_t.clone();
-            m.device_cache = Some(DeviceCache {
-                device_worker: None,
-                pool: Arc::clone(&res),
-                uploader: None,
-                device: dev.clone(),
-                timing: Default::default(),
-            });
+            m.device_cache = Some(DeviceCache::simple(Arc::clone(&res), dev.clone()));
             Ok(m)
         };
         let (on, off) = (cached()?, cached()?);
