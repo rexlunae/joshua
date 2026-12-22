@@ -2839,13 +2839,18 @@ impl Moe {
                 .to_dtype(DType::U32)?; // [n_tokens, k]
             (crate::moe::routing_weights(&probs, &idx, true, self.weights_scale)?, idx)
         } else {
-            let (idx, weights) = crate::moe::route(
+            let resident = self.device_pool.as_ref().map(|p| {
+                let layer = self.layer;
+                move |e: u32| p.pool.contains(layer, e)
+            });
+            let (idx, weights) = crate::moe::route_cached(
                 &probs,
                 self.gate_bias.as_ref(),
                 self.n_expert_used,
                 true,
                 self.weights_scale,
                 Ok,
+                resident.as_ref().map(|f| f as &dyn Fn(u32) -> bool),
             )?;
             (weights, idx)
         };
@@ -4688,6 +4693,13 @@ impl ModelWeights {
                 r.upload_drops,
                 r.host_releases,
             );
+            if crate::moe::cache_aware::get().is_some() {
+                let c = crate::moe::cache_aware::stats();
+                tracing::debug!(
+                    "deepseek4 cache-aware routing @step {step}: {} rows, {} misses, {} swapped",
+                    c.rows, c.misses, c.swaps
+                );
+            }
             if let Some(t) = self.expert_phase_timing() {
                 tracing::debug!(
                     "deepseek4 decode time split @step {step}: {}",

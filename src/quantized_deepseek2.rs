@@ -726,13 +726,18 @@ impl Moe {
         // Router logits → per-expert scores; selection adds the aux-loss-free
         // bias and the group limit, the weights use the unbiased scores.
         let probs = self.gating.scores(&x2.matmul(&self.gate_t)?)?; // [n_tokens, n_expert]
-        let (topk_idx, weights) = crate::moe::route(
+        let resident = self.residency.as_ref().map(|pool| {
+            let layer = self.layer;
+            move |e: u32| pool.contains(layer, e)
+        });
+        let (topk_idx, weights) = crate::moe::route_cached(
             &probs,
             self.gate_bias.as_ref(),
             self.n_expert_used,
             self.weights_norm,
             self.weights_scale,
             |sel| self.group_limit(&sel, n_tokens),
+            resident.as_ref().map(|f| f as &dyn Fn(u32) -> bool),
         )?;
 
         // dispatch already drains the routed ids to the host for its own
