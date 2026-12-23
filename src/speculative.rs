@@ -566,6 +566,188 @@ fn ewma(prev: Option<f64>, x: f64) -> f64 {
     }
 }
 
+/// Every this-many-th step the [`DraftPlanner`] spends exploring: one draft
+/// longer than its best length, or (while plain decoding looks best) the
+/// best draft length, so acceptance and the pass costs it has not seen
+/// lately are re-measured.
+const PLAN_EXPLORE_EVERY: u64 = 8;
+/// Weight a planner's acceptance counts keep per new pass: about the last
+/// 50 passes decide the estimate, so it follows the text.
+const PLAN_DECAY: f64 = 0.98;
+
+/// Cost-aware draft length for a drafter that always has a draft (MTP, a
+/// draft model, the cached experts).
+///
+/// [`SpeculationGate`] makes one yes/no call from two moving averages that
+/// mix every draft length together, so it cannot tell "two drafts pay, five
+/// don't" from "drafting doesn't pay", and a cold first pass (pages faulting
+/// in, buffers growing) can hold drafting off for the rest of a reply while
+/// it is only re-measured every sixteenth step.  The planner instead keeps,
+/// for every pass length `n` (`0` = a plain step):
+///
+/// * the measured seconds of a step that drafts `n` tokens and verifies them
+///   (drafting and rollback included), as a moving average, ignoring the
+///   first sample of each length as warm-up;
+/// * the acceptance at every draft depth `d` given that drafts `1..d` were
+///   accepted (chained drafts get worse with depth).
+///
+/// and picks the `n` with the most expected tokens per second,
+/// `E(n) / cost(n)`, where `E(n) = 1 + Σ_{i≤n} Π_{d≤i} α_d`.  A length not
+/// measured yet is priced on a line through the measured ones, which makes
+/// the planner try it whenever that estimate looks best.  It changes only
+/// how many tokens are drafted, never which are emitted.
+#[derive(Debug, Clone)]
+pub struct DraftPlanner {
+    max: usize,
+    /// Moving-average seconds per step drafting `n` tokens (`cost[0]`: plain).
+    cost: Vec<Option<f64>>,
+    /// Samples seen per length (the first is a warm-up and not averaged).
+    seen: Vec<u32>,
+    /// Decayed counts per depth `d` (index `d - 1`): drafts that reached the
+    /// depth, and of those, accepted.
+    reached: Vec<f64>,
+    accepted: Vec<f64>,
+    /// Steps planned (every [`Self::choose`] past the baseline).
+    steps: u64,
+    since_plain: u32,
+}
+
+impl DraftPlanner {
+    /// A planner choosing between `0` and `max` drafts per step.
+    pub fn new(max: usize) -> Self {
+        let max = max.max(1);
+        Self {
+            max,
+            cost: vec![None; max + 1],
+            seen: vec![0; max + 1],
+            reached: vec![0.0; max],
+            accepted: vec![0.0; max],
+            steps: 0,
+            since_plain: 0,
+        }
+    }
+
+    /// Acceptance at depth `d` (1-based) given the drafts before it were
+    /// accepted; a weak 50% prior until it is measured.
+    pub fn acceptance_at(&self, d: usize) -> f64 {
+        let i = d - 1;
+        (self.accepted[i] + 0.5) / (self.reached[i] + 1.0)
+    }
+
+    /// Expected tokens a step drafting `n` produces (the target's own token
+    /// plus the accepted drafts).
+    pub fn expected_tokens(&self, n: usize) -> f64 {
+        let (mut total, mut run) = (1.0, 1.0);
+        for d in 1..=n.min(self.max) {
+            run *= self.acceptance_at(d);
+            total += run;
+        }
+        total
+    }
+
+    /// Seconds a step drafting `n` costs: measured, else on the
+    /// least-squares line through the measured lengths (never below a plain
+    /// step), else `None` while not even a plain step is measured.
+    pub fn estimated_cost(&self, n: usize) -> Option<f64> {
+        if let Some(c) = self.cost[n] {
+            return Some(c);
+        }
+        let plain = self.cost[0]?;
+        let pts: Vec<(f64, f64)> = self
+            .cost
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.map(|c| (i as f64, c)))
+            .collect();
+        let est = if pts.len() < 2 {
+            // Only a plain step is known: assume each draft adds a quarter
+            // step (a verification row costs far less than a step, since the
+            // weights are read once), so drafting gets measured.
+            plain * (1.0 + 0.25 * n as f64)
+        } else {
+            let k = pts.len() as f64;
+            let mx = pts.iter().map(|p| p.0).sum::<f64>() / k;
+            let my = pts.iter().map(|p| p.1).sum::<f64>() / k;
+            let sxx: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+            let sxy: f64 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+            let slope = if sxx > 0.0 { (sxy / sxx).max(0.0) } else { 0.0 };
+            my + slope * (n as f64 - mx)
+        };
+        Some(est.max(plain))
+    }
+
+    /// The draft length with the most expected tokens per second among
+    /// `0..=limit`.
+    fn best(&self, limit: usize) -> usize {
+        let mut best = (0, 0.0);
+        for n in 0..=limit {
+            let Some(c) = self.estimated_cost(n) else { continue };
+            let rate = self.expected_tokens(n) / c.max(f64::MIN_POSITIVE);
+            if rate > best.1 {
+                best = (n, rate);
+            }
+        }
+        best.0
+    }
+
+    /// How many tokens to draft for the next step, at most `limit` (the
+    /// room left in the reply and the context).  `0` means a plain step.
+    pub fn choose(&mut self, limit: usize) -> usize {
+        let limit = limit.min(self.max);
+        if limit == 0 || self.cost[0].is_none() || self.since_plain >= GATE_REMEASURE_EVERY {
+            // A plain baseline first (its first sample is a warm-up), and a
+            // fresh one now and then.
+            return 0;
+        }
+        let best = self.best(limit);
+        self.steps += 1;
+        if !self.steps.is_multiple_of(PLAN_EXPLORE_EVERY) {
+            return best;
+        }
+        // Exploration: one longer than the best (its acceptance and cost may
+        // have moved), or the best draft when plain looks best.
+        if best == 0 {
+            (1..=limit)
+                .max_by(|&a, &b| {
+                    let r = |n| self.expected_tokens(n) / self.estimated_cost(n).unwrap_or(f64::MAX);
+                    r(a).total_cmp(&r(b))
+                })
+                .unwrap_or(0)
+        } else {
+            (best + 1).min(limit)
+        }
+    }
+
+    /// A step drafted `drafted` tokens (`0`: a plain step), the target
+    /// accepted the first `accepted` of them, and the step took `secs`.
+    pub fn record(&mut self, drafted: usize, accepted: usize, secs: f64) {
+        let n = drafted.min(self.max);
+        self.seen[n] = self.seen[n].saturating_add(1);
+        if self.seen[n] > 1 && secs > 0.0 {
+            self.cost[n] = Some(ewma(self.cost[n], secs));
+        }
+        if n == 0 {
+            self.since_plain = 0;
+            return;
+        }
+        self.since_plain = self.since_plain.saturating_add(1);
+        for (r, a) in self.reached.iter_mut().zip(self.accepted.iter_mut()) {
+            *r *= PLAN_DECAY;
+            *a *= PLAN_DECAY;
+        }
+        // Depths 1..=accepted were accepted; the next one, if drafted, was
+        // the rejection.
+        let accepted = accepted.min(n);
+        for d in 0..accepted {
+            self.reached[d] += 1.0;
+            self.accepted[d] += 1.0;
+        }
+        if accepted < n {
+            self.reached[accepted] += 1.0;
+        }
+    }
+}
+
 /// Adapt the live draft length to the acceptance just observed: grow after a
 /// fully accepted draft, shrink after a fully rejected one.
 pub fn next_draft_len(current: usize, drafted: usize, accepted: usize, max: usize) -> usize {
@@ -849,6 +1031,89 @@ mod tests {
         assert!(!g.allow(), "baseline due for a refresh");
         g.record_plain(0.1);
         assert!(g.allow());
+    }
+
+    /// Feed a planner steps whose cost is `plain + per_draft * n` and whose
+    /// drafts are accepted with the given per-depth chance (deterministically:
+    /// a depth is accepted while the running product stays above one half).
+    fn drive(p: &mut DraftPlanner, steps: usize, plain: f64, per_draft: f64, accept: &[f64]) -> Vec<usize> {
+        let mut chosen = Vec::new();
+        let mut credit = vec![0.0; accept.len()];
+        for _ in 0..steps {
+            let n = p.choose(usize::MAX);
+            let mut accepted = 0;
+            for (d, c) in credit.iter_mut().enumerate().take(n) {
+                *c += accept[d];
+                if *c >= 1.0 {
+                    *c -= 1.0;
+                    accepted += 1;
+                } else {
+                    break;
+                }
+            }
+            p.record(n, accepted, plain + per_draft * n as f64);
+            chosen.push(n);
+        }
+        chosen
+    }
+
+    /// Cheap drafts that are usually right: the planner settles on drafting.
+    #[test]
+    fn planner_drafts_when_it_pays() {
+        let mut p = DraftPlanner::new(4);
+        let chosen = drive(&mut p, 200, 0.10, 0.02, &[0.8, 0.8, 0.8, 0.8]);
+        let late = &chosen[100..];
+        let drafting = late.iter().filter(|&&n| n > 0).count();
+        assert!(drafting > late.len() * 8 / 10, "{chosen:?}");
+        assert!(p.acceptance_at(1) > 0.7, "{}", p.acceptance_at(1));
+    }
+
+    /// Drafts that cost as much as a step and are rarely right: plain
+    /// decoding, with only the periodic exploration drafting.
+    #[test]
+    fn planner_holds_off_when_drafting_loses() {
+        let mut p = DraftPlanner::new(4);
+        let chosen = drive(&mut p, 200, 0.10, 0.10, &[0.2, 0.2, 0.2, 0.2]);
+        let late = &chosen[100..];
+        let drafting = late.iter().filter(|&&n| n > 0).count();
+        assert!(drafting <= late.len() / PLAN_EXPLORE_EVERY as usize + 2, "{chosen:?}");
+    }
+
+    /// Acceptance that falls with depth caps the draft length where the next
+    /// draft stops paying for itself, rather than at the maximum.
+    #[test]
+    fn planner_stops_where_deeper_drafts_stop_paying() {
+        let mut p = DraftPlanner::new(6);
+        let chosen = drive(&mut p, 300, 0.10, 0.03, &[0.9, 0.6, 0.1, 0.1, 0.1, 0.1]);
+        let late = &chosen[150..];
+        let mut counts = [0usize; 7];
+        late.iter().for_each(|&n| counts[n] += 1);
+        let mode = (0..7).max_by_key(|&n| counts[n]).unwrap();
+        assert_eq!(mode, 2, "{counts:?}");
+    }
+
+    /// A slow first pass (cold pages) is a warm-up sample: it does not hold
+    /// drafting off.
+    #[test]
+    fn planner_ignores_a_cold_first_pass() {
+        let mut p = DraftPlanner::new(2);
+        assert_eq!(p.choose(8), 0, "a plain baseline first");
+        p.record(0, 0, 0.5); // cold plain step: warm-up
+        assert_eq!(p.choose(8), 0, "warm-up only: still no baseline");
+        p.record(0, 0, 0.1);
+        let n = p.choose(8);
+        assert!(n > 0, "drafting is worth a try");
+        p.record(n, n, 5.0); // cold first pass: ignored
+        assert!(p.choose(8) > 0, "the cold pass did not count against drafting");
+    }
+
+    /// The planner never drafts past the room it is given.
+    #[test]
+    fn planner_respects_the_limit() {
+        let mut p = DraftPlanner::new(4);
+        drive(&mut p, 50, 0.10, 0.01, &[1.0; 4]);
+        assert!(p.choose(1) <= 1);
+        assert_eq!(p.choose(0), 0);
     }
 
     /// Speculation exactly as fast as plain decoding keeps drafting.

@@ -116,7 +116,7 @@ use crate::model::{Architecture, ModelSnapshot, QuantizedModel};
 use crate::npu::{NpuBackend, NpuSession};
 use crate::constraints::{ConstraintEngine, SimpleVob};
 use crate::speculative::{
-    next_draft_len, NgramDrafter, SpeculationGate, SpeculativeConfig, SpeculativeStats,
+    next_draft_len, DraftPlanner, NgramDrafter, SpeculationGate, SpeculativeConfig, SpeculativeStats,
     TokenDistRef, Verdict,
 };
 pub use crate::placement::{DensePlacement, EngramTier, ExpertPlacement, SsdExpertCache, VramExpertCache};
@@ -5974,7 +5974,11 @@ impl Engine {
         } else {
             spec.is_some_and(|c| c.cost_gate)
         };
-        let mut gate = gated.then(SpeculationGate::default);
+        // A drafter that always has a draft is gated by the planner, which
+        // also picks how many tokens to draft from the measured cost of each
+        // length; prompt lookup keeps the yes/no gate.
+        let mut planner = (gated && always_drafts).then(|| DraftPlanner::new(max_draft));
+        let mut gate = (gated && !always_drafts).then(SpeculationGate::default);
         let (mut n_drafted, mut n_accepted, mut n_verify) = (0u64, 0u64, 0u64);
         // A token already chosen by a rejected verification (the
         // correction), to emit before sampling anything new.
@@ -6098,10 +6102,13 @@ impl Engine {
             let room = (options.max_tokens - text.n_decoded) as usize;
             let ctx_room = n_ctx.saturating_sub(n_cur + 1);
             if let Some(d) = draft_model.as_mut() {
-                // Like MTP, a draft model always has a draft: ask the gate
-                // first so a held step costs no draft passes.
-                let n = draft_len.min(room).min(ctx_room);
-                if n > 0 && gate.as_mut().is_none_or(SpeculationGate::allow) {
+                // Like MTP, a draft model always has a draft: the planner
+                // picks its length first, so a plain step costs no draft pass.
+                let n = match planner.as_mut() {
+                    Some(p) => p.choose(room.min(ctx_room)),
+                    None => draft_len.min(room).min(ctx_room),
+                };
+                if n > 0 {
                     if let Err(e) =
                         self.draft_with_model(
                             d,
@@ -6121,16 +6128,22 @@ impl Engine {
                     }
                 }
             } else if mtp > 0 {
-                // The block always has a draft, so the gate is asked first
-                // and a held step costs no draft pass.
-                let n = draft_len.min(room).min(ctx_room);
-                if n > 0 && gate.as_mut().is_none_or(SpeculationGate::allow) {
+                // The block always has a draft, so the planner picks its
+                // length first and a plain step costs no draft pass.
+                let n = match planner.as_mut() {
+                    Some(p) => p.choose(room.min(ctx_room)),
+                    None => draft_len.min(room).min(ctx_room),
+                };
+                if n > 0 {
                     drafts = model.mtp_draft(next_token, n_cur, n)?;
                 }
             } else if cached_draft > 0 {
-                // Like MTP: always a draft, so the gate is asked first.
-                let n = draft_len.min(room).min(ctx_room);
-                if n > 0 && gate.as_mut().is_none_or(SpeculationGate::allow) {
+                // Like MTP: always a draft, so the planner picks its length.
+                let n = match planner.as_mut() {
+                    Some(p) => p.choose(room.min(ctx_room)),
+                    None => draft_len.min(room).min(ctx_room),
+                };
+                if n > 0 {
                     drafts = model.cached_draft(next_token, n_cur, n)?;
                 }
             } else if let Some(d) = drafter.as_mut() {
@@ -6147,6 +6160,9 @@ impl Engine {
                 n_cur += 1;
                 if let Some(g) = gate.as_mut() {
                     g.record_plain(step_start.elapsed().as_secs_f64());
+                }
+                if let Some(p) = planner.as_mut() {
+                    p.record(0, 0, step_start.elapsed().as_secs_f64());
                 }
                 continue;
             }
@@ -6242,6 +6258,9 @@ impl Engine {
             // The pass's cost includes its rollback.
             if let Some(g) = gate.as_mut() {
                 g.record_verify(accepted + 1, step_start.elapsed().as_secs_f64());
+            }
+            if let Some(p) = planner.as_mut() {
+                p.record(drafts.len(), accepted, step_start.elapsed().as_secs_f64());
             }
             if stop {
                 break;
