@@ -2808,6 +2808,40 @@ struct Moe {
 }
 
 impl Moe {
+    /// The selection values (`[1, n_expert]`) this block's router would
+    /// take its top-k of for the normalized FFN input `h` (`[1, 1, d]`): the
+    /// same rule as [`Moe::forward`], bias included, cache-aware rerouting
+    /// left out.  The cross-layer predictor calls it with an *earlier*
+    /// layer's input (see [`crate::moe::predict`]).  Not for hash layers.
+    fn guess_selection(&self, h: &Tensor) -> Result<Tensor> {
+        let d = h.dim(D::Minus1)?;
+        let x = h.reshape((1, d))?;
+        let logits = crate::precise::matmul(&x, &self.gate_t)?;
+        let probs = crate::precise::sqrt_softplus(&logits)?;
+        match &self.gate_bias {
+            Some(b) => probs.broadcast_add(&b.reshape((1, ()))?),
+            None => Ok(probs),
+        }
+    }
+
+    /// A hash layer's experts for one token (`token`: a 1-element id
+    /// tensor): its `tid2eid` row, sorted.  Exact, since routing reads the
+    /// same row.  `None` for a learned-gate layer.
+    fn hash_ids(&self, token: &Tensor) -> Result<Option<Vec<u32>>> {
+        let (true, Some(table)) = (self.hash, &self.tid2eid) else {
+            return Ok(None);
+        };
+        let tid = crate::moe::on_device(token, table.device())?;
+        let mut ids: Vec<u32> = table
+            .index_select(tid.as_ref(), 0)?
+            .to_dtype(DType::U32)?
+            .flatten_all()?
+            .to_vec1()?;
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(Some(ids))
+    }
+
     fn forward(
         &self,
         xs: &Tensor,
@@ -3531,6 +3565,9 @@ impl FeedForward {
 /// (The batched decode runs the FFN once over every sequence's input.)
 struct FfnInput {
     h: Tensor, // [1, s, d]
+    /// The FFN input before `ffn_norm`: what the cross-layer expert
+    /// predictor feeds to later layers' norms and gates.
+    x: Tensor, // [1, s, d]
     stream: Stream,
     mix: HcMix,
 }
@@ -3579,6 +3616,7 @@ impl Layer {
         crate::activation_trace::record("ds-ffn-enter", &x)?;
         Ok(FfnInput {
             h: self.ffn_norm.forward(&x)?,
+            x,
             stream,
             mix,
         })
@@ -3703,6 +3741,13 @@ pub struct ModelWeights {
     /// (see [`ModelWeights::last_routed_experts`]).  The prediction source
     /// for the speculative decode prefetch.
     last_routed: Vec<Vec<u32>>,
+    /// Which experts a decode step fetches ahead of its expert matmuls
+    /// (see [`crate::moe::predict`]) and the cross-layer lookahead.
+    predict_mode: crate::moe::predict::PredictMode,
+    predict_depth: usize,
+    /// This step's cross-layer guess per layer (the nearest one made), kept
+    /// to score it against the routing; empty where none was made.
+    cross_guess: Vec<Vec<u32>>,
     /// Routing-frequency LRU hot-expert cache (per-session bookkeeping; budget
     /// set after load via [`ModelWeights::set_pin_hot_experts`], CLI flag
     /// `--pin-hot-experts`).  Records routing, re-selects the hot set every
@@ -4511,6 +4556,9 @@ impl ModelWeights {
             verify: None,
             prefix: PrefixCheckpoints::new(crate::native_session::DEFAULT_PREFIX_CHECKPOINTS),
             last_routed: vec![Vec::new(); n_layers],
+            predict_mode: crate::moe::predict::PredictMode::from_env(),
+            predict_depth: crate::moe::predict::depth_from_env(),
+            cross_guess: vec![Vec::new(); n_layers],
             hot_experts: crate::hot_experts::HotExpertCache::new(n_layers, n_expert, 0),
             stream_ctx: DispatchCtx {
                 decode: false,
@@ -4528,37 +4576,132 @@ impl ModelWeights {
         Ok(model)
     }
 
-    /// Fire the speculative prefetch for each MoE layer's predicted experts
-    /// (the ids recorded by the previous forward pass — see
-    /// [`ModelWeights::last_routed_experts`]).
-    ///
-    /// Best-effort and idempotent: a no-op for layers that have not routed
-    /// yet, dense layers, and every expert whose weights are not mmap-backed
-    /// (streamed loads keep no prefetch handles).
-    fn prefetch_speculative(&self) {
+    /// Fetch layer `layer`'s experts `ids` ahead of its dispatch: ask for
+    /// each one's pages, skipping those resident on the device whose host
+    /// pages the pool drops (they run there).  Returns how many were asked
+    /// for.  Best-effort and idempotent; a no-op for experts that are not
+    /// mmap-backed (streamed loads keep no prefetch handles).
+    fn fetch_ahead(&self, layer: usize, ids: &[u32]) -> usize {
+        let Some(l) = self.shared.layers.get(layer) else {
+            return 0;
+        };
+        // Every layer of this architecture carries an MoE block.
+        let FeedForward::Moe(moe) = &l.ffn;
         let pool = self.shared.device_pool.as_ref();
-        for (i, ids) in self.last_routed.iter().enumerate() {
-            if ids.is_empty() {
+        let mut n = 0;
+        for &e in ids {
+            // An expert resident on the device runs there; with
+            // exclusive tiers its host pages are not wanted.
+            if pool.is_some_and(|p| {
+                p.host_pages == HostPagePolicy::Drop && p.pool.contains(layer as u32, e)
+            }) {
                 continue;
             }
-            let Some(layer) = self.shared.layers.get(i) else {
-                continue;
-            };
-            // Every layer of this architecture carries an MoE block.
-            let FeedForward::Moe(moe) = &layer.ffn;
-            for &e in ids {
-                // An expert resident on the device runs there; with
-                // exclusive tiers its host pages are not wanted.
-                if pool.is_some_and(|p| {
-                    p.host_pages == HostPagePolicy::Drop && p.pool.contains(i as u32, e)
-                }) {
-                    continue;
-                }
-                if let Some(expert) = moe.experts.get(e as usize) {
-                    expert.prefetch();
-                }
+            if let Some(expert) = moe.experts.get(e as usize) {
+                expert.prefetch();
+                n += 1;
             }
         }
+        n
+    }
+
+    /// Start-of-step expert fetches for a decode step of token `token`
+    /// (see [`crate::moe::predict`]): every hash layer's exact experts, and
+    /// the previous step's routing (see
+    /// [`ModelWeights::last_routed_experts`]) for the layers the mode takes
+    /// it for.  Under the cross-layer mode that is only layer 0, which no
+    /// earlier layer can guess.
+    fn prefetch_step_start(&self, token: &Tensor) -> Result<()> {
+        let mode = self.predict_mode;
+        for (i, layer) in self.shared.layers.iter().enumerate() {
+            let FeedForward::Moe(moe) = &layer.ffn;
+            if mode.exact() {
+                if let Some(ids) = moe.hash_ids(token)? {
+                    crate::moe::predict::record_exact(self.fetch_ahead(i, &ids));
+                    continue;
+                }
+            }
+            if mode.previous_for(mode.cross() && i > 0) {
+                self.fetch_ahead(i, &self.last_routed[i]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Cross-layer guesses made while layer `i` runs on FFN input `x`
+    /// (before its norm): apply layers `i + 1 ..= i + depth`'s FFN norms and
+    /// gates to it and fetch their top-k.  The guess for layer `i + 1` is
+    /// kept in `cross_guess` for scoring.
+    ///
+    /// All targets' selections are read back together, in one transfer: on
+    /// an accelerator that is one wait per layer, not one per target.
+    fn prefetch_cross(&mut self, i: usize, x: &Tensor) -> Result<()> {
+        let last = (i + self.predict_depth).min(self.shared.layers.len().saturating_sub(1));
+        let mut targets = Vec::with_capacity(self.predict_depth);
+        let mut rows = Vec::with_capacity(self.predict_depth);
+        let mut k = 0;
+        for j in (i + 1)..=last {
+            let layer = &self.shared.layers[j];
+            let FeedForward::Moe(moe) = &layer.ffn;
+            if moe.hash {
+                continue; // fetched exactly at step start
+            }
+            rows.push(moe.guess_selection(&layer.ffn_norm.forward(x)?)?);
+            targets.push(j);
+            k = moe.n_expert_used;
+        }
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let selection = if rows.len() == 1 { rows.pop().expect("one row") } else { Tensor::cat(&rows, 0)? };
+        let ids: Vec<u32> = crate::moe::topk_indices(&selection, k)?
+            .to_dtype(DType::U32)?
+            .flatten_all()?
+            .to_vec1()?;
+        // Nearest first: its experts are needed soonest.  Only the nearest
+        // guess (layer `i + 1`) is kept and counted; every learned-gate
+        // layer past 0 gets one, from the layer before it.
+        for (&j, row) in targets.iter().zip(ids.chunks(k)) {
+            let mut row = row.to_vec();
+            row.sort_unstable();
+            self.fetch_ahead(j, &row);
+            if j == i + 1 {
+                crate::moe::predict::record_fired(row.len());
+                self.cross_guess[j] = row;
+            }
+        }
+        Ok(())
+    }
+
+    /// Score this decode step's guesses for learned-gate layer `i` against
+    /// its routing `routed` (see [`crate::moe::predict::stats`]).
+    fn score_guesses(&self, i: usize, routed: &[u32]) {
+        let mode = self.predict_mode;
+        let FeedForward::Moe(moe) = &self.shared.layers[i].ffn;
+        if moe.hash || mode == crate::moe::predict::PredictMode::Off {
+            return;
+        }
+        let covered = mode.cross() && i > 0;
+        crate::moe::predict::record(
+            routed,
+            covered.then_some(self.cross_guess[i].as_slice()),
+            mode.previous_for(covered).then_some(self.last_routed[i].as_slice()),
+        );
+    }
+
+    /// This model's expert-prefetch predictor and cross-layer lookahead
+    /// (overrides `JOSHUA_EXPERT_PREDICT` / `JOSHUA_EXPERT_PREDICT_DEPTH`;
+    /// sessions created from it afterwards inherit it).  Advice only:
+    /// outputs do not change.
+    pub fn set_expert_predictor(&mut self, mode: crate::moe::predict::PredictMode, depth: usize) {
+        self.predict_mode = mode;
+        self.predict_depth = crate::moe::predict::clamp_depth(depth);
+    }
+
+    /// The last decode step's cross-layer guesses per layer (empty where
+    /// none ran).  Diagnostics and tests.
+    pub fn cross_layer_guesses(&self) -> &[Vec<u32>] {
+        &self.cross_guess
     }
 
     /// Routed-expert ids of the most recent forward pass, per layer index
@@ -4822,6 +4965,9 @@ impl ModelWeights {
             verify: None,
             prefix: PrefixCheckpoints::new(self.prefix.budget),
             last_routed: vec![Vec::new(); self.shared.layers.len()],
+            predict_mode: self.predict_mode,
+            predict_depth: self.predict_depth,
+            cross_guess: vec![Vec::new(); self.shared.layers.len()],
             hot_experts: crate::hot_experts::HotExpertCache::new(
                 self.shared.layers.len(),
                 self.shared.cfg.n_expert,
@@ -5192,6 +5338,14 @@ impl ModelWeights {
         }
         if decode_step && step.is_multiple_of(crate::hot_experts::REFRESH_STEPS) {
             self.log_device_cache(step);
+            if step > 0 && self.predict_mode != crate::moe::predict::PredictMode::Off {
+                tracing::debug!(
+                    "deepseek4 expert prediction ({:?}, depth {}) @step {step}: {}",
+                    self.predict_mode,
+                    self.predict_depth,
+                    crate::moe::predict::stats().describe()
+                );
+            }
         }
 
         // Speculative next-step expert prefetch (decode only): routing is
@@ -5204,16 +5358,24 @@ impl ModelWeights {
         // no head start.  Mispredictions are cheap: the advice call is
         // idempotent and best-effort, and the dispatch-level prefetch still
         // covers whatever was missed.
+        // `JOSHUA_EXPERT_PREDICT` (see `crate::moe::predict`) picks what is
+        // fetched here and what the cross-layer guesses below add.
+        let cross = decode_step && self.predict_mode.cross();
         if decode_step {
-            self.prefetch_speculative();
+            if let Err(e) = self.prefetch_step_start(&ids) {
+                tracing::debug!("deepseek4: step-start expert prefetch skipped: {e}");
+            }
+            for g in &mut self.cross_guess {
+                g.clear();
+            }
         }
 
         let ctx = self.ctx_whole(seq_len == 1);
         // Field-split borrows so the loop can record each layer's routing.
         // `shared.layers` is immutable (Arc) and only ever read here; the mutable
         // per-session state (`last_routed`, `hot_experts`) is captured separately.
-        let layers = &self.shared.layers;
-        let last_routed = &mut self.last_routed;
+        let shared = Arc::clone(&self.shared);
+        let layers = &shared.layers;
         for (i, layer) in layers.iter().enumerate() {
             let t_layer = std::time::Instant::now();
             if let Some(pf) = &prefetcher {
@@ -5254,10 +5416,18 @@ impl ModelWeights {
                 a.push(t_layer.elapsed().as_secs_f64());
             }
             let t_moe = std::time::Instant::now();
+            if cross {
+                if let Err(e) = self.prefetch_cross(i, &ffn_in.x) {
+                    tracing::debug!("deepseek4: cross-layer expert prefetch at layer {i} skipped: {e}");
+                }
+            }
             let (h, routed_ids) = layer.ffn.forward(&ffn_in.h, input, ctx.clone())?;
+            if decode_step {
+                self.score_guesses(i, &routed_ids);
+            }
             if !draft {
-                last_routed[i] = routed_ids;
-                self.hot_experts.record(i, &last_routed[i], step);
+                self.last_routed[i] = routed_ids;
+                self.hot_experts.record(i, &self.last_routed[i], step);
             }
             stream = ffn_in.finish(&h, self.shared.cfg.v41)?;
             if let Some((_, m, _)) = prof.as_mut() {

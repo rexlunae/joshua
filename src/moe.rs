@@ -20,6 +20,7 @@ use memmap2::Mmap;
 
 use crate::mmap_tensor::MmapPrefetch;
 pub mod cache_aware;
+pub mod predict;
 #[cfg(feature = "cuda")]
 mod mlp_cuda;
 #[cfg(feature = "cuda")]
