@@ -1073,7 +1073,9 @@ impl LayerPrefetcher {
         ranges: Arc<Vec<Option<(usize, usize)>>>,
         depth: usize,
     ) -> Self {
-        let Some(reader) = crate::expert_read::global() else {
+        // A one-worker pool keeps no worker free of read-ahead for decode
+        // misses, so the read-ahead keeps its own thread there.
+        let Some(reader) = crate::expert_read::global().filter(|r| r.threads() > 1) else {
             return Self::spawn(file, ranges, depth);
         };
         let current = Arc::new(AtomicUsize::new(0));

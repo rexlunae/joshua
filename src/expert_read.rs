@@ -219,6 +219,8 @@ struct Queues {
     demand: VecDeque<Chunk>,
     bulk: VecDeque<Chunk>,
     speculative: VecDeque<Chunk>,
+    /// Bulk and speculative chunks being read right now.
+    background_active: usize,
     shutdown: bool,
 }
 
@@ -234,6 +236,22 @@ struct Shared {
     work: Condvar,
     stats: Stats,
     populate: bool,
+    /// Most workers on bulk or speculative chunks at once: the rest stay
+    /// free for demand reads, which would otherwise wait for a busy
+    /// worker's read to finish (priority only orders the queues).
+    background_cap: usize,
+}
+
+/// Workers kept free of bulk and speculative work for demand reads: a
+/// quarter of the pool, at least one.  A one-thread pool keeps none (and
+/// the layer read-ahead then keeps its own thread; see
+/// [`ExpertReader::threads`]).
+fn background_cap(threads: usize) -> usize {
+    if threads <= 1 {
+        threads
+    } else {
+        threads - (threads / 4).max(1)
+    }
 }
 
 /// Counters, cumulative since the reader started.
@@ -301,6 +319,7 @@ impl ExpertReader {
             work: Condvar::new(),
             stats: Stats::default(),
             populate: cfg.populate,
+            background_cap: background_cap(cfg.threads.max(1)),
         });
         let chunk = cfg.chunk.max(page_size());
         let workers = (0..cfg.threads.max(1))
@@ -426,6 +445,11 @@ impl ExpertReader {
     pub fn clear_speculative(&self) {
         let mut q = self.shared.queues.lock().unwrap_or_else(|p| p.into_inner());
         q.speculative.clear();
+    }
+
+    /// Worker threads running.
+    pub fn threads(&self) -> usize {
+        self.workers.len()
     }
 
     /// The counters so far.
@@ -570,61 +594,76 @@ fn worker(shared: Arc<Shared>, chunk: usize) {
                 if let Some(c) = q.demand.pop_front() {
                     break c;
                 }
-                if let Some(c) = q.bulk.pop_front() {
-                    break c;
-                }
-                if let Some(c) = q.speculative.pop_front() {
-                    break c;
+                if q.background_active < shared.background_cap {
+                    if let Some(c) = q.bulk.pop_front().or_else(|| q.speculative.pop_front()) {
+                        q.background_active += 1;
+                        break c;
+                    }
                 }
                 q = shared.work.wait(q).unwrap_or_else(|p| p.into_inner());
             }
         };
-        if job.done.is_none() {
-            // A speculative chunk may have waited a while: skip it if its
-            // pages arrived meanwhile (a demand read of the same expert, or
-            // the faults of a step that got there first).  Not mapped into
-            // the process either, so a prediction never re-pins pages the
-            // device pool has just released.
-            let span = job.range.sub(job.offset, job.len);
-            if span.resident_pages().is_some_and(|(r, t)| r == t) {
-                shared
-                    .stats
-                    .skipped_bytes
-                    .fetch_add(job.len as u64, Ordering::Relaxed);
-                continue;
+        let background = job.done.as_ref().is_none_or(|(state, _)| state.bulk);
+        run_job(&shared, &job, &mut buf);
+        if background {
+            let mut q = shared.queues.lock().unwrap_or_else(|p| p.into_inner());
+            q.background_active -= 1;
+            let more = !q.bulk.is_empty() || !q.speculative.is_empty();
+            drop(q);
+            if more {
+                shared.work.notify_one();
             }
-            if !read_chunk(&job, &mut buf) {
-                shared.stats.errors.fetch_add(1, Ordering::Relaxed);
-            }
+        }
+    }
+}
+
+/// Read one chunk and count it (see [`worker`]).
+fn run_job(shared: &Shared, job: &Chunk, buf: &mut [u8]) {
+    if job.done.is_none() {
+        // A speculative chunk may have waited a while: skip it if its
+        // pages arrived meanwhile (a demand read of the same expert, or
+        // the faults of a step that got there first).  Not mapped into
+        // the process either, so a prediction never re-pins pages the
+        // device pool has just released.
+        let span = job.range.sub(job.offset, job.len);
+        if span.resident_pages().is_some_and(|(r, t)| r == t) {
             shared
                 .stats
-                .speculative_bytes
+                .skipped_bytes
                 .fetch_add(job.len as u64, Ordering::Relaxed);
-            continue;
+            return;
         }
-        if let Some((state, i)) = &job.done {
-            if state.cancelled.load(Ordering::Acquire) {
-                state.finish(*i);
-                continue;
-            }
+        if !read_chunk(job, buf) {
+            shared.stats.errors.fetch_add(1, Ordering::Relaxed);
         }
-        let ok = read_chunk(&job, &mut buf);
-        if ok && shared.populate {
-            job.range.populate(job.offset, job.len);
-        }
-        let s = &shared.stats;
-        if !ok {
-            s.errors.fetch_add(1, Ordering::Relaxed);
-        }
-        if let Some((state, i)) = &job.done {
-            if state.bulk {
-                s.bulk_bytes.fetch_add(job.len as u64, Ordering::Relaxed);
-            } else {
-                s.demand_bytes.fetch_add(job.len as u64, Ordering::Relaxed);
-                s.demand_chunks.fetch_add(1, Ordering::Relaxed);
-            }
+        shared
+            .stats
+            .speculative_bytes
+            .fetch_add(job.len as u64, Ordering::Relaxed);
+        return;
+    }
+    if let Some((state, i)) = &job.done {
+        if state.cancelled.load(Ordering::Acquire) {
             state.finish(*i);
+            return;
         }
+    }
+    let ok = read_chunk(job, buf);
+    if ok && shared.populate {
+        job.range.populate(job.offset, job.len);
+    }
+    let s = &shared.stats;
+    if !ok {
+        s.errors.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some((state, i)) = &job.done {
+        if state.bulk {
+            s.bulk_bytes.fetch_add(job.len as u64, Ordering::Relaxed);
+        } else {
+            s.demand_bytes.fetch_add(job.len as u64, Ordering::Relaxed);
+            s.demand_chunks.fetch_add(1, Ordering::Relaxed);
+        }
+        state.finish(*i);
     }
 }
 
@@ -873,6 +912,31 @@ mod tests {
         done.wait_all();
         assert!(done.is_all_done());
         assert_eq!(reader.stats().demand_chunks, 0, "bulk reads counted as demand");
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn background_work_leaves_workers_for_demand() {
+        assert_eq!(background_cap(1), 1);
+        assert_eq!(background_cap(2), 1);
+        assert_eq!(background_cap(4), 3);
+        assert_eq!(background_cap(16), 12);
+        // Demand behind a long bulk batch still completes, and so does the
+        // bulk batch.
+        let (path, file, mmap) = temp_file(16 << 20);
+        let r = MappedRange::for_test(&mmap, 0, 16 << 20);
+        r.evict_for_test(&file);
+        let reader = ExpertReader::new(ReaderConfig {
+            threads: 2,
+            chunk: 64 * 1024,
+            populate: false,
+        });
+        let bulk = reader.read_bulk(&file, std::slice::from_ref(&r));
+        let small = MappedRange::for_test(&mmap, 0, 64 * 1024);
+        let demand = reader.read(&file, std::slice::from_ref(&small));
+        demand.wait_all();
+        bulk.wait_all();
+        assert!(bulk.is_all_done() && demand.is_all_done());
         std::fs::remove_file(path).ok();
     }
 
