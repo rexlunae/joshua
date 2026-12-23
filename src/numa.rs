@@ -216,11 +216,12 @@ pub fn parse_list(s: &str) -> Option<Vec<u32>> {
 
 const MASK_WORDS: usize = 16; // 1024 bits, the kernel's default MAX_NUMNODES/NR_CPUS cap
 
-fn bitmask(ids: &[u32]) -> Option<[u64; MASK_WORDS]> {
-    let mut bits = [0u64; MASK_WORDS];
+/// A bitmask of `words` 64-bit words with `ids` set (`None` if one doesn't fit).
+fn bitmask(ids: &[u32], words: usize) -> Option<Vec<u64>> {
+    let mut bits = vec![0u64; words];
     for &id in ids {
         let id = id as usize;
-        if id >= MASK_WORDS * 64 {
+        if id >= words * 64 {
             return None;
         }
         bits[id / 64] |= 1u64 << (id % 64);
@@ -254,7 +255,13 @@ fn apply(requested: NumaMode) -> NumaMode {
     if requested == NumaMode::Off {
         return NumaMode::Off;
     }
+    // Without the inherited CPU mask, pinning could widen a `taskset` mask,
+    // so the pinning modes need it.
     let allowed = current_affinity();
+    if allowed.is_none() && matches!(requested, NumaMode::Isolate(_)) {
+        tracing::warn!("JOSHUA_NUMA: could not read this process's CPU mask; left off");
+        return NumaMode::Off;
+    }
     let Some(topo) = Topology::detect(allowed.as_deref()) else {
         tracing::warn!("JOSHUA_NUMA: could not read /sys/devices/system/node; left off");
         return NumaMode::Off;
@@ -272,6 +279,13 @@ fn apply(requested: NumaMode) -> NumaMode {
             if let Err(e) = set_mempolicy(MPOL_INTERLEAVE, &topo.memory_nodes) {
                 tracing::warn!("JOSHUA_NUMA: set_mempolicy(INTERLEAVE) failed: {e}; left off");
                 return NumaMode::Off;
+            }
+            if requested == NumaMode::Distribute && allowed.is_none() {
+                tracing::warn!(
+                    "JOSHUA_NUMA=distribute: could not read this process's CPU mask, so workers stay unpinned; memory interleaved over nodes {:?}",
+                    topo.memory_nodes
+                );
+                return NumaMode::Interleave;
             }
             if requested == NumaMode::Distribute {
                 let slots = topo.worker_slots();
@@ -298,11 +312,14 @@ fn apply(requested: NumaMode) -> NumaMode {
                 );
                 return NumaMode::Off;
             };
-            let mem: &[u32] = if topo.memory_nodes.contains(&n) {
-                &[n]
-            } else {
-                &topo.memory_nodes
-            };
+            if !topo.memory_nodes.contains(&n) {
+                tracing::warn!(
+                    "JOSHUA_NUMA=node:{n}: node {n} has no local memory (memory nodes {:?}); left off",
+                    topo.memory_nodes
+                );
+                return NumaMode::Off;
+            }
+            let mem: &[u32] = &[n];
             if let Err(e) = set_mempolicy(MPOL_BIND, mem) {
                 tracing::warn!("JOSHUA_NUMA=node:{n}: set_mempolicy(BIND) failed: {e}; left off");
                 return NumaMode::Off;
@@ -353,7 +370,8 @@ const MPOL_INTERLEAVE: i32 = 3;
 
 #[cfg(target_os = "linux")]
 fn set_mempolicy(mode: i32, nodes: &[u32]) -> std::io::Result<()> {
-    let mask = bitmask(nodes).ok_or_else(|| std::io::Error::other("node id out of range"))?;
+    let mask =
+        bitmask(nodes, MASK_WORDS).ok_or_else(|| std::io::Error::other("node id out of range"))?;
     // maxnode counts bits; the kernel reads maxnode - 1 of them.
     let maxnode = (MASK_WORDS * 64 + 1) as libc::c_ulong;
     let rc = unsafe { libc::syscall(libc::SYS_set_mempolicy, mode, mask.as_ptr(), maxnode) };
@@ -366,11 +384,13 @@ fn set_mempolicy(mode: i32, nodes: &[u32]) -> std::io::Result<()> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn set_affinity(cpus: &[u32]) -> std::io::Result<()> {
-    let mask = bitmask(cpus).ok_or_else(|| std::io::Error::other("cpu id out of range"))?;
+    let max = cpus.iter().copied().max().unwrap_or(0) as usize;
+    let words = MASK_WORDS.max(max / 64 + 1);
+    let mask = bitmask(cpus, words).ok_or_else(|| std::io::Error::other("cpu id out of range"))?;
     let rc = unsafe {
         libc::sched_setaffinity(
             0,
-            std::mem::size_of_val(&mask) as libc::size_t,
+            std::mem::size_of_val(mask.as_slice()) as libc::size_t,
             mask.as_ptr() as *const libc::cpu_set_t,
         )
     };
@@ -383,17 +403,27 @@ pub(crate) fn set_affinity(cpus: &[u32]) -> std::io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn current_affinity() -> Option<Vec<u32>> {
-    let mut mask = [0u64; MASK_WORDS];
-    let rc = unsafe {
-        libc::sched_getaffinity(
-            0,
-            std::mem::size_of_val(&mask) as libc::size_t,
-            mask.as_mut_ptr() as *mut libc::cpu_set_t,
-        )
+    // The kernel refuses a buffer shorter than its own CPU mask (EINVAL), so
+    // grow until it fits.
+    let mut words = MASK_WORDS;
+    let mask = loop {
+        let mut mask = vec![0u64; words];
+        let rc = unsafe {
+            libc::sched_getaffinity(
+                0,
+                std::mem::size_of_val(mask.as_slice()) as libc::size_t,
+                mask.as_mut_ptr() as *mut libc::cpu_set_t,
+            )
+        };
+        if rc == 0 {
+            break mask;
+        }
+        let einval = std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL);
+        if !einval || words >= 1024 {
+            return None;
+        }
+        words *= 2;
     };
-    if rc != 0 {
-        return None;
-    }
     let mut out = Vec::new();
     for (w, word) in mask.iter().enumerate() {
         for b in 0..64 {
@@ -425,12 +455,20 @@ impl PageSample {
     }
 }
 
-/// Sample which nodes hold the already-resident pages of `mapping`.
+/// Sample which nodes hold the already-cached pages of `mapping`.
 ///
-/// Only pages that `mincore` reports as resident are looked at, so this never
-/// reads from disk.  At most `max_samples` pages, evenly spaced.
+/// `file` is the file `mapping` maps from offset 0, or `None` for an anonymous
+/// mapping.  A file page is looked at only after a non-blocking
+/// `preadv2(RWF_NOWAIT)` probe shows it is in the page cache, so this never
+/// waits on storage (`mincore` can't be trusted for files the process
+/// doesn't own).  At most `max_samples` pages, evenly spaced.
 #[cfg(target_os = "linux")]
-pub fn sample_pages(mapping: &[u8], max_samples: usize) -> Option<PageSample> {
+pub fn sample_pages(
+    mapping: &[u8],
+    file: Option<&std::fs::File>,
+    max_samples: usize,
+) -> Option<PageSample> {
+    use std::os::fd::AsRawFd;
     let (ptr, len) = (mapping.as_ptr(), mapping.len());
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if page <= 0 || len == 0 || max_samples == 0 || !(ptr as usize).is_multiple_of(page as usize) {
@@ -438,18 +476,44 @@ pub fn sample_pages(mapping: &[u8], max_samples: usize) -> Option<PageSample> {
     }
     let page = page as usize;
     let n_pages = len.div_ceil(page);
-    let mut resident = vec![0u8; n_pages];
-    let rc = unsafe { libc::mincore(ptr as *mut libc::c_void, len, resident.as_mut_ptr()) };
-    if rc != 0 {
-        return None;
+    let mut anon_resident = Vec::new();
+    if file.is_none() {
+        anon_resident = vec![0u8; n_pages];
+        let rc =
+            unsafe { libc::mincore(ptr as *mut libc::c_void, len, anon_resident.as_mut_ptr()) };
+        if rc != 0 {
+            return None;
+        }
     }
+    let cached = |i: usize| -> bool {
+        match file {
+            None => anon_resident[i] & 1 != 0,
+            Some(f) => {
+                let mut byte = 0u8;
+                let iov = libc::iovec {
+                    iov_base: (&mut byte as *mut u8).cast(),
+                    iov_len: 1,
+                };
+                let n = unsafe {
+                    libc::preadv2(
+                        f.as_raw_fd(),
+                        &iov,
+                        1,
+                        (i * page) as libc::off_t,
+                        libc::RWF_NOWAIT,
+                    )
+                };
+                n == 1
+            }
+        }
+    };
     let step = n_pages.div_ceil(max_samples).max(1);
     let mut addrs: Vec<*mut libc::c_void> = Vec::new();
     for i in (0..n_pages).step_by(step) {
-        if resident[i] & 1 != 0 {
+        if cached(i) {
             let p = unsafe { ptr.add(i * page) };
-            // Map the cached page into our page table (a memory hit, no I/O)
-            // so move_pages can report its node.
+            // The page is cached, so this is a memory hit that only maps it
+            // into our page table, letting move_pages report its node.
             unsafe { std::ptr::read_volatile(p) };
             addrs.push(p as *mut libc::c_void);
         }
@@ -487,18 +551,24 @@ pub fn sample_pages(mapping: &[u8], max_samples: usize) -> Option<PageSample> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn sample_pages(_mapping: &[u8], _max_samples: usize) -> Option<PageSample> {
+pub fn sample_pages(
+    _mapping: &[u8],
+    _file: Option<&std::fs::File>,
+    _max_samples: usize,
+) -> Option<PageSample> {
     None
 }
 
 /// Log where the model's cached pages already sit, and warn when an
 /// interleaving mode is on but an earlier run left them lopsided.
-pub fn report_mapping(mapping: &[u8]) {
+///
+/// `file` is the file `mapping` maps, or `None` when it is an anonymous copy.
+pub fn report_mapping(mapping: &[u8], file: Option<&std::fs::File>) {
     let mode = mode();
     if mode == NumaMode::Off {
         return;
     }
-    let Some(sample) = sample_pages(mapping, 4096) else {
+    let Some(sample) = sample_pages(mapping, file, 4096) else {
         return;
     };
     if sample.sampled == 0 {
@@ -582,10 +652,12 @@ mod tests {
 
     #[test]
     fn bitmask_sets_bits_and_rejects_overflow() {
-        let m = bitmask(&[0, 3, 64]).unwrap();
+        let m = bitmask(&[0, 3, 64], MASK_WORDS).unwrap();
+        assert_eq!(m.len(), MASK_WORDS);
         assert_eq!(m[0], 0b1001);
         assert_eq!(m[1], 1);
-        assert!(bitmask(&[(MASK_WORDS * 64) as u32]).is_none());
+        assert!(bitmask(&[(MASK_WORDS * 64) as u32], MASK_WORDS).is_none());
+        assert_eq!(bitmask(&[2000], 32).unwrap()[31], 1u64 << (2000 % 64));
     }
 
     #[test]
@@ -620,10 +692,38 @@ mod tests {
         assert_ne!(ptr as *mut libc::c_void, libc::MAP_FAILED);
         unsafe { std::ptr::write_bytes(ptr, 1, len) };
         let mapping = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
-        let s = sample_pages(mapping, 16).expect("sample");
+        let s = sample_pages(mapping, None, 16).expect("sample");
         assert_eq!(s.sampled, 16);
         let counted: usize = s.per_node.iter().map(|(_, n)| n).sum();
         assert_eq!(counted, 16);
         unsafe { libc::munmap(ptr as *mut libc::c_void, len) };
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn samples_only_cached_file_pages() {
+        use std::io::{Read, Write};
+        let path = std::env::temp_dir().join(format!("joshua-numa-{}.bin", std::process::id()));
+        let len = 32 * 4096;
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all(&vec![7u8; len])
+            .unwrap();
+        let mut f = std::fs::File::open(&path).unwrap();
+        let mut sink = Vec::new();
+        f.read_to_end(&mut sink).unwrap(); // just written and read: cached
+        let map = unsafe { memmap2::Mmap::map(&f).unwrap() };
+        let s = sample_pages(&map, Some(&f), 8).expect("sample");
+        assert_eq!(s.sampled, 8);
+        assert_eq!(s.per_node.iter().map(|(_, n)| n).sum::<usize>(), 8);
+        drop(map);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reads_own_cpu_mask() {
+        let cpus = current_affinity().expect("affinity");
+        assert!(!cpus.is_empty());
     }
 }
