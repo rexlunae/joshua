@@ -5431,6 +5431,14 @@ impl ModelWeights {
         // device pool, and its routing is not recorded.
         let draft = crate::moe::cached_draft();
         let decode_step = seq_len == 1 && !draft;
+        // Each decode step's predictions (below) supersede the last step's:
+        // drop its fetches still queued in the expert reader so the disk
+        // serves this step's guesses first (demand reads are kept).
+        if decode_step && self.predict_mode != crate::moe::predict::PredictMode::Off {
+            if let Some(reader) = crate::expert_read::global() {
+                reader.clear_speculative();
+            }
+        }
         let step = self.hot_experts.begin_step(decode_step);
         if self.hot_experts.refresh_due(decode_step) {
             let hot = self.hot_experts.refresh();
