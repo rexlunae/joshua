@@ -105,6 +105,11 @@ impl std::fmt::Debug for MappedRange {
     }
 }
 
+/// The system page size (bytes), for other modules.
+pub(crate) fn system_page_size() -> usize {
+    page_size()
+}
+
 /// The system page size (bytes).
 fn page_size() -> usize {
     #[cfg(unix)]
@@ -165,6 +170,14 @@ impl MappedRange {
     /// right now, as `(resident, total)`.  `None` where the kernel cannot
     /// tell us (non-Linux, or a `mincore` failure).
     pub fn resident_pages(&self) -> Option<(usize, usize)> {
+        let map = self.residency_map()?;
+        Some((map.iter().filter(|r| **r).count(), map.len()))
+    }
+
+    /// Per covering page (start rounded down to a page, end up), whether it
+    /// is resident in memory right now.  `None` where the kernel cannot tell
+    /// us (non-Linux, or a `mincore` failure).
+    pub fn residency_map(&self) -> Option<Vec<bool>> {
         #[cfg(target_os = "linux")]
         {
             let (start, len) = self.covering_pages();
@@ -187,11 +200,76 @@ impl MappedRange {
             if rc != 0 {
                 return None;
             }
-            let resident = vec.iter().filter(|b| *b & 0x1 != 0).count();
-            return Some((resident, n));
+            return Some(vec.iter().map(|b| *b & 0x1 != 0).collect());
         }
         #[allow(unreachable_code)]
         None
+    }
+
+    /// The sub-range `[offset, offset + len)` (file offsets) of the same
+    /// mapping.
+    pub fn sub(&self, offset: usize, len: usize) -> Self {
+        Self {
+            mmap: Arc::clone(&self.mmap),
+            offset,
+            len,
+        }
+    }
+
+    /// Map the pages covering `[offset, offset + len)` (file offsets inside
+    /// this range's mapping) into the process with `MADV_POPULATE_READ`, so
+    /// later reads of the mapping take no fault.  Meant for pages just read
+    /// into the page cache; best effort (kernels before 5.14 refuse it).
+    pub fn populate(&self, offset: usize, len: usize) {
+        #[cfg(target_os = "linux")]
+        {
+            // Not in every libc release's constants; stable kernel ABI value.
+            const MADV_POPULATE_READ: libc::c_int = 22;
+            let page = page_size();
+            let start = offset / page * page;
+            let end = (offset + len).div_ceil(page) * page;
+            let end = end.min(self.mmap.len().div_ceil(page) * page);
+            if end > start {
+                // SAFETY: a page-aligned range inside a read-only file
+                // mapping; POPULATE_READ only faults pages in for reading.
+                let _ = unsafe {
+                    libc::madvise(
+                        self.mmap.as_ptr().add(start) as *mut libc::c_void,
+                        end - start,
+                        MADV_POPULATE_READ,
+                    )
+                };
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (offset, len);
+    }
+
+    /// Drop the range from the process and the page cache, for tests that
+    /// need it non-resident.
+    #[cfg(test)]
+    pub(crate) fn evict_for_test(&self, file: &std::fs::File) {
+        #[cfg(target_os = "linux")]
+        {
+            let (start, len) = self.covering_pages();
+            let len = len.min(self.mmap.len().saturating_sub(start));
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: page-aligned range inside a read-only file mapping, and
+            // an advisory syscall on an open descriptor.
+            unsafe {
+                libc::madvise(
+                    self.mmap.as_ptr().add(start) as *mut libc::c_void,
+                    len,
+                    libc::MADV_DONTNEED,
+                );
+                libc::posix_fadvise(
+                    file.as_raw_fd(),
+                    start as libc::off_t,
+                    len as libc::off_t,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+        }
     }
 
     /// Drop this range's whole pages from the process (`MADV_DONTNEED`), so
@@ -893,6 +971,25 @@ pub fn prefetch_ahead_depth() -> usize {
     }
 }
 
+/// `pread(2)` `[offset, offset + len)` of `file` through the scratch buffer
+/// `buf` (the bytes are discarded: the point is the page cache), retrying on
+/// `EINTR`.  `false` on an error or end of file before `len` bytes.
+#[cfg(unix)]
+pub(crate) fn pread_discard(file: &File, offset: usize, len: usize, buf: &mut [u8]) -> bool {
+    use std::os::unix::fs::FileExt;
+    let mut done = 0usize;
+    while done < len {
+        let n = (len - done).min(buf.len());
+        match file.read_at(&mut buf[..n], (offset + done) as u64) {
+            Ok(0) => return false,
+            Ok(k) => done += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 /// Size of the scratch buffer used per `pread` syscall.  The bytes are
 /// discarded — the page cache is the transport — so this only bounds syscall
 /// size.  4 MiB keeps syscall overhead negligible without pinning much RAM.
@@ -983,7 +1080,6 @@ fn run_prefetch(
     stop: Arc<AtomicBool>,
     depth: usize,
 ) {
-    use std::os::unix::fs::FileExt;
     let mut buf = vec![0u8; PREFETCH_CHUNK];
     let file_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
     // Next layer index whose range we still need to stream.  Never re-reads a
@@ -1000,14 +1096,12 @@ fn run_prefetch(
                 if b0 < e1 && e1 <= file_len {
                     let mut off = b0;
                     // Best effort: on error, skip the rest of this range.
-                    let mut ok = true;
-                    while ok && off < e1 && !stop.load(Ordering::Acquire) {
+                    while off < e1 && !stop.load(Ordering::Acquire) {
                         let n = (e1 - off).min(buf.len());
-                        match file.read_at(&mut buf[..n], off as u64) {
-                            Ok(0) => break,
-                            Ok(k) => off += k,
-                            Err(_) => ok = false,
+                        if !pread_discard(&file, off, n, &mut buf) {
+                            break;
                         }
+                        off += n;
                     }
                 }
             }

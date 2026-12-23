@@ -438,6 +438,9 @@ struct Mlp {
     /// can `MADV_WILLNEED` the gate/up/down byte ranges ahead of a matmul.
     /// `None` for streamed/fallback loads (weights are plain memory then).
     prefetch: Option<crate::residency::ExpertHandles>,
+    /// The model file and this expert's byte ranges, for the parallel
+    /// reader ([`crate::expert_read`]).  `None` without a mapping or file.
+    source: Option<crate::expert_read::ExpertSource>,
 }
 
 /// One expert's weight tensor: the [`QMatMul`] plus an optional handle for
@@ -493,9 +496,16 @@ impl Mlp {
         self.combine_and_down(gate, up)
     }
 
-    /// Ask the kernel to prefetch this expert's weight pages (best effort;
-    /// no-op when the weights are not mmap-backed).
+    /// Start bringing this expert's weight pages into RAM (best effort;
+    /// no-op when the weights are not mmap-backed).  With the parallel
+    /// reader on, its non-resident pages are queued as speculative `pread`s
+    /// (never ahead of a step's demand reads); otherwise `MADV_WILLNEED`.
+    /// Never blocks.
     fn prefetch(&self) {
+        if let (Some(reader), Some(src)) = (crate::expert_read::global(), &self.source) {
+            reader.prefetch(&src.file, &src.ranges);
+            return;
+        }
         if let Some(p) = &self.prefetch {
             p.prefetch();
         }
@@ -767,6 +777,34 @@ struct Ds4DevicePool {
     /// later.  A count, not a set: two sessions missing the same expert
     /// must both finish before its pages may go.
     busy: Arc<BusyExperts>,
+}
+
+/// A step's demand reads of its host experts ([`Moe::demand_read`]): the
+/// batch holds tensor-major ranges, `t * used.len() + i` for tensor `t`
+/// (0 gate, 1 up, 2 down) of expert `used[i]`.
+struct DemandRead {
+    batch: crate::expert_read::ReadBatch,
+    used: Vec<usize>,
+}
+
+impl DemandRead {
+    /// Block until expert `e`'s tensor `t` is read (a no-op for an expert
+    /// the batch does not hold).  `used` holds a step's few routed experts,
+    /// so a scan beats a lookup table.
+    fn wait(&self, e: usize, t: usize) {
+        if let Some(i) = self.used.iter().position(|&u| u == e) {
+            self.batch.wait(t * self.used.len() + i);
+        }
+    }
+}
+
+impl Drop for DemandRead {
+    /// Settle every read before the step lets go of its experts (an early
+    /// error return included): the caller's busy guard is what keeps the
+    /// device pool's release hook off these pages while workers map them.
+    fn drop(&mut self) {
+        self.batch.wait_all();
+    }
 }
 
 /// Reference counts of the experts under host kernels (see
@@ -3004,6 +3042,7 @@ impl Moe {
         active: &[usize],
         n_tokens: usize,
         h: usize,
+        decode: bool,
     ) -> Result<Tensor> {
         // The gate has just told us which experts this token needs.  Each
         // expert's weights are a contiguous run inside the model mapping, so
@@ -3011,9 +3050,32 @@ impl Moe {
         // stall the expert matmuls into sequential background reads — the
         // kernel streams the selected experts while the first matmul runs.
         // Idempotent and best-effort (a no-op for non-mmap loads).
-        for &e in active {
-            self.experts[e].prefetch();
+        //
+        // In decode, with the parallel reader on, the non-resident pages are
+        // instead read by large concurrent `pread`s (see
+        // `crate::expert_read`), and each matmul below waits only for its own
+        // tensor's reads, so the first gate runs while the later tensors are
+        // still arriving.  Same mapping, same kernels: the output does not
+        // change.  Prefill keeps the hints: it routes through nearly every
+        // expert, the layer-ahead pread thread already streams whole layers,
+        // and a prompt's thousand-odd chunks would queue ahead of other
+        // sessions' decode reads.
+        let reads = if decode {
+            self.demand_read(per_expert, active)
+        } else {
+            None
+        };
+        if reads.is_none() {
+            for &e in active {
+                self.experts[e].prefetch();
+            }
         }
+        // Wait for expert `e`'s tensor `t` (0 gate, 1 up, 2 down).
+        let wait = |e: usize, t: usize| {
+            if let Some(r) = &reads {
+                r.wait(e, t);
+            }
+        };
 
         let dev = x2.device();
         // Select each expert's input rows once; all three phases reuse them.
@@ -3045,15 +3107,18 @@ impl Moe {
         // whole batch are a few hundred KiB.
         let mut gates: Vec<Tensor> = Vec::with_capacity(sel.len());
         for (e, _, x_sel) in &sel {
+            wait(*e, 0);
             gates.push(self.experts[*e].gate_forward(x_sel)?);
         }
         let mut ups: Vec<Tensor> = Vec::with_capacity(sel.len());
         for (e, _, x_sel) in &sel {
+            wait(*e, 1);
             ups.push(self.experts[*e].up_forward(x_sel)?);
         }
         if dev.is_cpu() && n_tokens > 1 {
             let mut y = vec![0f32; n_tokens * h];
             for (((e, _, _), gate), up) in sel.iter().zip(gates).zip(ups) {
+                wait(*e, 2);
                 let out = self.experts[*e].combine_and_down(gate, up)?;
                 crate::moe::accumulate_cpu_expert(
                     &out, h, per_expert[*e].iter().copied(), &mut y
@@ -3063,6 +3128,7 @@ impl Moe {
         }
         let mut y = Tensor::zeros((n_tokens, h), DType::F32, dev)?;
         for (((e, idx, _), gate), up) in sel.iter().zip(gates).zip(ups) {
+            wait(*e, 2);
             let out = self.experts[*e].combine_and_down(gate, up)?;
             if let Some(idx) = idx {
                 let w: Vec<f32> = per_expert[*e].iter().map(|(_, w)| *w).collect();
@@ -3073,6 +3139,39 @@ impl Moe {
             }
         }
         Ok(y)
+    }
+
+    /// Queue demand reads of the non-resident pages of the experts in
+    /// `active` that have tokens, in the order [`Moe::host_experts`] uses
+    /// them: every gate, then every up, then every down.  `None` when the
+    /// reader is off or an expert has no file source; the caller then falls
+    /// back to `MADV_WILLNEED`.
+    fn demand_read(
+        &self,
+        per_expert: &[Vec<(u32, f32)>],
+        active: &[usize],
+    ) -> Option<DemandRead> {
+        let reader = crate::expert_read::global()?;
+        let used: Vec<usize> = active
+            .iter()
+            .copied()
+            .filter(|&e| !per_expert[e].is_empty())
+            .collect();
+        let file = &self.experts.get(*used.first()?)?.source.as_ref()?.file;
+        let mut ranges = Vec::with_capacity(used.len() * 3);
+        for t in 0..3 {
+            for &e in &used {
+                let src = self.experts[e].source.as_ref()?;
+                if !Arc::ptr_eq(&src.file, file) {
+                    return None;
+                }
+                ranges.push(src.ranges[t].clone());
+            }
+        }
+        Some(DemandRead {
+            batch: reader.read(file, &ranges),
+            used,
+        })
     }
 
     /// The routed experts of a layer with no device pool, preferring the
@@ -3142,7 +3241,7 @@ impl Moe {
             }
         }
         let _ = (decode, last_row_ids);
-        self.host_experts(x2, per_expert, active, n_tokens, h)
+        self.host_experts(x2, per_expert, active, n_tokens, h, decode)
     }
 
     /// Run `staged` experts over their token buckets and return the weighted
@@ -3336,7 +3435,7 @@ impl Moe {
             let keys: Vec<(u32, u32)> = misses.iter().map(|&e| (self.layer, e as u32)).collect();
             let _busy = BusyGuard::new(&pool.busy, keys);
             let x_host = crate::moe::on_device(x2, &self.expert_device)?;
-            Some(self.host_experts(&x_host, per_expert, &misses, n_tokens, h)?)
+            Some(self.host_experts(&x_host, per_expert, &misses, n_tokens, h, decode)?)
         };
         let t2 = std::time::Instant::now();
         // The handles this layer launched on go back to the pool's retire
@@ -5740,6 +5839,20 @@ fn load_moe<R: Read + Seek>(
                     }),
                     _ => None,
                 };
+                let source = match (&rd.file, &prefetch) {
+                    (Some(file), Some(h)) => match (
+                        h.gate.mapped_range(),
+                        h.up.mapped_range(),
+                        h.down.mapped_range(),
+                    ) {
+                        (Some(g), Some(u), Some(d)) => Some(crate::expert_read::ExpertSource {
+                            file: Arc::clone(file),
+                            ranges: [g, u, d],
+                        }),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 Mlp {
                     gate: gate.qmatmul,
                     up: up.qmatmul,
@@ -5747,6 +5860,7 @@ fn load_moe<R: Read + Seek>(
                     clamp,
                     precise_cpu_silu: crate::precise::precise_vulkan_device(&rd.device),
                     prefetch,
+                    source,
                 }
             })
             .collect()
@@ -5759,6 +5873,7 @@ fn load_moe<R: Read + Seek>(
             down: rd.qmatmul(&format!("{p}.ffn_down_shexp.weight"))?,
             clamp: cfg.swiglu_clamp_shexp.get(layer).copied().unwrap_or(0.0),
             prefetch: None,
+            source: None,
             precise_cpu_silu: crate::precise::precise_vulkan_device(&rd.device),
         })
     } else {

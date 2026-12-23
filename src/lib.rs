@@ -40,6 +40,7 @@ pub mod fim;
 pub mod constraints;
 pub mod conv1d;
 pub mod engine;
+pub mod expert_read;
 pub mod error;
 pub mod gguf_ext;
 pub mod gguf_meta;
