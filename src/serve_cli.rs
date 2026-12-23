@@ -516,7 +516,7 @@ pub struct ModelLoadArgs {
         long,
         env = "JOSHUA_KV_CACHE_TYPE",
         default_value = "f32",
-        value_parser = clap::value_parser!(crate::kv_compress::KvCacheType)
+        value_parser = Named::new(["f32", "f16", "q8"], crate::kv_compress::KvCacheType::from_str)
     )]
     pub kv_cache_type: crate::kv_compress::KvCacheType,
     /// Tokens per prefill chunk (default 1024).  Bounds the per-layer
@@ -2029,6 +2029,11 @@ mod tests {
         assert_eq!(load(&["--kv-cache-type", "q8"]).unwrap(), KvCacheType::Q8);
         assert_eq!(load(&["--kv-cache-type=f16"]).unwrap(), KvCacheType::F16);
         assert!(load(&["--kv-cache-type", "q4"]).is_err());
+        use clap::Args;
+        let cmd = ModelLoadArgs::augment_args(clap::Command::new("t"));
+        let arg = cmd.get_arguments().find(|a| a.get_long() == Some("kv-cache-type")).unwrap();
+        let names: Vec<String> = arg.get_possible_values().iter().map(|v| v.get_name().to_owned()).collect();
+        assert_eq!(names, ["f32", "f16", "q8"]);
     }
 
     #[test]
