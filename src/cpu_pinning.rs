@@ -120,32 +120,7 @@ fn hybrid_p_cores() -> Option<Vec<u32>> {
 }
 
 fn parse_cpu_list(s: &str) -> Option<Vec<u32>> {
-    let mut out: Vec<u32> = Vec::new();
-    for part in s.split(",") {
-        let p = part.trim();
-        if p.contains("-") {
-            let r = p.split("-").collect::<Vec<&str>>();
-            let lo = r.first()?.trim().parse::<u32>().ok();
-            let hi = r.get(1)?.trim().parse::<u32>().ok();
-            if let Some(lo) = lo {
-                if let Some(hi) = hi {
-                    for i in lo..=hi {
-                        out.push(i);
-                    }
-                }
-            }
-        } else {
-            let v = p.parse::<u32>().ok();
-            if let Some(v) = v {
-                out.push(v);
-            }
-        }
-    }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    crate::numa::parse_list(s.trim()).filter(|v| !v.is_empty())
 }
 
 /// Apply P-core affinity to the calling process (best effort, opt-in).
@@ -160,22 +135,7 @@ pub fn apply_p_core_affinity() -> bool {
             None => false,
             Some(list) if list.is_empty() => false,
             Some(list) => {
-                // Build a fresh zeroed cpu_set (1024 bits = 16 x u64) and drop
-                // the P-core bits.  We pass raw pointers to sched_setaffinity;
-                // libc::CPU_SET would need a concrete &mut cpu_set_t, so we set
-                // the bits ourselves.
-                let mut bits = [0u64; 16];
-                for c in &list {
-                    let log = *c as usize;
-                    bits[log / 64] |= 1u64 << (log % 64);
-                }
-                let applied = unsafe {
-                    libc::sched_setaffinity(
-                        0,
-                        (16 * std::mem::size_of::<u64>()) as libc::size_t,
-                        bits.as_ptr() as *const libc::cpu_set_t,
-                    ) == 0
-                };
+                let applied = crate::numa::set_affinity(&list).is_ok();
                 if applied {
                     tracing::info!(
                         "pinning process to {} P-core logical CPU(s): {list:?}",

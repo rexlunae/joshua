@@ -2221,6 +2221,7 @@ impl Engine {
             hot_pinning,
             options.prefetch_whole_model,
         )?;
+        crate::numa::report_mapping(&mmap);
         // Explicit huge pages copy the model into anonymous RAM — there is no
         // file to prefetch from, so drop the handle.  With `lazy_weights` the
         // copy is skipped and the mapping stays file-backed, so keep it.

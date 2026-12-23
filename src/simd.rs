@@ -234,9 +234,19 @@ static POOL: LazyLock<ThreadPool> = LazyLock::new(|| {
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|i| format!("joshua-matmul-{i}"))
+        .start_handler(crate::numa::pin_worker)
         .build()
         .expect("failed to build the joshua matmul thread pool")
 });
+
+/// Route candle's worker-pool thread starts through [`crate::numa::pin_worker`]
+/// so `JOSHUA_NUMA=distribute` pins those workers too.  Call before the first
+/// tensor op; a no-op unless that mode is active.
+pub fn register_worker_start_hook() {
+    if crate::numa::mode() == crate::numa::NumaMode::Distribute {
+        candle_core::utils::set_worker_start_hook(crate::numa::pin_worker);
+    }
+}
 
 /// Number of worker threads in Joshua's row-parallel matmul pool.
 pub fn pool_threads() -> usize {
