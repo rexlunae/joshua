@@ -2155,4 +2155,4 @@ separately from other workloads.
 
 ## License
 
-MIT
+MITNC — see [LICENSE](LICENSE)
