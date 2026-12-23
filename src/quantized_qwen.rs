@@ -2863,7 +2863,10 @@ fn head_prefix(w: &Weight, rows: usize) -> Result<Option<Weight>> {
         return Ok(None);
     };
     let (vocab, hidden) = qt.shape().dims2()?;
-    if rows == 0 || rows >= vocab || !qt.device().is_cpu() {
+    // A format Joshua decodes itself (MXFP4, the i-quants) reports a
+    // placeholder dtype: rebuilt from that dtype, its bytes would be read
+    // as another format.
+    if rows == 0 || rows >= vocab || !qt.device().is_cpu() || !crate::moe::device_decodable(qt) {
         return Ok(None);
     }
     let data = qt.data()?;
@@ -4611,6 +4614,12 @@ mod tests {
         assert!(head_prefix(&full, 64).unwrap().is_none(), "no smaller than the head");
         let dense = Weight::Candle(QMatMul::Tensor(w));
         assert!(head_prefix(&dense, 16).unwrap().is_none(), "dequantized heads stay whole");
+        // A raw-block head (placeholder Candle dtype) keeps the full head.
+        use crate::iquants::BlockIq4Nl;
+        let raw_bytes = vec![0u8; 64 * (256 / 32) * std::mem::size_of::<BlockIq4Nl>()];
+        let raw = crate::mmap_tensor::owned_qtensor_raw::<BlockIq4Nl>(&raw_bytes, (64, 256).into()).unwrap();
+        let raw = Weight::Candle(QMatMul::from_qtensor(raw).unwrap());
+        assert!(head_prefix(&raw, 16).unwrap().is_none(), "raw-block heads stay whole");
     }
 
     fn rms_from_f32(weights: &[f32], dim: usize, dev: &Device) -> Result<RmsNorm> {
