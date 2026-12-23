@@ -458,17 +458,25 @@ impl PageSample {
 /// Sample which nodes hold the already-cached pages of `mapping`.
 ///
 /// `file` is the file `mapping` maps from offset 0, or `None` for an anonymous
-/// mapping.  A file page is looked at only after a non-blocking
-/// `preadv2(RWF_NOWAIT)` probe shows it is in the page cache, so this never
-/// waits on storage (`mincore` can't be trusted for files the process
-/// doesn't own).  At most `max_samples` pages, evenly spaced.
+/// mapping.  Pages are picked with `mincore`, which never starts I/O, and only
+/// cached pages are touched, so this never reads from storage.  For a file
+/// the process neither owns nor runs as root over, the kernel's `mincore`
+/// reports every page as resident, so such files are not sampled (`None`).
+/// At most `max_samples` pages, evenly spaced.
 #[cfg(target_os = "linux")]
 pub fn sample_pages(
     mapping: &[u8],
     file: Option<&std::fs::File>,
     max_samples: usize,
 ) -> Option<PageSample> {
-    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    if let Some(f) = file {
+        let euid = unsafe { libc::geteuid() };
+        let owner = f.metadata().ok()?.uid();
+        if euid != 0 && euid != owner {
+            return None;
+        }
+    }
     let (ptr, len) = (mapping.as_ptr(), mapping.len());
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if page <= 0 || len == 0 || max_samples == 0 || !(ptr as usize).is_multiple_of(page as usize) {
@@ -476,37 +484,12 @@ pub fn sample_pages(
     }
     let page = page as usize;
     let n_pages = len.div_ceil(page);
-    let mut anon_resident = Vec::new();
-    if file.is_none() {
-        anon_resident = vec![0u8; n_pages];
-        let rc =
-            unsafe { libc::mincore(ptr as *mut libc::c_void, len, anon_resident.as_mut_ptr()) };
-        if rc != 0 {
-            return None;
-        }
+    let mut resident = vec![0u8; n_pages];
+    let rc = unsafe { libc::mincore(ptr as *mut libc::c_void, len, resident.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
     }
-    let cached = |i: usize| -> bool {
-        match file {
-            None => anon_resident[i] & 1 != 0,
-            Some(f) => {
-                let mut byte = 0u8;
-                let iov = libc::iovec {
-                    iov_base: (&mut byte as *mut u8).cast(),
-                    iov_len: 1,
-                };
-                let n = unsafe {
-                    libc::preadv2(
-                        f.as_raw_fd(),
-                        &iov,
-                        1,
-                        (i * page) as libc::off_t,
-                        libc::RWF_NOWAIT,
-                    )
-                };
-                n == 1
-            }
-        }
-    };
+    let cached = |i: usize| resident[i] & 1 != 0;
     let step = n_pages.div_ceil(max_samples).max(1);
     let mut addrs: Vec<*mut libc::c_void> = Vec::new();
     for i in (0..n_pages).step_by(step) {
@@ -716,6 +699,41 @@ mod tests {
         let s = sample_pages(&map, Some(&f), 8).expect("sample");
         assert_eq!(s.sampled, 8);
         assert_eq!(s.per_node.iter().map(|(_, n)| n).sum::<usize>(), 8);
+
+        drop(map);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn leaves_cold_file_pages_cold() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let path =
+            std::env::temp_dir().join(format!("joshua-numa-cold-{}.bin", std::process::id()));
+        let len = 32 * 4096;
+        let mut w = std::fs::File::create(&path).unwrap();
+        w.write_all(&vec![7u8; len]).unwrap();
+        w.sync_all().unwrap();
+        drop(w);
+        let f = std::fs::File::open(&path).unwrap();
+        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        let map = unsafe { memmap2::Mmap::map(&f).unwrap() };
+        let resident = |map: &memmap2::Mmap| {
+            let mut res = vec![0u8; 32];
+            let rc =
+                unsafe { libc::mincore(map.as_ptr() as *mut libc::c_void, len, res.as_mut_ptr()) };
+            assert_eq!(rc, 0);
+            res.iter().filter(|r| **r & 1 != 0).count()
+        };
+        let before = resident(&map);
+        if before != 0 {
+            eprintln!("page cache kept {before} of 32 pages after DONTNEED; cold check skipped");
+        } else {
+            let s = sample_pages(&map, Some(&f), 8).expect("sample");
+            assert_eq!(s.sampled, 0);
+            assert_eq!(resident(&map), 0, "sampling read cold pages");
+        }
         drop(map);
         let _ = std::fs::remove_file(&path);
     }
