@@ -10,6 +10,7 @@ use std::time::Instant;
 extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
     fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
 }
 const PROT_READ: i32 = 1;
@@ -24,6 +25,12 @@ const MADV_NOHUGEPAGE: i32 = 15;
 struct Buf(*const u8, usize);
 unsafe impl Send for Buf {}
 unsafe impl Sync for Buf {}
+impl Drop for Buf {
+    // Every Buf owns its mapping; unmap it so sweeps don't pile up RSS.
+    fn drop(&mut self) {
+        unsafe { munmap(self.0 as *mut u8, self.1) };
+    }
+}
 
 fn pin(cpu: usize) {
     let mut mask = [0u64; 16];

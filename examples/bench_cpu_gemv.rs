@@ -106,15 +106,14 @@ fn main() {
             let mut buf = Buf::new(len, backing);
             fill(buf.bytes(), dtype, block);
             let w = &buf.bytes()[..];
+            // Not every SIMD level has a fused kernel for every dtype (NEON
+            // has no Q6_K); skip those instead of aborting the sweep.
+            if !joshua::kquant_dot::try_matmul_fused(dtype, (1, k, n), &lhs, w, &mut dst, false) {
+                println!("{label:<12} no fused kernel at this SIMD level, skipped");
+                break;
+            }
             let mut run = |parallel: bool, iters: usize| {
-                assert!(joshua::kquant_dot::try_matmul_fused(
-                    dtype,
-                    (1, k, n),
-                    &lhs,
-                    w,
-                    &mut dst,
-                    parallel
-                ));
+                joshua::kquant_dot::try_matmul_fused(dtype, (1, k, n), &lhs, w, &mut dst, parallel);
                 let t = Instant::now();
                 for _ in 0..iters {
                     joshua::kquant_dot::try_matmul_fused(dtype, (1, k, n), &lhs, w, &mut dst, parallel);
