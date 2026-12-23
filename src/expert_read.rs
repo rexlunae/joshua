@@ -48,7 +48,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::mmap_tensor::MappedRange;
@@ -217,8 +217,18 @@ struct Chunk {
 #[derive(Default)]
 struct Queues {
     demand: VecDeque<Chunk>,
+    bulk: VecDeque<Chunk>,
     speculative: VecDeque<Chunk>,
+    /// Bulk and speculative chunks being read right now.
+    background_active: usize,
     shutdown: bool,
+}
+
+/// Which queue a batch goes to.
+#[derive(Clone, Copy)]
+enum Priority {
+    Demand,
+    Bulk,
 }
 
 struct Shared {
@@ -226,11 +236,28 @@ struct Shared {
     work: Condvar,
     stats: Stats,
     populate: bool,
+    /// Most workers on bulk or speculative chunks at once: the rest stay
+    /// free for demand reads, which would otherwise wait for a busy
+    /// worker's read to finish (priority only orders the queues).
+    background_cap: usize,
+}
+
+/// Workers kept free of bulk and speculative work for demand reads: a
+/// quarter of the pool, at least one.  A one-thread pool keeps none (and
+/// the layer read-ahead then keeps its own thread; see
+/// [`ExpertReader::threads`]).
+fn background_cap(threads: usize) -> usize {
+    if threads <= 1 {
+        threads
+    } else {
+        threads - (threads / 4).max(1)
+    }
 }
 
 /// Counters, cumulative since the reader started.
 #[derive(Default)]
 struct Stats {
+    bulk_bytes: AtomicU64,
     demand_bytes: AtomicU64,
     demand_chunks: AtomicU64,
     skipped_bytes: AtomicU64,
@@ -242,6 +269,8 @@ struct Stats {
 /// A snapshot of the reader's counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReaderStats {
+    /// Bytes read for bulk (whole-layer, prefill read-ahead) batches.
+    pub bulk_bytes: u64,
     /// Bytes read for demand batches.
     pub demand_bytes: u64,
     /// `pread(2)` requests issued for demand batches.
@@ -254,6 +283,25 @@ pub struct ReaderStats {
     pub speculative_dropped: u64,
     /// Failed or short reads (the range is then left to page faults).
     pub errors: u64,
+}
+
+impl ReaderStats {
+    /// One log-friendly line.
+    pub fn describe(&self) -> String {
+        let gib = |b: u64| b as f64 / 2f64.powi(30);
+        format!(
+            "read {:.2} GiB for decode misses ({} requests), {:.2} GiB layer read-ahead, \
+             {:.2} GiB speculative ({} chunks dropped); {:.2} GiB found resident and skipped; \
+             {} failed reads",
+            gib(self.demand_bytes),
+            self.demand_chunks,
+            gib(self.bulk_bytes),
+            gib(self.speculative_bytes),
+            self.speculative_dropped,
+            gib(self.skipped_bytes),
+            self.errors,
+        )
+    }
 }
 
 /// A pool of reader threads.  See the module docs.
@@ -271,6 +319,7 @@ impl ExpertReader {
             work: Condvar::new(),
             stats: Stats::default(),
             populate: cfg.populate,
+            background_cap: background_cap(cfg.threads.max(1)),
         });
         let chunk = cfg.chunk.max(page_size());
         let workers = (0..cfg.threads.max(1))
@@ -300,17 +349,33 @@ impl ExpertReader {
     /// before touching its bytes.  Chunks are queued in `ranges` order, so
     /// list the ranges in the order they will be used.
     pub fn read(&self, file: &Arc<File>, ranges: &[MappedRange]) -> ReadBatch {
+        self.submit(file, ranges, Priority::Demand)
+    }
+
+    /// Like [`ExpertReader::read`], for large read-ahead (a prefill's next
+    /// layers): queued behind every demand chunk and ahead of speculative
+    /// ones, so a session's whole-layer stream never delays another
+    /// session's decode misses.  [`ReadBatch::cancel`] drops what is left
+    /// when the compute thread no longer needs it.
+    pub fn read_bulk(&self, file: &Arc<File>, ranges: &[MappedRange]) -> ReadBatch {
+        self.submit(file, ranges, Priority::Bulk)
+    }
+
+    fn submit(&self, file: &Arc<File>, ranges: &[MappedRange], priority: Priority) -> ReadBatch {
         let state = Arc::new(BatchState {
             remaining: ranges.iter().map(|_| AtomicUsize::new(0)).collect(),
             lock: Mutex::new(()),
             cv: Condvar::new(),
+            cancelled: AtomicBool::new(false),
+            bulk: matches!(priority, Priority::Bulk),
         });
         if self.workers.is_empty() {
             return ReadBatch { state };
         }
+        let probe = residency_reliable(file);
         let mut chunks = Vec::new();
         for (i, range) in ranges.iter().enumerate() {
-            let spans = self.spans(range);
+            let spans = self.spans(range, probe);
             state.remaining[i].store(spans.len(), Ordering::Release);
             for (offset, len) in spans {
                 chunks.push(Chunk {
@@ -325,7 +390,10 @@ impl ExpertReader {
         if !chunks.is_empty() {
             let n = chunks.len();
             let mut q = self.shared.queues.lock().unwrap_or_else(|p| p.into_inner());
-            q.demand.extend(chunks);
+            match priority {
+                Priority::Demand => q.demand.extend(chunks),
+                Priority::Bulk => q.bulk.extend(chunks),
+            }
             drop(q);
             if n == 1 {
                 self.shared.work.notify_one();
@@ -342,9 +410,10 @@ impl ExpertReader {
         if self.workers.is_empty() {
             return;
         }
+        let probe = residency_reliable(file);
         let mut chunks = Vec::new();
         for range in ranges {
-            for (offset, len) in self.spans(range) {
+            for (offset, len) in self.spans(range, probe) {
                 chunks.push(Chunk {
                     file: Arc::clone(file),
                     range: range.clone(),
@@ -378,10 +447,16 @@ impl ExpertReader {
         q.speculative.clear();
     }
 
+    /// Worker threads running.
+    pub fn threads(&self) -> usize {
+        self.workers.len()
+    }
+
     /// The counters so far.
     pub fn stats(&self) -> ReaderStats {
         let s = &self.shared.stats;
         ReaderStats {
+            bulk_bytes: s.bulk_bytes.load(Ordering::Relaxed),
             demand_bytes: s.demand_bytes.load(Ordering::Relaxed),
             demand_chunks: s.demand_chunks.load(Ordering::Relaxed),
             skipped_bytes: s.skipped_bytes.load(Ordering::Relaxed),
@@ -393,9 +468,11 @@ impl ExpertReader {
 
     /// The non-resident parts of `range` as `(file offset, len)` requests of
     /// at most `self.chunk` bytes, page-aligned except at the range's ends.
-    /// The whole range when residency cannot be probed.
-    fn spans(&self, range: &MappedRange) -> Vec<(usize, usize)> {
-        let (spans, skipped) = nonresident_spans(range, self.chunk);
+    /// The whole range when residency cannot be probed, or when `probe` is
+    /// false (the kernel would report every page resident; see
+    /// [`residency_reliable`]).
+    fn spans(&self, range: &MappedRange, probe: bool) -> Vec<(usize, usize)> {
+        let (spans, skipped) = nonresident_spans(range, self.chunk, probe);
         if skipped > 0 {
             self.shared
                 .stats
@@ -412,7 +489,9 @@ impl Drop for ExpertReader {
             let mut q = self.shared.queues.lock().unwrap_or_else(|p| p.into_inner());
             q.shutdown = true;
             // Pending demand chunks still count down so no waiter hangs.
-            for chunk in q.demand.drain(..) {
+            let q = &mut *q;
+            let pending: Vec<Chunk> = q.demand.drain(..).chain(q.bulk.drain(..)).collect();
+            for chunk in pending {
                 if let Some((state, i)) = chunk.done {
                     state.finish(i);
                 }
@@ -431,6 +510,10 @@ struct BatchState {
     remaining: Vec<AtomicUsize>,
     lock: Mutex<()>,
     cv: Condvar,
+    /// Set by [`ReadBatch::cancel`]: workers count the rest down unread.
+    cancelled: AtomicBool,
+    /// Queued as bulk (for the byte counters).
+    bulk: bool,
 }
 
 impl BatchState {
@@ -475,6 +558,21 @@ impl ReadBatch {
         }
     }
 
+    /// Stop reading: chunks not yet started are counted down unread (a
+    /// waiter returns once the chunks in flight finish).
+    pub fn cancel(&self) {
+        self.state.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Whether every range has finished (or was cancelled), without
+    /// blocking.
+    pub fn is_all_done(&self) -> bool {
+        self.state
+            .remaining
+            .iter()
+            .all(|r| r.load(Ordering::Acquire) == 0)
+    }
+
     /// Whether range `i` has finished, without blocking.
     pub fn is_done(&self, i: usize) -> bool {
         self.state
@@ -496,48 +594,76 @@ fn worker(shared: Arc<Shared>, chunk: usize) {
                 if let Some(c) = q.demand.pop_front() {
                     break c;
                 }
-                if let Some(c) = q.speculative.pop_front() {
-                    break c;
+                if q.background_active < shared.background_cap {
+                    if let Some(c) = q.bulk.pop_front().or_else(|| q.speculative.pop_front()) {
+                        q.background_active += 1;
+                        break c;
+                    }
                 }
                 q = shared.work.wait(q).unwrap_or_else(|p| p.into_inner());
             }
         };
-        if job.done.is_none() {
-            // A speculative chunk may have waited a while: skip it if its
-            // pages arrived meanwhile (a demand read of the same expert, or
-            // the faults of a step that got there first).  Not mapped into
-            // the process either, so a prediction never re-pins pages the
-            // device pool has just released.
-            let span = job.range.sub(job.offset, job.len);
-            if span.resident_pages().is_some_and(|(r, t)| r == t) {
-                shared
-                    .stats
-                    .skipped_bytes
-                    .fetch_add(job.len as u64, Ordering::Relaxed);
-                continue;
+        let background = job.done.as_ref().is_none_or(|(state, _)| state.bulk);
+        run_job(&shared, &job, &mut buf);
+        if background {
+            let mut q = shared.queues.lock().unwrap_or_else(|p| p.into_inner());
+            q.background_active -= 1;
+            let more = !q.bulk.is_empty() || !q.speculative.is_empty();
+            drop(q);
+            if more {
+                shared.work.notify_one();
             }
-            if !read_chunk(&job, &mut buf) {
-                shared.stats.errors.fetch_add(1, Ordering::Relaxed);
-            }
+        }
+    }
+}
+
+/// Read one chunk and count it (see [`worker`]).
+fn run_job(shared: &Shared, job: &Chunk, buf: &mut [u8]) {
+    if job.done.is_none() {
+        // A speculative chunk may have waited a while: skip it if its
+        // pages arrived meanwhile (a demand read of the same expert, or
+        // the faults of a step that got there first).  Not mapped into
+        // the process either, so a prediction never re-pins pages the
+        // device pool has just released.
+        let span = job.range.sub(job.offset, job.len);
+        if span.resident_pages().is_some_and(|(r, t)| r == t) {
             shared
                 .stats
-                .speculative_bytes
+                .skipped_bytes
                 .fetch_add(job.len as u64, Ordering::Relaxed);
-            continue;
+            return;
         }
-        let ok = read_chunk(&job, &mut buf);
-        if ok && shared.populate {
-            job.range.populate(job.offset, job.len);
+        if !read_chunk(job, buf) {
+            shared.stats.errors.fetch_add(1, Ordering::Relaxed);
         }
-        let s = &shared.stats;
-        if !ok {
-            s.errors.fetch_add(1, Ordering::Relaxed);
+        shared
+            .stats
+            .speculative_bytes
+            .fetch_add(job.len as u64, Ordering::Relaxed);
+        return;
+    }
+    if let Some((state, i)) = &job.done {
+        if state.cancelled.load(Ordering::Acquire) {
+            state.finish(*i);
+            return;
         }
-        if let Some((state, i)) = &job.done {
+    }
+    let ok = read_chunk(job, buf);
+    if ok && shared.populate {
+        job.range.populate(job.offset, job.len);
+    }
+    let s = &shared.stats;
+    if !ok {
+        s.errors.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some((state, i)) = &job.done {
+        if state.bulk {
+            s.bulk_bytes.fetch_add(job.len as u64, Ordering::Relaxed);
+        } else {
             s.demand_bytes.fetch_add(job.len as u64, Ordering::Relaxed);
             s.demand_chunks.fetch_add(1, Ordering::Relaxed);
-            state.finish(*i);
         }
+        state.finish(*i);
     }
 }
 
@@ -561,14 +687,18 @@ fn page_size() -> usize {
 /// non-resident pages, plus the number of bytes skipped as resident.
 /// Requests are clamped to the range itself, so they never read a
 /// neighbouring tensor's bytes.
-fn nonresident_spans(range: &MappedRange, chunk: usize) -> (Vec<(usize, usize)>, usize) {
+fn nonresident_spans(
+    range: &MappedRange,
+    chunk: usize,
+    probe: bool,
+) -> (Vec<(usize, usize)>, usize) {
     if range.len == 0 {
         return (Vec::new(), 0);
     }
     spans_from_map(
         range.offset,
         range.len,
-        range.residency_map(),
+        if probe { range.residency_map() } else { None },
         page_size(),
         chunk,
     )
@@ -705,7 +835,7 @@ mod tests {
         // Touch every page so it is resident.
         let sum: u64 = mmap.iter().step_by(page_size()).map(|b| *b as u64).sum();
         std::hint::black_box(sum);
-        let (spans, skipped) = nonresident_spans(&r, 1 << 20);
+        let (spans, skipped) = nonresident_spans(&r, 1 << 20, true);
         assert!(spans.is_empty(), "resident pages were scheduled: {spans:?}");
         assert_eq!(skipped, 1 << 20);
         std::fs::remove_file(path).ok();
@@ -761,6 +891,52 @@ mod tests {
         let batch = reader.read(&file, std::slice::from_ref(&r));
         batch.wait_all();
         drop(reader); // joins the workers
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn bulk_batches_complete_and_cancel_without_hanging() {
+        let (path, file, mmap) = temp_file(4 << 20);
+        let r = MappedRange::for_test(&mmap, 0, 4 << 20);
+        r.evict_for_test(&file);
+        let reader = ExpertReader::new(ReaderConfig {
+            threads: 2,
+            chunk: 64 * 1024,
+            populate: false,
+        });
+        let cancelled = reader.read_bulk(&file, std::slice::from_ref(&r));
+        cancelled.cancel();
+        cancelled.wait_all();
+        assert!(cancelled.is_all_done());
+        let done = reader.read_bulk(&file, std::slice::from_ref(&r));
+        done.wait_all();
+        assert!(done.is_all_done());
+        assert_eq!(reader.stats().demand_chunks, 0, "bulk reads counted as demand");
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn background_work_leaves_workers_for_demand() {
+        assert_eq!(background_cap(1), 1);
+        assert_eq!(background_cap(2), 1);
+        assert_eq!(background_cap(4), 3);
+        assert_eq!(background_cap(16), 12);
+        // Demand behind a long bulk batch still completes, and so does the
+        // bulk batch.
+        let (path, file, mmap) = temp_file(16 << 20);
+        let r = MappedRange::for_test(&mmap, 0, 16 << 20);
+        r.evict_for_test(&file);
+        let reader = ExpertReader::new(ReaderConfig {
+            threads: 2,
+            chunk: 64 * 1024,
+            populate: false,
+        });
+        let bulk = reader.read_bulk(&file, std::slice::from_ref(&r));
+        let small = MappedRange::for_test(&mmap, 0, 64 * 1024);
+        let demand = reader.read(&file, std::slice::from_ref(&small));
+        demand.wait_all();
+        bulk.wait_all();
+        assert!(bulk.is_all_done() && demand.is_all_done());
         std::fs::remove_file(path).ok();
     }
 

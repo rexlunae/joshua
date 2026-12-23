@@ -16,7 +16,8 @@ const CHILD_MODEL: &str = "JOSHUA_EXPERT_READ_PARITY_MODEL";
 
 /// Load the fixture mapped *with* its file handle (the reader needs one),
 /// drop the file from the page cache so the experts start non-resident, then
-/// prefill two tokens and decode the rest one at a time.  Returns every
+/// prefill nine tokens (enough to start the layer-ahead read-ahead) and
+/// decode the rest one at a time.  Returns every
 /// step's logits.
 fn run(model: &Path) -> Vec<f32> {
     let file = Arc::new(std::fs::File::open(model).unwrap());
@@ -46,9 +47,10 @@ fn run(model: &Path) -> Vec<f32> {
             libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
         }
     }
-    let tokens = [1u32, 4, 2, 7, 5, 3, 8, 6, 2, 9];
-    let mut out = common::logits(&mut m, &tokens[..2], 0);
-    for (i, &t) in tokens.iter().enumerate().skip(2) {
+    let tokens = [1u32, 4, 2, 7, 5, 3, 8, 6, 2, 9, 1, 7, 3, 5];
+    let prefill = 9;
+    let mut out = common::logits(&mut m, &tokens[..prefill], 0);
+    for (i, &t) in tokens.iter().enumerate().skip(prefill) {
         out.extend(common::logits(&mut m, &[t], i));
     }
     out
