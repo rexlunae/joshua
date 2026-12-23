@@ -41,14 +41,6 @@ impl PageSize {
     }
 }
 
-impl HugePages {
-    /// Whether this backing copies the weights into private anonymous memory
-    /// (so there is no file mapping left to prefetch, pin or advise).
-    pub fn copies_into_anonymous(self) -> bool {
-        matches!(self, HugePages::Explicit(_) | HugePages::Anonymous)
-    }
-}
-
 /// How the model file is backed by physical memory.
 ///
 /// The default keeps the file-backed mmap Joshua has always used; the other
@@ -75,16 +67,6 @@ pub enum HugePages {
     /// `sysctl vm.nr_hugepages=…` or `hugeadm`).  Linux only; on other
     /// platforms it falls back to a normal file mapping with a warning.
     Explicit(PageSize),
-    /// Copy the model into an **anonymous** mapping on base pages, with
-    /// transparent huge pages refused (`MADV_NOHUGEPAGE`).
-    ///
-    /// Like [`HugePages::Explicit`] this gives up the shared page cache and
-    /// costs private RAM, but it needs no preallocated pool. It exists for
-    /// hosts where 2 MiB pages stream *slower* than scattered 4 KiB ones: on a
-    /// Ryzen 9950X with mixed DIMMs (kleya, 2026-12-23) plain reads reached
-    /// ~43 GB/s on 4 KiB pages but ~27 GB/s on THP, and a file mapping cannot
-    /// avoid THP once the page cache holds the file in large folios.
-    Anonymous,
 }
 
 /// How firmly the caller is asking for the model to be memory-mapped.
@@ -148,21 +130,17 @@ pub(super) fn map_model(
     // not fit in memory, where an eager copy cannot succeed at all.  Laziness
     // therefore wins, loudly: silently honouring the huge-page request would
     // turn "page this in on demand" into an out-of-memory failure.
-    if huge.copies_into_anonymous() {
+    if let HugePages::Explicit(size) = huge {
         if lazy {
             tracing::warn!(
-                "ignoring the --huge-pages request for an anonymous copy: it copies the whole model into \
+                "ignoring the explicit huge-page request: it copies the whole model into \
                  anonymous memory, which cannot work for a model flagged larger than RAM. \
                  Using the file-backed mapping so weights page in on demand. Use \
                  --huge-pages transparent for huge pages that keep the mapping file-backed."
             );
         } else {
             check_mappable(path, &file, mmap_mode, false)?;
-            let mapped = match huge {
-                HugePages::Explicit(size) => map_model_hugetlb(path, &file, size),
-                _ => map_model_anon_base_pages(path, &file),
-            };
-            return mapped.map(|m| (m, file));
+            return map_model_hugetlb(path, &file, size).map(|m| (m, file));
         }
     }
 
@@ -998,43 +976,6 @@ fn map_model_hugetlb(_path: &Path, file: &File, _size: PageSize) -> Result<Mmap>
     map_model_file_padded(file)
 }
 
-/// Copy the model into an anonymous mapping on base pages ([`HugePages::Anonymous`]).
-fn map_model_anon_base_pages(path: &Path, file: &File) -> Result<Mmap> {
-    let len = file.metadata()?.len() as usize;
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-    let map_len = if page > 0 && page.is_power_of_two() {
-        len.next_multiple_of(page)
-    } else {
-        len
-    };
-    let mut anon = memmap2::MmapOptions::new()
-        .len(map_len.max(1))
-        .map_anon()
-        .map_err(|e| {
-            JoshuaError::ModelLoad(format!(
-                "could not allocate {} MiB of anonymous memory for the model: {e}",
-                map_len / (1024 * 1024)
-            ))
-        })?;
-    // Refuse THP before the first touch, so the copy faults in base pages.
-    #[cfg(target_os = "linux")]
-    if let Err(e) = anon.advise(memmap2::Advice::NoHugePage) {
-        tracing::warn!("MADV_NOHUGEPAGE on the anonymous model copy failed: {e}");
-    }
-    File::open(path)?
-        .read_exact(&mut anon[..len])
-        .map_err(|e| JoshuaError::ModelLoad(format!("reading model into memory failed: {e}")))?;
-    let mmap = anon
-        .make_read_only()
-        .map_err(|e| JoshuaError::ModelLoad(format!("freezing the model copy failed: {e}")))?;
-    tracing::info!(
-        "loaded model into {} MiB of anonymous memory on base pages (no THP, not shared \
-         through the page cache)",
-        map_len / (1024 * 1024)
-    );
-    Ok(mmap)
-}
-
 /// Map `file` with its length rounded up to a whole page.
 ///
 /// `mmap(2)` maps whole pages anyway, so the rounded-up region is valid
@@ -1471,22 +1412,6 @@ mod tests {
             .expect("plain map must still succeed");
         assert_eq!(mmap.len(), payload.len());
 
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn anonymous_copy_holds_the_file_on_base_pages() {
-        // An odd length checks the page padding past EOF reads as zeros.
-        let payload: Vec<u8> = (0..70_001u32).map(|i| (i % 251) as u8).collect();
-        let (path, _) = model_fixture("anon-copy.gguf", &payload);
-        let (mmap, _) = map_model(&path, HugePages::Anonymous, false, MmapMode::Auto, false, false)
-            .expect("anonymous copy must succeed");
-        assert!(mmap.len() >= payload.len());
-        assert_eq!(&mmap[..payload.len()], &payload[..]);
-        assert!(mmap[payload.len()..].iter().all(|&b| b == 0));
-        #[cfg(target_os = "linux")]
-        assert_eq!(thp_eligible_for(mmap.as_ptr() as usize), Some(false));
         let _ = std::fs::remove_file(&path);
     }
 

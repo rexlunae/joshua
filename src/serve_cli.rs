@@ -122,10 +122,6 @@ pub enum HugePagesArg {
     /// Explicit 1 GiB "huge" pages (anonymous copy).
     #[value(name = "1gb")]
     OneGb,
-    /// Anonymous copy on base 4 KiB pages with THP refused; for hosts where
-    /// huge pages stream slower (measure with scripts/cpu-limit-probe.sh).
-    #[value(name = "anon-4k")]
-    Anon4k,
 }
 
 /// The CLI default huge-page strategy: `transparent` on Linux (best-effort
@@ -147,7 +143,6 @@ impl From<HugePagesArg> for HugePages {
             HugePagesArg::Huge => HugePages::Explicit(PageSize::Default),
             HugePagesArg::TwoMb => HugePages::Explicit(PageSize::TwoMiB),
             HugePagesArg::OneGb => HugePages::Explicit(PageSize::OneGiB),
-            HugePagesArg::Anon4k => HugePages::Anonymous,
         }
     }
 }
@@ -377,7 +372,7 @@ pub struct ModelLoadArgs {
     #[arg(help_heading = "Model", long, env = "JOSHUA_DEVICE", value_enum, default_value_t = DeviceArg::Auto)]
     pub device: DeviceArg,
     /// Physical-memory backing for the model: off, transparent, huge,
-    /// 2mb, 1gb, or anon-4k (Linux only for the huge-page modes).  Defaults to
+    /// 2mb, or 1gb (Linux only for the huge-page modes).  Defaults to
     /// transparent on Linux (best-effort 2 MiB pages), off elsewhere.
     #[arg(help_heading = "Memory", long, value_enum, default_value_t = default_huge_pages())]
     pub huge_pages: HugePagesArg,

@@ -2225,7 +2225,7 @@ impl Engine {
         // file to prefetch from, so drop the handle.  With `lazy_weights` the
         // copy is skipped and the mapping stays file-backed, so keep it.
         let model_file =
-            if options.huge_pages.copies_into_anonymous() && !options.lazy_weights {
+            if matches!(options.huge_pages, HugePages::Explicit(_)) && !options.lazy_weights {
                 None
             } else {
                 Some(Arc::new(model_file))
@@ -2381,11 +2381,11 @@ impl Engine {
         // Prefetch and/or lock the always-touched weights, and advise random
         // access on routed experts, when requested.
         if hot_pinning || options.prefetch_whole_model {
-            if options.huge_pages.copies_into_anonymous() {
+            if matches!(options.huge_pages, HugePages::Explicit(_)) {
                 tracing::warn!(
-                    "ignoring hot-weight pinning and whole-model prefetch: --huge-pages \
-                     already copied the whole model into anonymous RAM, so every range is \
-                     resident. Use --huge-pages transparent (or off) for either to matter."
+                    "ignoring hot-weight pinning and whole-model prefetch: explicit huge pages \
+                     already copy the whole model into anonymous RAM, so every range is \
+                     resident. Use --huge-pages transparent (or none) for either to matter."
                 );
             } else if hot_pinning {
                 // Collect all non-PLE shards so `--mlock-weight-budget` and
