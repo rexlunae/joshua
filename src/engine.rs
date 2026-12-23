@@ -349,6 +349,13 @@ pub struct EngineOptions {
     /// Per engine: it applies to the models this engine loads, never to
     /// another engine's in the same process.  See [`crate::moe::cache_aware`].
     pub cache_aware_routing: Option<crate::moe::cache_aware::CacheAwareRouting>,
+    /// Storage format of the attention KV cache (`--kv-cache-type`).
+    /// [`crate::kv_compress::KvCacheType::F32`] (the default) leaves outputs
+    /// unchanged; `F16` and `Q8` shrink CPU caches 2x / ~3.6x and change
+    /// outputs slightly.  Applies to the qwen, deepseek2 and nemotron loaders'
+    /// attention layers on the CPU; accelerator caches stay f32.  Per engine,
+    /// like [`EngineOptions::cache_aware_routing`].  See [`crate::kv_compress`].
+    pub kv_cache_type: crate::kv_compress::KvCacheType,
     /// Tokens per prefill chunk; `0` selects [`DEFAULT_PREFILL_CHUNK`].
     ///
     /// A prompt is prefilled in chunks of this many tokens.  The chunk bounds
@@ -689,6 +696,12 @@ impl EngineOptions {
         self
     }
 
+    /// Set the KV cache storage format.  See [`EngineOptions::kv_cache_type`].
+    pub fn kv_cache_type(mut self, ty: crate::kv_compress::KvCacheType) -> Self {
+        self.kv_cache_type = ty;
+        self
+    }
+
     /// Set the Tier-3 NVMe/SSD staging-slab setting.  See
     /// [`EngineOptions::ssd_expert_cache`].
     pub fn ssd_expert_cache(mut self, setting: SsdExpertCache) -> Self {
@@ -1003,6 +1016,9 @@ pub struct Engine {
     /// This engine's cache-aware routing (see
     /// [`EngineOptions::cache_aware_routing`]), set on each model it loads.
     cache_aware_routing: Option<crate::moe::cache_aware::CacheAwareRouting>,
+    /// This engine's KV cache storage format (see
+    /// [`EngineOptions::kv_cache_type`]), applied to each model it loads.
+    kv_cache_type: crate::kv_compress::KvCacheType,
     /// Where a DeepSeek-V4.1 model's Engram n-gram tables are resident (a
     /// separate placement policy from the routed experts; see
     /// [`EngineOptions::engram_tier`]).
@@ -2157,6 +2173,12 @@ impl Engine {
     /// Load a GGUF model or SLLM descriptor with full [`EngineOptions`].
     pub fn with_options(model_path: impl AsRef<Path>, options: EngineOptions) -> Result<Self> {
         crate::moe::cache_aware::log_setting(options.cache_aware_routing);
+        if options.kv_cache_type.is_compressed() {
+            tracing::info!(
+                kv_cache_type = %options.kv_cache_type,
+                "compressed KV cache on (CPU attention caches; outputs may change slightly)"
+            );
+        }
         let raw_path = if model_path.as_ref().is_dir() {
             find_model_in_dir_excluding(model_path.as_ref(), options.ple_path.as_deref())?
         } else {
@@ -3197,6 +3219,7 @@ impl Engine {
             overflow_cache,
             ssd_expert_cache: options.ssd_expert_cache,
             cache_aware_routing: options.cache_aware_routing,
+            kv_cache_type: options.kv_cache_type,
             engram_tier: options.engram_tier,
             prefill_chunk,
             prefill_budget,
@@ -3330,6 +3353,7 @@ impl Engine {
             overflow_cache: None,
             ssd_expert_cache: options.ssd_expert_cache,
             cache_aware_routing: options.cache_aware_routing,
+            kv_cache_type: options.kv_cache_type,
             engram_tier: options.engram_tier,
             prefill_chunk: DEFAULT_PREFILL_CHUNK,
             prefill_budget: Duration::ZERO,
@@ -7535,6 +7559,8 @@ impl Engine {
             )
         };
         // Read the NextN block only when it will draft.
+        let kv_cache_type = self.kv_cache_type;
+        let load = || crate::kv_compress::with_kv_cache_type(kv_cache_type, load);
         let mut model = if self.mtp > 0 {
             crate::quantized_qwen::with_mtp_block(load)
         } else {

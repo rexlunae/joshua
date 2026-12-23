@@ -506,6 +506,19 @@ pub struct ModelLoadArgs {
     /// least this fraction (0 to 1) of the score of the expert it replaces.
     #[arg(help_heading = "Placement and caches", long, env = "JOSHUA_CACHE_AWARE_MIN_RATIO", default_value_t = 0.75, value_parser = parse_unit_ratio)]
     pub cache_aware_min_ratio: f32,
+    /// Storage format of the attention KV cache: f32 (default, exact), f16
+    /// (half the memory) or q8 (int8 with per-32-value scales, ~3.6x
+    /// smaller).  f16 and q8 change outputs slightly.  Applies to CPU caches
+    /// of the qwen, deepseek2 and nemotron loaders; accelerator caches and
+    /// DeepSeek V4's own compressed cache stay f32.
+    #[arg(
+        help_heading = "Placement and caches",
+        long,
+        env = "JOSHUA_KV_CACHE_TYPE",
+        default_value = "f32",
+        value_parser = Named::new(["f32", "f16", "q8"], crate::kv_compress::KvCacheType::from_str)
+    )]
+    pub kv_cache_type: crate::kv_compress::KvCacheType,
     /// Tokens per prefill chunk (default 1024).  Bounds the per-layer
     /// prefill workspace and sets how many prompt rows each routed expert
     /// sees per matmul; the joshua-native MoE loaders read each layer's
@@ -735,6 +748,7 @@ impl ModelLoadArgs {
                     ..Default::default()
                 }
             }))
+            .kv_cache_type(self.kv_cache_type)
             .prefill_chunk(self.prefill_chunk)
             .prefill_budget_ms(self.prefill_budget_ms)
             .speculative(speculative_config(self.speculative))
@@ -2001,6 +2015,25 @@ mod tests {
         let run = RunLike::try_parse_from(["run", "--cache-aware-routing", "Tell me a joke"]).unwrap();
         assert!(run.load.cache_aware_routing);
         assert_eq!(run.prompt, "Tell me a joke");
+    }
+
+    #[test]
+    fn kv_cache_type_defaults_to_f32_and_parses() {
+        use crate::kv_compress::KvCacheType;
+        let load = |extra: &[&str]| {
+            let mut argv = vec!["--model-dir", "/m"];
+            argv.extend_from_slice(extra);
+            parse_flags(argv, false).map(|a| a.load.engine_options(None).kv_cache_type)
+        };
+        assert_eq!(load(&[]).unwrap(), KvCacheType::F32);
+        assert_eq!(load(&["--kv-cache-type", "q8"]).unwrap(), KvCacheType::Q8);
+        assert_eq!(load(&["--kv-cache-type=f16"]).unwrap(), KvCacheType::F16);
+        assert!(load(&["--kv-cache-type", "q4"]).is_err());
+        use clap::Args;
+        let cmd = ModelLoadArgs::augment_args(clap::Command::new("t"));
+        let arg = cmd.get_arguments().find(|a| a.get_long() == Some("kv-cache-type")).unwrap();
+        let names: Vec<String> = arg.get_possible_values().iter().map(|v| v.get_name().to_owned()).collect();
+        assert_eq!(names, ["f32", "f16", "q8"]);
     }
 
     #[test]

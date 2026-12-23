@@ -25,7 +25,7 @@
 //! fine-grained routed experts, always-on shared experts) and differ only in
 //! attention: `deepseek` (DeepSeek-MoE 16B, the V1 generation) uses plain
 //! GQA with full-width RoPE, `deepseek2` uses MLA.  Both run through one
-//! cached-attention kernel ([`cached_attention`]) over the same transposed
+//! cached-attention kernel ([`crate::attention::cached_attention`]) over the same transposed
 //! KV-cache layout.
 //!
 //! Two things make the `deepseek2` architecture unusual:
@@ -56,7 +56,7 @@ use candle_core::quantized::{gguf_file, QMatMul, QTensor};
 use candle_core::{DType, Device, IndexOp, Module, Result, Tensor, D};
 use candle_transformers::quantized_nn::RmsNorm;
 
-use crate::attention::{cached_attention, KvCache, Rope, RopeStyle};
+use crate::attention::{KvCache, Rope, RopeStyle};
 use crate::gguf_meta::Meta;
 use crate::tensor_source::TensorSource;
 use crate::moe::{topk_indices, topk_values, Gating};
@@ -508,6 +508,8 @@ struct GqaAttention {
     head_dim: usize,
     v_head_dim: usize,
     softmax_scale: f64,
+    /// Storage format of this layer's KV cache (`--kv-cache-type`).
+    kv_type: crate::kv_compress::KvCacheType,
 }
 
 impl GqaAttention {
@@ -527,7 +529,7 @@ impl GqaAttention {
         let k = heads(&self.k, self.n_kv_head, self.head_dim)?;
         let v = heads(&self.v, self.n_kv_head, self.v_head_dim)?;
         let (q, k) = self.rotary.apply_pair(&q, &k, offset)?;
-        let ctx = crate::attention::cached_attention(kv_cache, &q, k, v, mask, self.softmax_scale)?;
+        let ctx = crate::attention::cached_attention_typed(kv_cache, self.kv_type, &q, k, v, mask, self.softmax_scale)?;
         self.o_proj.forward(&ctx)
     }
 }
@@ -553,6 +555,8 @@ struct MlaAttention {
     v_head_dim: usize,
     q_head_dim: usize,
     softmax_scale: f64,
+    /// Storage format of this layer's KV cache (`--kv-cache-type`).
+    kv_type: crate::kv_compress::KvCacheType,
 }
 
 /// The KV up-projection, either a native combined weight or one reconstructed
@@ -647,7 +651,7 @@ impl MlaAttention {
             None => k_nope.contiguous()?,
         };
 
-        let ctx = cached_attention(kv_cache, &q, k_new, v, mask, self.softmax_scale)?;
+        let ctx = crate::attention::cached_attention_typed(kv_cache, self.kv_type, &q, k_new, v, mask, self.softmax_scale)?;
         let ctx = match &self.gate {
             Some(g) => (ctx * candle_nn::ops::sigmoid(&g.forward(xs)?)?)?,
             None => ctx,
@@ -1323,6 +1327,7 @@ impl<R: Read + Seek> Reader<R> {
                 head_dim: cfg.q_head_dim(),
                 v_head_dim: cfg.v_head_dim,
                 softmax_scale: cfg.softmax_scale,
+                kv_type: crate::kv_compress::kv_cache_type_for_load(),
             }));
         }
         // Q projection: LoRA (V2-full/V3/K2) or plain (V2-Lite).
@@ -1350,6 +1355,7 @@ impl<R: Read + Seek> Reader<R> {
             v_head_dim: cfg.v_head_dim,
             q_head_dim: cfg.q_head_dim(),
             softmax_scale: cfg.softmax_scale,
+            kv_type: crate::kv_compress::kv_cache_type_for_load(),
         }))
     }
 }
@@ -1931,6 +1937,7 @@ mod tests {
             v_head_dim: w.vh,
             q_head_dim: w.qd,
             softmax_scale: cfg.softmax_scale,
+            kv_type: crate::kv_compress::kv_cache_type_for_load(),
         }))
     }
 

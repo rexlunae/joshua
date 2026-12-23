@@ -692,6 +692,8 @@ struct AttentionBlock {
     n_kv: usize,
     head_dim: usize,
     scale: f64,
+    /// Storage format of this layer's KV cache (`--kv-cache-type`).
+    kv_type: crate::kv_compress::KvCacheType,
 }
 
 impl AttentionBlock {
@@ -725,6 +727,7 @@ impl AttentionBlock {
             n_kv: cfg.n_head_kv,
             head_dim: cfg.head_dim,
             scale: 1.0 / (cfg.head_dim as f64).sqrt(),
+            kv_type: crate::kv_compress::kv_cache_type_for_load(),
         })
     }
 
@@ -758,7 +761,7 @@ impl AttentionBlock {
         // full width and rejects the mismatch; `apply_leading` rotates the first
         // `n_rot` and passes the rest through.
         let (q, k) = (self.rope.apply_leading(&q, offset)?, self.rope.apply_leading(&k, offset)?);
-        let ctx = crate::attention::cached_attention(kv, &q, k, v, mask, self.scale)?;
+        let ctx = crate::attention::cached_attention_typed(kv, self.kv_type, &q, k, v, mask, self.scale)?;
         self.o.forward(&ctx.reshape((b, t, nh * hd))?)
     }
 }
