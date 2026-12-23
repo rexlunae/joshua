@@ -2832,6 +2832,58 @@ struct Mtp {
     layer: Layer,
     head_norm: MtpHeadNorm,
     streams: usize,
+    /// The output projection cut down to its first [`mtp_draft_vocab`] rows,
+    /// built on the first draft (see [`Weights::mtp_logits`]).
+    draft_head: std::sync::OnceLock<Option<Weight>>,
+}
+
+/// Default number of vocabulary rows an MTP draft is scored over.
+pub const DEFAULT_MTP_DRAFT_VOCAB: usize = 32_768;
+
+/// How many of the vocabulary's first ids an MTP draft picks from
+/// (`JOSHUA_MTP_DRAFT_VOCAB`, default [`DEFAULT_MTP_DRAFT_VOCAB`]; `0` scores
+/// the whole vocabulary).
+///
+/// Every chained draft otherwise pays for a full-vocabulary output
+/// projection — on Qwen4 (248k ids, Q6_K) that is ~18 ms of a ~125 ms CPU
+/// step, so a three-token draft cost almost half a step before it was even
+/// verified.  BPE vocabularies number their ids in merge order, so the first
+/// ids are the common ones and a draft rarely needs the rest.  Output is
+/// unchanged: the verification pass still scores the full vocabulary, so a
+/// draft that missed a rare token is only rejected.
+pub fn mtp_draft_vocab() -> usize {
+    std::env::var("JOSHUA_MTP_DRAFT_VOCAB")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(DEFAULT_MTP_DRAFT_VOCAB)
+}
+
+/// The first `rows` rows of a CPU quantized `[vocab, hidden]` projection, or
+/// `None` when the weight is not one (another device, a dequantized or
+/// mapped weight) or already has no more rows than that.
+fn head_prefix(w: &Weight, rows: usize) -> Result<Option<Weight>> {
+    let Weight::Candle(QMatMul::QTensor(qt)) = w else {
+        return Ok(None);
+    };
+    let (vocab, hidden) = qt.shape().dims2()?;
+    // A format Joshua decodes itself (MXFP4, the i-quants) reports a
+    // placeholder dtype: rebuilt from that dtype, its bytes would be read
+    // as another format.
+    if rows == 0 || rows >= vocab || !qt.device().is_cpu() || !crate::moe::device_decodable(qt) {
+        return Ok(None);
+    }
+    let data = qt.data()?;
+    if data.len() % vocab != 0 {
+        return Ok(None);
+    }
+    let row_bytes = data.len() / vocab;
+    let storage = candle_core::quantized::QStorage::from_data(
+        std::borrow::Cow::Owned(data[..rows * row_bytes].to_vec()),
+        &qt.device(),
+        qt.dtype(),
+    )?;
+    let prefix = QTensor::new(storage, (rows, hidden))?;
+    Ok(Some(Weight::Candle(QMatMul::from_qtensor(prefix)?)))
 }
 
 thread_local! {
@@ -2902,6 +2954,7 @@ impl Mtp {
             head_norm,
             layer: load_layer(rd, cfg, cfg.n_layer, n_embd, rope, false)?,
             streams,
+            draft_head: std::sync::OnceLock::new(),
         }))
     }
 }
@@ -3064,13 +3117,26 @@ impl crate::native_session::LayerStack for Weights {
         let Some(m) = &self.mtp else {
             candle_core::bail!("qwen loader: no MTP block loaded");
         };
-        match &m.head_norm {
-            MtpHeadNorm::Rms(_) => self.head_logits(mtp_out),
-            MtpHeadNorm::Hyper(Some(hc_head)) => {
-                let normed = hc_head.mix(mtp_out)?.0;
-                self.head_logits(&normed)
+        let normed = match &m.head_norm {
+            MtpHeadNorm::Rms(_) => mtp_out.clone(),
+            MtpHeadNorm::Hyper(Some(hc_head)) => hc_head.mix(mtp_out)?.0,
+            MtpHeadNorm::Hyper(None) => self.head_norm(mtp_out)?,
+        };
+        // A draft only needs its argmax: score it over the common ids.  A
+        // biased head keeps the full projection.
+        let head = match &self.output.b {
+            Some(_) => None,
+            None => {
+                if m.draft_head.get().is_none() {
+                    let built = head_prefix(&self.output.w, mtp_draft_vocab())?;
+                    let _ = m.draft_head.set(built);
+                }
+                m.draft_head.get().and_then(Option::as_ref)
             }
-            MtpHeadNorm::Hyper(None) => self.head(mtp_out),
+        };
+        match head {
+            Some(w) => w.forward(&normed)?.to_dtype(DType::F32),
+            None => self.head_logits(&normed),
         }
     }
 
@@ -4528,6 +4594,35 @@ mod tests {
 
     fn lin(_rows: usize, _cols: usize, t: &Tensor) -> Weight {
         Weight::Candle(QMatMul::Tensor(t.clone()))
+    }
+
+    /// The MTP draft head is the full head's first rows, so its logits are
+    /// the full head's first logits and its argmax names the same token
+    /// whenever that token is among them.
+    #[test]
+    fn mtp_draft_head_is_the_heads_first_rows() {
+        let dev = Device::Cpu;
+        let w = Tensor::randn(0f32, 1f32, (64, 256), &dev).unwrap();
+        let q = QTensor::quantize(&w, GgmlDType::Q6K).unwrap();
+        let full = Weight::Candle(QMatMul::from_qtensor(q).unwrap());
+        let xs = Tensor::randn(0f32, 1f32, (1, 1, 256), &dev).unwrap();
+        let head = head_prefix(&full, 16).unwrap().expect("a CPU k-quant head");
+        let all: Vec<f32> = full.forward(&xs).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+        let some: Vec<f32> = head.forward(&xs).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+        assert_eq!(some.len(), 16);
+        for (a, b) in some.iter().zip(&all[..16]) {
+            assert!((a - b).abs() <= 1e-3 * a.abs().max(1.0), "{a} vs {b}");
+        }
+        assert!(head_prefix(&full, 0).unwrap().is_none(), "0 keeps the full head");
+        assert!(head_prefix(&full, 64).unwrap().is_none(), "no smaller than the head");
+        let dense = Weight::Candle(QMatMul::Tensor(w));
+        assert!(head_prefix(&dense, 16).unwrap().is_none(), "dequantized heads stay whole");
+        // A raw-block head (placeholder Candle dtype) keeps the full head.
+        use crate::iquants::BlockIq4Nl;
+        let raw_bytes = vec![0u8; 64 * (256 / 32) * std::mem::size_of::<BlockIq4Nl>()];
+        let raw = crate::mmap_tensor::owned_qtensor_raw::<BlockIq4Nl>(&raw_bytes, (64, 256).into()).unwrap();
+        let raw = Weight::Candle(QMatMul::from_qtensor(raw).unwrap());
+        assert!(head_prefix(&raw, 16).unwrap().is_none(), "raw-block heads stay whole");
     }
 
     fn rms_from_f32(weights: &[f32], dim: usize, dev: &Device) -> Result<RmsNorm> {

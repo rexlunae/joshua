@@ -150,7 +150,8 @@ pub trait LayerStack: Send + Sync + 'static {
     /// Output head over the MTP block's output rows: defaults to
     /// [`Self::head_logits`] (standard models return normed hidden from
     /// [`Self::mtp_forward`]); hyper-connection models collapse the streams
-    /// via `nextn.hc_head_*` first.
+    /// via `nextn.hc_head_*` first.  Only the argmax is read, as a token id,
+    /// so a loader may score just a prefix of the vocabulary.
     fn mtp_logits(&self, mtp_out: &Tensor) -> Result<Tensor> {
         self.head_logits(mtp_out)
     }
