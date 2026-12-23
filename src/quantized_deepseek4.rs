@@ -4808,6 +4808,7 @@ impl ModelWeights {
     /// Log and reset this session's prefill accumulator (at the end of a
     /// prefill; `n_tokens` is unknown on the layer-streaming path).
     fn log_prefill_timing(&self, n_tokens: Option<usize>) {
+        Self::log_reader("after prefill");
         if self.shared.device_pool.is_some() {
             let t = self.prefill_timing.take();
             if t.passes > 0 && tracing::enabled!(target: "joshua", tracing::Level::DEBUG) {
@@ -4819,6 +4820,20 @@ impl ModelWeights {
                     "deepseek4 {what} with the vram expert cache: {}",
                     t.describe("layer pass")
                 );
+            }
+        }
+    }
+
+    /// A `debug` line with the parallel expert reader's cumulative counters
+    /// (process-wide; nothing when the reader is off or never ran).
+    fn log_reader(when: &str) {
+        if !tracing::enabled!(target: "joshua", tracing::Level::DEBUG) {
+            return;
+        }
+        if let Some(r) = crate::expert_read::global() {
+            let st = r.stats();
+            if st != Default::default() {
+                tracing::debug!("expert reader {when}: {}", st.describe());
             }
         }
     }
@@ -4839,6 +4854,7 @@ impl ModelWeights {
     /// A periodic `debug` line with the device pool's state (every
     /// [`crate::hot_experts::REFRESH_STEPS`] decode steps).
     fn log_device_cache(&self, step: u64) {
+        Self::log_reader(&format!("@step {step}"));
         if let Some(r) = self.device_expert_cache() {
             tracing::debug!(
                 "deepseek4 vram expert cache @step {step}: {}/{} slots ({:.2}/{:.2} GiB), hits {} misses {} \
@@ -5264,8 +5280,9 @@ impl ModelWeights {
         let prefetch_thread = prefetch_layers && self.shared.file.is_some();
 
         let prefetcher = if prefetch_thread {
-            Some(crate::mmap_tensor::LayerPrefetcher::spawn(
+            Some(crate::mmap_tensor::LayerPrefetcher::spawn_pooled(
                 self.shared.file.as_ref().expect("checked above").clone(),
+                self.shared.mmap.as_ref().expect("checked above").clone(),
                 std::sync::Arc::new(self.shared.layer_expert_ranges.clone()),
                 crate::mmap_tensor::prefetch_ahead_depth(),
             ))

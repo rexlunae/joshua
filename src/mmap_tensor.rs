@@ -133,6 +133,16 @@ impl MappedRange {
         }
     }
 
+    /// The range `[offset, offset + len)` of `mmap` (offsets are file
+    /// offsets: the mapping covers the file from 0).
+    pub fn of(mmap: &Arc<Mmap>, offset: usize, len: usize) -> Self {
+        Self {
+            mmap: Arc::clone(mmap),
+            offset,
+            len,
+        }
+    }
+
     /// Whether this range points into the exact same mapping instance as `mmap`.
     pub fn same_mapping(&self, mmap: &Arc<Mmap>) -> bool {
         Arc::ptr_eq(&self.mmap, mmap)
@@ -1050,6 +1060,39 @@ impl LayerPrefetcher {
         }
     }
 
+    /// Like [`LayerPrefetcher::spawn`], but with the parallel expert reader
+    /// on ([`crate::expert_read`]) the layers are read through its worker
+    /// pool as bulk batches: many large `pread`s in flight instead of one
+    /// thread's sequential stream, skipping pages already resident, queued
+    /// behind every decode miss, and cancelled once the compute thread has
+    /// moved past a layer.  Falls back to [`LayerPrefetcher::spawn`] with the
+    /// reader off.
+    pub fn spawn_pooled(
+        file: Arc<File>,
+        mmap: Arc<Mmap>,
+        ranges: Arc<Vec<Option<(usize, usize)>>>,
+        depth: usize,
+    ) -> Self {
+        let Some(reader) = crate::expert_read::global() else {
+            return Self::spawn(file, ranges, depth);
+        };
+        let current = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let join = {
+            let current = Arc::clone(&current);
+            let stop = Arc::clone(&stop);
+            std::thread::Builder::new()
+                .name("layer-prefetch".into())
+                .spawn(move || run_prefetch_pooled(reader, file, mmap, ranges, current, stop, depth))
+                .ok()
+        };
+        Self {
+            current,
+            stop,
+            join,
+        }
+    }
+
     /// Tell the thread which layer the compute thread is on.  Called once per
     /// layer, at its start.
     pub fn set_current(&self, layer: usize) {
@@ -1112,6 +1155,49 @@ fn run_prefetch(
             // Caught up with cur + depth: wait for the compute thread to move.
             std::thread::sleep(PREFETCH_POLL);
         }
+    }
+}
+
+/// [`LayerPrefetcher::spawn_pooled`]'s thread: keeps `[cur, cur + depth)`
+/// queued on the reader as one bulk batch per layer, and cancels batches for
+/// layers the compute thread has left.
+#[cfg(unix)]
+fn run_prefetch_pooled(
+    reader: &'static crate::expert_read::ExpertReader,
+    file: Arc<File>,
+    mmap: Arc<Mmap>,
+    ranges: Arc<Vec<Option<(usize, usize)>>>,
+    current: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    depth: usize,
+) {
+    let mut inflight: std::collections::VecDeque<(usize, crate::expert_read::ReadBatch)> =
+        std::collections::VecDeque::new();
+    let mut next = 0usize;
+    while !stop.load(Ordering::Acquire) {
+        let cur = current.load(Ordering::Acquire);
+        inflight.retain(|(layer, batch)| {
+            if *layer < cur {
+                batch.cancel();
+                return false;
+            }
+            !batch.is_all_done()
+        });
+        next = next.max(cur);
+        let target = cur.saturating_add(depth).min(ranges.len());
+        while next < target {
+            if let Some((b0, e1)) = ranges[next] {
+                if b0 < e1 && e1 <= mmap.len() {
+                    let range = MappedRange::of(&mmap, b0, e1 - b0);
+                    inflight.push_back((next, reader.read_bulk(&file, std::slice::from_ref(&range))));
+                }
+            }
+            next += 1;
+        }
+        std::thread::sleep(PREFETCH_POLL);
+    }
+    for (_, batch) in inflight {
+        batch.cancel();
     }
 }
 
@@ -1421,10 +1507,22 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn prefetcher_warms_page_cache() {
+        prefetcher_warms(false);
+    }
+
+    /// The same through the parallel reader's worker pool.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pooled_prefetcher_warms_page_cache() {
+        prefetcher_warms(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prefetcher_warms(pooled: bool) {
         use std::os::unix::fs::FileExt;
         use std::os::unix::io::AsRawFd;
 
-        let dir = std::env::temp_dir().join(format!("joshua-pf-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("joshua-pf-{}-{pooled}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("model.bin");
         let len = 32 * 1024 * 1024;
@@ -1470,11 +1568,16 @@ mod tests {
         }
 
         let ranges: Vec<Option<(usize, usize)>> = vec![Some((0, len))];
-        let mut pf = LayerPrefetcher::spawn(
-            Arc::clone(&file),
-            Arc::new(ranges),
-            prefetch_ahead_depth(),
-        );
+        let mut pf = if pooled {
+            LayerPrefetcher::spawn_pooled(
+                Arc::clone(&file),
+                Arc::clone(&mmap),
+                Arc::new(ranges),
+                prefetch_ahead_depth(),
+            )
+        } else {
+            LayerPrefetcher::spawn(Arc::clone(&file), Arc::new(ranges), prefetch_ahead_depth())
+        };
         pf.set_current(0);
 
         // Poll until the thread has streamed the whole range (or timeout).
