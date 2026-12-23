@@ -3066,8 +3066,12 @@ impl Moe {
             None
         };
         if reads.is_none() {
+            // The hints themselves, not `Mlp::prefetch`: that would queue
+            // speculative preads alongside the layer-ahead thread in prefill.
             for &e in active {
-                self.experts[e].prefetch();
+                if let Some(p) = &self.experts[e].prefetch {
+                    p.prefetch();
+                }
             }
         }
         // Wait for expert `e`'s tensor `t` (0 gate, 1 up, 2 down).
@@ -5845,10 +5849,9 @@ fn load_moe<R: Read + Seek>(
                         h.up.mapped_range(),
                         h.down.mapped_range(),
                     ) {
-                        (Some(g), Some(u), Some(d)) => Some(crate::expert_read::ExpertSource {
-                            file: Arc::clone(file),
-                            ranges: [g, u, d],
-                        }),
+                        (Some(g), Some(u), Some(d)) => {
+                            crate::expert_read::ExpertSource::new(file, [g, u, d])
+                        }
                         _ => None,
                     },
                     _ => None,

@@ -71,6 +71,62 @@ pub struct ExpertSource {
     pub ranges: [MappedRange; 3],
 }
 
+impl ExpertSource {
+    /// `None` unless `mincore` tells the truth about `file`
+    /// ([`residency_reliable`]): without that the reader would see every
+    /// page as resident and skip every read, so the caller keeps the
+    /// `MADV_WILLNEED` hints instead.
+    pub fn new(file: &Arc<File>, ranges: [MappedRange; 3]) -> Option<Self> {
+        residency_reliable(file).then(|| Self {
+            file: Arc::clone(file),
+            ranges,
+        })
+    }
+}
+
+/// Whether `mincore` reports real page-cache residency for a mapping of
+/// `file`.  Since Linux 5.0 it does so only for a file the caller owns or
+/// may write (or with `CAP_SYS_ADMIN`); for any other file it reports every
+/// page resident.  Checked once per file (the answer is cached by inode);
+/// conservative: a group-writable file, or a capability without root, reads
+/// as unreliable, which only means the hints stay.
+pub fn residency_reliable(file: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        static SEEN: OnceLock<Mutex<std::collections::HashMap<(u64, u64), bool>>> =
+            OnceLock::new();
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        let key = (meta.dev(), meta.ino());
+        let seen = SEEN.get_or_init(Default::default);
+        let mut seen = seen.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(&known) = seen.get(&key) {
+            return known;
+        }
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        let other_write = meta.mode() & 0o002 != 0;
+        let ok = euid == 0 || meta.uid() == euid || other_write;
+        if !ok {
+            tracing::warn!(
+                "expert reader: the model file belongs to uid {} and this process (uid {euid}) \
+                 cannot write it, so the kernel hides its page-cache residency; parallel expert \
+                 reads are off for it and the MADV_WILLNEED hints stay (own the file to enable them)",
+                meta.uid()
+            );
+        }
+        seen.insert(key, ok);
+        ok
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        false
+    }
+}
+
 impl std::fmt::Debug for ExpertSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExpertSource").field("ranges", &self.ranges).finish()
@@ -633,6 +689,13 @@ mod tests {
         let (spans, skipped) = spans_from_map(100, 5 * page - 200, Some(map), page, 1 << 20);
         assert_eq!(spans, vec![(100, 2 * page - 100), (4 * page, page - 100)]);
         assert_eq!(skipped, 2 * page);
+    }
+
+    #[test]
+    fn own_file_has_reliable_residency() {
+        let (path, file, _mmap) = temp_file(4096);
+        assert!(residency_reliable(&file));
+        std::fs::remove_file(path).ok();
     }
 
     #[test]
