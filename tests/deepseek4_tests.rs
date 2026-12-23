@@ -778,6 +778,76 @@ fn deepseek4_from_gguf_without_raw_header_loads() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Every expert-prefetch predictor (see `joshua::moe::predict`) is advice
+/// only: prefill and decode logits must be bitwise identical whichever one
+/// runs.  The cross-layer one must leave a valid top-k guess for each
+/// learned-gate layer an earlier layer can see (layer 1 of the V4 fixture,
+/// whose layer 0 is hash-routed; layers 1-3 of the V4.1 fixture), none for
+/// layer 0, and score its guesses against the routing.
+#[test]
+fn deepseek4_expert_predictors_leave_outputs_unchanged() {
+    use joshua::moe::predict::{self, PredictMode};
+    const N_EXPERT: u32 = 8; // fixture's expert count
+    const N_USED: usize = 2; // fixture's experts per token
+
+    for v41 in [false, true] {
+        let dir = common::model_dir(if v41 { "deepseek41-predict" } else { "deepseek4-predict" });
+        let model_path = dir.join("model.gguf");
+        if v41 {
+            common::write_tiny_deepseek41_gguf(&model_path);
+        } else {
+            common::write_tiny_deepseek4_gguf(&model_path);
+        }
+        let first_guessed = 1;
+
+        let run = |mode: PredictMode, depth: usize| {
+            let mut m = load(&model_path, true);
+            let QuantizedModel::DeepSeek4(w) = &mut m else {
+                panic!("expected DeepSeek4 model")
+            };
+            w.set_expert_predictor(mode, depth);
+            let mut out = vec![logits(&mut m, &[1, 4, 5], 0)];
+            let mut guesses = Vec::new();
+            for (pos, tok) in [(3, 7u32), (4, 2), (5, 6)] {
+                out.push(logits(&mut m, &[tok], pos));
+                let QuantizedModel::DeepSeek4(w) = &m else { unreachable!() };
+                guesses.push(w.cross_layer_guesses().to_vec());
+            }
+            (out, guesses)
+        };
+
+        let before = predict::stats();
+        let (want, _) = run(PredictMode::Off, 1);
+        for (mode, depth) in [
+            (PredictMode::Previous, 1),
+            (PredictMode::CrossLayer, 1),
+            (PredictMode::CrossLayer, 3),
+            (PredictMode::Both, 2),
+        ] {
+            let (got, guesses) = run(mode, depth);
+            assert_eq!(got, want, "v41={v41}: {mode:?} depth {depth} changed the logits");
+            for step in &guesses {
+                for (l, ids) in step.iter().enumerate() {
+                    if !mode.cross() || l < first_guessed {
+                        assert!(ids.is_empty(), "v41={v41}: {mode:?}: no guess for layer {l}: {ids:?}");
+                        continue;
+                    }
+                    assert_eq!(ids.len(), N_USED, "v41={v41}: {mode:?}: layer {l} guess {ids:?}");
+                    assert!(ids.windows(2).all(|p| p[0] < p[1]), "guess sorted, distinct: {ids:?}");
+                    assert!(ids.iter().all(|&e| e < N_EXPERT), "guess ids valid: {ids:?}");
+                }
+            }
+        }
+        let after = predict::stats();
+        assert!(after.cross_routed > before.cross_routed, "cross-layer guesses were scored");
+        assert!(after.cross_hits <= after.cross_routed && after.prev_hits <= after.prev_routed);
+        if !v41 {
+            assert!(after.exact > before.exact, "the hash layer's experts were fetched exactly");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 /// The speculative next-step expert prefetch must track routing: empty
 /// before the first pass, seeded by prefill's final row, refreshed by every
 /// decode step — and every recorded id must be a valid expert index.
