@@ -2243,15 +2243,17 @@ impl Engine {
             hot_pinning,
             options.prefetch_whole_model,
         )?;
+        let anon_copy =
+            matches!(options.huge_pages, HugePages::Explicit(_)) && !options.lazy_weights;
+        crate::numa::report_mapping(&mmap, (!anon_copy).then_some(&model_file));
         // Explicit huge pages copy the model into anonymous RAM — there is no
         // file to prefetch from, so drop the handle.  With `lazy_weights` the
         // copy is skipped and the mapping stays file-backed, so keep it.
-        let model_file =
-            if matches!(options.huge_pages, HugePages::Explicit(_)) && !options.lazy_weights {
-                None
-            } else {
-                Some(Arc::new(model_file))
-            };
+        let model_file = if anon_copy {
+            None
+        } else {
+            Some(Arc::new(model_file))
+        };
 
         // Read GGUF metadata once to validate the architecture up front and
         // extract EOS token IDs.  The tolerant reader keeps dtypes candle

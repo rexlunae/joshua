@@ -244,17 +244,26 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     // Initialise tracing (respects RUST_LOG env var).
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .init();
 
-    // Opt-in P-core affinity (JOSHUA_CPU_AFFINITY), applied before any worker
-    // pool is created so every pool inherits the mask on Linux.
+    // Opt-in P-core affinity (JOSHUA_CPU_AFFINITY) and NUMA placement
+    // (JOSHUA_NUMA).  Both are inherited only by threads created afterwards,
+    // so they run before the tokio runtime and every worker pool exist.
     joshua::cpu_pinning::apply_p_core_affinity();
+    joshua::numa::apply_process_policy();
+    joshua::simd::register_worker_start_hook();
 
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {

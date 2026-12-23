@@ -128,6 +128,7 @@ impl BarrierPool {
                     .name(format!("candle-bp-{tid}"))
                     .spawn(move || {
                         set_thread_affinity();
+                        run_worker_start_hook(tid);
                         let inner = unsafe { &*(inner_ptr as *const BarrierPoolInner) };
                         let slot = &inner.slots[tid];
                         let mut gen = 0usize;
@@ -299,6 +300,21 @@ impl Drop for BarrierPool {
     }
 }
 
+static WORKER_START_HOOK: OnceLock<fn(usize)> = OnceLock::new();
+
+/// Register a function every candle worker thread (barrier pool and rayon
+/// pool) calls with its worker index when it starts, e.g. to pin it to a
+/// core.  Only threads created after the call run it; the first call wins.
+pub fn set_worker_start_hook(hook: fn(usize)) -> bool {
+    WORKER_START_HOOK.set(hook).is_ok()
+}
+
+fn run_worker_start_hook(index: usize) {
+    if let Some(hook) = WORKER_START_HOOK.get() {
+        hook(index);
+    }
+}
+
 static BARRIER_POOL: OnceLock<BarrierPool> = OnceLock::new();
 
 /// Persistent barrier pool
@@ -370,7 +386,10 @@ pub(crate) fn candle_pool() -> &'static rayon::ThreadPool {
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(get_num_threads())
-            .start_handler(|_| set_thread_affinity())
+            .start_handler(|i| {
+                set_thread_affinity();
+                run_worker_start_hook(i);
+            })
             .build()
             .expect("failed to build candle rayon threadpool")
     })

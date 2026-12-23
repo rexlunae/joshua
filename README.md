@@ -1300,6 +1300,7 @@ prints the dense/expert split of any GGUF to sanity-check a new model.
 | `JOSHUA_SYCL_LIBRARY` | Path of the `libjoshua_sycl` bridge to load (see [SYCL](#5--gpu-acceleration-metal--cuda--opencl--vulkan--sycl)) |
 | `JOSHUA_MEGAKERNEL` | `1` runs single-token decode of qualifying dense models as one persistent SYCL kernel |
 | `JOSHUA_CPU_AFFINITY` | Pin the process to performance cores on hybrid CPUs: `auto` detects them, or give a CPU list; unset/`off` leaves affinity alone (Linux) |
+| `JOSHUA_NUMA` | NUMA placement on multi-node hosts (dual-socket, or EPYC with NPS2/NPS4): `interleave` spreads new memory and page-cache fills over every node, `distribute` also pins each compute worker to its own core round-robin over nodes, `node:N` keeps memory and threads on node N; unset/`off` changes nothing. Pages already cached by an earlier run don't move, so drop the page cache once after enabling it; the log reports how cached model pages are spread (Linux) |
 | `JOSHUA_GPU_WEIGHT_CACHE` | MiB budget for the opt-in bounded GPU weight cache of the `qwen3moe` loader (0/unset = off) |
 | `JOSHUA_PROFILE` | `1` prints a per-phase decode profile from the Qwen-family loaders |
 | `JOSHUA_DEBUG_TOKENS` | Print each decode step's top-5 logits to stderr (debugging) |

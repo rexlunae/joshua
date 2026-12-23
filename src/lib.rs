@@ -32,6 +32,7 @@ pub mod llama_server;
 pub(crate) mod logprobs;
 pub mod coordinator;
 pub mod cpu_pinning;
+pub mod numa;
 pub mod profile;
 pub mod draft_model;
 pub mod distributed;
