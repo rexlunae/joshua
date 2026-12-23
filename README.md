@@ -2128,7 +2128,7 @@ separately from other workloads.
 - [x] Anthropic Messages API (`/v1/messages`, streaming and tool use)
 - [x] Operational endpoints (`/status`, `/metrics`, `/props`, `/slots`, `/tokenize`)
 - [x] Repeatable `bench` and `report` commands
-- [ ] INT8 KV attention integration (device-tensor prototype and parity tests in `src/kv_int8.rs`; not wired to a loader yet)
+- [x] Compressed KV cache, opt-in (`--kv-cache-type f16|q8`, CPU caches; `src/kv_compress.rs`)
 - [x] Legacy text completions
 - [x] OpenAI-compatible model list
 - [x] mmap-based model loading

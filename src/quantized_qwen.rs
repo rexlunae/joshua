@@ -765,6 +765,8 @@ struct Attention {
     n_kv_head: usize,
     head_dim: usize,
     scale: f64,
+    /// Storage format of this layer's KV cache (`--kv-cache-type`).
+    kv_type: crate::kv_compress::KvCacheType,
 }
 
 impl Attention {
@@ -797,6 +799,7 @@ impl Attention {
             n_kv_head: cfg.n_kv_head,
             head_dim: hd,
             scale: cfg.attn_scale,
+            kv_type: crate::kv_compress::kv_cache_type_for_load(),
         })
     }
 
@@ -864,7 +867,7 @@ impl Attention {
 
         crate::activation_trace::record("qwen-q-rope", &q)?;
         crate::activation_trace::record("qwen-k-rope", &k)?;
-        let mut ctx = crate::attention::cached_attention(kv_cache, &q, k, v, mask, self.scale)?;
+        let mut ctx = crate::attention::cached_attention_typed(kv_cache, self.kv_type, &q, k, v, mask, self.scale)?;
         crate::activation_trace::record("qwen-attn-ctx", &ctx)?;
         if let Some(gate) = gate {
             ctx = (ctx * sigmoid(&gate)?)?;
@@ -5015,6 +5018,7 @@ mod tests {
             n_kv_head: nkv,
             head_dim: hd,
             scale: 1.0 / (hd as f64).sqrt(),
+            kv_type: crate::kv_compress::kv_cache_type_for_load(),
         })
     }
 

@@ -46,7 +46,7 @@ pub mod gguf_meta;
 pub mod hot_experts;
 pub mod iq2xxs;
 pub mod kquant_dot;
-pub mod kv_int8;
+pub mod kv_compress;
 pub mod kimi_k3;
 pub mod low_bit;
 pub mod lora;
