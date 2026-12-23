@@ -4597,7 +4597,7 @@ impl ModelWeights {
             }) {
                 continue;
             }
-            if let Some(expert) = moe.experts.get(e as usize) {
+            if let Some(expert) = moe.experts.get(e as usize).filter(|m| m.prefetch.is_some()) {
                 expert.prefetch();
                 n += 1;
             }
@@ -4650,7 +4650,7 @@ impl ModelWeights {
             targets.push(j);
             k = moe.n_expert_used;
         }
-        if targets.is_empty() {
+        if targets.is_empty() || k == 0 {
             return Ok(());
         }
         let selection = if rows.len() == 1 { rows.pop().expect("one row") } else { Tensor::cat(&rows, 0)? };
@@ -5360,8 +5360,12 @@ impl ModelWeights {
         // covers whatever was missed.
         // `JOSHUA_EXPERT_PREDICT` (see `crate::moe::predict`) picks what is
         // fetched here and what the cross-layer guesses below add.
-        let cross = decode_step && self.predict_mode.cross();
-        if decode_step {
+        // Only an mmap-backed load has expert pages to fetch: a streamed or
+        // cluster (shard-local) load keeps no prefetch handles, so the
+        // predictors' router passes would buy nothing.
+        let fetchable = self.shared.mmap.is_some();
+        let cross = decode_step && fetchable && self.predict_mode.cross();
+        if decode_step && fetchable {
             if let Err(e) = self.prefetch_step_start(&ids) {
                 tracing::debug!("deepseek4: step-start expert prefetch skipped: {e}");
             }
@@ -5422,7 +5426,7 @@ impl ModelWeights {
                 }
             }
             let (h, routed_ids) = layer.ffn.forward(&ffn_in.h, input, ctx.clone())?;
-            if decode_step {
+            if decode_step && fetchable {
                 self.score_guesses(i, &routed_ids);
             }
             if !draft {
