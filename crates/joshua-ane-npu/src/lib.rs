@@ -5,6 +5,7 @@
 //! so a Rust panic can never unwind across the FFI boundary.
 
 pub mod abi1;
+pub mod abi2;
 pub mod abi3;
 pub mod drm;
 pub mod libane;
