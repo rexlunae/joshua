@@ -405,7 +405,7 @@ fn validated_adapter_enables_production_dispatch() {
             assert!(!kernels::grouped_q8_eligible(&dev, groups, n, k),
                 "unvalidated geometry must retain its fallback");
         }
-        assert_eq!(Qgemv::for_adapter(0x8086, 0xE20B, false), Qgemv::Generic);
+        assert_eq!(Qgemv::for_adapter(0x8086, 0xE20B, false, true), Qgemv::Generic);
         let reference = VulkanDevice::new_with_qgemv(0, Qgemv::CubeClPacked).unwrap();
         assert!(!kernels::grouped_q8_eligible(&reference, 8, 8192, 4096));
     }

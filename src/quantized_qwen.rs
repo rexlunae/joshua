@@ -803,6 +803,7 @@ impl Attention {
         })
     }
 
+    /// Non-`None` `mask` only selects causal masking (unless overridden by QSA).
     fn forward(
         &self,
         state: &mut LayerState,
@@ -836,7 +837,11 @@ impl Attention {
             }
             None => None,
         };
-        let mask = sparse.as_ref().or(mask);
+        let attn_mask = match (&sparse, mask) {
+            (Some(s), _) => crate::attention::AttentionMask::Explicit(s),
+            (None, Some(_)) => crate::attention::AttentionMask::Causal,
+            (None, None) => crate::attention::AttentionMask::None,
+        };
         let kv_cache = &mut state.kv;
         let (q, k, v) = self.qkv.forward(xs, lora)?;
         crate::activation_trace::record("qwen-q-proj", &q)?;
@@ -867,7 +872,7 @@ impl Attention {
 
         crate::activation_trace::record("qwen-q-rope", &q)?;
         crate::activation_trace::record("qwen-k-rope", &k)?;
-        let mut ctx = crate::attention::cached_attention_typed(kv_cache, self.kv_type, &q, k, v, mask, self.scale)?;
+        let mut ctx = crate::attention::cached_attention_with_mask(kv_cache, self.kv_type, &q, k, v, attn_mask, self.scale)?;
         crate::activation_trace::record("qwen-attn-ctx", &ctx)?;
         if let Some(gate) = gate {
             ctx = (ctx * sigmoid(&gate)?)?;
@@ -4248,6 +4253,7 @@ fn load_parts<R: Read + Seek>(
                 reader,
                 device: device.clone(),
                 mmap,
+                file_backed: file.is_some(),
                 arch: cfg.arch,
                 extra: extra_shards,
             },

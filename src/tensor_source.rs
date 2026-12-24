@@ -78,7 +78,14 @@ impl ExtraShard {
                 return Ok(qt);
             }
         }
-        crate::mmap_tensor::qtensor_from_mmap(&self.ct, &self.mmap, &mut cursor, name, device)
+        crate::mmap_tensor::qtensor_from_mmap_with_backing(
+            &self.ct,
+            &self.mmap,
+            &mut cursor,
+            name,
+            device,
+            self.file.is_some(),
+        )
     }
 
     fn prefetch_handle_for(
@@ -131,6 +138,9 @@ pub struct TensorSource<R: Read + Seek> {
     /// Device the dense weights are built on.
     pub device: Device,
     pub mmap: Option<Arc<memmap2::Mmap>>,
+    /// Whether `mmap` is backed by a file (`!anon_copy`); gates `MADV_DONTNEED`
+    /// after fallback uploads so anonymous huge-page copies are never discarded.
+    pub file_backed: bool,
     /// `general.architecture`, for error context.
     pub arch: &'static str,
     /// Additional mmap-backed GGUF shards (split parts 2..N and optional
@@ -214,12 +224,13 @@ impl<R: Read + Seek> TensorSource<R> {
             }
         }
         if let Some(mmap) = &self.mmap {
-            return crate::mmap_tensor::qtensor_from_mmap(
+            return crate::mmap_tensor::qtensor_from_mmap_with_backing(
                 &self.ct,
                 mmap,
                 &mut self.reader,
                 name,
                 device,
+                self.file_backed,
             );
         }
         self.ct.tensor(&mut self.reader, name, device)

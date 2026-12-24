@@ -3966,12 +3966,13 @@ impl<R: Read + Seek> Reader<R> {
             }
         }
         if let Some(mmap) = &self.mmap {
-            return crate::mmap_tensor::qtensor_from_mmap(
+            return crate::mmap_tensor::qtensor_from_mmap_with_backing(
                 &self.ct,
                 mmap,
                 &mut self.reader,
                 name,
                 &self.device,
+                self.file.is_some(),
             );
         }
         // No mapping (CPU): quantized/f16 tensors are decoded to f32 so the

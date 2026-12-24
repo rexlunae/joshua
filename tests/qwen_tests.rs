@@ -707,6 +707,7 @@ fn qwen4exp_ple_sidecar_overrides_and_works_without_shard_2() {
             reader: bf,
             device: Device::Cpu,
             mmap: Some(std::sync::Arc::clone(&bm)),
+            file_backed: false,
             arch: "qwen4exp",
             extra,
         };

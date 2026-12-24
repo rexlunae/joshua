@@ -453,18 +453,9 @@ impl CustomOp2 for Nvfp4Matmul {
             // (9 words), so a whole number of blocks is always whole words.
             let w_bytes = (g.out_dim * g.per_row() * BLOCK_BYTES) as u64;
             let bufs = [
-                Buf {
-                    buffer: s2.buffer,
-                    bytes: (g.rows * g.in_dim) as u64 * 4,
-                },
-                Buf {
-                    buffer: s1.buffer,
-                    bytes: w_bytes,
-                },
-                Buf {
-                    buffer: out.buffer,
-                    bytes: (g.rows * g.out_dim) as u64 * 4,
-                },
+                Buf::whole(s2.buffer, (g.rows * g.in_dim) as u64 * 4),
+                Buf::whole(s1.buffer, w_bytes),
+                Buf::whole(out.buffer, (g.rows * g.out_dim) as u64 * 4),
             ];
             let push = Push::default()
                 .i(g.out_dim as i32)

@@ -77,13 +77,18 @@ pub fn avx512_available() -> bool {
     }
 }
 
-/// A SIMD instruction set the kernels are written for, in increasing order
-/// of width on x86_64.
+/// A SIMD instruction set the kernels are written for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SimdLevel {
     Scalar,
     /// aarch64, 4 f32 lanes.
     Neon,
+    /// aarch64 NEON + DotProd (`sdot`), 8-bit integer dot products.
+    NeonDotProd,
+    /// aarch64 NEON + I8MM (`smmla`), 2×2 8-bit matrix multiply-accumulate.
+    NeonI8mm,
+    /// aarch64 ARMv9 SME (`fmopa`), streaming outer-product matrix engine.
+    Sme,
     /// x86_64 AVX2 + FMA, 8 f32 lanes.
     Avx2,
     /// x86_64 AVX-512 (F/BW/VL/DQ), 16 f32 lanes.
@@ -97,6 +102,12 @@ impl SimdLevel {
             Self::Avx512
         } else if avx2_fma_available() {
             Self::Avx2
+        } else if sme_available() {
+            Self::Sme
+        } else if neon_i8mm_available() {
+            Self::NeonI8mm
+        } else if neon_dotprod_available() {
+            Self::NeonDotProd
         } else if neon_available() {
             Self::Neon
         } else {
@@ -109,6 +120,9 @@ impl SimdLevel {
         match self {
             Self::Scalar => true,
             Self::Neon => neon_available(),
+            Self::NeonDotProd => neon_dotprod_available(),
+            Self::NeonI8mm => neon_i8mm_available(),
+            Self::Sme => sme_available(),
             Self::Avx2 => avx2_fma_available(),
             Self::Avx512 => avx512_available(),
         }
@@ -118,6 +132,9 @@ impl SimdLevel {
         Some(match s.trim().to_ascii_lowercase().as_str() {
             "scalar" | "none" => Self::Scalar,
             "neon" => Self::Neon,
+            "dotprod" | "neon-dotprod" => Self::NeonDotProd,
+            "i8mm" | "neon-i8mm" => Self::NeonI8mm,
+            "sme" => Self::Sme,
             "avx2" => Self::Avx2,
             "avx512" | "avx-512" => Self::Avx512,
             _ => return None,
@@ -135,7 +152,7 @@ static LEVEL: LazyLock<SimdLevel> = LazyLock::new(|| {
                 detected
             }
             None => {
-                tracing::warn!("JOSHUA_SIMD={v} is not one of scalar/neon/avx2/avx512; using {detected:?}");
+                tracing::warn!("JOSHUA_SIMD={v} is not one of scalar/neon/dotprod/i8mm/sme/avx2/avx512; using {detected:?}");
                 detected
             }
         },
@@ -144,9 +161,10 @@ static LEVEL: LazyLock<SimdLevel> = LazyLock::new(|| {
 });
 
 /// The SIMD level every kernel dispatcher uses: the widest one this CPU
-/// supports, or the one `JOSHUA_SIMD` (`scalar` / `neon` / `avx2` /
-/// `avx512`) names when the CPU supports it — for bisecting a numerical
-/// difference or a slowdown to one kernel family.  Fixed for the process.
+/// supports, or the one `JOSHUA_SIMD` (`scalar` / `neon` / `dotprod` /
+/// `i8mm` / `sme` / `avx2` / `avx512`) names when the CPU supports it — for
+/// bisecting a numerical difference or a slowdown to one kernel family.
+/// Fixed for the process.
 pub fn simd_level() -> SimdLevel {
     *LEVEL
 }
@@ -163,6 +181,62 @@ pub fn neon_available() -> bool {
         true
     }
     #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+/// Whether AArch64 `dotprod` + `fp16` (`vdotq_s32`) kernels are supported.
+pub fn neon_dotprod_available() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("dotprod")
+            && std::arch::is_aarch64_feature_detected!("fp16")
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+/// Whether AArch64 `i8mm` + `dotprod` + `fp16` (`smmla`) kernels are supported.
+pub fn neon_i8mm_available() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("i8mm")
+            && neon_dotprod_available()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+/// Whether ARMv9 `FEAT_SME` (`fmopa` outer-product streaming matrix engine) is supported.
+pub fn sme_available() -> bool {
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    {
+        // Linux arch/arm64/include/uapi/asm/hwcap.h: HWCAP2_SME = (1 << 23).
+        const HWCAP2_SME: libc::c_ulong = 1 << 23;
+        // Avoid unstable `stdarch_aarch64_feature_detection` for `"sme"`.
+        unsafe { libc::getauxval(libc::AT_HWCAP2) & HWCAP2_SME != 0 }
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        let mut val: libc::c_int = 0;
+        let mut size = std::mem::size_of::<libc::c_int>();
+        let ret = unsafe {
+            libc::sysctlbyname(
+                c"hw.optional.arm.FEAT_SME".as_ptr(),
+                (&mut val as *mut libc::c_int).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        ret == 0 && val != 0
+    }
+    #[cfg(not(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))))]
     {
         false
     }
@@ -552,7 +626,7 @@ pub fn dot_fn() -> fn(&[f32], &[f32]) -> f32 {
             unsafe { dot_avx2(&a[..n], &b[..n]) }
         },
         #[cfg(target_arch = "aarch64")]
-        SimdLevel::Neon => |a, b| {
+        SimdLevel::Neon | SimdLevel::NeonDotProd | SimdLevel::NeonI8mm | SimdLevel::Sme => |a, b| {
             let n = a.len().min(b.len());
             // SAFETY: NEON is baseline on aarch64.
             unsafe { dot_neon(&a[..n], &b[..n]) }
@@ -1242,7 +1316,7 @@ pub(crate) fn try_tiled_gemm_for(
             true
         }
         #[cfg(target_arch = "aarch64")]
-        SimdLevel::Neon => {
+        SimdLevel::Neon | SimdLevel::NeonDotProd | SimdLevel::NeonI8mm | SimdLevel::Sme => {
             const NR: usize = 16;
             for_each_panel(n, NR, parallel, |n0, nr| {
                 let mut tmp = [[0f32; TILED_GEMM_K_PANEL]; NR];
@@ -1312,7 +1386,7 @@ pub(crate) fn axpy_fn() -> fn(&mut [f32], f32, &[f32]) {
             unsafe { axpy_avx2(&mut dst[..n], alpha, &x[..n]) }
         },
         #[cfg(target_arch = "aarch64")]
-        SimdLevel::Neon => |dst, alpha, x| {
+        SimdLevel::Neon | SimdLevel::NeonDotProd | SimdLevel::NeonI8mm | SimdLevel::Sme => |dst, alpha, x| {
             let n = dst.len().min(x.len());
             unsafe { axpy_neon(&mut dst[..n], alpha, &x[..n]) }
         },
@@ -1496,7 +1570,9 @@ pub(crate) fn delta_decay_dot(row: &mut [f32], decay: f32, ki: f32, u: &mut [f32
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx2 => unsafe { delta_decay_dot_avx2(&mut row[..n], decay, ki, &mut u[..n]) },
         #[cfg(target_arch = "aarch64")]
-        SimdLevel::Neon => unsafe { delta_decay_dot_neon(&mut row[..n], decay, ki, &mut u[..n]) },
+        SimdLevel::Neon | SimdLevel::NeonDotProd | SimdLevel::NeonI8mm | SimdLevel::Sme => {
+            unsafe { delta_decay_dot_neon(&mut row[..n], decay, ki, &mut u[..n]) }
+        }
         _ => {
             for j in 0..n {
                 row[j] *= decay;
@@ -1516,7 +1592,9 @@ pub(crate) fn delta_rank1_dot(row: &mut [f32], ki: f32, qi: f32, u: &[f32], o: &
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx2 => unsafe { delta_rank1_dot_avx2(&mut row[..n], ki, qi, &u[..n], &mut o[..n]) },
         #[cfg(target_arch = "aarch64")]
-        SimdLevel::Neon => unsafe { delta_rank1_dot_neon(&mut row[..n], ki, qi, &u[..n], &mut o[..n]) },
+        SimdLevel::Neon | SimdLevel::NeonDotProd | SimdLevel::NeonI8mm | SimdLevel::Sme => {
+            unsafe { delta_rank1_dot_neon(&mut row[..n], ki, qi, &u[..n], &mut o[..n]) }
+        }
         _ => {
             for j in 0..n {
                 row[j] += ki * u[j];
@@ -1738,7 +1816,16 @@ mod tests {
         assert!(level.supported());
         assert!(level <= SimdLevel::detect());
         assert_eq!(SimdLevel::parse("AVX512"), Some(SimdLevel::Avx512));
+        assert_eq!(SimdLevel::parse("dotprod"), Some(SimdLevel::NeonDotProd));
+        assert_eq!(SimdLevel::parse("neon-dotprod"), Some(SimdLevel::NeonDotProd));
+        assert_eq!(SimdLevel::parse("i8mm"), Some(SimdLevel::NeonI8mm));
+        assert_eq!(SimdLevel::parse("neon-i8mm"), Some(SimdLevel::NeonI8mm));
+        assert_eq!(SimdLevel::parse("sme"), Some(SimdLevel::Sme));
         assert_eq!(SimdLevel::parse("bogus"), None);
+        assert!(SimdLevel::Scalar < SimdLevel::Neon);
+        assert!(SimdLevel::Neon < SimdLevel::NeonDotProd);
+        assert!(SimdLevel::NeonDotProd < SimdLevel::NeonI8mm);
+        assert!(SimdLevel::NeonI8mm < SimdLevel::Sme);
     }
 
     #[test]

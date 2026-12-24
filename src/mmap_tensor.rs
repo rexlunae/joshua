@@ -856,12 +856,30 @@ pub fn expert_slices(
 
 /// Load a tensor by name, borrowing from the mapping when possible and
 /// falling back to candle's copying reader otherwise.
+///
+/// Defaults to `file_backed = false` so direct callers can never accidentally
+/// discard anonymous `MAP_HUGETLB` pages via `MADV_DONTNEED`.
 pub fn qtensor_from_mmap<R: std::io::Read + std::io::Seek>(
     content: &gguf_file::Content,
     mmap: &Arc<Mmap>,
     reader: &mut R,
     name: &str,
     device: &candle_core::Device,
+) -> Result<QTensor> {
+    qtensor_from_mmap_with_backing(content, mmap, reader, name, device, false)
+}
+
+/// Like [`qtensor_from_mmap`], with explicit knowledge of whether `mmap` is
+/// backed by a file (safe to advise `MADV_DONTNEED` on strictly interior pages
+/// after a fallback upload on unified memory) or anonymous memory (`MAP_HUGETLB`
+/// copy, where `MADV_DONTNEED` would destroy weights).
+pub fn qtensor_from_mmap_with_backing<R: std::io::Read + std::io::Seek>(
+    content: &gguf_file::Content,
+    mmap: &Arc<Mmap>,
+    reader: &mut R,
+    name: &str,
+    device: &candle_core::Device,
+    file_backed: bool,
 ) -> Result<QTensor> {
     if let Some(info) = content.tensor_infos.get(name) {
         // Borrowing CPU block storage is only sound on the CPU device.
@@ -881,8 +899,168 @@ pub fn qtensor_from_mmap<R: std::io::Read + std::io::Seek>(
         if let Some(t) = opencl_zero_copy_qtensor(mmap, info, content.tensor_data_offset, device)? {
             return Ok(t);
         }
+        // A unified-memory Vulkan device with VK_EXT_external_memory_host can
+        // alias the mapped pages directly; on decline, upload and drop clean
+        // file-backed interior pages so weights are not kept twice.
+        #[cfg(feature = "vulkan")]
+        {
+            if let Some(t) =
+                vulkan_zero_copy_qtensor(mmap, info, content.tensor_data_offset, device)?
+            {
+                return Ok(t);
+            }
+            if device
+                .as_vulkan_device()
+                .is_ok_and(|vk| vk.host_unified_memory())
+            {
+                let qt = content.tensor(reader, name, device)?;
+                drop_uploaded_vulkan_pages(mmap, info, content.tensor_data_offset, file_backed);
+                return Ok(qt);
+            }
+        }
     }
+    let _ = file_backed;
     content.tensor(reader, name, device)
+}
+
+#[cfg(feature = "vulkan")]
+fn vulkan_drop_uploaded_pages_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("JOSHUA_VULKAN_DROP_UPLOADED_PAGES") {
+        Ok(s) => !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off")),
+        Err(_) => true,
+    })
+}
+
+/// Advise `MADV_DONTNEED` on the strictly interior whole pages of
+/// `[offset, offset + len)` only when the mapping is file-backed on a
+/// unified-memory device and dropping uploaded pages is enabled.
+/// Returns `true` when `MADV_DONTNEED` was issued.
+#[cfg(any(feature = "vulkan", test))]
+fn maybe_drop_uploaded_range(
+    ptr: *const u8,
+    map_len: usize,
+    offset: usize,
+    len: usize,
+    file_backed: bool,
+    host_unified: bool,
+    drop_enabled: bool,
+) -> bool {
+    if !file_backed || !host_unified || !drop_enabled {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let page = page_size();
+        let Some(end_raw) = offset.checked_add(len) else {
+            return false;
+        };
+        if end_raw > map_len {
+            return false;
+        }
+        let start = offset.div_ceil(page) * page;
+        let end = end_raw / page * page;
+        if end > start {
+            // SAFETY: strictly interior page-aligned range inside a read-only,
+            // file-backed mapping; MADV_DONTNEED discards clean pages that
+            // re-fault identically from the backing file.
+            let _ = unsafe {
+                libc::madvise(
+                    ptr.add(start) as *mut libc::c_void,
+                    end - start,
+                    libc::MADV_DONTNEED,
+                )
+            };
+            return true;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (ptr, map_len, offset, len);
+    false
+}
+
+#[cfg(feature = "vulkan")]
+fn drop_uploaded_vulkan_pages(
+    mmap: &Arc<Mmap>,
+    info: &gguf_file::TensorInfo,
+    tensor_data_offset: u64,
+    file_backed: bool,
+) {
+    if !file_backed || !vulkan_drop_uploaded_pages_enabled() {
+        return;
+    }
+    let Ok(offset) = usize::try_from(tensor_data_offset.saturating_add(info.offset)) else {
+        return;
+    };
+    let dtype = info.ggml_dtype;
+    let elem_count = info.shape.elem_count();
+    let block_size = dtype.block_size();
+    if block_size == 0 || !elem_count.is_multiple_of(block_size) {
+        return;
+    }
+    let Some(bytes) = (elem_count / block_size).checked_mul(dtype.type_size()) else {
+        return;
+    };
+    let _ = maybe_drop_uploaded_range(mmap.as_ptr(), mmap.len(), offset, bytes, file_backed, true, true);
+}
+
+/// Wrap a tensor's mapped bytes as a zero-copy Vulkan buffer
+/// (`VK_EXT_external_memory_host`) when the device has host-unified memory and
+/// supports host-pointer import.  `JOSHUA_VULKAN_ZERO_COPY=0` disables it.
+#[cfg(feature = "vulkan")]
+fn vulkan_zero_copy_qtensor(
+    mmap: &Arc<Mmap>,
+    info: &gguf_file::TensorInfo,
+    tensor_data_offset: u64,
+    device: &candle_core::Device,
+) -> Result<Option<QTensor>> {
+    let Ok(vk) = device.as_vulkan_device() else {
+        return Ok(None);
+    };
+    if !candle_core::vulkan_backend::zero_copy_enabled()
+        || !vk.host_unified_memory()
+        || !vk.supports_host_memory_import()
+    {
+        return Ok(None);
+    }
+    let Ok(offset) = usize::try_from(tensor_data_offset.saturating_add(info.offset)) else {
+        return Ok(None);
+    };
+    let dtype = info.ggml_dtype;
+    let elem_count = info.shape.elem_count();
+    let block_size = dtype.block_size();
+    if block_size == 0 || !elem_count.is_multiple_of(block_size) {
+        return Ok(None);
+    }
+    let bytes = (elem_count / block_size).checked_mul(dtype.type_size());
+    if bytes
+        .and_then(|b| offset.checked_add(b))
+        .is_none_or(|end| end > mmap.len())
+    {
+        return Ok(None);
+    }
+    let keepalive: Arc<dyn std::any::Any + Send + Sync> = mmap.clone();
+    // SAFETY: the mapping is read-only and immutable for the life of the
+    // process (the module-level safety model), the range was bounds-checked
+    // above, and `keepalive` holds the mapping for as long as the chunk lives.
+    let storage = unsafe {
+        candle_core::QVulkanStorage::from_host_mapping(
+            vk,
+            dtype,
+            elem_count,
+            mmap.as_ptr(),
+            mmap.len(),
+            offset,
+            keepalive,
+        )
+    };
+    match storage {
+        Ok(storage) => QTensor::new(QStorage::Vulkan(storage), info.shape.clone()).map(Some),
+        Err(e) => {
+            tracing::debug!(error = %e, "vulkan zero-copy mapping declined, uploading instead");
+            Ok(None)
+        }
+    }
 }
 
 /// Wrap a tensor's mapped bytes as a zero-copy OpenCL buffer
@@ -1731,6 +1909,66 @@ mod tests {
         // Truncated ranges and non-block element counts are declined.
         assert!(expert_slices(&mmap, GgmlDType::Q8_0, base, n_expert + 1, out * inn).is_none());
         assert!(expert_slices(&mmap, GgmlDType::Q8_0, base, n_expert, out * inn + 1).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vulkan_upload_fallback_never_drops_anonymous_pages() {
+        let len = 4 * 1024 * 1024;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED, "anonymous mmap failed");
+        let ptr = ptr as *mut u8;
+        unsafe { std::ptr::write_bytes(ptr, 0xAB, len) };
+
+        // Anonymous mapping (file_backed == false): must NEVER call MADV_DONTNEED.
+        let advised = maybe_drop_uploaded_range(ptr, len, 0, len, false, true, true);
+        assert!(!advised, "file_backed == false must skip MADV_DONTNEED");
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        assert!(
+            bytes.iter().all(|&b| b == 0xAB),
+            "anonymous mapping bytes must remain intact when file_backed == false"
+        );
+
+        // Discrete GPU or env opt-out must also skip MADV_DONTNEED.
+        assert!(!maybe_drop_uploaded_range(ptr, len, 0, len, true, false, true));
+        assert!(!maybe_drop_uploaded_range(ptr, len, 0, len, true, true, false));
+        assert!(bytes.iter().all(|&b| b == 0xAB));
+
+        unsafe { libc::munmap(ptr as *mut libc::c_void, len) };
+
+        // File-backed mapping on unified memory with drop enabled calls MADV_DONTNEED
+        // on strictly interior pages only.
+        let dir = std::env::temp_dir().join(format!("joshua-vk-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("weights.bin");
+        std::fs::write(&path, vec![0x3Cu8; len]).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let mmap = Arc::new(unsafe { Mmap::map(&f).unwrap() });
+        let _ = mmap[0];
+        let _ = mmap[len - 1];
+        assert!(maybe_drop_uploaded_range(
+            mmap.as_ptr(),
+            mmap.len(),
+            100,
+            len - 200,
+            true,
+            true,
+            true
+        ));
+        assert_eq!(mmap[0], 0x3C);
+        assert_eq!(mmap[len / 2], 0x3C);
+        assert_eq!(mmap[len - 1], 0x3C);
+        drop(mmap);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

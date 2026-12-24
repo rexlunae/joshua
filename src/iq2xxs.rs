@@ -82,7 +82,19 @@ impl crate::raw_block::RawBlock for BlockIq2Xxs {
             #[cfg(target_arch = "x86_64")]
             crate::simd::SimdLevel::Avx2 => Some(matmul_row_avx2),
             #[cfg(target_arch = "aarch64")]
+            crate::simd::SimdLevel::NeonDotProd | crate::simd::SimdLevel::NeonI8mm => {
+                Some(matmul_row_neon_dotprod)
+            }
+            #[cfg(target_arch = "aarch64")]
             crate::simd::SimdLevel::Neon => Some(matmul_row_neon),
+            #[cfg(target_arch = "aarch64")]
+            crate::simd::SimdLevel::Sme => {
+                if crate::simd::neon_dotprod_available() {
+                    Some(matmul_row_neon_dotprod)
+                } else {
+                    Some(matmul_row_neon)
+                }
+            }
             _ => None,
         }
     }
@@ -304,6 +316,138 @@ unsafe fn matmul_row_neon(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+const IQ2XXS_GRID_I8: [[i8; 8]; 256] = build_grid_i8();
+
+#[cfg(target_arch = "aarch64")]
+const fn build_grid_i8() -> [[i8; 8]; 256] {
+    let mut out = [[0i8; 8]; 256];
+    let mut i = 0;
+    while i < 256 {
+        let bytes = IQ2XXS_GRID[i].to_le_bytes();
+        let mut j = 0;
+        while j < 8 {
+            assert!(bytes[j] <= 127);
+            out[i][j] = bytes[j] as i8;
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+const IQ2XXS_SIGNS_I8: [[i8; 8]; 128] = build_signs_i8();
+
+#[cfg(target_arch = "aarch64")]
+const fn build_signs_i8() -> [[i8; 8]; 128] {
+    let mut out = [[1i8; 8]; 128];
+    let mut i = 0;
+    while i < 128 {
+        let b = KSIGNS_IQ2XS[i];
+        let mut j = 0;
+        while j < 8 {
+            if b & KMASK_IQ2XS[j] != 0 {
+                out[i][j] = -1;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Fused IQ2_XXS `vdotq_s32` row kernel for AArch64 `dotprod` + `fp16` CPUs.
+///
+/// Activations are quantized to Q8_0 via [`crate::kquant_dot::quantize_row_q8_0_neon`],
+/// then each 32-element sub-group multiplies signed `i8` trellis weights
+/// (range `-43..=43`) directly against `i8` activations with two `sdot` ops.
+///
+/// # Safety
+/// Caller must have verified `crate::simd::neon_dotprod_available()`,
+/// validated shapes (`k % QK_IQ2_XXS == 0`), and assigned disjoint rows per [`DstPtr`].
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod,fp16")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn matmul_row_neon_dotprod(
+    m: usize,
+    k: usize,
+    n: usize,
+    lhs: &[f32],
+    rhs: &[BlockIq2Xxs],
+    blocks_per_row: usize,
+    row: usize,
+    dst: &crate::simd::DstPtr,
+) {
+    use std::arch::aarch64::*;
+    use crate::kquant_dot::{quantize_row_q8_0_neon, ActQ8_0};
+
+    const MTILE: usize = 4;
+    const QK8: usize = 32;
+    let act_bpr = k / QK8;
+    let row_blocks = &rhs[row * blocks_per_row..(row + 1) * blocks_per_row];
+    let zero = vdupq_n_s32(0);
+    let mut qact = vec![ActQ8_0::ZERO; m.min(MTILE) * act_bpr];
+    let mut m0 = 0;
+    while m0 < m {
+        let mcnt = (m - m0).min(MTILE);
+        for i in 0..mcnt {
+            quantize_row_q8_0_neon(
+                &lhs[(m0 + i) * k..(m0 + i + 1) * k],
+                &mut qact[i * act_bpr..(i + 1) * act_bpr],
+            );
+        }
+        let mut acc = [0f32; MTILE];
+        for (b, block) in row_blocks.iter().enumerate() {
+            let d = half::f16::from_le_bytes(block.d).to_f32();
+            for ib32 in 0..8usize {
+                let base = ib32 * 8;
+                let lo = u32::from_le_bytes([
+                    block.qs[base],
+                    block.qs[base + 1],
+                    block.qs[base + 2],
+                    block.qs[base + 3],
+                ]);
+                let hi = u32::from_le_bytes([
+                    block.qs[base + 4],
+                    block.qs[base + 5],
+                    block.qs[base + 6],
+                    block.qs[base + 7],
+                ]);
+                let db = d * (0.5 + ((hi >> 28) as f32)) * 0.25;
+                let w_pair = |l0: u32, l1: u32| -> int8x16_t {
+                    let c0 = ((lo >> (8 * l0)) & 0xFF) as usize;
+                    let c1 = ((lo >> (8 * l1)) & 0xFF) as usize;
+                    let s0 = ((hi >> (7 * l0)) & 0x7F) as usize;
+                    let s1 = ((hi >> (7 * l1)) & 0x7F) as usize;
+                    let v0 = vmul_s8(
+                        vld1_s8(IQ2XXS_GRID_I8[c0].as_ptr()),
+                        vld1_s8(IQ2XXS_SIGNS_I8[s0].as_ptr()),
+                    );
+                    let v1 = vmul_s8(
+                        vld1_s8(IQ2XXS_GRID_I8[c1].as_ptr()),
+                        vld1_s8(IQ2XXS_SIGNS_I8[s1].as_ptr()),
+                    );
+                    vcombine_s8(v0, v1)
+                };
+                let w0 = w_pair(0, 1);
+                let w1 = w_pair(2, 3);
+                for (i, acc_i) in acc.iter_mut().enumerate().take(mcnt) {
+                    let ab = &qact[i * act_bpr + b * 8 + ib32];
+                    let a0 = vld1q_s8(ab.qs.as_ptr());
+                    let a1 = vld1q_s8(ab.qs.as_ptr().add(16));
+                    let isum = vaddvq_s32(vdotq_s32(vdotq_s32(zero, w0, a0), w1, a1));
+                    *acc_i = (db * ab.d).mul_add(isum as f32, *acc_i);
+                }
+            }
+        }
+        for (i, &acc_i) in acc.iter().enumerate().take(mcnt) {
+            dst.write((m0 + i) * n + row, acc_i);
+        }
+        m0 += MTILE;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,6 +527,16 @@ mod tests {
         let mut want = vec![0f32; m * n];
         let mut w = vec![0f32; n * k];
         dequantize(&rhs, &mut w).unwrap();
+        #[cfg(target_arch = "aarch64")]
+        if matches!(
+            crate::simd::simd_level(),
+            crate::simd::SimdLevel::NeonDotProd | crate::simd::SimdLevel::NeonI8mm
+        ) || (crate::simd::simd_level() == crate::simd::SimdLevel::Sme
+            && crate::simd::neon_dotprod_available())
+        {
+            assert_q8_and_f32_parity("iq2xxs matmul_matches_naive_f32", (m, k, n), &lhs, &w, &dst);
+            return;
+        }
         for i in 0..m {
             for j in 0..n {
                 let mut acc = 0f32;
@@ -506,7 +660,17 @@ mod tests {
         }
         let mut dispatched = vec![0f32; m * n];
         matmul_t((m, k, n), &lhs, &rhs, &mut dispatched).unwrap();
-        results.push(("dispatched", dispatched));
+        #[cfg(target_arch = "aarch64")]
+        let int8_dispatched = matches!(
+            crate::simd::simd_level(),
+            crate::simd::SimdLevel::NeonDotProd | crate::simd::SimdLevel::NeonI8mm
+        ) || (crate::simd::simd_level() == crate::simd::SimdLevel::Sme
+            && crate::simd::neon_dotprod_available());
+        #[cfg(not(target_arch = "aarch64"))]
+        let int8_dispatched = false;
+        if !int8_dispatched {
+            results.push(("dispatched", dispatched));
+        }
 
         for (name, fast) in &results {
             for i in 0..m * n {
@@ -519,6 +683,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn assert_q8_and_f32_parity(
+        label: &str,
+        (m, k, n): (usize, usize, usize),
+        lhs: &[f32],
+        weights: &[f32],
+        got: &[f32],
+    ) {
+        let act_bpr = k / 32;
+        let mut qact = vec![crate::kquant_dot::ActQ8_0::ZERO; m * act_bpr];
+        for i in 0..m {
+            crate::kquant_dot::quantize_row_q8_0_ref(
+                &lhs[i * k..(i + 1) * k],
+                &mut qact[i * act_bpr..(i + 1) * act_bpr],
+            );
+        }
+        for i in 0..m {
+            for j in 0..n {
+                let mut q8_ref = 0f32;
+                let mut f32_ref = 0f64;
+                let mut f32_mag = 0f64;
+                for bi in 0..act_bpr {
+                    let ab = &qact[i * act_bpr + bi];
+                    let mut s = 0f32;
+                    for t in 0..32 {
+                        let wv = weights[j * k + bi * 32 + t];
+                        s += ab.qs[t] as f32 * wv;
+                        let term = lhs[i * k + bi * 32 + t] as f64 * wv as f64;
+                        f32_ref += term;
+                        f32_mag += term.abs();
+                    }
+                    q8_ref += ab.d * s;
+                }
+                let actual = got[i * n + j];
+                assert!(
+                    (actual - q8_ref).abs() <= 1e-5 * q8_ref.abs().max(1.0),
+                    "{label} q8 ref ({i},{j}): {actual} vs {q8_ref}"
+                );
+                assert!(
+                    (actual as f64 - f32_ref).abs() <= 2e-3 * f32_mag.max(f32_ref.abs()).max(1.0),
+                    "{label} f32 ref ({i},{j}): {actual} vs {f32_ref}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_dotprod_matches_q8_and_f32_ref() {
+        if !crate::simd::neon_dotprod_available() {
+            return;
+        }
+        let (m, k, n) = (7, 1024, 9);
+        let rhs = fixture_rhs(k, n);
+        let lhs: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 7919) % 1000) as f32 / 100.0 - 5.0)
+            .collect();
+        let mut weights = vec![0f32; n * k];
+        dequantize(&rhs, &mut weights).unwrap();
+        let mut got = vec![0f32; m * n];
+        let dstp = crate::simd::DstPtr::new(&mut got);
+        for row in 0..n {
+            unsafe { matmul_row_neon_dotprod(m, k, n, &lhs, &rhs, k / QK_IQ2_XXS, row, &dstp) };
+        }
+        assert_q8_and_f32_parity("iq2xxs dotprod", (m, k, n), &lhs, &weights, &got);
     }
 
     #[test]
@@ -541,6 +772,22 @@ mod tests {
             crate::raw_block::dequantize(&rhs, &mut weights).unwrap();
             let mut actual = vec![f32::NAN; m * n];
             matmul_t((m, k, n), &lhs, &rhs, &mut actual).unwrap();
+            #[cfg(target_arch = "aarch64")]
+            if matches!(
+                crate::simd::simd_level(),
+                crate::simd::SimdLevel::NeonDotProd | crate::simd::SimdLevel::NeonI8mm
+            ) || (crate::simd::simd_level() == crate::simd::SimdLevel::Sme
+                && crate::simd::neon_dotprod_available())
+            {
+                assert_q8_and_f32_parity(
+                    &format!("iq2xxs fused_f64 m={m} k={k} n={n}"),
+                    (m, k, n),
+                    &lhs,
+                    &weights,
+                    &actual,
+                );
+                continue;
+            }
             for i in 0..m {
                 for row in 0..n {
                     let terms = lhs[i * k..(i + 1) * k]

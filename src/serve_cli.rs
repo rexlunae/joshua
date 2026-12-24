@@ -119,13 +119,16 @@ pub enum HugePagesArg {
     /// Explicit 2 MiB "large" pages (anonymous copy).
     #[value(name = "2mb")]
     TwoMb,
+    /// Explicit 32 MiB "large" pages (anonymous copy; 16 KiB Apple Silicon Linux).
+    #[value(name = "32mb", aliases = ["32m", "32mib"])]
+    ThirtyTwoMb,
     /// Explicit 1 GiB "huge" pages (anonymous copy).
     #[value(name = "1gb")]
     OneGb,
 }
 
 /// The CLI default huge-page strategy: `transparent` on Linux (best-effort
-/// 2 MiB pages for the model mapping at no cost when unsupported), `off`
+/// huge pages for the model mapping at no cost when unsupported), `off`
 /// elsewhere — macOS has no file-backed huge-page API to ask for.
 pub fn default_huge_pages() -> HugePagesArg {
     if cfg!(target_os = "linux") {
@@ -142,6 +145,7 @@ impl From<HugePagesArg> for HugePages {
             HugePagesArg::Transparent => HugePages::Transparent,
             HugePagesArg::Huge => HugePages::Explicit(PageSize::Default),
             HugePagesArg::TwoMb => HugePages::Explicit(PageSize::TwoMiB),
+            HugePagesArg::ThirtyTwoMb => HugePages::Explicit(PageSize::ThirtyTwoMiB),
             HugePagesArg::OneGb => HugePages::Explicit(PageSize::OneGiB),
         }
     }
@@ -372,8 +376,8 @@ pub struct ModelLoadArgs {
     #[arg(help_heading = "Model", long, env = "JOSHUA_DEVICE", value_enum, default_value_t = DeviceArg::Auto)]
     pub device: DeviceArg,
     /// Physical-memory backing for the model: off, transparent, huge,
-    /// 2mb, or 1gb (Linux only for the huge-page modes).  Defaults to
-    /// transparent on Linux (best-effort 2 MiB pages), off elsewhere.
+    /// 2mb, 32mb, or 1gb (Linux only for the huge-page modes).  Defaults to
+    /// transparent on Linux (best-effort huge pages), off elsewhere.
     #[arg(help_heading = "Memory", long, value_enum, default_value_t = default_huge_pages())]
     pub huge_pages: HugePagesArg,
     /// Require the model to be memory-mappable: a compressed model file
@@ -2159,6 +2163,17 @@ mod tests {
             .load
             .engine_options(None);
             assert_eq!(parsed.overflow_tier_order, want, "--overflow-tier-order {flag}");
+        }
+    }
+
+    #[test]
+    fn huge_pages_32mb_parses_all_aliases() {
+        for flag in ["32mb", "32m", "32mib"] {
+            let args = parse_flags(["--model-dir", "/m", "--huge-pages", flag], false)
+                .unwrap_or_else(|e| panic!("--huge-pages {flag}: {e}"));
+            assert_eq!(args.load.huge_pages, HugePagesArg::ThirtyTwoMb);
+            let mapped: HugePages = args.load.huge_pages.into();
+            assert_eq!(mapped, HugePages::Explicit(PageSize::ThirtyTwoMiB));
         }
     }
 

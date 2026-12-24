@@ -103,6 +103,8 @@ pub mod serve_cli;
 pub mod sllm;
 mod job_admission;
 pub mod simd;
+#[cfg(target_arch = "aarch64")]
+pub(crate) mod simd_sme;
 pub mod speculative;
 pub mod template;
 pub mod tensor_source;

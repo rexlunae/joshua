@@ -116,7 +116,9 @@ pub(super) fn delta_rule(
     let fused_cols = match simd_level() {
         SimdLevel::Avx512 => dv / 16 * 16,
         SimdLevel::Avx2 => dv / 8 * 8,
-        SimdLevel::Neon => dv / 4 * 4,
+        SimdLevel::Neon | SimdLevel::NeonDotProd | SimdLevel::NeonI8mm | SimdLevel::Sme => {
+            dv / 4 * 4
+        }
         SimdLevel::Scalar => 0,
     };
     let scale = 1.0 / (dk as f32).sqrt();

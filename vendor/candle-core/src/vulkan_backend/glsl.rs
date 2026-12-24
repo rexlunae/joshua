@@ -1402,7 +1402,7 @@ void dequant_sub(int qt, uint p, int j) {
 
 /// Quantized GEMV/GEMM: `C[m, n] = sum_k X[m, k] * W[n, k]`; one
 /// work-group per `n` (2-D grid), `m` on z; invocations stride over
-/// 32-element sub-blocks.  Push: `N, K, qt, qk, bsz, xoff, coff, M`.
+/// 32-element sub-blocks.  Push: `N, K, qt, qk, bsz, xoff, coff, M, w_byte_off`.
 pub fn k_qgemv(wg: usize) -> String {
     let mut s = prelude(wg, 3);
     s += &buf(0, "float", "X", true);
@@ -1410,7 +1410,7 @@ pub fn k_qgemv(wg: usize) -> String {
     s += &buf(2, "float", "C", false);
     s += QUANT_FN;
     s += r#"
-layout(push_constant) uniform PC { int N; int K; int qt; int qk; int bsz; int xoff; int coff; int M; } pc;
+layout(push_constant) uniform PC { int N; int K; int qt; int qk; int bsz; int xoff; int coff; int M; uint w_byte_off; } pc;
 layout(local_size_x = WG) in;
 shared float sh[WG];
 void main() {
@@ -1421,7 +1421,7 @@ void main() {
     int x = pc.xoff + m * pc.K;
     int spb = pc.qk / 32;
     int nsub = pc.K / 32;
-    uint row = uint(n) * uint(pc.K / pc.qk) * uint(pc.bsz);
+    uint row = pc.w_byte_off + uint(n) * uint(pc.K / pc.qk) * uint(pc.bsz);
     float acc = 0.0;
     for (int s = t; s < nsub; s += WG) {
         int b = s / spb;
@@ -1722,18 +1722,26 @@ void main() {
 }
 
 /// Half / bf16 weight GEMV: `C[m, n] = sum_k X[m, k] * W[n, k]`.
-/// Push: `N, K, is_bf16, xoff, coff, M`.
+/// Push: `N, K, is_bf16, xoff, coff, M, w_byte_off`.
 pub fn k_hgemv(wg: usize) -> String {
     let mut s = prelude(wg, 3);
     s += &buf(0, "float", "X", true);
     s += &buf(1, "uint", "W", true);
     s += &buf(2, "float", "C", false);
     s += r#"
-float h_at(int e, int bf16) {
-    uint v = (W[e >> 1] >> (uint(e & 1) * 16u)) & 0xFFFFu;
+float h_at(uint b, int bf16) {
+    uint v;
+    if ((b & 1u) == 0u) {
+        v = (W[b >> 2u] >> ((b & 2u) * 8u)) & 0xFFFFu;
+    } else {
+        uint lo = (W[b >> 2u] >> ((b & 3u) * 8u)) & 0xFFu;
+        uint b1 = b + 1u;
+        uint hi = (W[b1 >> 2u] >> ((b1 & 3u) * 8u)) & 0xFFu;
+        v = lo | (hi << 8u);
+    }
     return bf16 != 0 ? uintBitsToFloat(v << 16u) : unpackHalf2x16(v).x;
 }
-layout(push_constant) uniform PC { int N; int K; int is_bf16; int xoff; int coff; int M; } pc;
+layout(push_constant) uniform PC { int N; int K; int is_bf16; int xoff; int coff; int M; uint w_byte_off; } pc;
 layout(local_size_x = WG) in;
 shared float sh[WG];
 void main() {
@@ -1744,7 +1752,7 @@ void main() {
     int x = pc.xoff + m * pc.K;
     int row = n * pc.K;
     float acc = 0.0;
-    for (int k = t; k < pc.K; k += WG) acc += X[x + k] * h_at(row + k, pc.is_bf16);
+    for (int k = t; k < pc.K; k += WG) acc += X[x + k] * h_at(pc.w_byte_off + uint(row + k) * 2u, pc.is_bf16);
     sh[t] = acc;
     barrier();
     for (int s = WG / 2; s > 0; s >>= 1) {
@@ -1758,14 +1766,14 @@ void main() {
 }
 
 /// Dequantize a whole block tensor to f32: one invocation per 32-element
-/// sub-block.  Push: `nsub, qt, qk, bsz`.
+/// sub-block.  Push: `nsub, qt, qk, bsz, w_byte_off`.
 pub fn k_dequant(wg: usize) -> String {
     let mut s = prelude(wg, 2);
     s += &buf(0, "uint", "W", true);
     s += &buf(1, "float", "O", false);
     s += QUANT_FN;
     s += r#"
-layout(push_constant) uniform PC { int nsub; int qt; int qk; int bsz; } pc;
+layout(push_constant) uniform PC { int nsub; int qt; int qk; int bsz; uint w_byte_off; } pc;
 layout(local_size_x = WG) in;
 void main() {
     int s = gid();
@@ -1773,7 +1781,7 @@ void main() {
     int spb = pc.qk / 32;
     int b = s / spb;
     int jj = s - b * spb;
-    dequant_sub(pc.qt, uint(b) * uint(pc.bsz), jj);
+    dequant_sub(pc.qt, pc.w_byte_off + uint(b) * uint(pc.bsz), jj);
     int o = s * 32;
     for (int i = 0; i < 32; i++) O[o + i] = dq[i];
 }
@@ -1781,18 +1789,27 @@ void main() {
     s
 }
 
-/// Dequantize f16 / bf16 elements to f32.  Push: `n, is_bf16`.
+/// Dequantize f16 / bf16 elements to f32.  Push: `n, is_bf16, w_byte_off`.
 pub fn k_dequant_half(wg: usize) -> String {
     let mut s = prelude(wg, 2);
     s += &buf(0, "uint", "W", true);
     s += &buf(1, "float", "O", false);
     s += r#"
-layout(push_constant) uniform PC { int n; int is_bf16; } pc;
+layout(push_constant) uniform PC { int n; int is_bf16; uint w_byte_off; } pc;
 layout(local_size_x = WG) in;
 void main() {
     int i = gid();
     if (i >= pc.n) return;
-    uint v = (W[i >> 1] >> (uint(i & 1) * 16u)) & 0xFFFFu;
+    uint b = pc.w_byte_off + uint(i) * 2u;
+    uint v;
+    if ((b & 1u) == 0u) {
+        v = (W[b >> 2u] >> ((b & 2u) * 8u)) & 0xFFFFu;
+    } else {
+        uint lo = (W[b >> 2u] >> ((b & 3u) * 8u)) & 0xFFu;
+        uint b1 = b + 1u;
+        uint hi = (W[b1 >> 2u] >> ((b1 & 3u) * 8u)) & 0xFFu;
+        v = lo | (hi << 8u);
+    }
     O[i] = pc.is_bf16 != 0 ? uintBitsToFloat(v << 16u) : unpackHalf2x16(v).x;
 }
 "#;
@@ -1801,7 +1818,7 @@ void main() {
 
 /// Half-precision embedding gather: `O[j, :] = f32(W[ids[j], :])` for an
 /// f16 / bf16 `[vocab, K]` table, one invocation per output element.
-/// Push: `n, K, is_bf16, ids_off, vocab, fslot`.
+/// Push: `n, K, is_bf16, ids_off, vocab, fslot, w_byte_off`.
 pub fn k_hembed(wg: usize) -> String {
     let mut s = prelude(wg, 4);
     s += &buf(0, "uint", "W", true);
@@ -1809,11 +1826,19 @@ pub fn k_hembed(wg: usize) -> String {
     s += &buf(2, "float", "O", false);
     s += &buf(3, "uint", "fault", false);
     s += r#"
-float h_at(int e, int bf16) {
-    uint v = (W[e >> 1] >> (uint(e & 1) * 16u)) & 0xFFFFu;
+float h_at(uint b, int bf16) {
+    uint v;
+    if ((b & 1u) == 0u) {
+        v = (W[b >> 2u] >> ((b & 2u) * 8u)) & 0xFFFFu;
+    } else {
+        uint lo = (W[b >> 2u] >> ((b & 3u) * 8u)) & 0xFFu;
+        uint b1 = b + 1u;
+        uint hi = (W[b1 >> 2u] >> ((b1 & 3u) * 8u)) & 0xFFu;
+        v = lo | (hi << 8u);
+    }
     return bf16 != 0 ? uintBitsToFloat(v << 16u) : unpackHalf2x16(v).x;
 }
-layout(push_constant) uniform PC { int n; int K; int is_bf16; int ids_off; int vocab; int fslot; } pc;
+layout(push_constant) uniform PC { int n; int K; int is_bf16; int ids_off; int vocab; int fslot; uint w_byte_off; } pc;
 layout(local_size_x = WG) in;
 void main() {
     int i = gid();
@@ -1822,7 +1847,7 @@ void main() {
     int c = i - j * pc.K;
     uint id = ids[pc.ids_off + j];
     if (id >= uint(pc.vocab)) { fault[pc.fslot] = 1u; return; }
-    O[i] = h_at(int(id) * pc.K + c, pc.is_bf16);
+    O[i] = h_at(pc.w_byte_off + uint(int(id) * pc.K + c) * 2u, pc.is_bf16);
 }
 "#;
     s
@@ -1830,7 +1855,7 @@ void main() {
 
 /// Quantized embedding gather: `O[j, :] = dequant(W[ids[j], :])`, one
 /// work-group per row striding over sub-blocks.
-/// Push: `n_ids, K, qt, qk, bsz, ids_off, vocab`.
+/// Push: `n_ids, K, qt, qk, bsz, ids_off, vocab, fslot, w_byte_off`.
 pub fn k_qembed(wg: usize) -> String {
     let mut s = prelude(wg, 4);
     s += &buf(0, "uint", "W", true);
@@ -1839,7 +1864,7 @@ pub fn k_qembed(wg: usize) -> String {
     s += &buf(3, "uint", "fault", false);
     s += QUANT_FN;
     s += r#"
-layout(push_constant) uniform PC { int n_ids; int K; int qt; int qk; int bsz; int ids_off; int vocab; int fslot; } pc;
+layout(push_constant) uniform PC { int n_ids; int K; int qt; int qk; int bsz; int ids_off; int vocab; int fslot; uint w_byte_off; } pc;
 layout(local_size_x = WG) in;
 void main() {
     int j = grow();
@@ -1849,7 +1874,7 @@ void main() {
     if (id >= uint(pc.vocab)) { fault[pc.fslot] = 1u; return; }
     int spb = pc.qk / 32;
     int nsub = pc.K / 32;
-    uint row = id * uint(pc.K / pc.qk) * uint(pc.bsz);
+    uint row = pc.w_byte_off + id * uint(pc.K / pc.qk) * uint(pc.bsz);
     int o = j * pc.K;
     for (int s = t; s < nsub; s += WG) {
         int b = s / spb;
