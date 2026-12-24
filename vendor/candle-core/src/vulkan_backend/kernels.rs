@@ -1218,31 +1218,41 @@ pub enum Qgemv {
     /// quantized per 32 (llama.cpp's Q8_0 rounding); `hw_dot` uses the
     /// device's `OpSDot`, else a bit-identical polyfill.
     MaliInt8 { hw_dot: bool },
+    /// Apple AGX (`0x106B`): 128-thread work-groups with dynamic
+    /// `subgroupAdd` reduction, 4 activation rows per weight decode, and
+    /// native `w_byte_off` support across all block-quantized formats
+    /// (including `IQ2_XXS`).
+    AppleAgx,
 }
 
 impl Qgemv {
     /// Arm's PCI vendor id, as `VkPhysicalDeviceProperties::vendorID`.
     pub const ARM_VENDOR_ID: u32 = 0x13B5;
+    /// Apple's PCI vendor id, as `VkPhysicalDeviceProperties::vendorID`.
+    pub const APPLE_VENDOR_ID: u32 = 0x106B;
 
     /// Default to the Rust-authored kernel only on the adapter validated by
     /// tiny-model parity, decode timing and memory checks. Other adapters keep
     /// their existing selection; an explicit environment override wins.
-    pub fn for_adapter(vendor_id: u32, device_id: u32, int_dot: bool) -> Self {
+    pub fn for_adapter(vendor_id: u32, device_id: u32, int_dot: bool, subgroup_arithmetic: bool) -> Self {
         if vendor_id == 0x8086 && device_id == 0xE212
             && std::env::var_os("JOSHUA_VULKAN_QGEMV").is_none() {
             Self::CubeClProduction
         } else {
-            Self::for_device(vendor_id, int_dot)
+            Self::for_device(vendor_id, int_dot, subgroup_arithmetic)
         }
     }
 
-    /// The kernel for a device with `int_dot` (the `shaderIntegerDotProduct`
-    /// feature enabled): `JOSHUA_VULKAN_QGEMV=cubecl-next|cubecl-packed|cubecl-expanded|cubecl|mali-int8|mali|generic` when
-    /// set (to force one on any device), else on Arm GPUs the int8 kernel
-    /// when the device has the dot-product feature and the float one when
-    /// not.
-    pub fn for_device(vendor_id: u32, int_dot: bool) -> Self {
+    /// The kernel for a device with `int_dot` (`shaderIntegerDotProduct`) and
+    /// `subgroup_arithmetic` (compute `VK_SUBGROUP_FEATURE_ARITHMETIC_BIT`):
+    /// `JOSHUA_VULKAN_QGEMV=apple-agx|cubecl-next|cubecl-packed|cubecl-expanded|cubecl|mali-int8|mali|generic`
+    /// when set (to force one on any capable device), else Apple AGX when
+    /// `vendor_id == 0x106B && subgroup_arithmetic`, and Arm GPUs select Mali
+    /// int8 or float as before.
+    pub fn for_device(vendor_id: u32, int_dot: bool, subgroup_arithmetic: bool) -> Self {
         match std::env::var("JOSHUA_VULKAN_QGEMV").as_deref() {
+            Ok("apple-agx") if subgroup_arithmetic => Self::AppleAgx,
+            Ok("apple-agx") => Self::Generic,
             Ok("mali-int8") => Self::MaliInt8 { hw_dot: int_dot },
             Ok("mali") => Self::Mali,
             Ok("generic") => Self::Generic,
@@ -1250,6 +1260,7 @@ impl Qgemv {
             Ok("cubecl-expanded") => Self::CubeClExpanded,
             Ok("cubecl-next") => Self::CubeClNext,
             Ok("cubecl-packed") => Self::CubeClPacked,
+            _ if vendor_id == Self::APPLE_VENDOR_ID && subgroup_arithmetic => Self::AppleAgx,
             _ if vendor_id == Self::ARM_VENDOR_ID && int_dot => Self::MaliInt8 { hw_dot: true },
             _ if vendor_id == Self::ARM_VENDOR_ID => Self::Mali,
             _ => Self::Generic,
@@ -1355,6 +1366,39 @@ pub fn run_qgemv_with(
     xoff: usize,
 ) -> Result<()> {
     let lim = d.limits();
+    if kernel == Qgemv::AppleAgx {
+        if !lim.subgroup_arithmetic {
+            return Err(Error::Msg("vulkan AppleAgx GEMV requires compute subgroup arithmetic".into()));
+        }
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        let cols = super::wgsl::qgemv_agx_cols(lim.subgroup_size);
+        let push = Push::default()
+            .us(n)?
+            .us(k)?
+            .i(qtype_code(dtype))
+            .us(dtype.block_size())?
+            .us(dtype.type_size())?
+            .us(xoff)?
+            .i(0)
+            .us(m)?
+            .u(w.byte_off)
+            .u(cols as u32);
+        let groups = row_grid(
+            n.div_ceil(cols),
+            m.div_ceil(super::wgsl::QGEMV_AGX_ROWS),
+            lim.max_groups_x,
+        );
+        return d.launch_spirv(
+            "qgemv_agx",
+            |_| wgsl_to_spirv(&super::wgsl::k_qgemv_agx()),
+            &[x, w, out],
+            push,
+            &[],
+            groups,
+        );
+    }
     if w.byte_off != 0 {
         let push = Push::default().us(n)?.us(k)?.i(qtype_code(dtype)).us(dtype.block_size())?.us(dtype.type_size())?.us(xoff)?.i(0).us(m)?.u(w.byte_off);
         return d.launch("qgemv", glsl::k_qgemv, &[x, w, out], push, &[], row_grid(n, m, lim.max_groups_x));
@@ -1417,6 +1461,7 @@ pub fn run_qgemv_with(
             let key = if hw_dot { "qgemv_mali_i8_hw" } else { "qgemv_mali_i8" };
             d.launch_spirv(key, |_| wgsl_to_spirv(&super::wgsl::k_qgemv_mali_i8(hw_dot)), &[xq.buf(), xs.buf(), xsum.buf(), w, out], push, &[], groups)
         }
+        Qgemv::AppleAgx => unreachable!("AppleAgx handled above"),
     }
 }
 

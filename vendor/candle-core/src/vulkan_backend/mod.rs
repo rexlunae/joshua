@@ -610,7 +610,7 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
         max_storage_range: lim.max_storage_buffer_range as u64,
         max_groups_x: lim.max_compute_work_group_count[0].max(1),
         host_unified,
-        qgemv: qgemv.unwrap_or_else(|| kernels::Qgemv::for_adapter(props.vendor_id, props.device_id, int_dot)),
+        qgemv: qgemv.unwrap_or_else(|| kernels::Qgemv::for_adapter(props.vendor_id, props.device_id, int_dot, subgroup_arithmetic)),
         int_dot,
         api_version,
         subgroup_size,
@@ -3195,6 +3195,178 @@ mod tests {
         assert!(
             dropped.load(std::sync::atomic::Ordering::Acquire),
             "host mapping must be released once batch fence completes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn qgemv_selects_apple_agx_for_vendor_0x106b() {
+        assert_eq!(
+            kernels::Qgemv::for_adapter(0x106B, 0, false, true),
+            kernels::Qgemv::AppleAgx
+        );
+        if std::env::var_os("JOSHUA_VULKAN_QGEMV").is_none() {
+            assert_eq!(
+                kernels::Qgemv::for_adapter(0x106B, 0, false, false),
+                kernels::Qgemv::Generic
+            );
+            assert_eq!(
+                kernels::Qgemv::for_adapter(0x8086, 0xE212, false, true),
+                kernels::Qgemv::CubeClProduction
+            );
+            assert_eq!(
+                kernels::Qgemv::for_adapter(0x13B5, 0, true, true),
+                kernels::Qgemv::MaliInt8 { hw_dot: true }
+            );
+            assert_eq!(
+                kernels::Qgemv::for_adapter(0x13B5, 0, false, true),
+                kernels::Qgemv::Mali
+            );
+        }
+    }
+
+    #[test]
+    fn vulkan_qgemv_apple_agx_wgsl_compiles_to_spirv() {
+        let src = wgsl::k_qgemv_agx();
+        let words = kernels::wgsl_to_spirv(&src).expect("k_qgemv_agx WGSL must compile to SPIR-V");
+        assert!(words.len() > 5, "expected non-empty SPIR-V module");
+        assert_eq!(words[0], 0x0723_0203, "expected SPIR-V magic number");
+        // Verify OpGroupNonUniformFAdd (opcode 350) is emitted for subgroupAdd.
+        let mut cursor = 5usize;
+        let mut fadd_count = 0usize;
+        while cursor < words.len() {
+            let count = (words[cursor] >> 16) as usize;
+            assert!(count > 0 && cursor + count <= words.len());
+            if words[cursor] & 0xffff == 350 {
+                fadd_count += 1;
+            }
+            cursor += count;
+        }
+        assert!(fadd_count >= 4, "expected 4 OpGroupNonUniformFAdd ops (4 rows), got {fadd_count}");
+    }
+
+    #[test]
+    fn vulkan_qgemv_apple_agx_matches_cpu_all_formats_and_edges() -> crate::Result<()> {
+        use crate::backend::{BackendDevice, BackendStorage};
+        use crate::quantized::iq2xxs::{BlockIq2Xxs, QK_IQ2_XXS};
+        use crate::quantized::QTensor;
+
+        let vd = match VulkanDevice::new_with_qgemv(0, kernels::Qgemv::AppleAgx) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIP: vulkan init failed: {e}");
+                return Ok(());
+            }
+        };
+        if !vd.limits().subgroup_arithmetic {
+            eprintln!("SKIP: device {} lacks subgroup arithmetic", vd.name());
+            return Ok(());
+        }
+        let cpu = Device::Cpu;
+        let all_dtypes = [
+            GgmlDType::Q4_0,
+            GgmlDType::Q4_1,
+            GgmlDType::Q5_0,
+            GgmlDType::Q5_1,
+            GgmlDType::Q8_0,
+            GgmlDType::Q8_1,
+            GgmlDType::Q2K,
+            GgmlDType::Q3K,
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+            GgmlDType::Q8K,
+            GgmlDType::Iq2Xxs,
+        ];
+        let dequant_cpu = |dtype: GgmlDType, bytes: &[u8], n: usize, k: usize| -> crate::Result<Tensor> {
+            if dtype == GgmlDType::Iq2Xxs {
+                let bsz = std::mem::size_of::<BlockIq2Xxs>();
+                let mut vals = vec![0f32; n * k];
+                for (bi, chunk) in bytes.chunks_exact(bsz).enumerate() {
+                    let mut d = [0u8; 2];
+                    d.copy_from_slice(&chunk[..2]);
+                    let mut qs = [0u8; 64];
+                    qs.copy_from_slice(&chunk[2..2 + 64]);
+                    let blk = BlockIq2Xxs { d, qs };
+                    let dst: &mut [f32; QK_IQ2_XXS] = (&mut vals[bi * QK_IQ2_XXS..(bi + 1) * QK_IQ2_XXS])
+                        .try_into()
+                        .unwrap();
+                    blk.dequantize(dst);
+                }
+                return Tensor::from_vec(vals, (n, k), &cpu);
+            }
+            let qt = QTensor::new(
+                crate::quantized::QStorage::from_data(std::borrow::Cow::Borrowed(bytes), &cpu, dtype)?,
+                (n, k),
+            )?;
+            qt.dequantize(&cpu)
+        };
+
+        let mut worst_scaled = 0f32;
+        let mut worst_abs = 0f32;
+        for dtype in all_dtypes {
+            let ks: &[usize] = if dtype.block_size() == 32 { &[96, 256, 512] } else { &[256, 512] };
+            for &k in ks {
+                let x_all = Tensor::arange(0f32, (17 * k) as f32, &cpu)?
+                    .affine(1.3e-3, -0.9)?
+                    .cos()?;
+                let xv: Vec<f32> = x_all.to_vec1()?;
+                let xbuf = vd.storage_from_slice(&xv)?;
+                for &n in &[1usize, 13, 33, 64] {
+                    let bytes = raw_bytes_for(dtype, n, k);
+                    let wref = dequant_cpu(dtype, &bytes, n, k)?;
+                    let wbuf_aligned = vd.storage_from_slice(&bytes)?;
+                    // Prepend 34 garbage bytes to exercise non-zero w_byte_off
+                    // (and ensure any ignored offset corrupts the output).
+                    let mut padded = vec![0xA5u8; 34];
+                    padded.extend_from_slice(&bytes);
+                    let wbuf_off_storage = vd.storage_from_slice(&padded)?;
+                    let mut wbuf_off = wbuf_off_storage.buf();
+                    wbuf_off.byte_off = 34;
+
+                    for &m in &[1usize, 2, 3, 4, 5, 16] {
+                        let xr = x_all.narrow(0, k, m * k)?.reshape((m, k))?;
+                        let want = xr.matmul(&wref.t()?)?;
+                        let wv: Vec<f32> = want.flatten_all()?.to_vec1()?;
+                        for (label, wbuf) in [("aligned", wbuf_aligned.buf()), ("byte_off=34", wbuf_off)] {
+                            let out = vd.alloc(DType::F32, m * n)?;
+                            kernels::run_qgemv_with(
+                                &vd,
+                                kernels::Qgemv::AppleAgx,
+                                dtype,
+                                xbuf.buf(),
+                                wbuf,
+                                out.buf(),
+                                m,
+                                n,
+                                k,
+                                k,
+                            )?;
+                            let got_vec = match out.to_cpu_storage()? {
+                                crate::CpuStorage::F32(v) => v,
+                                _ => unreachable!(),
+                            };
+                            let got = Tensor::from_vec(got_vec.clone(), (m, n), &cpu)?;
+                            let what = format!(
+                                "AppleAgx {dtype:?} {label} m={m} n={n} k={k} sg={}",
+                                vd.limits().subgroup_size
+                            );
+                            close(&got, &want, 1e-4, &what);
+                            for (&a, &b) in got_vec.iter().zip(&wv) {
+                                let d = (a - b).abs();
+                                let s = a.abs().max(b.abs()).max(1.0);
+                                worst_abs = worst_abs.max(d);
+                                worst_scaled = worst_scaled.max(d / s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "AppleAgx parity OK on {} (sg={}): worst abs = {worst_abs:.3e}, worst scaled = {worst_scaled:.3e}",
+            vd.name(),
+            vd.limits().subgroup_size
         );
         Ok(())
     }

@@ -193,7 +193,7 @@ pub(super) fn log_vulkan_device(device: &Device) {
             && vk.supports_host_memory_import()
             && candle_core::vulkan_backend::zero_copy_enabled();
         tracing::info!(
-            "Vulkan device: {} ({}; native kernels {}; zero-copy weights {}; quantized GEMV {:?}, int8 dot product {})",
+            "Vulkan device: {} ({}; native kernels {}; zero-copy weights {}; quantized GEMV {:?}, int8 dot product {}, subgroup={}, fp16={})",
             vk.name(),
             if vk.host_unified_memory() {
                 "host-unified memory"
@@ -208,6 +208,8 @@ pub(super) fn log_vulkan_device(device: &Device) {
             if zero_copy { "on" } else { "off" },
             lim.qgemv,
             if lim.int_dot { "on" } else { "off" },
+            lim.subgroup_size,
+            if lim.shader_float16 { "on" } else { "off" },
         );
     }
 }

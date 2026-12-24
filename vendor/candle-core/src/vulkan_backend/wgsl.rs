@@ -218,3 +218,225 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid
         unpack = UNPACK_FN,
     )
 }
+
+/// Work-group size of [`k_qgemv_agx`]: four 32-wide Apple AGX simdgroups
+/// (or two 64-wide RADV wavefronts).
+pub const QGEMV_AGX_WG: usize = 128;
+/// Activation rows each [`k_qgemv_agx`] invocation carries per decoded weight block.
+pub const QGEMV_AGX_ROWS: usize = 4;
+
+/// Output columns computed per work-group by [`k_qgemv_agx`] for a device
+/// reporting `subgroup_size` (0 if unreported).
+///
+/// Targets one subgroup per column when `subgroup_size >= 32` (4 columns at
+/// sg=32, 2 at sg=64, 1 at sg=128).  When `subgroup_size < 32`, subgroups
+/// combine per column through shared memory (e.g. 2 subgroups per column at
+/// sg=16, still 4 columns per work-group).  An unreported size (0) uses 1
+/// column per work-group so any runtime subgroup size up to 128 stays safe.
+pub fn qgemv_agx_cols(subgroup_size: u32) -> usize {
+    let team = match subgroup_size {
+        0 => QGEMV_AGX_WG,
+        s => (s as usize).clamp(32, QGEMV_AGX_WG).next_power_of_two().min(QGEMV_AGX_WG),
+    };
+    QGEMV_AGX_WG / team
+}
+
+/// Generate the `IQ2_XXS` WGSL lookup tables directly from the canonical
+/// definitions in `candle_core::quantized::iq2xxs`.
+fn iq2xxs_tables_wgsl() -> String {
+    use crate::quantized::iq2xxs::{IQ2XXS_GRID, KSIGNS_IQ2XS};
+    use std::fmt::Write;
+    let mut s = String::with_capacity(6 * 1024);
+    let _ = writeln!(s, "const IQ2XXS_GRID_LO = array<u32, 256>(");
+    for (i, &v) in IQ2XXS_GRID.iter().enumerate() {
+        let _ = write!(s, "0x{:08x}u,", v as u32);
+        if i % 8 == 7 {
+            s.push('\n');
+        } else {
+            s.push(' ');
+        }
+    }
+    let _ = writeln!(s, ");");
+    let _ = writeln!(s, "const IQ2XXS_GRID_HI = array<u32, 256>(");
+    for (i, &v) in IQ2XXS_GRID.iter().enumerate() {
+        let _ = write!(s, "0x{:08x}u,", (v >> 32) as u32);
+        if i % 8 == 7 {
+            s.push('\n');
+        } else {
+            s.push(' ');
+        }
+    }
+    let _ = writeln!(s, ");");
+    let _ = writeln!(s, "const KSIGNS_IQ2XS = array<u32, 128>(");
+    for (i, &v) in KSIGNS_IQ2XS.iter().enumerate() {
+        let _ = write!(s, "0x{:02x}u,", v);
+        if i % 8 == 7 {
+            s.push('\n');
+        } else {
+            s.push(' ');
+        }
+    }
+    let _ = writeln!(s, ");");
+    s
+}
+
+/// Apple AGX (`0x106B`) subgroup-reduction quantized GEMV for all 13
+/// block-quantized GGUF formats (including `IQ2_XXS`), honoring `w_byte_off`:
+/// `C[m, n] = sum_k X[m, k] * W[n, k]`.
+///
+/// Uses dynamic `@builtin(subgroup_size)`, `@builtin(subgroup_invocation_id)`,
+/// and `@builtin(subgroup_id)` with `subgroupAdd` (naga 27 implements these
+/// natively and rejects the `enable subgroups;` directive, wgpu#5555), so the
+/// same shader runs with zero shared-memory reduction on 32-wide
+/// AGX/NVIDIA/ANV simdgroups and 64-wide RADV wavefronts, while combining
+/// subgroups through shared memory whenever runtime `subgroup_size < team`
+/// (e.g. 16-wide Intel SIMD16 or 32-wide RADV Wave32 fallback).
+///
+/// Each weight sub-block is decoded once and dotted against up to 4 activation
+/// rows in `f32`, then reduced with `subgroupAdd`.
+///
+/// Push: `N, K, qt, qk, bsz, xoff, coff, M, w_byte_off, cols`.
+/// Bindings: `X, W, C`.
+pub fn k_qgemv_agx() -> String {
+    format!(
+        r#"
+struct PC {{ N: i32, K: i32, qt: i32, qk: i32, bsz: i32, xoff: i32, coff: i32, M: i32, w_byte_off: u32, cols: u32 }}
+var<push_constant> pc: PC;
+@group(0) @binding(0) var<storage, read> X: array<f32>;
+@group(0) @binding(1) var<storage, read> W: array<u32>;
+@group(0) @binding(2) var<storage, read_write> C: array<f32>;
+const WG: u32 = {wg}u;
+const RB: u32 = {rows}u;
+// Max 32 subgroups per 128-thread workgroup (covers subgroup_size >= 4);
+// untouched when runtime subgroup_size >= team (e.g. Apple AGX sg=32).
+var<workgroup> sh: array<vec4<f32>, 32>;
+{unpack}
+{iq2xxs_tables}
+@compute @workgroup_size({wg}, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) sg_lane: u32,
+    @builtin(subgroup_id) sg_id: u32,
+) {{
+    let cols = pc.cols;
+    let team = WG / cols;
+    let sg_per_col = max(1u, team / sg_size);
+    let col = sg_id / sg_per_col;
+    let sg_in_col = sg_id % sg_per_col;
+    let lane = sg_in_col * sg_size + sg_lane;
+    let n = i32((wid.x + wid.y * nwg.x) * cols + col);
+    let m0 = i32(wid.z * RB);
+    var acc = vec4<f32>(0.0);
+    if (n < pc.N && m0 < pc.M) {{
+        let spb = pc.qk / 32;
+        let nsub = pc.K / 32;
+        let row = pc.w_byte_off + u32(n) * u32(pc.K / pc.qk) * u32(pc.bsz);
+        // Clamp trailing rows past M to the last valid row; stores are masked.
+        let last = pc.M - 1 - m0;
+        let x0 = pc.xoff + m0 * pc.K;
+        let x1 = pc.xoff + (m0 + min(1, last)) * pc.K;
+        let x2 = pc.xoff + (m0 + min(2, last)) * pc.K;
+        let x3 = pc.xoff + (m0 + min(3, last)) * pc.K;
+        for (var s = i32(lane); s < nsub; s += i32(team)) {{
+            let b = s / spb;
+            let jj = u32(s - b * spb);
+            let p = row + u32(b) * u32(pc.bsz);
+            let o = s * 32;
+            if (pc.qt == 16) {{ // IQ2_XXS
+                let d = f16_at(p);
+                let base = p + 2u + 8u * jj;
+                let lo = word_at(base);
+                let hi = word_at(base + 4u);
+                let db = d * (0.5 + f32(hi >> 28u)) * 0.25;
+                for (var l = 0u; l < 4u; l++) {{
+                    let code = (lo >> (8u * l)) & 0xFFu;
+                    let signs = KSIGNS_IQ2XS[(hi >> (7u * l)) & 127u];
+                    let glo = IQ2XXS_GRID_LO[code];
+                    let ghi = IQ2XXS_GRID_HI[code];
+                    let k0 = o + i32(l * 8u);
+                    for (var v = 0u; v < 4u; v++) {{
+                        let gb = (glo >> (8u * v)) & 0xFFu;
+                        let gv = (i32(gb) << 24u) >> 24u;
+                        let sg = select(1.0, -1.0, ((signs >> v) & 1u) != 0u);
+                        let w = db * f32(gv) * sg;
+                        let ki = k0 + i32(v);
+                        acc.x = fma(X[x0 + ki], w, acc.x);
+                        acc.y = fma(X[x1 + ki], w, acc.y);
+                        acc.z = fma(X[x2 + ki], w, acc.z);
+                        acc.w = fma(X[x3 + ki], w, acc.w);
+                    }}
+                    for (var v = 0u; v < 4u; v++) {{
+                        let gb = (ghi >> (8u * v)) & 0xFFu;
+                        let gv = (i32(gb) << 24u) >> 24u;
+                        let sg = select(1.0, -1.0, ((signs >> (v + 4u)) & 1u) != 0u);
+                        let w = db * f32(gv) * sg;
+                        let ki = k0 + 4 + i32(v);
+                        acc.x = fma(X[x0 + ki], w, acc.x);
+                        acc.y = fma(X[x1 + ki], w, acc.y);
+                        acc.z = fma(X[x2 + ki], w, acc.z);
+                        acc.w = fma(X[x3 + ki], w, acc.w);
+                    }}
+                }}
+            }} else {{
+                let sub = unpack_sub(pc.qt, p, jj);
+                for (var i = 0u; i < 8u; i++) {{
+                    let a = select(sub.a.x, sub.a.y, i >= 4u);
+                    let bb = select(sub.b.x, sub.b.y, i >= 4u);
+                    let packed = sub.q[i];
+                    let k0 = o + i32(i * 4u);
+                    for (var bi = 0u; bi < 4u; bi++) {{
+                        let q = (bitcast<i32>(packed << (24u - 8u * bi)) >> 24u);
+                        let w = fma(a, f32(q), bb);
+                        let ki = k0 + i32(bi);
+                        acc.x = fma(X[x0 + ki], w, acc.x);
+                        acc.y = fma(X[x1 + ki], w, acc.y);
+                        acc.z = fma(X[x2 + ki], w, acc.z);
+                        acc.w = fma(X[x3 + ki], w, acc.w);
+                    }}
+                }}
+            }}
+        }}
+    }}
+    // Call subgroupAdd outside `if (n < pc.N)` so every subgroup executes uniformly.
+    let sum = vec4<f32>(
+        subgroupAdd(acc.x),
+        subgroupAdd(acc.y),
+        subgroupAdd(acc.z),
+        subgroupAdd(acc.w),
+    );
+    if (sg_per_col == 1u) {{
+        if (sg_lane == 0u && n < pc.N) {{
+            for (var r = 0; r < i32(RB); r++) {{
+                if (m0 + r < pc.M) {{
+                    C[pc.coff + (m0 + r) * pc.N + n] = sum[u32(r)];
+                }}
+            }}
+        }}
+    }} else {{
+        if (sg_lane == 0u) {{
+            sh[col * sg_per_col + sg_in_col] = sum;
+        }}
+        workgroupBarrier();
+        if (lane == 0u && n < pc.N) {{
+            var total = vec4<f32>(0.0);
+            let base = col * sg_per_col;
+            for (var i = 0u; i < sg_per_col; i++) {{
+                total += sh[base + i];
+            }}
+            for (var r = 0; r < i32(RB); r++) {{
+                if (m0 + r < pc.M) {{
+                    C[pc.coff + (m0 + r) * pc.N + n] = total[u32(r)];
+                }}
+            }}
+        }}
+    }}
+}}
+"#,
+        wg = QGEMV_AGX_WG,
+        rows = QGEMV_AGX_ROWS,
+        unpack = UNPACK_FN,
+        iq2xxs_tables = iq2xxs_tables_wgsl(),
+    )
+}
