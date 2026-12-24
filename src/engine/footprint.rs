@@ -584,9 +584,9 @@ fn weight_ranges_with_page(
 }
 
 /// Base memory page size in bytes — the granularity `madvise`/`mlock` round
-/// to.  4 KiB on most Linux, 16 KiB on Apple Silicon macOS; falls back to
-/// 4 KiB when the system value is unavailable or implausible.
-pub(super) fn base_page_size() -> usize {
+/// to.  4 KiB on most Linux, 16 KiB on Apple Silicon Linux / macOS; falls back
+/// to 4 KiB when the system value is unavailable or implausible.
+pub(crate) fn base_page_size() -> usize {
     #[cfg(unix)]
     {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
@@ -1073,6 +1073,41 @@ mod tests {
             vec![(0, 100), (100 + 8192, 100)],
             "an 8 KiB gap spans pages at 4 KiB"
         );
+    }
+
+    #[test]
+    fn weight_ranges_merges_cleanly_at_16kib_boundaries() {
+        let page = 16 * 1024;
+        // Gap == 16 KiB merges into a single dense range.
+        let exact_header = header_with_tensors(
+            0,
+            &[
+                ("blk.0.attn_q.weight", 0),
+                ("blk.0.ffn_gate_exps.weight", 16 * 1024),
+                ("blk.0.ffn_norm.weight", 32 * 1024),
+            ],
+        );
+        let (dense_exact, experts_exact) =
+            weight_ranges_with_page(&exact_header, 48 * 1024, page);
+        assert_eq!(dense_exact, vec![(0, 48 * 1024)]);
+        assert_eq!(experts_exact, vec![(16 * 1024, 16 * 1024)]);
+
+        // Gap == 16 KiB + 1 byte exceeds one 16 KiB page and stays split.
+        let split_header = header_with_tensors(
+            0,
+            &[
+                ("blk.0.attn_q.weight", 0),
+                ("blk.0.ffn_gate_exps.weight", 16 * 1024),
+                ("blk.0.ffn_norm.weight", 32 * 1024 + 1),
+            ],
+        );
+        let (dense_split, experts_split) =
+            weight_ranges_with_page(&split_header, 48 * 1024 + 1, page);
+        assert_eq!(
+            dense_split,
+            vec![(0, 16 * 1024), (32 * 1024 + 1, 16 * 1024)]
+        );
+        assert_eq!(experts_split, vec![(16 * 1024, 16 * 1024 + 1)]);
     }
 
     /// The production split must merge at *base*-page granularity: that is

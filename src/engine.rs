@@ -147,7 +147,7 @@ use device::{
 };
 pub use device::{ComputeBackend, DeviceSelector};
 use footprint::has_raw_routed_experts;
-pub(crate) use footprint::device_weight_bytes;
+pub(crate) use footprint::{base_page_size, device_weight_bytes};
 #[allow(unused_imports)]
 pub(crate) use footprint::DeviceFootprint;
 use metadata::{
@@ -159,6 +159,7 @@ use mmap::{
     apply_hot_weight_pinning_shards, find_model_in_dir_excluding, map_and_validate_extra_shard,
     map_model, resolve_tokenizer_path,
 };
+pub(crate) use mmap::default_hugepage_bytes;
 pub use mmap::{
     find_gguf_in_dir, find_gguf_in_dir_excluding, find_model_in_dir, is_sllm_path,
     read_huge_pools, select_huge_page, thp_eligible_for, HugePages, HugePool, MlockMode, MmapMode,

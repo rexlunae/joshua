@@ -21,11 +21,15 @@ use crate::moe::is_routed_expert;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PageSize {
     /// The system's default huge-page size (from `/proc/meminfo`, usually
-    /// 2 MiB).  Corresponds to `MAP_HUGETLB` without a size selector.
+    /// 2 MiB on 4 KiB hosts or 32 MiB on 16 KiB Apple Silicon Linux).
+    /// Corresponds to `MAP_HUGETLB` without a size selector.
     #[default]
     Default,
     /// 2 MiB "large" pages (`MAP_HUGE_2MB`).
     TwoMiB,
+    /// 32 MiB "large" pages (`MAP_HUGE_32MB`, `MAP_HUGE_SHIFT = 25`), the
+    /// standard PMD huge-page size on 16 KiB `aarch64` Linux (Apple Silicon).
+    ThirtyTwoMiB,
     /// 1 GiB "huge" pages (`MAP_HUGE_1GB`); needs 1 GiB pages preallocated.
     OneGiB,
 }
@@ -36,6 +40,7 @@ impl PageSize {
         match self {
             Self::Default => (None, default_hugepage_bytes()),
             Self::TwoMiB => (Some(21), 2 * 1024 * 1024),
+            Self::ThirtyTwoMiB => (Some(25), 32 * 1024 * 1024),
             Self::OneGiB => (Some(30), 1024 * 1024 * 1024),
         }
     }
@@ -270,8 +275,9 @@ fn advise_transparent_huge_pages(mmap: &Mmap) {
                 Some(false) => tracing::warn!(
                     "transparent huge pages were requested but the kernel will not promote this \
                      mapping: THPeligible=0 on a shared file-backed region. Weights stay on base \
-                     (4 KiB) pages. Use --huge-pages 2mb or 1gb for an anonymous huge-page \
-                     mapping, which does take effect."
+                     ({} KiB) pages. Use --huge-pages 2mb, 32mb, or 1gb for an anonymous huge-page \
+                     mapping, which does take effect.",
+                    base_page_size() / 1024
                 ),
                 None => tracing::warn!(
                     "transparent huge pages were requested but eligibility could not be read from \
@@ -930,7 +936,7 @@ fn map_model_hugetlb(path: &Path, file: &File, size: PageSize) -> Result<Mmap> {
                 gib(need_at_request),
                 req_len,
                 gib(req_avail),
-                need_at_request as f64 / 2097152.0,
+                need_at_request as f64 / req_len as f64,
                 req_len / 1024,
             )))
         }
@@ -998,25 +1004,44 @@ fn map_model_file_padded(file: &File) -> Result<Mmap> {
         .map_err(|e| JoshuaError::ModelLoad(format!("mmap of GGUF file failed: {e}")))
 }
 
-/// The system's default huge-page size in bytes, read from `/proc/meminfo`
-/// (`Hugepagesize:`), falling back to 2 MiB.
-fn default_hugepage_bytes() -> usize {
-    const FALLBACK: usize = 2 * 1024 * 1024;
-    let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
-        return FALLBACK;
-    };
+/// Fallback default huge-page size when `/proc/meminfo` does not report
+/// `Hugepagesize:`: 32 MiB on 16 KiB `aarch64` systems (Apple Silicon Linux),
+/// 2 MiB elsewhere.
+fn default_hugepage_fallback(is_aarch64: bool, base_page: usize) -> usize {
+    if is_aarch64 && base_page == 16384 {
+        32 * 1024 * 1024
+    } else {
+        2 * 1024 * 1024
+    }
+}
+
+/// Parse `Hugepagesize:` from `/proc/meminfo` contents, returning bytes.
+fn parse_meminfo_hugepagesize(meminfo: &str) -> Option<usize> {
     for line in meminfo.lines() {
         if let Some(rest) = line.strip_prefix("Hugepagesize:") {
-            // Format: "Hugepagesize:    2048 kB".
+            // Format: "Hugepagesize:    2048 kB" or "32768 kB".
             let mut it = rest.split_whitespace();
             if let (Some(kb), Some(_unit)) = (it.next(), it.next()) {
                 if let Ok(kb) = kb.parse::<usize>() {
-                    return kb * 1024;
+                    if kb > 0 {
+                        return kb.checked_mul(1024);
+                    }
                 }
             }
         }
     }
-    FALLBACK
+    None
+}
+
+/// The system's default huge-page size in bytes, read from `/proc/meminfo`
+/// (`Hugepagesize:`), falling back to 32 MiB on 16 KiB `aarch64` systems or
+/// 2 MiB elsewhere.
+pub(crate) fn default_hugepage_bytes() -> usize {
+    let fallback = default_hugepage_fallback(cfg!(target_arch = "aarch64"), base_page_size());
+    let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
+        return fallback;
+    };
+    parse_meminfo_hugepagesize(&meminfo).unwrap_or(fallback)
 }
 
 /// Locate `tokenizer.json` in `model_dir`, falling back to
@@ -1178,12 +1203,53 @@ mod tests {
     }
 
     #[test]
+    fn page_size_thirty_two_mib_params_and_pool_selection() {
+        assert_eq!(PageSize::ThirtyTwoMiB.params(), (Some(25), 32 * 1024 * 1024));
+        let pool_32m = HugePool {
+            page_bytes: 32 * 1024 * 1024,
+            free_bytes: 128 * 1024 * 1024,
+            surplus_bytes: 0,
+        };
+        let (chosen, degraded, len) =
+            select_huge_page(&[pool_32m], 32 * 1024 * 1024, 33 * 1024 * 1024).unwrap();
+        assert_eq!(chosen.page_bytes, 32 * 1024 * 1024);
+        assert!(!degraded);
+        assert_eq!(len, 64 * 1024 * 1024);
+        // Requesting 2 MiB on a 16 KiB aarch64 host with only a 32 MiB pool degrades cleanly to 32 MiB.
+        let (fallback, degraded2, len2) =
+            select_huge_page(&[pool_32m], 2 * 1024 * 1024, 10 * 1024 * 1024).unwrap();
+        assert_eq!(fallback.page_bytes, 32 * 1024 * 1024);
+        assert!(degraded2);
+        assert_eq!(len2, 32 * 1024 * 1024);
+    }
+
+    #[test]
     fn default_hugepage_bytes_is_sane() {
         let bytes = default_hugepage_bytes();
         assert!(
             bytes >= 2 * 1024 * 1024 && bytes.is_power_of_two(),
             "got {bytes}"
         );
+    }
+
+    #[test]
+    fn default_hugepage_fallback_and_meminfo_parsing() {
+        // 16 KiB aarch64 falls back to 32 MiB; 4 KiB systems fall back to 2 MiB.
+        assert_eq!(default_hugepage_fallback(true, 16384), 32 * 1024 * 1024);
+        assert_eq!(default_hugepage_fallback(true, 4096), 2 * 1024 * 1024);
+        assert_eq!(default_hugepage_fallback(false, 4096), 2 * 1024 * 1024);
+        assert_eq!(default_hugepage_fallback(false, 16384), 2 * 1024 * 1024);
+
+        // /proc/meminfo Hugepagesize: remains authoritative when present.
+        assert_eq!(
+            parse_meminfo_hugepagesize("MemTotal: 100 kB\nHugepagesize:      32768 kB\n"),
+            Some(32 * 1024 * 1024)
+        );
+        assert_eq!(
+            parse_meminfo_hugepagesize("Hugepagesize:       2048 kB\n"),
+            Some(2 * 1024 * 1024)
+        );
+        assert_eq!(parse_meminfo_hugepagesize("MemTotal: 100 kB\n"), None);
     }
 
     /// A huge-page pool: page size in MiB, free megabytes, no surplus.
