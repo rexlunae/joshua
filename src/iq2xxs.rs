@@ -519,6 +519,14 @@ mod tests {
         let mut want = vec![0f32; m * n];
         let mut w = vec![0f32; n * k];
         dequantize(&rhs, &mut w).unwrap();
+        #[cfg(target_arch = "aarch64")]
+        if matches!(
+            crate::simd::simd_level(),
+            crate::simd::SimdLevel::NeonDotProd | crate::simd::SimdLevel::NeonI8mm
+        ) {
+            assert_q8_and_f32_parity("iq2xxs matmul_matches_naive_f32", (m, k, n), &lhs, &w, &dst);
+            return;
+        }
         for i in 0..m {
             for j in 0..n {
                 let mut acc = 0f32;
@@ -667,37 +675,28 @@ mod tests {
     }
 
     #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn neon_dotprod_matches_q8_and_f32_ref() {
-        if !crate::simd::neon_dotprod_available() {
-            return;
-        }
-        let (m, k, n) = (7, 1024, 9);
-        let rhs = fixture_rhs(k, n);
-        let lhs: Vec<f32> = (0..m * k)
-            .map(|i| ((i * 7919) % 1000) as f32 / 100.0 - 5.0)
-            .collect();
-        let mut weights = vec![0f32; n * k];
-        dequantize(&rhs, &mut weights).unwrap();
-        let mut qact = vec![crate::kquant_dot::ActQ8_0::ZERO; m * (k / 32)];
+    fn assert_q8_and_f32_parity(
+        label: &str,
+        (m, k, n): (usize, usize, usize),
+        lhs: &[f32],
+        weights: &[f32],
+        got: &[f32],
+    ) {
+        let act_bpr = k / 32;
+        let mut qact = vec![crate::kquant_dot::ActQ8_0::ZERO; m * act_bpr];
         for i in 0..m {
             crate::kquant_dot::quantize_row_q8_0_ref(
                 &lhs[i * k..(i + 1) * k],
-                &mut qact[i * (k / 32)..(i + 1) * (k / 32)],
+                &mut qact[i * act_bpr..(i + 1) * act_bpr],
             );
-        }
-        let mut got = vec![0f32; m * n];
-        let dstp = crate::simd::DstPtr::new(&mut got);
-        for row in 0..n {
-            unsafe { matmul_row_neon_dotprod(m, k, n, &lhs, &rhs, k / QK_IQ2_XXS, row, &dstp) };
         }
         for i in 0..m {
             for j in 0..n {
                 let mut q8_ref = 0f32;
                 let mut f32_ref = 0f64;
                 let mut f32_mag = 0f64;
-                for bi in 0..(k / 32) {
-                    let ab = &qact[i * (k / 32) + bi];
+                for bi in 0..act_bpr {
+                    let ab = &qact[i * act_bpr + bi];
                     let mut s = 0f32;
                     for t in 0..32 {
                         let wv = weights[j * k + bi * 32 + t];
@@ -711,14 +710,35 @@ mod tests {
                 let actual = got[i * n + j];
                 assert!(
                     (actual - q8_ref).abs() <= 1e-5 * q8_ref.abs().max(1.0),
-                    "iq2xxs dotprod q8 ref ({i},{j}): {actual} vs {q8_ref}"
+                    "{label} q8 ref ({i},{j}): {actual} vs {q8_ref}"
                 );
                 assert!(
                     (actual as f64 - f32_ref).abs() <= 2e-3 * f32_mag.max(f32_ref.abs()).max(1.0),
-                    "iq2xxs dotprod f32 ref ({i},{j}): {actual} vs {f32_ref}"
+                    "{label} f32 ref ({i},{j}): {actual} vs {f32_ref}"
                 );
             }
         }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_dotprod_matches_q8_and_f32_ref() {
+        if !crate::simd::neon_dotprod_available() {
+            return;
+        }
+        let (m, k, n) = (7, 1024, 9);
+        let rhs = fixture_rhs(k, n);
+        let lhs: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 7919) % 1000) as f32 / 100.0 - 5.0)
+            .collect();
+        let mut weights = vec![0f32; n * k];
+        dequantize(&rhs, &mut weights).unwrap();
+        let mut got = vec![0f32; m * n];
+        let dstp = crate::simd::DstPtr::new(&mut got);
+        for row in 0..n {
+            unsafe { matmul_row_neon_dotprod(m, k, n, &lhs, &rhs, k / QK_IQ2_XXS, row, &dstp) };
+        }
+        assert_q8_and_f32_parity("iq2xxs dotprod", (m, k, n), &lhs, &weights, &got);
     }
 
     #[test]
@@ -741,6 +761,20 @@ mod tests {
             crate::raw_block::dequantize(&rhs, &mut weights).unwrap();
             let mut actual = vec![f32::NAN; m * n];
             matmul_t((m, k, n), &lhs, &rhs, &mut actual).unwrap();
+            #[cfg(target_arch = "aarch64")]
+            if matches!(
+                crate::simd::simd_level(),
+                crate::simd::SimdLevel::NeonDotProd | crate::simd::SimdLevel::NeonI8mm
+            ) {
+                assert_q8_and_f32_parity(
+                    &format!("iq2xxs fused_f64 m={m} k={k} n={n}"),
+                    (m, k, n),
+                    &lhs,
+                    &weights,
+                    &actual,
+                );
+                continue;
+            }
             for i in 0..m {
                 for row in 0..n {
                     let terms = lhs[i * k..(i + 1) * k]

@@ -625,6 +625,52 @@ mod tests {
         blocks.to_vec()
     }
 
+    #[cfg(target_arch = "aarch64")]
+    fn assert_q8_and_f32_parity(
+        label: &str,
+        (m, k, n): (usize, usize, usize),
+        lhs: &[f32],
+        weights: &[f32],
+        got: &[f32],
+    ) {
+        let act_bpr = k / 32;
+        let mut qact = vec![crate::kquant_dot::ActQ8_0::ZERO; m * act_bpr];
+        for i in 0..m {
+            crate::kquant_dot::quantize_row_q8_0_ref(
+                &lhs[i * k..(i + 1) * k],
+                &mut qact[i * act_bpr..(i + 1) * act_bpr],
+            );
+        }
+        for (i, fastv) in got.iter().enumerate() {
+            let (ii, jj) = (i / n, i % n);
+            let mut q8_ref = 0f32;
+            let mut f32_ref = 0f64;
+            let mut f32_mag = 0f64;
+            for bi in 0..act_bpr {
+                let ab = &qact[ii * act_bpr + bi];
+                let mut s = 0f32;
+                for t in 0..32 {
+                    let wv = weights[jj * k + bi * 32 + t];
+                    s += ab.qs[t] as f32 * wv;
+                    let term = lhs[ii * k + bi * 32 + t] as f64 * wv as f64;
+                    f32_ref += term;
+                    f32_mag += term.abs();
+                }
+                q8_ref += ab.d * s;
+            }
+            let qtol = 1e-5 * q8_ref.abs().max(1.0);
+            assert!(
+                (fastv - q8_ref).abs() <= qtol,
+                "{label}: dst[{i}] fast={fastv} q8-ref={q8_ref} (tol {qtol})"
+            );
+            let ftol = 2e-3 * f32_mag.max(f32_ref.abs()).max(1.0);
+            assert!(
+                (*fastv as f64 - f32_ref).abs() <= ftol,
+                "{label}: dst[{i}] fast={fastv} f32-gemm={f32_ref} (tol {ftol})"
+            );
+        }
+    }
+
     fn run_case<T: GgmlType>(dtype: GgmlDType, m: usize, k: usize, n: usize) {
         let blocks = quantized_blocks::<T>(n, k, dtype);
         // Activation rows, overlapping ranges so no accidental zero rows.
@@ -654,42 +700,13 @@ mod tests {
             level,
             crate::simd::SimdLevel::NeonDotProd | crate::simd::SimdLevel::NeonI8mm
         ) {
-            let act_bpr = k / 32;
-            let mut qact = vec![crate::kquant_dot::ActQ8_0::ZERO; m * act_bpr];
-            for i in 0..m {
-                crate::kquant_dot::quantize_row_q8_0_ref(
-                    &lhs[i * k..(i + 1) * k],
-                    &mut qact[i * act_bpr..(i + 1) * act_bpr],
-                );
-            }
-            for (i, fastv) in fast.iter().enumerate() {
-                let (ii, jj) = (i / n, i % n);
-                let mut q8_ref = 0f32;
-                let mut f32_ref = 0f64;
-                let mut f32_mag = 0f64;
-                for bi in 0..act_bpr {
-                    let ab = &qact[ii * act_bpr + bi];
-                    let mut s = 0f32;
-                    for t in 0..32 {
-                        let wv = w[jj * k + bi * 32 + t];
-                        s += ab.qs[t] as f32 * wv;
-                        let term = lhs[ii * k + bi * 32 + t] as f64 * wv as f64;
-                        f32_ref += term;
-                        f32_mag += term.abs();
-                    }
-                    q8_ref += ab.d * s;
-                }
-                let qtol = 1e-5 * q8_ref.abs().max(1.0);
-                assert!(
-                    (fastv - q8_ref).abs() <= qtol,
-                    "{dtype:?} ({level:?}): dst[{i}] fast={fastv} q8-ref={q8_ref} (tol {qtol})"
-                );
-                let ftol = 2e-3 * f32_mag.max(f32_ref.abs()).max(1.0);
-                assert!(
-                    (*fastv as f64 - f32_ref).abs() <= ftol,
-                    "{dtype:?} ({level:?}): dst[{i}] fast={fastv} f32-gemm={f32_ref} (tol {ftol})"
-                );
-            }
+            assert_q8_and_f32_parity(
+                &format!("{dtype:?} ({level:?})"),
+                (m, k, n),
+                &lhs,
+                &w,
+                &fast,
+            );
             return;
         }
         let lanes: usize = match level {
@@ -908,6 +925,20 @@ mod tests {
                     .map(|i| ((i * 40503 % 997) as f32 - 500.0) / 100.0).collect();
                 let mut got = vec![0f32; m * n];
                 matmul_kquant::<T>((m, k, n), &lhs, &blocks, &mut got).unwrap();
+                #[cfg(target_arch = "aarch64")]
+                if matches!(
+                    crate::simd::simd_level(),
+                    crate::simd::SimdLevel::NeonDotProd | crate::simd::SimdLevel::NeonI8mm
+                ) {
+                    assert_q8_and_f32_parity(
+                        &format!("{dtype:?} fused m={m} k={k} n={n}"),
+                        (m, k, n),
+                        &lhs,
+                        &weights,
+                        &got,
+                    );
+                    continue;
+                }
                 let mut want = vec![0f32; m * n];
                 let dst = crate::simd::DstPtr::new(&mut want);
                 for row in 0..n {
@@ -978,6 +1009,21 @@ mod tests {
                         .collect();
                     let mut got = vec![0f32; m * n];
                     matmul_kquant::<T>((m, k, n), &lhs, &blocks, &mut got).unwrap();
+
+                    #[cfg(target_arch = "aarch64")]
+                    if matches!(
+                        crate::simd::simd_level(),
+                        crate::simd::SimdLevel::NeonDotProd | crate::simd::SimdLevel::NeonI8mm
+                    ) {
+                        assert_q8_and_f32_parity(
+                            &format!("{dtype:?} tiled m={m} k={k} n={n}"),
+                            (m, k, n),
+                            &lhs,
+                            &weights,
+                            &got,
+                        );
+                        continue;
+                    }
 
                     let mut blocked = vec![0f32; m * n];
                     for ii in 0..m {
