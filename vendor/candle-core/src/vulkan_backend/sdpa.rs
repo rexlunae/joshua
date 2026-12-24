@@ -755,10 +755,12 @@ pub fn run_sdpa_decode(
         )?;
     } else {
         let sc = ensure_split_scratch(d, scratch, n_head, n_splits, dv)?;
-        d.launch_spirv(
+        // Writes ml (3) and v (4).
+        d.launch_spirv_writes(
             "sdpa_decode_split_f32",
             |_| wgsl_to_spirv(&k_sdpa_decode_wgsl(true)),
             &[qb, kb, vb, sc.ml.buf(), sc.v.buf()],
+            (1 << 3) | (1 << 4),
             push,
             &[],
             [n_head as u32, n_splits as u32, 1],

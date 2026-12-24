@@ -21,7 +21,7 @@ pub mod glsl;
 pub mod kernels;
 pub mod sdpa;
 pub mod wgsl;
-pub use kernels::{fallback_count, native_enabled, native_exec_count};
+pub use kernels::{barrier_count, fallback_count, native_enabled, native_exec_count, strict_barriers};
 pub use sdpa::{sdpa_enabled, VulkanSplitScratch};
 
 /// Enabled only after the end-to-end B50 model qualification is complete.
@@ -4236,6 +4236,260 @@ mod tests {
         close(&got_bf16, &want_bf16, 1e-4, "coop_mat BF16 weight overflow fallback");
 
         eprintln!("coop_mat overflow fallback OK on {}", vd.name());
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_hazard_tracker_emits_barrier_on_raw_waw_war_and_aliased_subranges() {
+        use ash::vk::Handle;
+        use kernels::{has_hazard, ranges_overlap, BufAccess, BufSpan};
+
+        let b1 = vk::Buffer::from_raw(1);
+        let b2 = vk::Buffer::from_raw(2);
+        let r_a: BufSpan = (b1, 0, 256);
+        let r_adj: BufSpan = (b1, 256, 256);
+        let r_ov: BufSpan = (b1, 128, 256);
+        let r_1b: BufSpan = (b1, 255, 16);
+        let r_other: BufSpan = (b2, 0, 256);
+        let r_wide: BufSpan = (b1, 0, u64::MAX);
+
+        assert!(!ranges_overlap(r_a, r_adj), "adjacent sub-ranges must not overlap");
+        assert!(!ranges_overlap(r_a, r_other), "different buffers must not overlap");
+        assert!(ranges_overlap(r_a, r_ov), "overlapping sub-ranges must alias");
+        assert!(ranges_overlap(r_a, r_1b), "1-byte overlap must alias");
+        assert!(ranges_overlap(r_a, r_wide), "WHOLE_SIZE-like span must alias");
+        assert!(!ranges_overlap((b1, 0, 0), r_a), "zero-length span has no overlap");
+
+        // RAR is never a hazard, even on identical or overlapping ranges.
+        assert!(!has_hazard(&[(r_a, BufAccess::Read)], &[r_a, r_ov], &[]));
+        // Disjoint sub-ranges on a shared zero-copy buffer never hazard.
+        assert!(!has_hazard(&[(r_adj, BufAccess::Read)], &[r_a], &[r_a]));
+        assert!(!has_hazard(&[(r_adj, BufAccess::Write)], &[r_a], &[r_a]));
+        // Different buffers at identical offsets never hazard.
+        assert!(!has_hazard(&[(r_other, BufAccess::Read)], &[], &[r_a]));
+        assert!(!has_hazard(&[(r_other, BufAccess::Write)], &[r_a], &[r_a]));
+
+        // RAW: read overlaps pending write (exact, partial, 1-byte).
+        assert!(has_hazard(&[(r_a, BufAccess::Read)], &[], &[r_a]));
+        assert!(has_hazard(&[(r_ov, BufAccess::Read)], &[], &[r_a]));
+        assert!(has_hazard(&[(r_1b, BufAccess::Read)], &[], &[r_a]));
+
+        // WAW: write overlaps pending write (exact, partial).
+        assert!(has_hazard(&[(r_a, BufAccess::Write)], &[], &[r_a]));
+        assert!(has_hazard(&[(r_ov, BufAccess::Write)], &[], &[r_a]));
+
+        // WAR: write overlaps pending read (exact, partial).
+        assert!(has_hazard(&[(r_a, BufAccess::Write)], &[r_a], &[]));
+        assert!(has_hazard(&[(r_ov, BufAccess::Write)], &[r_a], &[]));
+
+        // Multi-output kernel patterns: second buffer of quant_x8 / flag of qmm_fused_f16
+        // / binding 0 dst of scatter_set.
+        let xs: BufSpan = (b1, 512, 64);
+        let flag: BufSpan = (b1, 768, 4);
+        assert!(has_hazard(&[(xs, BufAccess::Read)], &[], &[r_a, xs]));
+        assert!(has_hazard(&[(flag, BufAccess::Read)], &[], &[r_a, flag]));
+        assert!(has_hazard(&[(r_a, BufAccess::Write), (flag, BufAccess::Write)], &[r_a], &[]));
+
+        // Default write mask covers the last binding and stays conservative > 32.
+        assert_eq!(kernels::default_write_mask(0), 0);
+        assert_eq!(kernels::default_write_mask(1), 0b1);
+        assert_eq!(kernels::default_write_mask(3), 0b100);
+        assert_eq!(kernels::default_write_mask(32), 1u32 << 31);
+        assert_eq!(kernels::default_write_mask(33), u32::MAX);
+    }
+
+    fn private_device_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[test]
+    fn vulkan_hazard_tracker_skips_barriers_for_independent_dispatches() -> crate::Result<()> {
+        use crate::backend::BackendStorage;
+
+        let _guard = private_device_lock();
+        let vd = match VulkanDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIP: vulkan init failed: {e}");
+                return Ok(());
+            }
+        };
+        let cpu = Device::Cpu;
+        let (m, n, k) = (8usize, 64usize, 64usize);
+        let xv: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let wqv: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.07).cos()).collect();
+        let wkv: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.11).sin()).collect();
+        let wvv: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.17).cos()).collect();
+
+        let x = vd.storage_from_slice(&xv)?;
+        let wq = vd.storage_from_slice(&wqv)?;
+        let wk = vd.storage_from_slice(&wkv)?;
+        let wv = vd.storage_from_slice(&wvv)?;
+        let q = vd.alloc(DType::F32, m * n)?;
+        let kk = vd.alloc(DType::F32, m * n)?;
+        let v = vd.alloc(DType::F32, m * n)?;
+
+        let sa = MatStrides { row: k, col: 1, offset: 0, batch: 0 };
+        let sb = MatStrides { row: 1, col: k, offset: 0, batch: 0 };
+
+        // Start from a clean, flushed batch with relaxed hazard tracking.
+        vd.flush()?;
+        vd.exec().set_strict_barriers(false);
+        let b_dev_before = vd.exec().barrier_count();
+        let b_global_before = kernels::barrier_count();
+
+        kernels::run_matmul(&vd, x.buf(), wq.buf(), q.buf(), (1, m, n, k), sa, sb)?;
+        kernels::run_matmul(&vd, x.buf(), wk.buf(), kk.buf(), (1, m, n, k), sa, sb)?;
+        kernels::run_matmul(&vd, x.buf(), wv.buf(), v.buf(), (1, m, n, k), sa, sb)?;
+
+        let b_dev_delta = vd.exec().barrier_count() - b_dev_before;
+        let b_global_delta = kernels::barrier_count() - b_global_before;
+        assert!(
+            b_dev_delta < 3,
+            "expected < 3 compute barriers for 3 independent Q/K/V matmuls, got {b_dev_delta}"
+        );
+        assert_eq!(b_dev_delta, 0, "fresh batch Q/K/V matmuls should need 0 compute barriers");
+        assert!(b_global_delta >= b_dev_delta, "global barrier_count() must track emitted barriers");
+
+        // A subsequent dispatch reading `q` must emit exactly one RAW barrier.
+        let q_out = vd.alloc(DType::F32, m * n)?;
+        let b_raw_before = vd.exec().barrier_count();
+        kernels::run_unary(&vd, kernels::unary_code("neg").unwrap(), q.buf(), q_out.buf(), m * n, &Layout::contiguous(m * n))?;
+        assert_eq!(vd.exec().barrier_count() - b_raw_before, 1, "RAW on q must emit 1 compute barrier");
+
+        let xr = Tensor::from_vec(xv, (m, k), &cpu)?;
+        let q_ref = xr.matmul(&Tensor::from_vec(wqv, (n, k), &cpu)?.t()?)?;
+        let k_ref = xr.matmul(&Tensor::from_vec(wkv, (n, k), &cpu)?.t()?)?;
+        let v_ref = xr.matmul(&Tensor::from_vec(wvv, (n, k), &cpu)?.t()?)?;
+        let read_t = |s: &VulkanStorage| -> crate::Result<Tensor> {
+            match s.to_cpu_storage()? {
+                crate::CpuStorage::F32(vals) => Tensor::from_vec(vals, (m, n), &cpu),
+                _ => unreachable!(),
+            }
+        };
+        close(&read_t(&q)?, &q_ref, 1e-4, "hazard q");
+        close(&read_t(&kk)?, &k_ref, 1e-4, "hazard k");
+        close(&read_t(&v)?, &v_ref, 1e-4, "hazard v");
+
+        // Compare against strict barriers on the same 3 launches.
+        vd.flush()?;
+        vd.exec().set_strict_barriers(true);
+        let b_strict_before = vd.exec().barrier_count();
+        kernels::run_matmul(&vd, x.buf(), wq.buf(), q.buf(), (1, m, n, k), sa, sb)?;
+        kernels::run_matmul(&vd, x.buf(), wk.buf(), kk.buf(), (1, m, n, k), sa, sb)?;
+        kernels::run_matmul(&vd, x.buf(), wv.buf(), v.buf(), (1, m, n, k), sa, sb)?;
+        let b_strict_delta = vd.exec().barrier_count() - b_strict_before;
+        vd.flush()?;
+        assert!(
+            b_strict_delta >= 2 && b_dev_delta < b_strict_delta,
+            "expected relaxed ({b_dev_delta}) < strict ({b_strict_delta}) >= 2"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_model_parity_relaxed_vs_strict_barriers() -> crate::Result<()> {
+        let _guard = private_device_lock();
+        let vd = match VulkanDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIP: vulkan init failed: {e}");
+                return Ok(());
+            }
+        };
+        let dev = Device::Vulkan(vd.clone());
+        let cpu = Device::Cpu;
+        let (vocab, seq, d_model, d_ff) = (32usize, 12usize, 64usize, 128usize);
+        let mk_qt = |rows: usize, cols: usize, seed: f32| -> crate::Result<crate::quantized::QTensor> {
+            let data: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i as f32) + seed) * 0.173).sin() * 0.25)
+                .collect();
+            let t = Tensor::from_vec(data, (rows, cols), &cpu)?;
+            let qt = crate::quantized::QTensor::quantize(&t, GgmlDType::Q8_0)?;
+            let raw = qt.data()?;
+            let qs = crate::quantized::QStorage::from_data(raw, &dev, GgmlDType::Q8_0)?;
+            crate::quantized::QTensor::new(qs, (rows, cols))
+        };
+        let mk_qm = |rows: usize, cols: usize, seed: f32| -> crate::Result<crate::quantized::QMatMul> {
+            crate::quantized::QMatMul::from_qtensor(mk_qt(rows, cols, seed)?)
+        };
+        let mk_v = |len: usize, seed: f32| -> crate::Result<Tensor> {
+            let data: Vec<f32> = (0..len)
+                .map(|i| 0.5 + 0.25 * (((i as f32) + seed) * 0.09).cos())
+                .collect();
+            Tensor::from_vec(data, len, &dev)
+        };
+        let embed = mk_qt(vocab, d_model, 1.0)?;
+        let rms1 = mk_v(d_model, 2.0)?;
+        let wq = mk_qm(d_model, d_model, 3.0)?;
+        let wk = mk_qm(d_model, d_model, 4.0)?;
+        let wv = mk_qm(d_model, d_model, 5.0)?;
+        let wo = mk_qm(d_model, d_model, 6.0)?;
+        let rms2 = mk_v(d_model, 7.0)?;
+        let w_gate = mk_qm(d_ff, d_model, 8.0)?;
+        let w_up = mk_qm(d_ff, d_model, 9.0)?;
+        let w_down = mk_qm(d_model, d_ff, 10.0)?;
+        let rms_out = mk_v(d_model, 11.0)?;
+        let lm_head = mk_qm(vocab, d_model, 12.0)?;
+        let ids = Tensor::new(&[1u32, 5, 3, 7, 2, 11, 4, 9, 0, 6, 8, 10], &dev)?;
+        let qmm = |qm: &crate::quantized::QMatMul, x: &Tensor| -> crate::Result<Tensor> {
+            crate::Module::forward(qm, x)
+        };
+        let softmax_last = |x: &Tensor| -> crate::Result<Tensor> {
+            let m = x.max_keepdim(crate::D::Minus1)?;
+            let e = x.broadcast_sub(&m)?.exp()?;
+            e.broadcast_div(&e.sum_keepdim(crate::D::Minus1)?)
+        };
+        let rmsnorm = |x: &Tensor, w: &Tensor| -> crate::Result<Tensor> {
+            let mean_sq = x.sqr()?.mean_keepdim(crate::D::Minus1)?;
+            let inv = (mean_sq + 1e-5)?.sqrt()?.recip()?;
+            x.broadcast_mul(&inv)?.broadcast_mul(w)
+        };
+        let run_once = |strict: bool| -> crate::Result<(Vec<f32>, usize)> {
+            vd.flush()?;
+            vd.exec().set_strict_barriers(strict);
+            let before = vd.exec().barrier_count();
+            let h = embed.embedding(&ids)?;
+            let n1 = rmsnorm(&h, &rms1)?;
+            // 3 independent projections reading n1 (tests omitted barriers on Q/K/V).
+            let q = qmm(&wq, &n1)?;
+            let k = qmm(&wk, &n1)?;
+            let v = qmm(&wv, &n1)?;
+            let scale = 1.0 / (d_model as f64).sqrt();
+            let att = (q.matmul(&k.t()?)? * scale)?;
+            let probs = softmax_last(&att)?;
+            let ctx = probs.matmul(&v)?;
+            let h = (h + qmm(&wo, &ctx)?)?;
+            let n2 = rmsnorm(&h, &rms2)?;
+            // 2 independent projections reading n2 (tests omitted barriers on gate/up).
+            let gate = qmm(&w_gate, &n2)?.silu()?;
+            let up = qmm(&w_up, &n2)?;
+            let h = (h + qmm(&w_down, &(gate * up)?)?)?;
+            let h = rmsnorm(&h, &rms_out)?;
+            let last = h.narrow(0, seq - 1, 1)?;
+            let logits = qmm(&lm_head, &last)?
+                .to_device(&cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let used = vd.exec().barrier_count() - before;
+            Ok((logits, used))
+        };
+
+        let (relaxed_logits, relaxed_barriers) = run_once(false)?;
+        let (strict_logits, strict_barriers) = run_once(true)?;
+        assert!(relaxed_logits.iter().all(|v| v.is_finite()));
+        assert!(
+            relaxed_barriers < strict_barriers,
+            "expected relaxed barriers ({relaxed_barriers}) < strict ({strict_barriers})"
+        );
+        let relaxed_bits: Vec<u32> = relaxed_logits.iter().map(|v| v.to_bits()).collect();
+        let strict_bits: Vec<u32> = strict_logits.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(relaxed_bits, strict_bits, "relaxed and strict barrier logits must match identically");
+        eprintln!(
+            "barrier parity OK on {}: relaxed={relaxed_barriers} strict={strict_barriers}",
+            vd.name()
+        );
         Ok(())
     }
 }

@@ -5,10 +5,11 @@
 //! then a compute pipeline) and cached by name.  Launches are *recorded*
 //! into one open command buffer per device and submitted lazily: the only
 //! synchronisation points are host read-backs (`to_cpu_storage`), an
-//! explicit `synchronize`, and the batch filling up.  Each dispatch is
-//! followed by a compute→compute memory barrier, so consecutive kernels see
-//! each other's writes in order; device buffers dropped while a batch is
-//! open are released only after that batch has completed.
+//! explicit `synchronize`, and the batch filling up.  Compute→compute memory
+//! barriers are hazard-tracked per `(vk::Buffer, offset, range)` sub-range so
+//! independent dispatches run without redundant barriers (`JOSHUA_VULKAN_STRICT_BARRIERS=1`
+//! restores unconditional barriers between dispatches); device buffers dropped
+//! while a batch is open are released only after that batch has completed.
 //!
 //! Native execution is on by default; `JOSHUA_VULKAN_NATIVE=0` forces every
 //! op through the CPU round-trip (a correctness reference), and
@@ -26,6 +27,7 @@ use std::collections::HashMap;
 
 static NATIVE_EXEC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FALLBACKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BARRIERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Whether native kernels run (default) or every op takes the CPU
 /// round-trip (`JOSHUA_VULKAN_NATIVE=0`).
@@ -35,6 +37,18 @@ pub fn native_enabled() -> bool {
         Ok(s) => !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off")),
         Err(_) => true,
     })
+}
+
+/// Whether unconditional compute→compute pipeline barriers are forced between
+/// dispatches (`JOSHUA_VULKAN_STRICT_BARRIERS=1`).
+pub fn strict_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("JOSHUA_VULKAN_STRICT_BARRIERS"), Ok(s) if s == "1"))
+}
+
+/// Number of compute→compute pipeline barriers emitted so far.
+pub fn barrier_count() -> usize {
+    BARRIERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn trace_enabled() -> bool {
@@ -334,6 +348,60 @@ pub enum Garbage {
     HostChunk(std::sync::Arc<super::HostImportChunk>),
 }
 
+/// Access mode of a bound storage buffer for compute barrier hazard tracking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufAccess {
+    Read,
+    Write,
+}
+
+/// A byte sub-range inside a `vk::Buffer`: `(buffer, offset, range)`.
+pub type BufSpan = (vk::Buffer, u64, u64);
+
+/// Returns `true` when two `(buffer, offset, range)` spans overlap by at least one byte.
+pub fn ranges_overlap(a: BufSpan, b: BufSpan) -> bool {
+    if a.0 != b.0 {
+        return false;
+    }
+    let a_end = a.1.saturating_add(a.2);
+    let b_end = b.1.saturating_add(b.2);
+    a.1 < b_end && b.1 < a_end
+}
+
+/// Returns `true` when `accesses` conflicts with reads or writes recorded since
+/// the last compute→compute barrier (RAW, WAW, or WAR).
+pub fn has_hazard(
+    accesses: &[(BufSpan, BufAccess)],
+    pending_reads: &[BufSpan],
+    pending_writes: &[BufSpan],
+) -> bool {
+    accesses.iter().any(|&(span, access)| match access {
+        BufAccess::Read => pending_writes.iter().any(|&w| ranges_overlap(span, w)),
+        BufAccess::Write => {
+            pending_writes.iter().any(|&w| ranges_overlap(span, w))
+                || pending_reads.iter().any(|&r| ranges_overlap(span, r))
+        }
+    })
+}
+
+/// Default write-mask: only the last binding is written (conservatively all
+/// bits when `nbuf > 32` so no binding is silently treated as read-only).
+pub(crate) fn default_write_mask(nbuf: usize) -> u32 {
+    if nbuf == 0 {
+        0
+    } else if nbuf > 32 {
+        u32::MAX
+    } else {
+        1u32 << (nbuf - 1)
+    }
+}
+
+fn push_unique(list: &mut Vec<BufSpan>, span: BufSpan) {
+    if !list.contains(&span) {
+        list.push(span);
+    }
+}
+
 /// The recording state of one device: a command buffer, its descriptor
 /// pool, the parameter ring and the buffers awaiting release.
 pub struct Exec {
@@ -353,6 +421,11 @@ pub struct Exec {
     fault_buf: vk::Buffer,
     fault_mem: vk::DeviceMemory,
     fault_map: *mut u8,
+    pending_reads: Vec<BufSpan>,
+    pending_writes: Vec<BufSpan>,
+    strict_barriers: bool,
+    #[cfg(test)]
+    barriers: usize,
     pub(super) recording: bool,
     launches: usize,
     pub(super) batch_limit: usize,
@@ -421,6 +494,11 @@ impl Exec {
             fault_buf,
             fault_mem,
             fault_map,
+            pending_reads: Vec::new(),
+            pending_writes: Vec::new(),
+            strict_barriers: strict_barriers(),
+            #[cfg(test)]
+            barriers: 0,
             recording: false,
             launches: 0,
             batch_limit: MAX_LAUNCHES,
@@ -443,6 +521,8 @@ impl Exec {
         self.recording = true;
         self.launches = 0;
         self.params_off = 0;
+        self.pending_reads.clear();
+        self.pending_writes.clear();
         Ok(())
     }
 
@@ -481,11 +561,25 @@ impl Exec {
                     .map_err(|e| Error::Msg(format!("vulkan reset_descriptor_pool failed: {e:?}")))?;
             }
         }
+        self.pending_reads.clear();
+        self.pending_writes.clear();
         Ok(std::mem::take(&mut self.garbage))
     }
 
+    #[cfg(test)]
+    pub(super) fn set_strict_barriers(&mut self, strict: bool) {
+        self.strict_barriers = strict;
+    }
+
+    #[cfg(test)]
+    pub(super) fn barrier_count(&self) -> usize {
+        self.barriers
+    }
+
     /// Record one dispatch.  `params` is written to the ring and bound last.
-    fn record(&mut self, pipe: &Pipe, bufs: &[Buf], push: &[u8], params: &[u8], groups: [u32; 3]) -> Result<bool> {
+    /// Bit `i` of `write_mask` marks `bufs[i]` as written (bindings `>= 32`
+    /// default conservatively to [`BufAccess::Write`]).
+    fn record(&mut self, pipe: &Pipe, bufs: &[Buf], write_mask: u32, push: &[u8], params: &[u8], groups: [u32; 3]) -> Result<bool> {
         self.begin()?;
         let dev = &self.device;
         // Parameter slot.
@@ -499,6 +593,19 @@ impl Exec {
         let set_layouts = [pipe.dsl];
         let set = unsafe { dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.desc_pool).set_layouts(&set_layouts)) }
             .map_err(|e| Error::Msg(format!("vulkan allocate_descriptor_sets failed: {e:?}")))?[0];
+        let accesses: Vec<(BufSpan, BufAccess)> = bufs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let span = (b.buffer, b.offset, b.bytes.max(4));
+                let access = if i >= 32 || (write_mask & (1u32 << i)) != 0 {
+                    BufAccess::Write
+                } else {
+                    BufAccess::Read
+                };
+                (span, access)
+            })
+            .collect();
         let mut infos: Vec<vk::DescriptorBufferInfo> =
             bufs.iter().map(|b| vk::DescriptorBufferInfo { buffer: b.buffer, offset: b.offset, range: b.bytes.max(4) }).collect();
         infos.push(vk::DescriptorBufferInfo { buffer: self.params_buf, offset: slot as u64, range: PARAM_SLOT as u64 });
@@ -513,26 +620,48 @@ impl Exec {
                     .buffer_info(std::slice::from_ref(bi))
             })
             .collect();
+        let need_barrier = if self.strict_barriers {
+            self.launches > 0
+        } else {
+            has_hazard(&accesses, &self.pending_reads, &self.pending_writes)
+        };
         unsafe {
             dev.update_descriptor_sets(&writes, &[]);
+            if need_barrier {
+                let barrier = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+                dev.cmd_pipeline_barrier(
+                    self.cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &barrier,
+                    &[],
+                    &[],
+                );
+            }
             dev.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
             dev.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[set], &[]);
             let mut pc = [0u8; PUSH_BYTES as usize];
             pc[..push.len()].copy_from_slice(push);
             dev.cmd_push_constants(self.cmd, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
             dev.cmd_dispatch(self.cmd, groups[0], groups[1], groups[2]);
-            let barrier = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
-            dev.cmd_pipeline_barrier(
-                self.cmd,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::DependencyFlags::empty(),
-                &barrier,
-                &[],
-                &[],
-            );
+        }
+        if need_barrier {
+            self.pending_reads.clear();
+            self.pending_writes.clear();
+            BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(test)]
+            {
+                self.barriers += 1;
+            }
+        }
+        for (span, access) in accesses {
+            match access {
+                BufAccess::Read => push_unique(&mut self.pending_reads, span),
+                BufAccess::Write => push_unique(&mut self.pending_writes, span),
+            }
         }
         self.launches += 1;
         note_native_exec();
@@ -670,7 +799,21 @@ impl VulkanDevice {
     /// or reimplementing the submission path.  Additive: nothing internal
     /// changes, and no existing caller's behaviour is affected.
     pub fn launch(&self, key: &str, src: impl FnOnce(usize) -> String, bufs: &[Buf], push: Push, ix: &[Idx], groups: [u32; 3]) -> Result<()> {
-        self.launch_spirv(key, |wg| glsl_to_spirv(&src(wg)), bufs, push, ix, groups)
+        self.launch_writes(key, src, bufs, default_write_mask(bufs.len()), push, ix, groups)
+    }
+
+    /// [`Self::launch`] with an explicit binding `write_mask` (bit `i` = `bufs[i]` is written).
+    pub(crate) fn launch_writes(
+        &self,
+        key: &str,
+        src: impl FnOnce(usize) -> String,
+        bufs: &[Buf],
+        write_mask: u32,
+        push: Push,
+        ix: &[Idx],
+        groups: [u32; 3],
+    ) -> Result<()> {
+        self.launch_spirv_writes(key, |wg| glsl_to_spirv(&src(wg)), bufs, write_mask, push, ix, groups)
     }
 
     /// [`Self::launch`] for a kernel whose `src` yields SPIR-V directly
@@ -684,6 +827,20 @@ impl VulkanDevice {
         ix: &[Idx],
         groups: [u32; 3],
     ) -> Result<()> {
+        self.launch_spirv_writes(key, src, bufs, default_write_mask(bufs.len()), push, ix, groups)
+    }
+
+    /// [`Self::launch_spirv`] with an explicit binding `write_mask`.
+    pub(crate) fn launch_spirv_writes(
+        &self,
+        key: &str,
+        src: impl FnOnce(usize) -> Result<Vec<u32>>,
+        bufs: &[Buf],
+        write_mask: u32,
+        push: Push,
+        ix: &[Idx],
+        groups: [u32; 3],
+    ) -> Result<()> {
         if groups.contains(&0) {
             return Ok(());
         }
@@ -691,14 +848,14 @@ impl VulkanDevice {
         let unit = Idx::unit();
         params.extend_from_slice(ix.first().unwrap_or(&unit).bytes());
         params.extend_from_slice(ix.get(1).unwrap_or(&unit).bytes());
-        self.launch_spirv_params(key, src, bufs, push, &params, groups)
+        self.launch_spirv_params(key, src, bufs, write_mask, push, &params, groups)
     }
 
     // Custom parameter ABI in the existing ring: no additional device buffer
     // or queue submission. All barriers and deferred frees remain shared.
     fn launch_spirv_params(
         &self, key: &str, src: impl FnOnce(usize) -> Result<Vec<u32>>,
-        bufs: &[Buf], push: Push, params: &[u8], groups: [u32; 3],
+        bufs: &[Buf], write_mask: u32, push: Push, params: &[u8], groups: [u32; 3],
     ) -> Result<()> {
         if groups.contains(&0) {
             return Ok(());
@@ -715,7 +872,7 @@ impl VulkanDevice {
         let nbuf = bufs.len() as u32;
         let pipe = self.pipeline(key, nbuf, src)?;
         let mut exec = self.exec();
-        let full = exec.record(&pipe, bufs, &push.0, params, groups)?;
+        let full = exec.record(&pipe, bufs, write_mask, &push.0, params, groups)?;
         if full {
             let garbage = exec.flush()?;
             self.free_garbage(garbage);
@@ -1029,13 +1186,15 @@ pub fn run_index_select(d: &VulkanDevice, elem8: bool, ids_i64: bool, src: Buf, 
     let push = Push::default().us(n)?.us(left)?.us(n_ids)?.us(right)?.us(dim_size)?.us(src_off)?.us(ids_off)?.i(fslot());
     let lim = d.limits();
     let key = format!("index_select_{}_{}", if ids_i64 { "i64" } else { "u32" }, if elem8 { 8 } else { 4 });
-    d.launch(&key, |wg| glsl::k_index_select(wg, elem8, ids_i64), &[src, ids, out, d.fault_buf()], push, &[], grid(n, lim.wg, 1, lim.max_groups_x))
+    // Writes out (2) and fault (3).
+    d.launch_writes(&key, |wg| glsl::k_index_select(wg, elem8, ids_i64), &[src, ids, out, d.fault_buf()], (1 << 2) | (1 << 3), push, &[], grid(n, lim.wg, 1, lim.max_groups_x))
 }
 
 pub fn run_gather(d: &VulkanDevice, src: Buf, ids: Buf, out: Buf, n: usize, ix: Idx, src_dim_stride: usize, dim_size: usize) -> Result<()> {
     let push = Push::default().us(n)?.us(src_dim_stride)?.us(dim_size)?.i(fslot());
     let lim = d.limits();
-    d.launch("gather_4", glsl::k_gather, &[src, ids, out, d.fault_buf()], push, &[ix], grid(n, lim.wg, 1, lim.max_groups_x))
+    // Writes out (2) and fault (3).
+    d.launch_writes("gather_4", glsl::k_gather, &[src, ids, out, d.fault_buf()], (1 << 2) | (1 << 3), push, &[ix], grid(n, lim.wg, 1, lim.max_groups_x))
 }
 
 /// scatter set / add: `ix` enumerates the ids space with `dim` collapsed
@@ -1045,14 +1204,16 @@ pub fn run_scatter(d: &VulkanDevice, add: bool, dst: Buf, ids: Buf, src: Buf, n:
     let push = Push::default().us(n)?.us(n_j)?.us(ids_ds)?.us(src_ds)?.us(dst_ds)?.us(dim_size)?.i(fslot());
     let lim = d.limits();
     let key = if add { "scatter_add_f32" } else { "scatter_set_4" };
-    d.launch(key, |wg| glsl::k_scatter(wg, add), &[dst, ids, src, d.fault_buf()], push, &[ix], grid(n, lim.wg, 1, lim.max_groups_x))
+    // Writes dst (0) and fault (3).
+    d.launch_writes(key, |wg| glsl::k_scatter(wg, add), &[dst, ids, src, d.fault_buf()], (1 << 0) | (1 << 3), push, &[ix], grid(n, lim.wg, 1, lim.max_groups_x))
 }
 
 pub fn run_index_add(d: &VulkanDevice, dst: Buf, ids: Buf, src: Buf, left: usize, n_ids: usize, right: usize, dim_size: usize, src_off: usize, ids_off: usize) -> Result<()> {
     let n_lr = left * right;
     let push = Push::default().us(n_lr)?.us(left)?.us(n_ids)?.us(right)?.us(dim_size)?.us(src_off)?.us(ids_off)?.i(fslot());
     let lim = d.limits();
-    d.launch("index_add_f32", glsl::k_index_add, &[dst, ids, src, d.fault_buf()], push, &[], grid(n_lr, lim.wg, 1, lim.max_groups_x))
+    // Writes dst (0) and fault (3).
+    d.launch_writes("index_add_f32", glsl::k_index_add, &[dst, ids, src, d.fault_buf()], (1 << 0) | (1 << 3), push, &[], grid(n_lr, lim.wg, 1, lim.max_groups_x))
 }
 
 // ─── Dense GEMM / GEMV ───────────────────────────────────────────────────────
@@ -1436,7 +1597,7 @@ pub fn run_qgemv_with(
             }
             let params = Push::default().us(k)?.us(n)?.us(xoff)?.i(0);
             return d.launch_spirv_params(name, |_| wgsl_to_spirv(source),
-                &[w, x, out], Push::default(), &params.0, row_grid(n, 1, lim.max_groups_x));
+                &[w, x, out], default_write_mask(3), Push::default(), &params.0, row_grid(n, 1, lim.max_groups_x));
         }
     }
     let push = Push::default().us(n)?.us(k)?.i(qtype_code(dtype)).us(dtype.block_size())?.us(dtype.type_size())?.us(xoff)?.i(0).us(m)?;
@@ -1455,7 +1616,8 @@ pub fn run_qgemv_with(
             let xs = d.alloc(crate::DType::F32, nblk)?;
             let xsum = d.alloc(crate::DType::U32, 2 * nblk)?;
             let qpush = Push::default().us(nblk)?.us(xoff)?;
-            d.launch("quant_x8", glsl::k_quant_x8, &[x, xq.buf(), xs.buf(), xsum.buf()], qpush, &[], grid(nblk, lim.wg, 1, lim.max_groups_x))?;
+            // Writes xq (1), xs (2), and xsum (3).
+            d.launch_writes("quant_x8", glsl::k_quant_x8, &[x, xq.buf(), xs.buf(), xsum.buf()], (1 << 1) | (1 << 2) | (1 << 3), qpush, &[], grid(nblk, lim.wg, 1, lim.max_groups_x))?;
             let push = Push::default().us(n)?.us(k)?.i(qtype_code(dtype)).us(dtype.block_size())?.us(dtype.type_size())?.i(0).us(m)?;
             let groups = row_grid(n.div_ceil(glsl::QGEMV_MALI_COLS), m.div_ceil(glsl::QGEMV_MALI_ROWS), lim.max_groups_x);
             let key = if hw_dot { "qgemv_mali_i8_hw" } else { "qgemv_mali_i8" };
@@ -1486,7 +1648,7 @@ pub fn run_grouped_q8(d: &VulkanDevice, x: Buf, w: Buf, out: Buf,
     let params = Push::default().us(k)?.us(n)?.us(xoff)?.us(n / groups)?;
     d.launch_spirv_params("grouped_q8_cubecl_256",
         |_| wgsl_to_spirv(include_str!("grouped_q8_cubecl.wgsl")),
-        &[w, x, out], Push::default(), &params.0, row_grid(n, 1, lim.max_groups_x))
+        &[w, x, out], default_write_mask(3), Push::default(), &params.0, row_grid(n, 1, lim.max_groups_x))
 }
 
 /// Compact precise prefill inherits the validated model's immutable device
@@ -1719,18 +1881,22 @@ pub fn run_qmm_fused(
         let flag = d.alloc(crate::DType::U32, 1)?;
         run_fill(d, 4, flag.buf(), 1, &Layout::contiguous(1), 0)?;
         let push_fb = Push(push.0.clone());
-        d.launch_spirv(
+        // Writes out (2) and flag (3).
+        d.launch_spirv_writes(
             "qmm_fused_f16",
             |_| wgsl_to_spirv(&super::wgsl::k_qmm_fused_f16()),
             &[x, w, out, flag.buf()],
+            (1 << 2) | (1 << 3),
             push,
             &[],
             groups,
         )?;
-        d.launch_spirv(
+        // Reads flag (3), writes out (2) only.
+        d.launch_spirv_writes(
             "qmm_fused_f32_cond",
             |_| wgsl_to_spirv(&super::wgsl::k_qmm_fused_f32(true)),
             &[x, w, out, flag.buf()],
+            1 << 2,
             push_fb,
             &[],
             groups,
@@ -1891,10 +2057,12 @@ pub fn run_coop_gemm_f16(
     run_fill(d, 4, flag.buf(), 1, &Layout::contiguous(1), 0)?;
     let push_fb = Push(push.0.clone());
     let key = format!("coop_gemm_f16_{}x{}x{}_sg{sg}", cfg.m_tile, cfg.n_tile, cfg.k_tile);
-    d.launch_spirv(
+    // Writes out (2) and flag (3).
+    d.launch_spirv_writes(
         &key,
         |_| Ok(super::coop_mat::build_coop_gemm_f16_f32(cfg, sg)),
         &[x, w, out, flag.buf()],
+        (1 << 2) | (1 << 3),
         push,
         &[],
         groups,
@@ -1907,10 +2075,12 @@ pub fn run_coop_gemm_f16(
             fb_groups[0], fb_groups[1], lim.max_groups_x
         )));
     }
-    d.launch_spirv(
+    // Reads flag (3), writes out (2) only.
+    d.launch_spirv_writes(
         "coop_hgemm_f32_cond_f16",
         |_| Ok(super::coop_mat::build_hgemm_f32_cond(false)),
         &[x, w, out, flag.buf()],
+        1 << 2,
         push_fb,
         &[],
         fb_groups,
@@ -1957,13 +2127,15 @@ pub fn run_coop_qmm_f16(
         "coop_qmm_f16_{dtype:?}_{}x{}x{}_sg{sg}",
         cfg.m_tile, cfg.n_tile, cfg.k_tile
     );
-    d.launch_spirv(
+    // Writes out (2) and flag (3).
+    d.launch_spirv_writes(
         &key,
         |_| {
             super::coop_mat::build_coop_qmm_f16_f32(cfg, sg, dtype)
                 .ok_or_else(|| Error::Msg(format!("vulkan coop_qmm_f16: unsupported dtype {dtype:?}")))
         },
         &[x, w, out, flag.buf()],
+        (1 << 2) | (1 << 3),
         push,
         &[],
         groups,
@@ -1977,10 +2149,12 @@ pub fn run_coop_qmm_f16(
                 fb_groups[0], fb_groups[1], lim.max_groups_x
             )));
         }
-        d.launch_spirv(
+        // Reads flag (3), writes out (2) only.
+        d.launch_spirv_writes(
             "coop_hgemm_f32_cond_bf16",
             |_| Ok(super::coop_mat::build_hgemm_f32_cond(true)),
             &[x, w, out, flag.buf()],
+            1 << 2,
             push_fb,
             &[],
             fb_groups,
@@ -1998,10 +2172,12 @@ pub fn run_coop_qmm_f16(
                 fb_groups[0], fb_groups[1], lim.max_groups_x
             )));
         }
-        d.launch_spirv(
+        // Reads flag (3), writes out (2) only.
+        d.launch_spirv_writes(
             "qmm_fused_f32_cond",
             |_| wgsl_to_spirv(&super::wgsl::k_qmm_fused_f32(true)),
             &[x, w, out, flag.buf()],
+            1 << 2,
             push_fb,
             &[],
             fb_groups,
@@ -2032,14 +2208,16 @@ pub fn run_hembed(d: &VulkanDevice, bf16: bool, w: Buf, ids: Buf, out: Buf, n_id
     let n = n_ids * k;
     let push = Push::default().us(n)?.us(k)?.i(bf16 as i32).us(ids_off)?.us(vocab)?.i(fslot()).u(w.byte_off);
     let lim = d.limits();
-    d.launch("hembed", glsl::k_hembed, &[w, ids, out, d.fault_buf()], push, &[], grid(n, lim.wg, 1, lim.max_groups_x))
+    // Writes out (2) and fault (3).
+    d.launch_writes("hembed", glsl::k_hembed, &[w, ids, out, d.fault_buf()], (1 << 2) | (1 << 3), push, &[], grid(n, lim.wg, 1, lim.max_groups_x))
 }
 
 /// Gather rows of a block-quantized `[vocab, K]` table into f32 `[n_ids, K]`.
 pub fn run_qembed(d: &VulkanDevice, dtype: crate::quantized::GgmlDType, w: Buf, ids: Buf, out: Buf, n_ids: usize, k: usize, vocab: usize, ids_off: usize) -> Result<()> {
     let push = Push::default().us(n_ids)?.us(k)?.i(qtype_code(dtype)).us(dtype.block_size())?.us(dtype.type_size())?.us(ids_off)?.us(vocab)?.i(fslot()).u(w.byte_off);
     let lim = d.limits();
-    d.launch("qembed", glsl::k_qembed, &[w, ids, out, d.fault_buf()], push, &[], row_grid(n_ids, 1, lim.max_groups_x))
+    // Writes out (2) and fault (3).
+    d.launch_writes("qembed", glsl::k_qembed, &[w, ids, out, d.fault_buf()], (1 << 2) | (1 << 3), push, &[], row_grid(n_ids, 1, lim.max_groups_x))
 }
 
 /// Type alias for the pipeline cache map.
