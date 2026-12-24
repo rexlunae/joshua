@@ -626,6 +626,32 @@ mod tests {
     }
 
     #[cfg(target_arch = "aarch64")]
+    fn uses_q8_act_fallback(dtype: GgmlDType, m: usize, n: usize) -> bool {
+        match crate::simd::simd_level() {
+            crate::simd::SimdLevel::NeonDotProd | crate::simd::SimdLevel::NeonI8mm => true,
+            crate::simd::SimdLevel::Sme => {
+                let q8_supported = matches!(
+                    dtype,
+                    GgmlDType::Q8_0
+                        | GgmlDType::Q4K
+                        | GgmlDType::Q5K
+                        | GgmlDType::Q6K
+                        | GgmlDType::Q2K
+                );
+                let tiled_sme = m >= crate::simd::TILED_GEMM_MIN_M
+                    && n >= crate::simd::TILED_GEMM_MIN_N
+                    && q8_supported
+                    && crate::simd_sme::svl_f32().is_some();
+                q8_supported
+                    && !tiled_sme
+                    && (crate::simd::neon_i8mm_available()
+                        || crate::simd::neon_dotprod_available())
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
     fn assert_q8_and_f32_parity(
         label: &str,
         (m, k, n): (usize, usize, usize),
@@ -696,10 +722,7 @@ mod tests {
         T::to_float(&blocks, &mut w);
         let level = crate::simd::simd_level();
         #[cfg(target_arch = "aarch64")]
-        if matches!(
-            level,
-            crate::simd::SimdLevel::NeonDotProd | crate::simd::SimdLevel::NeonI8mm
-        ) {
+        if uses_q8_act_fallback(dtype, m, n) {
             assert_q8_and_f32_parity(
                 &format!("{dtype:?} ({level:?})"),
                 (m, k, n),
@@ -926,10 +949,7 @@ mod tests {
                 let mut got = vec![0f32; m * n];
                 matmul_kquant::<T>((m, k, n), &lhs, &blocks, &mut got).unwrap();
                 #[cfg(target_arch = "aarch64")]
-                if matches!(
-                    crate::simd::simd_level(),
-                    crate::simd::SimdLevel::NeonDotProd | crate::simd::SimdLevel::NeonI8mm
-                ) {
+                if uses_q8_act_fallback(dtype, m, n) {
                     assert_q8_and_f32_parity(
                         &format!("{dtype:?} fused m={m} k={k} n={n}"),
                         (m, k, n),
@@ -1011,10 +1031,7 @@ mod tests {
                     matmul_kquant::<T>((m, k, n), &lhs, &blocks, &mut got).unwrap();
 
                     #[cfg(target_arch = "aarch64")]
-                    if matches!(
-                        crate::simd::simd_level(),
-                        crate::simd::SimdLevel::NeonDotProd | crate::simd::SimdLevel::NeonI8mm
-                    ) {
+                    if uses_q8_act_fallback(dtype, m, n) {
                         assert_q8_and_f32_parity(
                             &format!("{dtype:?} tiled m={m} k={k} n={n}"),
                             (m, k, n),

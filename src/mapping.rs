@@ -215,6 +215,7 @@ impl HugeSplit {
 
     /// Whole tail huge pages in the tail for an explicit `tail_page_bytes` size.
     pub fn tail_pages_for(&self, tail_page_bytes: u64) -> u64 {
+        assert!(tail_page_bytes > 0, "tail_page_bytes must be non-zero");
         self.tail_bytes / tail_page_bytes
     }
 
@@ -253,7 +254,8 @@ fn round_up(n: u64, page: u64) -> Option<u64> {
 /// Returns `None` when the two pools together cannot cover the model, which the
 /// caller turns into a clear error or a normal file-backed mapping.
 ///
-/// Pure: no I/O, no `mmap`, no root.
+/// No `mmap`, no root; on 16 KiB hosts [`default_tail_page_bytes`] reads
+/// `/proc/meminfo` (use [`plan_huge_split_with_tail`] for a strictly pure call).
 pub fn plan_huge_split(model_len: u64, avail_1gib: u64, avail_tail: u64) -> Option<HugeSplit> {
     plan_huge_split_with_tail(model_len, avail_1gib, avail_tail, default_tail_page_bytes())
 }

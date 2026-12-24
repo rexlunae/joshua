@@ -480,6 +480,7 @@ enum Attention {
 }
 
 impl Attention {
+    /// Non-`None` `mask` only selects causal masking (values are not read).
     fn forward(
         &self,
         kv_cache: &mut KvCache,
@@ -513,6 +514,7 @@ struct GqaAttention {
 }
 
 impl GqaAttention {
+    /// Non-`None` `mask` only selects causal masking (values are not read).
     fn forward(
         &self,
         kv_cache: &mut KvCache,
@@ -581,6 +583,7 @@ impl KvB {
 }
 
 impl MlaAttention {
+    /// Non-`None` `mask` only selects causal masking (values are not read).
     fn forward(
         &self,
         kv_cache: &mut KvCache,

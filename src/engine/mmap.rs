@@ -27,8 +27,8 @@ pub enum PageSize {
     Default,
     /// 2 MiB "large" pages (`MAP_HUGE_2MB`).
     TwoMiB,
-    /// 32 MiB "large" pages (`MAP_HUGE_32MB`, `MAP_HUGE_SHIFT = 25`), the
-    /// standard PMD huge-page size on 16 KiB `aarch64` Linux (Apple Silicon).
+    /// 32 MiB "large" pages (`MAP_HUGE_32MB`: selector `25`, `MAP_HUGE_SHIFT = 26`),
+    /// the standard PMD huge-page size on 16 KiB `aarch64` Linux (Apple Silicon).
     ThirtyTwoMiB,
     /// 1 GiB "huge" pages (`MAP_HUGE_1GB`); needs 1 GiB pages preallocated.
     OneGiB,

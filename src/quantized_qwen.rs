@@ -803,6 +803,7 @@ impl Attention {
         })
     }
 
+    /// Non-`None` `mask` only selects causal masking (unless overridden by QSA).
     fn forward(
         &self,
         state: &mut LayerState,

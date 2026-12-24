@@ -1528,6 +1528,16 @@ pub fn run_qgemv_with(
 ) -> Result<()> {
     let lim = d.limits();
     if kernel == Qgemv::AppleAgx {
+        if matches!(
+            dtype,
+            crate::quantized::GgmlDType::F32
+                | crate::quantized::GgmlDType::F16
+                | crate::quantized::GgmlDType::BF16
+        ) {
+            return Err(Error::Msg(format!(
+                "vulkan AppleAgx GEMV: unsupported non-block dtype {dtype:?}"
+            )));
+        }
         if !lim.subgroup_arithmetic {
             return Err(Error::Msg("vulkan AppleAgx GEMV requires compute subgroup arithmetic".into()));
         }
@@ -1848,10 +1858,13 @@ pub fn run_qmm_fused(
     let output_bytes = output_elems
         .checked_mul(4)
         .ok_or_else(|| Error::Msg("vulkan qmm_fused: output buffer size overflow".into()))?;
-    if weight_bytes > u32::MAX as usize
+    let weight_bytes_aligned = weight_bytes
+        .checked_next_multiple_of(4)
+        .ok_or_else(|| Error::Msg("vulkan qmm_fused: weight buffer size overflow".into()))?;
+    if weight_bytes_aligned > u32::MAX as usize
         || input_elems > u32::MAX as usize
         || output_elems > u32::MAX as usize
-        || weight_bytes as u64 > w.bytes
+        || weight_bytes_aligned as u64 > w.bytes
         || input_bytes as u64 > x.bytes
         || output_bytes as u64 > out.bytes
     {
@@ -1985,10 +1998,13 @@ fn validate_and_push_coop(
     let output_bytes = output_elems
         .checked_mul(4)
         .ok_or_else(|| Error::Msg(format!("vulkan {label}: output buffer size overflow")))?;
-    if weight_bytes > u32::MAX as usize
+    let weight_bytes_aligned = weight_bytes
+        .checked_next_multiple_of(4)
+        .ok_or_else(|| Error::Msg(format!("vulkan {label}: weight buffer size overflow")))?;
+    if weight_bytes_aligned > u32::MAX as usize
         || input_elems > u32::MAX as usize
         || output_elems > u32::MAX as usize
-        || weight_bytes as u64 > w.bytes
+        || weight_bytes_aligned as u64 > w.bytes
         || input_bytes as u64 > x.bytes
         || output_bytes as u64 > out.bytes
     {

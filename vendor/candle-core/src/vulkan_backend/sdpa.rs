@@ -943,13 +943,16 @@ mod tests {
         let first_caps = scratch.as_ref().expect("split scratch allocated").caps();
         let first_ptr = scratch.as_ref().unwrap().ml.buffer;
 
+        // Same n_splits bucket (513 -> 514) must reuse the exact scratch buffer.
+        let _ = run_sdpa_decode(&dev, &q, 0, &k, 0, &v, 0, &mut scratch, n_head, n_kv, 514, cap, dk, dv, scale)?;
+        let reuse_caps = scratch.as_ref().unwrap().caps();
+        let reuse_ptr = scratch.as_ref().unwrap().ml.buffer;
+        assert_eq!(reuse_caps, first_caps, "513 -> 514 should keep the same split capacity");
+        assert_eq!(reuse_ptr, first_ptr, "scratch buffer should be reused");
+
         let _ = run_sdpa_decode(&dev, &q, 0, &k, 0, &v, 0, &mut scratch, n_head, n_kv, 1024, cap, dk, dv, scale)?;
-        let second_caps = scratch.as_ref().unwrap().caps();
-        let second_ptr = scratch.as_ref().unwrap().ml.buffer;
-        assert!(second_caps.0 >= first_caps.0 && second_caps.1 >= first_caps.1);
-        if second_caps == first_caps {
-            assert_eq!(second_ptr, first_ptr, "scratch buffer should be reused");
-        }
+        let grown_caps = scratch.as_ref().unwrap().caps();
+        assert!(grown_caps.0 >= first_caps.0 && grown_caps.1 >= first_caps.1);
         Ok(())
     }
 

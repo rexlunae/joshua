@@ -1409,9 +1409,10 @@ pub(crate) unsafe fn quantize_row_q8_0_neon(x: &[f32], out: &mut [ActQ8_0]) {
 }
 
 /// ARMv9 SME prefill dispatch: executes `fmopa` tiles strictly inside
-/// [`crate::simd_sme::fmopa_tile_f32`], falling back to exact F32
-/// [`try_matmul_fused_neon`] if SME is unavailable, if `TPIDR2_EL0 != 0`,
-/// or for decode/narrow shapes (`m < 16 || n < 32`).
+/// [`crate::simd_sme::fmopa_tile_f32`], delegating decode/narrow shapes
+/// (`m < 16 || n < 32`) and `TPIDR2_EL0 != 0` / unsupported-tile fallbacks to
+/// [`try_matmul_fused_neon_i8mm`] → [`try_matmul_fused_neon_dotprod`] →
+/// [`try_matmul_fused_neon`].
 #[cfg(target_arch = "aarch64")]
 pub fn try_matmul_fused_sme(
     dtype: GgmlDType,
@@ -1425,6 +1426,16 @@ pub fn try_matmul_fused_sme(
         if try_tiled_sme(dtype, (m, k, n), lhs, block_bytes, dst, parallel) {
             return true;
         }
+    }
+    if crate::simd::neon_i8mm_available()
+        && try_matmul_fused_neon_i8mm(dtype, (m, k, n), lhs, block_bytes, dst, parallel)
+    {
+        return true;
+    }
+    if crate::simd::neon_dotprod_available()
+        && try_matmul_fused_neon_dotprod(dtype, (m, k, n), lhs, block_bytes, dst, parallel)
+    {
+        return true;
     }
     try_matmul_fused_neon(dtype, (m, k, n), lhs, block_bytes, dst, parallel)
 }
@@ -1456,6 +1467,9 @@ fn try_tiled_sme(
                 std::slice::from_raw_parts(block_bytes.as_ptr() as *const $B, n * bpr)
             };
             let k_step = (crate::simd::TILED_GEMM_K_PANEL / $QK) * $QK;
+            if k_step == 0 {
+                return false;
+            }
             let dst_ptr = crate::simd::DstPtr::new(dst);
             let aborted = AtomicBool::new(false);
             crate::simd::for_each_panel(n, svl, parallel, |n0, nr| {
@@ -4325,7 +4339,7 @@ mod tests {
             GgmlDType::Q6K,
             GgmlDType::Q2K,
         ];
-        for (m, k, n) in [(1, 256, 7), (3, 512, 13), (17, 512, 33)] {
+        for (m, k, n) in [(1, 256, 7), (3, 512, 13), (17, 512, 33), (35, 512, 33)] {
             let lhs: Vec<f32> = (0..m * k)
                 .map(|i| (((i * 40503) % 1000) as f32 / 100.0) - 5.0)
                 .collect();
@@ -4372,9 +4386,24 @@ mod tests {
                 if crate::simd::sme_available() {
                     let mut got = vec![0f32; m * n];
                     assert!(try_matmul_fused_sme(dtype, (m, k, n), &lhs, &bytes, &mut got, true));
-                    for idx in 0..m * n {
-                        let ftol = 1e-4 * f32_ref[idx].abs().max(1.0);
-                        assert!((got[idx] - f32_ref[idx]).abs() <= ftol, "sme {dtype:?} {idx}");
+                    let tiled_sme = m >= crate::simd::TILED_GEMM_MIN_M
+                        && n >= crate::simd::TILED_GEMM_MIN_N
+                        && crate::simd_sme::svl_f32().is_some();
+                    if !tiled_sme
+                        && (crate::simd::neon_i8mm_available()
+                            || crate::simd::neon_dotprod_available())
+                    {
+                        for idx in 0..m * n {
+                            let qtol = 1e-5 * q8_ref[idx].abs().max(1.0);
+                            assert!((got[idx] - q8_ref[idx]).abs() <= qtol, "sme->q8 {dtype:?} m={m} {idx}");
+                            let ftol = 2e-3 * f32_mag[idx].max(f32_ref[idx].abs()).max(1.0);
+                            assert!((got[idx] - f32_ref[idx]).abs() <= ftol, "sme->q8 f32 {dtype:?} m={m} {idx}");
+                        }
+                    } else {
+                        for idx in 0..m * n {
+                            let ftol = 1e-4 * f32_ref[idx].abs().max(1.0);
+                            assert!((got[idx] - f32_ref[idx]).abs() <= ftol, "sme {dtype:?} m={m} {idx}");
+                        }
                     }
                 }
             }

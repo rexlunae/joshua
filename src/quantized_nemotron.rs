@@ -731,6 +731,7 @@ impl AttentionBlock {
         })
     }
 
+    /// Non-`None` `mask` only selects causal masking (values are not read).
     fn forward(
         &self,
         kv: &mut KvCache,

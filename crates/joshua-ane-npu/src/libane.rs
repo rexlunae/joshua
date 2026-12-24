@@ -186,6 +186,13 @@ impl AneNetwork {
         dev_id: i32,
         tile_shift: Option<u32>,
     ) -> Result<Self, String> {
+        #[cfg(unix)]
+        let cpath = {
+            use std::os::unix::ffi::OsStrExt;
+            CString::new(anec_path.as_os_str().as_bytes())
+                .map_err(|_| "anec_path contains a NUL byte".to_string())?
+        };
+        #[cfg(not(unix))]
         let cpath = CString::new(anec_path.to_string_lossy().as_bytes())
             .map_err(|_| "anec_path contains a NUL byte".to_string())?;
 

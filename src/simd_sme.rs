@@ -83,6 +83,8 @@ pub(crate) unsafe fn fmopa_tile_f32(
         "mrs {tmp}, tpidr2_el0",
         "cbnz {tmp}, 2f",
         // Save full 128-bit q8..q15 before smstart zeroes z0..z31.
+        // Predicate registers p0..p15 and ffr are caller-saved under standard AAPCS64
+        // and architecturally zeroed by smstart/smstop, so they need no save/restore.
         "sub sp, sp, #128",
         "stp q8, q9, [sp, #0]",
         "stp q10, q11, [sp, #32]",

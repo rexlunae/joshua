@@ -379,6 +379,7 @@ fn select_coop_mat(props: &[vk::CooperativeMatrixPropertiesKHR<'_>]) -> Option<C
             && p.b_type == vk::ComponentTypeKHR::FLOAT16
             && p.c_type == vk::ComponentTypeKHR::FLOAT32
             && p.result_type == vk::ComponentTypeKHR::FLOAT32
+            && p.saturating_accumulation == vk::FALSE
     };
     let is_pow2_tile = |v: u32| matches!(v, 8 | 16 | 32);
     props
@@ -444,22 +445,27 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
     let has_ext = |ext_name: &std::ffi::CStr| {
         device_exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == ext_name))
     };
+    let is_discrete = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
+    let has_vk11 = api_version >= vk::API_VERSION_1_1;
     let int_dot_ext = has_ext(ash::khr::shader_integer_dot_product::NAME);
-    let has_ext_mem_host = has_ext(ash::ext::external_memory_host::NAME);
+    // Gate VK_EXT_external_memory_host on Vulkan 1.1+ (for get_physical_device_properties2)
+    // and non-discrete GPUs so ReBAR discrete adapters never attempt automatic zero-copy import.
+    let has_ext_mem_host = has_vk11 && !is_discrete && has_ext(ash::ext::external_memory_host::NAME);
     let coop_mat_ext = has_ext(ash::khr::cooperative_matrix::NAME);
 
     // Query subgroup properties (Vulkan 1.1 core) and optional host-memory import alignment.
     let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
     let mut ext_mem_host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
-    {
+    if has_vk11 {
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup_props);
         if has_ext_mem_host {
             p2 = p2.push_next(&mut ext_mem_host_props);
         }
         unsafe { instance.get_physical_device_properties2(physical, &mut p2) };
     }
-    let subgroup_size = subgroup_props.subgroup_size;
-    let subgroup_arithmetic = subgroup_props.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
+    let subgroup_size = if has_vk11 { subgroup_props.subgroup_size } else { 0 };
+    let subgroup_arithmetic = has_vk11
+        && subgroup_props.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
         && subgroup_props.supported_operations.contains(vk::SubgroupFeatureFlags::ARITHMETIC);
     let host_memory_import_align = if has_ext_mem_host {
         let a = ext_mem_host_props.min_imported_host_pointer_alignment;
@@ -592,7 +598,7 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
     };
     let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
     let (mem_type, host_unified) = match pick(hv | vk::MemoryPropertyFlags::DEVICE_LOCAL) {
-        Some(i) => (i, true),
+        Some(i) => (i, !is_discrete),
         None => match pick(hv) {
             Some(i) => (i, false),
             None => {
@@ -906,8 +912,8 @@ impl VulkanDevice {
         let hv = vk::MemoryPropertyFlags::HOST_VISIBLE;
         let hc = vk::MemoryPropertyFlags::HOST_COHERENT;
         find(dl | hv | hc)
-            .or_else(|| find(dl | hv))
             .or_else(|| find(hv | hc))
+            .or_else(|| find(dl | hv))
             .or_else(|| find(hv))
             .or_else(|| (0..types.len()).find(|&i| (type_bits & (1 << i)) != 0).map(|i| i as u32))
     }
@@ -2032,11 +2038,6 @@ impl QVulkanStorage {
         }
         let lim = device.limits();
         let off_align = lim.min_storage_offset_align.max(1);
-        if dtype == GgmlDType::F32 && !(byte_offset as u64).is_multiple_of(off_align) {
-            return Err(Error::Msg(format!(
-                "vulkan host import: F32 offset {byte_offset} is not aligned to {off_align}"
-            )));
-        }
         let t_start = byte_offset as u64;
         let t_end = t_start
             .checked_add(bytes as u64)
@@ -2070,6 +2071,11 @@ impl QVulkanStorage {
         let w_byte_off_u64 = off_in_chunk - desc_offset;
         let w_byte_off = u32::try_from(w_byte_off_u64)
             .map_err(|_| Error::Msg("vulkan host import: sub-alignment offset overflow".into()))?;
+        if dtype == GgmlDType::F32 && w_byte_off != 0 {
+            return Err(Error::Msg(format!(
+                "vulkan host import: F32 offset {byte_offset} (sub-alignment {w_byte_off}) is not aligned to {off_align}"
+            )));
+        }
         let desc_bytes = align_up(w_byte_off_u64 + bytes as u64, 4);
         if desc_offset + desc_bytes > chunk_len || desc_bytes > lim.max_storage_range {
             return Err(Error::Msg(format!(
@@ -2297,6 +2303,35 @@ mod tests {
             .clone()
     }
 
+    /// Probe enumerated Vulkan adapters to find one matching `predicate`,
+    /// skipping non-compute adapters without panicking.
+    fn find_vulkan_device(
+        qgemv: Option<kernels::Qgemv>,
+        predicate: impl Fn(&VulkanDevice) -> bool,
+    ) -> Option<VulkanDevice> {
+        for gpu_id in 0.. {
+            let vd = match qgemv {
+                Some(k) => VulkanDevice::new_with_qgemv(gpu_id, k),
+                None => VulkanDevice::new(gpu_id),
+            };
+            match vd {
+                Ok(d) if predicate(&d) => return Some(d),
+                Ok(_) => continue,
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("out of range") || msg.contains("no physical device") {
+                        break;
+                    }
+                    if msg.contains("no compute queue") {
+                        continue;
+                    }
+                    eprintln!("skipping vulkan gpu_id {gpu_id}: {msg}");
+                }
+            }
+        }
+        None
+    }
+
     fn close(a: &Tensor, b: &Tensor, tol: f32, what: &str) {
         let a: Vec<f32> = a.to_device(&Device::Cpu).unwrap().flatten_all().unwrap().to_vec1().unwrap();
         let b: Vec<f32> = b.flatten_all().unwrap().to_vec1().unwrap();
@@ -2375,6 +2410,7 @@ mod tests {
             let dev_i = match Device::new_vulkan(gpu_id) {
                 Ok(d) => d,
                 Err(e) if format!("{e}").contains("out of range") => break,
+                Err(e) if format!("{e}").contains("no compute queue") => continue,
                 Err(e) => panic!("vulkan gpu_id {gpu_id} failed to initialize: {e}"),
             };
             let vdi = dev_i.as_vulkan_device().unwrap();
@@ -2488,8 +2524,9 @@ mod tests {
         let whole = Buf::whole(storage.buffer, storage.capacity_bytes as u64);
         assert_eq!((whole.offset, whole.bytes, whole.byte_off), (0, storage.capacity_bytes as u64, 0));
 
-        let slice = Buf { buffer: storage.buffer, offset: align, bytes: 16, byte_off: 4 };
-        assert_eq!(slice.byte_off, 4);
+        // `run_fill` ignores `byte_off`; keep it 0 so this test focuses on descriptor `offset`.
+        let slice = Buf { buffer: storage.buffer, offset: align, bytes: 16, byte_off: 0 };
+        assert_eq!(slice.byte_off, 0);
         let fill_bits = 42.5f32.to_bits() as u64;
         kernels::run_fill(vd, 4, slice, 4, &Layout::contiguous(4), fill_bits)?;
         let raw = storage.get_bytes(storage.capacity_bytes)?;
@@ -3070,12 +3107,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn vulkan_zero_copy_host_mapping_parity_and_subalignment() -> crate::Result<()> {
-        let Some(dev) = device() else { return Ok(()) };
-        let vd = dev.as_vulkan_device().unwrap();
-        if !vd.supports_host_memory_import() {
-            eprintln!("skipping zero-copy test: VK_EXT_external_memory_host unavailable");
+        let Some(vd_val) = find_vulkan_device(None, |d| d.supports_host_memory_import()) else {
+            eprintln!("skipping zero-copy test: no Vulkan adapter with VK_EXT_external_memory_host");
             return Ok(());
-        }
+        };
+        let dev = Device::Vulkan(vd_val);
+        let vd = dev.as_vulkan_device().unwrap();
+        eprintln!("running vulkan_zero_copy_host_mapping_parity_and_subalignment on gpu_id={} ({})", vd.gpu_id, vd.name());
         assert!(zero_copy_enabled());
 
         let cpu = Device::Cpu;
@@ -3179,11 +3217,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn vulkan_zero_copy_tail_exceeding_mmap_declines_cleanly() -> crate::Result<()> {
-        let Some(dev) = device() else { return Ok(()) };
-        let vd = dev.as_vulkan_device().unwrap();
-        if !vd.supports_host_memory_import() {
+        let Some(vd_val) = find_vulkan_device(None, |d| d.supports_host_memory_import()) else {
+            eprintln!("skipping zero-copy tail test: no Vulkan adapter with VK_EXT_external_memory_host");
             return Ok(());
-        }
+        };
+        let vd = &vd_val;
+        eprintln!("running vulkan_zero_copy_tail_exceeding_mmap_declines_cleanly on gpu_id={} ({})", vd.gpu_id, vd.name());
         let align = vd.min_imported_host_pointer_alignment().unwrap().max(page_size() as u64) as usize;
         // Allocate two full aligned pages so the underlying memory exists,
         // while claiming map_len ends 100 bytes into the second page.
@@ -3222,10 +3261,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn vulkan_zero_copy_drop_in_flight_keeps_chunk_alive() -> crate::Result<()> {
-        let vk = VulkanDevice::new(0)?;
-        if !vk.supports_host_memory_import() {
+        let Some(vk) = find_vulkan_device(None, |d| d.supports_host_memory_import()) else {
+            eprintln!("skipping zero-copy drop test: no Vulkan adapter with VK_EXT_external_memory_host");
             return Ok(());
-        }
+        };
+        eprintln!("running vulkan_zero_copy_drop_in_flight_keeps_chunk_alive on gpu_id={} ({})", vk.gpu_id, vk.name());
         let dev = Device::Vulkan(vk.clone());
         let cpu = Device::Cpu;
         let (n, k) = (12usize, 512usize);
@@ -3276,11 +3316,11 @@ mod tests {
 
     #[test]
     fn qgemv_selects_apple_agx_for_vendor_0x106b() {
-        assert_eq!(
-            kernels::Qgemv::for_adapter(0x106B, 0, false, true),
-            kernels::Qgemv::AppleAgx
-        );
         if std::env::var_os("JOSHUA_VULKAN_QGEMV").is_none() {
+            assert_eq!(
+                kernels::Qgemv::for_adapter(0x106B, 0, false, true),
+                kernels::Qgemv::AppleAgx
+            );
             assert_eq!(
                 kernels::Qgemv::for_adapter(0x106B, 0, false, false),
                 kernels::Qgemv::Generic
@@ -3326,17 +3366,10 @@ mod tests {
         use crate::quantized::iq2xxs::{BlockIq2Xxs, QK_IQ2_XXS};
         use crate::quantized::QTensor;
 
-        let vd = match VulkanDevice::new_with_qgemv(0, kernels::Qgemv::AppleAgx) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("SKIP: vulkan init failed: {e}");
-                return Ok(());
-            }
-        };
-        if !vd.limits().subgroup_arithmetic {
-            eprintln!("SKIP: device {} lacks subgroup arithmetic", vd.name());
+        let Some(vd) = find_vulkan_device(Some(kernels::Qgemv::AppleAgx), |d| d.limits().subgroup_arithmetic) else {
+            eprintln!("SKIP: no Vulkan adapter with subgroup arithmetic");
             return Ok(());
-        }
+        };
         let cpu = Device::Cpu;
         let all_dtypes = [
             GgmlDType::Q4_0,
@@ -3451,17 +3484,10 @@ mod tests {
         use crate::backend::{BackendDevice, BackendStorage};
         use crate::quantized::QTensor;
 
-        let vd = match VulkanDevice::new_with_qgemv(0, kernels::Qgemv::AppleAgx) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("SKIP: vulkan init failed: {e}");
-                return Ok(());
-            }
-        };
-        if !vd.limits().subgroup_arithmetic {
-            eprintln!("SKIP: device {} lacks subgroup arithmetic", vd.name());
+        let Some(vd) = find_vulkan_device(Some(kernels::Qgemv::AppleAgx), |d| d.limits().subgroup_arithmetic) else {
+            eprintln!("SKIP: no Vulkan adapter with subgroup arithmetic");
             return Ok(());
-        }
+        };
         let cpu = Device::Cpu;
         let (m, n, k) = (5usize, 33usize, 512usize);
         let x_all = Tensor::arange(0f32, ((m + 1) * k) as f32, &cpu)?
@@ -3532,12 +3558,9 @@ mod tests {
         use crate::quantized::{QMatMul, QStorage, QTensor};
         use crate::Module;
 
-        let vd = match VulkanDevice::new(0) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("SKIP: vulkan init failed: {e}");
-                return Ok(());
-            }
+        let Some(vd) = find_vulkan_device(None, |_| true) else {
+            eprintln!("SKIP: no Vulkan compute adapter");
+            return Ok(());
         };
         let cpu = Device::Cpu;
         let dtypes = [
@@ -3668,17 +3691,10 @@ mod tests {
         use crate::quantized::iq2xxs::{BlockIq2Xxs, QK_IQ2_XXS};
         use crate::quantized::{QStorage, QTensor};
 
-        let vd = match VulkanDevice::new(0) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("SKIP: vulkan init failed: {e}");
-                return Ok(());
-            }
-        };
-        if !vd.limits().shader_float16 {
-            eprintln!("SKIP: device {} lacks shader_float16", vd.name());
+        let Some(vd) = find_vulkan_device(None, |d| d.limits().shader_float16) else {
+            eprintln!("SKIP: no Vulkan adapter with shader_float16");
             return Ok(());
-        }
+        };
         let cpu = Device::Cpu;
         let dtypes = [
             GgmlDType::Q4_0,
@@ -4023,17 +4039,11 @@ mod tests {
         use crate::backend::{BackendDevice, BackendStorage};
         use crate::quantized::{QStorage, QTensor};
 
-        let vd = match VulkanDevice::new(0) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("SKIP: vulkan init failed: {e}");
-                return Ok(());
-            }
-        };
-        let Some(cfg) = vd.coop_mat() else {
-            eprintln!("SKIP: device {} lacks VK_KHR_cooperative_matrix", vd.name());
+        let Some(vd) = find_vulkan_device(None, |d| d.coop_mat().is_some()) else {
+            eprintln!("SKIP: no Vulkan adapter with VK_KHR_cooperative_matrix");
             return Ok(());
         };
+        let cfg = vd.coop_mat().unwrap();
         let cpu = Device::Cpu;
         let dtypes = [
             GgmlDType::F16,
@@ -4152,15 +4162,8 @@ mod tests {
         use crate::backend::{BackendDevice, BackendStorage};
         use crate::quantized::{QStorage, QTensor};
 
-        let vd = match VulkanDevice::new(0) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("SKIP: vulkan init failed: {e}");
-                return Ok(());
-            }
-        };
-        if vd.coop_mat().is_none() {
-            eprintln!("SKIP: device {} lacks VK_KHR_cooperative_matrix", vd.name());
+        let Some(vd) = find_vulkan_device(None, |d| d.coop_mat().is_some()) else {
+            eprintln!("SKIP: no Vulkan adapter with VK_KHR_cooperative_matrix");
             return Ok(());
         };
         let cpu = Device::Cpu;
@@ -4308,12 +4311,9 @@ mod tests {
         use crate::backend::BackendStorage;
 
         let _guard = private_device_lock();
-        let vd = match VulkanDevice::new(0) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("SKIP: vulkan init failed: {e}");
-                return Ok(());
-            }
+        let Some(vd) = find_vulkan_device(None, |_| true) else {
+            eprintln!("SKIP: no Vulkan compute adapter");
+            return Ok(());
         };
         let cpu = Device::Cpu;
         let (m, n, k) = (8usize, 64usize, 64usize);
@@ -4355,8 +4355,10 @@ mod tests {
         // A subsequent dispatch reading `q` must emit exactly one RAW barrier.
         let q_out = vd.alloc(DType::F32, m * n)?;
         let b_raw_before = vd.exec().barrier_count();
+        let b_raw_global_before = kernels::barrier_count();
         kernels::run_unary(&vd, kernels::unary_code("neg").unwrap(), q.buf(), q_out.buf(), m * n, &Layout::contiguous(m * n))?;
         assert_eq!(vd.exec().barrier_count() - b_raw_before, 1, "RAW on q must emit 1 compute barrier");
+        assert!(kernels::barrier_count() - b_raw_global_before >= 1, "global barrier_count() must increment on RAW barrier");
 
         let xr = Tensor::from_vec(xv, (m, k), &cpu)?;
         let q_ref = xr.matmul(&Tensor::from_vec(wqv, (n, k), &cpu)?.t()?)?;
@@ -4391,12 +4393,9 @@ mod tests {
     #[test]
     fn vulkan_model_parity_relaxed_vs_strict_barriers() -> crate::Result<()> {
         let _guard = private_device_lock();
-        let vd = match VulkanDevice::new(0) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("SKIP: vulkan init failed: {e}");
-                return Ok(());
-            }
+        let Some(vd) = find_vulkan_device(None, |_| true) else {
+            eprintln!("SKIP: no Vulkan compute adapter");
+            return Ok(());
         };
         let dev = Device::Vulkan(vd.clone());
         let cpu = Device::Cpu;

@@ -86,7 +86,15 @@ impl crate::raw_block::RawBlock for BlockIq2Xxs {
                 Some(matmul_row_neon_dotprod)
             }
             #[cfg(target_arch = "aarch64")]
-            crate::simd::SimdLevel::Neon | crate::simd::SimdLevel::Sme => Some(matmul_row_neon),
+            crate::simd::SimdLevel::Neon => Some(matmul_row_neon),
+            #[cfg(target_arch = "aarch64")]
+            crate::simd::SimdLevel::Sme => {
+                if crate::simd::neon_dotprod_available() {
+                    Some(matmul_row_neon_dotprod)
+                } else {
+                    Some(matmul_row_neon)
+                }
+            }
             _ => None,
         }
     }
@@ -523,7 +531,9 @@ mod tests {
         if matches!(
             crate::simd::simd_level(),
             crate::simd::SimdLevel::NeonDotProd | crate::simd::SimdLevel::NeonI8mm
-        ) {
+        ) || (crate::simd::simd_level() == crate::simd::SimdLevel::Sme
+            && crate::simd::neon_dotprod_available())
+        {
             assert_q8_and_f32_parity("iq2xxs matmul_matches_naive_f32", (m, k, n), &lhs, &w, &dst);
             return;
         }
@@ -654,7 +664,8 @@ mod tests {
         let int8_dispatched = matches!(
             crate::simd::simd_level(),
             crate::simd::SimdLevel::NeonDotProd | crate::simd::SimdLevel::NeonI8mm
-        );
+        ) || (crate::simd::simd_level() == crate::simd::SimdLevel::Sme
+            && crate::simd::neon_dotprod_available());
         #[cfg(not(target_arch = "aarch64"))]
         let int8_dispatched = false;
         if !int8_dispatched {
@@ -765,7 +776,9 @@ mod tests {
             if matches!(
                 crate::simd::simd_level(),
                 crate::simd::SimdLevel::NeonDotProd | crate::simd::SimdLevel::NeonI8mm
-            ) {
+            ) || (crate::simd::simd_level() == crate::simd::SimdLevel::Sme
+                && crate::simd::neon_dotprod_available())
+            {
                 assert_q8_and_f32_parity(
                     &format!("iq2xxs fused_f64 m={m} k={k} n={n}"),
                     (m, k, n),

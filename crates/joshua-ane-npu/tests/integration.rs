@@ -12,6 +12,14 @@ use joshua::npu::{InProcessBackend, NpuBackend, ShimBackend};
 /// Serialize tests that mutate `JOSHUA_ANE_LIB`.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+/// RAII guard that removes an environment variable on drop (including panics).
+struct ClearEnvOnDrop(&'static str);
+impl Drop for ClearEnvOnDrop {
+    fn drop(&mut self) {
+        std::env::remove_var(self.0);
+    }
+}
+
 fn temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -196,6 +204,7 @@ fn count_open_fds() -> Option<usize> {
 #[test]
 fn ane_plugin_in_process_and_shim_end_to_end() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env_cleanup = ClearEnvOnDrop("JOSHUA_ANE_LIB");
     let fx = fixtures();
     let dir = temp_dir("e2e");
 
@@ -324,7 +333,6 @@ fn ane_plugin_in_process_and_shim_end_to_end() {
         "direct-f32-nopos",
     );
 
-    std::env::remove_var("JOSHUA_ANE_LIB");
     fs::remove_dir_all(&dir).ok();
     fs::remove_dir_all(&fallback_dir).ok();
     fs::remove_dir_all(&legacy_dir).ok();
@@ -334,6 +342,7 @@ fn ane_plugin_in_process_and_shim_end_to_end() {
 #[test]
 fn ane_plugin_rejects_bad_manifest_missing_lib_and_bad_pos() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env_cleanup = ClearEnvOnDrop("JOSHUA_ANE_LIB");
     let fx = fixtures();
     let dir = temp_dir("errors");
     let inproc = InProcessBackend::load(&fx.plugin_so).expect("load plugin");
@@ -451,6 +460,5 @@ fn ane_plugin_rejects_bad_manifest_missing_lib_and_bad_pos() {
         "exceeding manifest max_ctx=8 must fail"
     );
 
-    std::env::remove_var("JOSHUA_ANE_LIB");
     fs::remove_dir_all(&dir).ok();
 }
