@@ -284,13 +284,18 @@ fn iq2xxs_tables_wgsl() -> String {
 /// block-quantized GGUF formats (including `IQ2_XXS`), honoring `w_byte_off`:
 /// `C[m, n] = sum_k X[m, k] * W[n, k]`.
 ///
-/// Uses dynamic `@builtin(subgroup_size)`, `@builtin(subgroup_invocation_id)`,
-/// and `@builtin(subgroup_id)` with `subgroupAdd` (naga 27 implements these
-/// natively and rejects the `enable subgroups;` directive, wgpu#5555), so the
-/// same shader runs with zero shared-memory reduction on 32-wide
-/// AGX/NVIDIA/ANV simdgroups and 64-wide RADV wavefronts, while combining
-/// subgroups through shared memory whenever runtime `subgroup_size < team`
-/// (e.g. 16-wide Intel SIMD16 or 32-wide RADV Wave32 fallback).
+/// Uses `@builtin(local_invocation_id)` for column/lane mapping plus dynamic
+/// `@builtin(subgroup_size)`, `@builtin(subgroup_invocation_id)`, and
+/// `@builtin(subgroup_id)` with `subgroupAdd` (naga 27 implements these
+/// natively and rejects the `enable subgroups;` directive, wgpu#5555):
+/// - `sg_size == team` (e.g. 32-wide AGX/NVIDIA/ANV or 64-wide RADV): zero
+///   shared-memory traffic and zero barriers.
+/// - `sg_size < team && team % sg_size == 0`: combines per-subgroup sums
+///   through shared memory with one barrier (e.g. Intel SIMD16, RADV Wave32,
+///   or llvmpipe `sg=8`).
+/// - Otherwise (`sg_size > team` or non-divisor): safe per-lane workgroup
+///   shared-memory reduction with one barrier so columns are never dropped or
+///   double-counted if a driver picks a runtime subgroup larger than `team`.
 ///
 /// Each weight sub-block is decoded once and dotted against up to 4 activation
 /// rows in `f32`, then reduced with `subgroupAdd`.
@@ -307,25 +312,25 @@ var<push_constant> pc: PC;
 @group(0) @binding(2) var<storage, read_write> C: array<f32>;
 const WG: u32 = {wg}u;
 const RB: u32 = {rows}u;
-// Max 32 subgroups per 128-thread workgroup (covers subgroup_size >= 4);
-// untouched when runtime subgroup_size >= team (e.g. Apple AGX sg=32).
-var<workgroup> sh: array<vec4<f32>, 32>;
+// Sized to WG so the safe sg_size > team fallback can store one vec4 per lane;
+// untouched when runtime subgroup_size == team (e.g. Apple AGX sg=32).
+var<workgroup> sh: array<vec4<f32>, {wg}>;
 {unpack}
 {iq2xxs_tables}
 @compute @workgroup_size({wg}, 1, 1)
 fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(subgroup_size) sg_size: u32,
     @builtin(subgroup_invocation_id) sg_lane: u32,
     @builtin(subgroup_id) sg_id: u32,
 ) {{
+    let t = lid.x;
     let cols = pc.cols;
     let team = WG / cols;
-    let sg_per_col = max(1u, team / sg_size);
-    let col = sg_id / sg_per_col;
-    let sg_in_col = sg_id % sg_per_col;
-    let lane = sg_in_col * sg_size + sg_lane;
+    let col = t / team;
+    let lane = t % team;
     let n = i32((wid.x + wid.y * nwg.x) * cols + col);
     let m0 = i32(wid.z * RB);
     var acc = vec4<f32>(0.0);
@@ -399,22 +404,24 @@ fn main(
             }}
         }}
     }}
-    // Call subgroupAdd outside `if (n < pc.N)` so every subgroup executes uniformly.
+    // Call subgroupAdd outside all branches so every subgroup executes uniformly.
     let sum = vec4<f32>(
         subgroupAdd(acc.x),
         subgroupAdd(acc.y),
         subgroupAdd(acc.z),
         subgroupAdd(acc.w),
     );
-    if (sg_per_col == 1u) {{
-        if (sg_lane == 0u && n < pc.N) {{
+    if (sg_size == team) {{
+        if (lane == 0u && n < pc.N) {{
             for (var r = 0; r < i32(RB); r++) {{
                 if (m0 + r < pc.M) {{
                     C[pc.coff + (m0 + r) * pc.N + n] = sum[u32(r)];
                 }}
             }}
         }}
-    }} else {{
+    }} else if (sg_size < team && (team % sg_size == 0u)) {{
+        let sg_per_col = team / sg_size;
+        let sg_in_col = sg_id % sg_per_col;
         if (sg_lane == 0u) {{
             sh[col * sg_per_col + sg_in_col] = sum;
         }}
@@ -423,6 +430,23 @@ fn main(
             var total = vec4<f32>(0.0);
             let base = col * sg_per_col;
             for (var i = 0u; i < sg_per_col; i++) {{
+                total += sh[base + i];
+            }}
+            for (var r = 0; r < i32(RB); r++) {{
+                if (m0 + r < pc.M) {{
+                    C[pc.coff + (m0 + r) * pc.N + n] = total[u32(r)];
+                }}
+            }}
+        }}
+    }} else {{
+        // Safe fallback when runtime sg_size > team (or does not divide team):
+        // reduce per-lane accumulators strictly within each column's team.
+        sh[t] = acc;
+        workgroupBarrier();
+        if (lane == 0u && n < pc.N) {{
+            var total = vec4<f32>(0.0);
+            let base = col * team;
+            for (var i = 0u; i < team; i++) {{
                 total += sh[base + i];
             }}
             for (var r = 0; r < i32(RB); r++) {{

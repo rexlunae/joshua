@@ -3370,4 +3370,83 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn vulkan_qgemv_apple_agx_handles_mismatched_runtime_subgroup_sizes() -> crate::Result<()> {
+        use crate::backend::{BackendDevice, BackendStorage};
+        use crate::quantized::QTensor;
+
+        let vd = match VulkanDevice::new_with_qgemv(0, kernels::Qgemv::AppleAgx) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIP: vulkan init failed: {e}");
+                return Ok(());
+            }
+        };
+        if !vd.limits().subgroup_arithmetic {
+            eprintln!("SKIP: device {} lacks subgroup arithmetic", vd.name());
+            return Ok(());
+        }
+        let cpu = Device::Cpu;
+        let (m, n, k) = (5usize, 33usize, 512usize);
+        let x_all = Tensor::arange(0f32, ((m + 1) * k) as f32, &cpu)?
+            .affine(1.3e-3, -0.9)?
+            .cos()?;
+        let xbuf = vd.storage_from_slice(&x_all.to_vec1::<f32>()?)?;
+        let dtype = GgmlDType::Q4K;
+        let bytes = raw_bytes_for(dtype, n, k);
+        let wref = QTensor::new(
+            crate::quantized::QStorage::from_data(std::borrow::Cow::Borrowed(&bytes), &cpu, dtype)?,
+            (n, k),
+        )?
+        .dequantize(&cpu)?;
+        let mut padded = vec![0xA5u8; 34];
+        padded.extend_from_slice(&bytes);
+        let wbuf_storage = vd.storage_from_slice(&padded)?;
+        let mut wbuf = wbuf_storage.buf();
+        wbuf.byte_off = 34;
+        let want = x_all.narrow(0, k, m * k)?.reshape((m, k))?.matmul(&wref.t()?)?;
+        let lim = vd.limits();
+
+        // Force cols=2 (team=64), cols=4 (team=32), cols=8 (team=16) so every
+        // device exercises sg_size < team, sg_size == team, and sg_size > team
+        // (e.g. cols=8 forces sg_size > team on sg=32 B50 and sg=64 RADV).
+        for cols in [1u32, 2, 4, 8] {
+            let out = vd.alloc(DType::F32, m * n)?;
+            let push = kernels::Push::default()
+                .us(n)?
+                .us(k)?
+                .i(kernels::qtype_code(dtype))
+                .us(dtype.block_size())?
+                .us(dtype.type_size())?
+                .us(k)?
+                .i(0)
+                .us(m)?
+                .u(wbuf.byte_off)
+                .u(cols);
+            let groups_x = n.div_ceil(cols as usize).min(lim.max_groups_x as usize).max(1) as u32;
+            let groups_y = n.div_ceil(cols as usize).div_ceil(groups_x as usize) as u32;
+            let groups = [groups_x, groups_y, m.div_ceil(wgsl::QGEMV_AGX_ROWS) as u32];
+            vd.launch_spirv(
+                "qgemv_agx",
+                |_| kernels::wgsl_to_spirv(&wgsl::k_qgemv_agx()),
+                &[xbuf.buf(), wbuf, out.buf()],
+                push,
+                &[],
+                groups,
+            )?;
+            let got = match out.to_cpu_storage()? {
+                crate::CpuStorage::F32(v) => Tensor::from_vec(v, (m, n), &cpu)?,
+                _ => unreachable!(),
+            };
+            let what = format!("AppleAgx cols={cols} team={} sg={}", wgsl::QGEMV_AGX_WG as u32 / cols, lim.subgroup_size);
+            close(&got, &want, 1e-4, &what);
+        }
+        eprintln!(
+            "AppleAgx mismatched subgroup-size test OK on {} (sg={})",
+            vd.name(),
+            lim.subgroup_size
+        );
+        Ok(())
+    }
 }
