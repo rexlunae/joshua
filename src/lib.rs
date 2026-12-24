@@ -40,6 +40,8 @@ pub mod embedding;
 pub mod fim;
 pub mod constraints;
 pub mod conv1d;
+#[cfg(feature = "cuda")]
+pub(crate) mod cuda_argmax;
 pub mod engine;
 pub mod expert_read;
 pub mod error;
