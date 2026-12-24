@@ -36,7 +36,7 @@ Today, six concrete gaps keep Joshua far below Apple Silicon's hardware ceiling 
 - **Vulkan 1.3/1.4 fused quantized prefill & cooperative matrix:** Upgrade Vulkan instance/device negotiation cleanly to Vulkan 1.3/1.4 (with 1.2 fallback), replace full-matrix F32 scratch dequantization with fused tile-dequantizing quantized GEMM (F32 staging by default on non-Apple GPUs; FP16 + pure-Rust SPIR-V `VK_KHR_cooperative_matrix` auto-enabled on Apple AGX `0x106B` and opt-in via env vars on Kleya).
 - **Fused Vulkan SDPA / FlashAttention & hazard-tracked barriers:** Implement fused single-token split-K decode and multi-token causal tiled prefill attention (`KvCacheType::F32`) in `vulkan_backend` wired into `src/attention.rs` with explicit causal-mask signaling, plus per-buffer RAW/WAW/WAR hazard tracking in `kernels::Exec` to omit unnecessary global compute barriers (`JOSHUA_VULKAN_STRICT_BARRIERS=1` override).
 - **Modern `aarch64` CPU SIMD (`src/simd.rs`, `src/kquant_dot.rs`, `src/iq2xxs.rs`):** Add runtime-detected `NeonDotProd` (`dotprod` + `fp16`), `NeonI8mm` (`i8mm`), and `Sme` (ARMv9 `sme` F32 tiled GEMM) tiers—auto-enabled by default on capable `aarch64` CPUs (with `JOSHUA_SIMD=neon` to force exact F32 activations when bisecting).
-- **Pure-Rust `crates/joshua-ane-npu` plugin:** Implement a `cdylib` exporting `joshua_npu_init`, `joshua_npu_forward`, `joshua_npu_reset`, and `joshua_npu_free` that dynamically `dlopen`s `libane.so` (`joshuaswarren/omarchy-ane` `libane/ane.h` ABI), driven by a sidecar `.anec.json` manifest, and fully verified on Kleya via a pure-Rust mock `libane` shared library.
+- **Pure-Rust `crates/joshua-ane-npu` driver & plugin:** Implement a 100% pure-Rust `cdylib`/`rlib` speaking directly to Linux's `/dev/accel/accel*` DRM ioctl/`mmap` UAPI across **all four Apple Silicon ANE ABIs** (ABI 1 M1/H13, ABI 2 M2/H14, ABI 3 M3–M5/H15–H17, ABI 0 M6/H18) with **zero `libloading` and zero C `libane.so` dependency**, exporting `joshua_npu_init`, `joshua_npu_forward`, `joshua_npu_reset`, and `joshua_npu_free` driven by a `.anec.json` sidecar manifest, and verified on Kleya via a pure-Rust `AneTransport` mock DRM backend.
 
 ### Non-Goals
 - Reimplementing Apple's Metal API (`MTLDevice`, MSL compiler, AIR `.metallib`, `MPS`/`MPSGraph`, or `MetalFX`).
@@ -241,64 +241,32 @@ The work decomposes into **six largely independent subsystems** with narrow, exp
 
 ---
 
-### 5.6 Subsystem 6: `crates/joshua-ane-npu` — Pure-Rust `omarchy-ane` (`libane`) Plugin
+### 5.6 Subsystem 6: `crates/joshua-ane-npu` — Pure-Rust Linux DRM ANE Driver (All 4 ABIs)
 
-- **Crate layout & workspace integration:**
-  - Create `crates/joshua-ane-npu` (`crate-type = ["cdylib", "rlib"]`), added to workspace `members`. Pure Rust (`libloading`, `serde`, `serde_json`, `half`) — zero C compiler or `libane.a` needed at build time.
-- **Exact `joshuaswarren/omarchy-ane` `libane/ane.h` ABI contract (pinned verbatim from upstream `libane/ane.h`):**
-  ```rust
-  #[repr(C)]
-  pub struct AneDevInfo {
-      pub abi_major: std::os::raw::c_int,  // DRM_IOCTL_VERSION major
-      pub chip_family: u32,                // GET_CAPS chip_family (0 if unsupported)
-      pub fd: std::os::raw::c_int,         // caller owns and closes via libc::close
-  }
-  ```
-  Symbols dynamically loaded from `libane.so`:
-  - **Required:**
-    - `__ane_init(path: *const c_char, dev_id: c_int) -> *mut c_void` (returns NULL on error)
-    - `__ane_free(nn: *mut c_void)`
-    - `__ane_src_size(nn: *mut c_void, idx: u32) -> u64`
-    - `__ane_dst_size(nn: *mut c_void, idx: u32) -> u64`
-    - `__ane_send(nn: *mut c_void, from: *mut c_void, idx: u32)` *(copies the full `__ane_src_size(nn, idx)` bytes; no length parameter)*
-    - `__ane_read(nn: *mut c_void, to: *mut c_void, idx: u32)` *(copies the full `__ane_dst_size(nn, idx)` bytes; no length parameter)*
-    - `ane_exec(nn: *mut c_void) -> c_int` *(returns `0` on success, negative errno on failure)*
-  - **Optional (probed via `Library::get`; clean fallback if absent):**
-    - `ane_device_info(dev_id: c_int, info: *mut AneDevInfo) -> c_int` *(returns `0` on success, negative errno on failure; close `info.fd` if `>= 0`)*
-    - `__ane_init_shift(path: *const c_char, dev_id: c_int, tile_shift: u32) -> *mut c_void`
-    - `ane_chan_map(nn: *mut c_void, dir: c_int, idx: u32, out_ptr: *mut *mut c_void, out_bytes: *mut u64) -> c_int` *(`dir = 0` is input/src bind, `dir = 1` is output/dst bind; returns `0` on success, `-EINVAL` / `-EOPNOTSUPP` on failure; pointer stays valid for `nn`'s lifetime)*
-  - **Concurrency safety *(builder call)*:** Guard `ane_exec` calls per `dev_id` behind a global `Mutex<HashMap<i32, Arc<Mutex<()>>>>` so multiple concurrent `NpuSession` handles on the same accelerator node serialize submissions safely without kernel ring races.
-  - **Library search order:** `JOSHUA_ANE_LIB` env var → `libane.so` → `/usr/lib/libane.so` → `/usr/local/lib/libane.so`. Missing library returns a clean non-zero error from `joshua_npu_init` so Joshua falls back cleanly to CPU/Vulkan.
-- **Sidecar manifest (`<model_path>.anec.json` or direct `.anec.json` path) *(builder calls settled)*:**
-  - Relative `anec_path` is resolved relative to the **manifest file's parent directory**.
-  - Schema:
-    ```json
-    {
-      "version": 1,
-      "anec_path": "model.anec",
-      "dev_id": 0,
-      "tile_shift": null,
-      "vocab_size": 32000,
-      "max_ctx": 4096,
-      "token_input_idx": 0,
-      "token_dtype": "u32",
-      "pos_input_idx": 1,
-      "pos_dtype": "u32",
-      "logits_output_idx": 0,
-      "logits_dtype": "f16",
-      "kv_state_pairs": [
-        { "src_idx": 2, "dst_idx": 1 }
-      ]
-    }
-    ```
-  - `pos_input_idx`: `Option<u32>` (optional; when `Some`, writes a single scalar position `pos` in `pos_dtype ∈ {"u32", "i32", "f16", "f32"}`, default `"u32"`).
-  - `token_dtype`: `"u32" | "i32" | "f16" | "f32"` (single scalar token per step; when `n_tokens > 1`, steps `pos..pos + n_tokens` sequentially and returns last-token `f32` logits).
-  - `logits_dtype`: `"f16" | "f32"` (converted to `f32` via `half::f16::to_f32` when `"f16"`).
-  - `kv_state_pairs`: Each pair must satisfy `__ane_src_size(src_idx) == __ane_dst_size(dst_idx)` (checked at `init`). After each step, raw bytes copy `dst_idx -> src_idx` (via zero-copy `ane_chan_map` pointers when available, else host staging buffers). `joshua_npu_reset` zeroes every `src_idx` buffer and resets `cur_pos = 0`.
-  - **Strict size & contract validation:** At `init`, verify `__ane_src_size` / `__ane_dst_size` are `>=` required element sizes (and preallocate full-channel host buffers when `ane_chan_map` is unavailable so `__ane_send`/`__ane_read` never touch out-of-bounds memory). Enforce contiguous `pos == cur_pos` and `pos + n_tokens <= min(n_ctx, max_ctx)`.
+- **Crate layout & dependencies:**
+  - `crates/joshua-ane-npu` (`crate-type = ["cdylib", "rlib"]`), workspace member, **100% pure Rust** (`libc`, `serde`, `serde_json`, `half`, `sha2`) — **no `libloading`, no `libane.so`, no C code**.
+- **Direct Linux DRM UAPI & Transport Trait (`src/uapi.rs`, `src/drm.rs`):**
+  - Exact `#[repr(C)]` kernel UAPI structs and `_IO`/`_IOW`/`_IOWR` ioctl encodings from `omarchy-ane` (`ane/src/uapi/drm/ane_accel.h` and `ane/h18/ane_h18_res_uapi.h`), with compile-time/unit-test size & field-offset assertions.
+  - Node discovery walks `/dev/accel/accel0..63`, opens with `O_RDWR | O_CLOEXEC`, checks `DRM_IOCTL_VERSION` driver name (`"ane"` or `"ane_*"`), records `(abi_major, abi_minor)` and optional `ANE_V3_GET_CAPS` `chip_family`, and accounts for `-EBUSY` ANE nodes via `/sys/class/accel/accelN/device/uevent` so `dev_id` stays stable.
+  - Abstract all syscalls (`ioctl`, `mmap`, `munmap`, `close`) behind an internal `AneTransport` trait (`LinuxDrmTransport` in production, `MockDrmTransport` in tests) so all four ABI parsers, section builders, BO lifecycles, and ioctl sequences are verified end-to-end on Kleya without ANE hardware.
+  - Serialize submissions per `dev_id` behind a process-wide `Mutex<HashMap<i32, Arc<Mutex<()>>>>`.
+- **All Four Apple Silicon ANE ABIs:**
+  1. **ABI 3 — M3 / M4 / M5 (H15 / H16 / H17) (`src/abi3.rs`):**
+     - Safe-Rust Mach-O HWX container parser (`0xbeefface`, `cputype = 0x80`, subtypes `6`/`7`/`9`, `0x19` segments `__FVMLIB`, `__TEXT/__text`, `__KERN_0`, `__DATA`, descriptor), H15 (8-word) / H16–H17 (9-word) task-stream & register-range validator, and 4 host-section builders (`generic`, `operation`, `procedure`, `text_properties`).
+     - Submits `DRM_IOCTL_ANE_H16_LOAD`; maps zero-copy surfaces at `DRM_ANE_H16_MMAP_OFFSET(i)` with `DRM_ANE_H16_EXEC_IN_PLACE` on `abi_minor >= 1`, falling back cleanly to copy-mode `DRM_IOCTL_ANE_H16_EXEC` on `abi_minor == 0` or `mmap` failure.
+  2. **ABI 1 — M1 (H13) (`src/abi1.rs`):**
+     - Safe-Rust `.anec` header parser (`size`, `td_size`, `td_count`, `tsk_size`, `krn_size`, `src_count`, `dst_count`, `tiles[32]`, `nchw[32][6]`) and H13 task-stream role-to-channel binder (10/11-word task headers, register records `0x13800`/`0x13804`/`0x17800`, channels `>= 4` sorted ascending).
+     - Allocates and maps DRM GEM BOs via `DRM_IOCTL_ANE_BO_INIT` + `mmap`, initializes `btsp` + command channel (`set_nid`), executes via `DRM_IOCTL_ANE_SUBMIT` (with `DRM_IOCTL_ANE_BO_FREE` + `munmap` on drop).
+  3. **ABI 2 — M2 (H14 / T6021) (`src/abi2.rs`):**
+     - Safe-Rust H14 `.anec` parser, task splitter (`split_h14_tasks`), BAR-ref tag derivation (extents + legacy + `0x40` scratch merge), 6-section firmware builder (`GENERIC`, `KERNEL`, `DESCRIPTOR`, `OPERATION`, `PROCEDURE`, `TDPROP`), and pure-Rust `sha2::Sha256` program digest for `DRM_IOCTL_ANE_PROG_LOOKUP`.
+     - Allocates BOs with +16 KiB DART guard page (`ane_m2_bo_size`), executes `DRM_IOCTL_ANE_PROG_LOAD` → `DRM_IOCTL_ANE_PROC_CREATE` → `DRM_IOCTL_ANE_EXEC`, and releases programs on drop via `DRM_IOCTL_ANE_PROG_RELEASE` with process-wide `(fd, prog_id)` refcounting.
+  4. **ABI 0 — M6 (H18 / T8152 Resident-Call) (`src/abi0.rs`):**
+     - Safe-Rust ANEP pack parser (`dir == 0` inputs, `dir == 1` outputs, embedded-input detection & un-embedding), retaining via `DRM_IOCTL_ANE_H18_ACCEL_RETAIN` (ioctl `0x02` for non-embedded `/lib/firmware` packs) or `DRM_IOCTL_ANE_H18_ACCEL_RETAIN_MEM` (ioctl `0x05`), staging persistent input/output buffers, executing via `DRM_IOCTL_ANE_H18_ACCEL_CALL_MULTI_IO` (ioctl `0x01`), and releasing via `DRM_IOCTL_ANE_H18_ACCEL_FREE` (ioctl `0x04`) on drop.
+- **Sidecar manifest (`.anec.json`) & `joshua_npu_*` C ABI (`src/manifest.rs`, `src/lib.rs`):**
+  - Preserves the exact `.anec.json` manifest schema (`version`, `anec_path`, `dev_id`, `tile_shift`, `vocab_size`, `max_ctx`, `token_input_idx`/`token_dtype`, `pos_input_idx`/`pos_dtype`, `logits_output_idx`/`logits_dtype`, `kv_state_pairs`) and Joshua's four `catch_unwind`-guarded `joshua_npu_*` exports.
+  - Automatic ABI dispatch based on `DRM_IOCTL_VERSION` major (`0` → `Abi0`, `1` → `Abi1`, `2` → `Abi2`, `3` → `Abi3`); returns a clean error on missing `/dev/accel/accel*` or unknown ABI major.
 - **Kleya testing (without ANE hardware):**
-  - Include a tiny pure-Rust mock `libane` test `cdylib` (`crates/joshua-ane-npu` test fixture) exporting the exact `libane.h` symbols (`ane_device_info`, `__ane_init`, `__ane_init_shift`, `__ane_free`, `__ane_src_size`, `__ane_dst_size`, `__ane_send`, `__ane_read`, `ane_chan_map`, `ane_exec`) with deterministic stateful KV-pair accumulation and `f16`/`f32` logits.
-  - Test end-to-end via both `joshua::npu::InProcessBackend` and `joshua::npu::ShimBackend` (`joshua-npu-shim` subprocess).
+  - Pure-Rust synthetic HWX (H15/H16/H17), `.anec` (H13/H14), and ANEP (H18) container builders + `MockDrmTransport` verifying byte-exact section layouts, ioctl sequences, mmap vs copy-mode execution, `PROG_LOOKUP` dedup, KV-state propagation, reset, and error paths across all 4 ABIs, plus end-to-end `InProcessBackend` & `ShimBackend` tests.
 
 ---
 
