@@ -1539,6 +1539,214 @@ pub fn run_hgemv(d: &VulkanDevice, bf16: bool, x: Buf, w: Buf, out: Buf, m: usiz
     d.launch("hgemv", glsl::k_hgemv, &[x, w, out], push, &[], row_grid(n, m, lim.max_groups_x))
 }
 
+/// Pure policy helper for [`prefill_fp16_enabled_on`].
+pub(crate) fn prefill_fp16_policy(
+    vendor_id: u32,
+    shader_float16: bool,
+    precise_math: bool,
+    env_override: Option<&str>,
+) -> bool {
+    if !shader_float16 || precise_math {
+        return false;
+    }
+    match env_override {
+        Some("1") => true,
+        Some("0") => false,
+        _ => vendor_id == Qgemv::APPLE_VENDOR_ID,
+    }
+}
+
+/// Whether fused quantized prefill GEMM should stage tiles in FP16 on `d`.
+///
+/// Defaults to `true` only on Apple AGX (`0x106B`) with `shader_float16` and
+/// `!precise_math`; overridable with `JOSHUA_VULKAN_PREFILL_FP16=0|1`.
+pub fn prefill_fp16_enabled_on(d: &VulkanDevice) -> bool {
+    let ov = std::env::var("JOSHUA_VULKAN_PREFILL_FP16").ok();
+    prefill_fp16_policy(
+        d.vendor_id(),
+        d.limits().shader_float16,
+        d.precise_math(),
+        ov.as_deref(),
+    )
+}
+
+/// Record a GPU check that sets `flag[0] = 1u` if any element in
+/// `x[xoff .. xoff + elem_count]` is outside finite FP16 range (`|x| > 65504.0`,
+/// `±Inf`, or `NaN`).  `flag` must be a 4-byte (`u32`) buffer.
+pub(crate) fn check_fp16_range(
+    d: &VulkanDevice,
+    x: Buf,
+    flag: Buf,
+    elem_count: usize,
+    xoff: usize,
+) -> Result<()> {
+    let end_elems = xoff
+        .checked_add(elem_count)
+        .ok_or_else(|| Error::Msg("vulkan fp16 range check: element offset overflow".into()))?;
+    let end = end_elems
+        .checked_mul(4)
+        .ok_or_else(|| Error::Msg("vulkan fp16 range check: buffer range overflow".into()))?;
+    if end_elems > u32::MAX as usize || end as u64 > x.bytes || flag.bytes < 4 {
+        return Err(Error::Msg("vulkan fp16 range check: invalid buffer range".into()));
+    }
+    run_fill(d, 4, flag, 1, &Layout::contiguous(1), 0)?;
+    if elem_count == 0 {
+        return Ok(());
+    }
+    let lim = d.limits();
+    let push = Push::default()
+        .u(u32::try_from(elem_count).map_err(|_| Error::Msg("vulkan fp16 range check: elem_count overflow".into()))?)
+        .u(u32::try_from(xoff).map_err(|_| Error::Msg("vulkan fp16 range check: xoff overflow".into()))?);
+    d.launch_spirv(
+        "fp16_range_check",
+        |_| wgsl_to_spirv(&super::wgsl::k_fp16_range_check()),
+        &[x, flag],
+        push,
+        &[],
+        grid(elem_count, 256, 1, lim.max_groups_x),
+    )
+}
+
+/// Host-observable FP16 range check: returns `true` iff every element in
+/// `x[xoff .. xoff + elem_count]` is finite and satisfies `|x| <= 65504.0`.
+#[allow(dead_code)]
+pub(crate) fn activations_fit_fp16(
+    d: &VulkanDevice,
+    x: Buf,
+    elem_count: usize,
+    xoff: usize,
+) -> Result<bool> {
+    use crate::backend::BackendStorage;
+    if elem_count == 0 {
+        return Ok(true);
+    }
+    let flag = d.alloc(crate::DType::U32, 1)?;
+    check_fp16_range(d, x, flag.buf(), elem_count, xoff)?;
+    match flag.to_cpu_storage()? {
+        crate::CpuStorage::U32(v) => Ok(v[0] == 0),
+        _ => unreachable!(),
+    }
+}
+
+/// Fused tile-dequantizing quantized prefill GEMM:
+/// `C[m, n] = sum_k X[m, k] * dequant(W[n, k])` for all 13 block-quantized
+/// GGUF formats (including `IQ2_XXS`), honoring `w.byte_off` and allocating
+/// zero global F32 weight scratch.
+///
+/// When `use_f16` is `true` and the device supports `shader_float16`, runs
+/// [`super::wgsl::k_qmm_fused_f16`] with an atomic FP16 overflow flag and
+/// queues a conditional [`super::wgsl::k_qmm_fused_f32`] fallback in the same
+/// command buffer (zero host sync).  If any activation or dequantized weight
+/// exceeds `65504.0` or is non-finite, the fallback overwrites `C` in `f32`.
+pub fn run_qmm_fused(
+    d: &VulkanDevice,
+    dtype: crate::quantized::GgmlDType,
+    x: Buf,
+    w: Buf,
+    out: Buf,
+    m: usize,
+    n: usize,
+    k: usize,
+    xoff: usize,
+    use_f16: bool,
+) -> Result<()> {
+    use crate::quantized::GgmlDType::*;
+    if matches!(dtype, F32 | F16 | BF16) {
+        return Err(Error::Msg(format!("vulkan qmm_fused: unsupported dtype {dtype:?}")));
+    }
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    if k == 0 {
+        let n_out = m * n;
+        return run_fill(d, 4, out, n_out, &Layout::contiguous(n_out), 0);
+    }
+    let qk = dtype.block_size();
+    let bsz = dtype.type_size();
+    if k % qk != 0 {
+        return Err(Error::Msg(format!(
+            "vulkan qmm_fused: k={k} is not divisible by {dtype:?} block size {qk}"
+        )));
+    }
+    let weight_bytes = n
+        .checked_mul(k / qk)
+        .and_then(|v| v.checked_mul(bsz))
+        .and_then(|v| v.checked_add(w.byte_off as usize))
+        .ok_or_else(|| Error::Msg("vulkan qmm_fused: weight buffer size overflow".into()))?;
+    let input_elems = m
+        .checked_mul(k)
+        .and_then(|v| v.checked_add(xoff))
+        .ok_or_else(|| Error::Msg("vulkan qmm_fused: input element count overflow".into()))?;
+    let input_bytes = input_elems
+        .checked_mul(4)
+        .ok_or_else(|| Error::Msg("vulkan qmm_fused: input buffer size overflow".into()))?;
+    let output_elems = m
+        .checked_mul(n)
+        .ok_or_else(|| Error::Msg("vulkan qmm_fused: output element count overflow".into()))?;
+    let output_bytes = output_elems
+        .checked_mul(4)
+        .ok_or_else(|| Error::Msg("vulkan qmm_fused: output buffer size overflow".into()))?;
+    if weight_bytes > u32::MAX as usize
+        || input_elems > u32::MAX as usize
+        || output_elems > u32::MAX as usize
+        || weight_bytes as u64 > w.bytes
+        || input_bytes as u64 > x.bytes
+        || output_bytes as u64 > out.bytes
+    {
+        return Err(Error::Msg("vulkan qmm_fused: invalid buffer range".into()));
+    }
+    let lim = d.limits();
+    let gx = n.div_ceil(super::wgsl::QMM_FUSED_BN);
+    let gy = m.div_ceil(super::wgsl::QMM_FUSED_BM);
+    if gx > lim.max_groups_x as usize || gy > lim.max_groups_x as usize {
+        return Err(Error::Msg(format!(
+            "vulkan qmm_fused: dispatch grid ({gx}, {gy}) exceeds max_groups_x {}",
+            lim.max_groups_x
+        )));
+    }
+    let push = Push::default()
+        .u(u32::try_from(m).map_err(|_| Error::Msg("vulkan qmm_fused: m overflow".into()))?)
+        .u(u32::try_from(n).map_err(|_| Error::Msg("vulkan qmm_fused: n overflow".into()))?)
+        .u(u32::try_from(k).map_err(|_| Error::Msg("vulkan qmm_fused: k overflow".into()))?)
+        .i(qtype_code(dtype))
+        .u(u32::try_from(qk).map_err(|_| Error::Msg("vulkan qmm_fused: qk overflow".into()))?)
+        .u(u32::try_from(bsz).map_err(|_| Error::Msg("vulkan qmm_fused: bsz overflow".into()))?)
+        .u(u32::try_from(xoff).map_err(|_| Error::Msg("vulkan qmm_fused: xoff overflow".into()))?)
+        .u(0)
+        .u(w.byte_off);
+    let groups = [gx as u32, gy as u32, 1];
+    if use_f16 && lim.shader_float16 {
+        let flag = d.alloc(crate::DType::U32, 1)?;
+        run_fill(d, 4, flag.buf(), 1, &Layout::contiguous(1), 0)?;
+        let push_fb = Push(push.0.clone());
+        d.launch_spirv(
+            "qmm_fused_f16",
+            |_| wgsl_to_spirv(&super::wgsl::k_qmm_fused_f16()),
+            &[x, w, out, flag.buf()],
+            push,
+            &[],
+            groups,
+        )?;
+        d.launch_spirv(
+            "qmm_fused_f32_cond",
+            |_| wgsl_to_spirv(&super::wgsl::k_qmm_fused_f32(true)),
+            &[x, w, out, flag.buf()],
+            push_fb,
+            &[],
+            groups,
+        )
+    } else {
+        d.launch_spirv(
+            "qmm_fused_f32",
+            |_| wgsl_to_spirv(&super::wgsl::k_qmm_fused_f32(false)),
+            &[x, w, out],
+            push,
+            &[],
+            groups,
+        )
+    }
+}
+
 /// Dequantize `elem_count` elements of blocks to f32.
 pub fn run_dequant(d: &VulkanDevice, dtype: crate::quantized::GgmlDType, w: Buf, out: Buf, elem_count: usize) -> Result<()> {
     use crate::quantized::GgmlDType::*;
@@ -1633,6 +1841,47 @@ mod barrier_tests {
         assert!(count(true) > 0, "hw_dot must emit OpSDot");
         assert_eq!(count(false), 0, "the polyfill must not need the feature");
         glsl_to_spirv(&glsl::k_quant_x8(64)).unwrap();
+    }
+
+    #[test]
+    fn wgsl_qmm_fused_compiles_and_f16_emits_float16() {
+        let _ = super::wgsl_to_spirv(&super::super::wgsl::k_fp16_range_check())
+            .expect("k_fp16_range_check must compile");
+        let _ = super::wgsl_to_spirv(&super::super::wgsl::k_qmm_fused_f32(false))
+            .expect("k_qmm_fused_f32(false) must compile");
+        let _ = super::wgsl_to_spirv(&super::super::wgsl::k_qmm_fused_f32(true))
+            .expect("k_qmm_fused_f32(true) must compile");
+        let words = super::wgsl_to_spirv(&super::super::wgsl::k_qmm_fused_f16())
+            .expect("k_qmm_fused_f16 must compile");
+        let (mut cursor, mut cap_f16, mut type_f16) = (5, false, false);
+        while cursor < words.len() {
+            let count = (words[cursor] >> 16) as usize;
+            let op = words[cursor] & 0xffff;
+            // OpCapability (17) Float16 (9), OpTypeFloat (22) width 16.
+            if op == 17 && count == 2 && words[cursor + 1] == 9 {
+                cap_f16 = true;
+            }
+            if op == 22 && count >= 3 && words[cursor + 2] == 16 {
+                type_f16 = true;
+            }
+            cursor += count.max(1);
+        }
+        assert!(cap_f16, "k_qmm_fused_f16 must emit OpCapability Float16");
+        assert!(type_f16, "k_qmm_fused_f16 must emit OpTypeFloat 16");
+    }
+
+    #[test]
+    fn prefill_fp16_policy_respects_vendor_caps_precision_and_override() {
+        let apple = super::Qgemv::APPLE_VENDOR_ID;
+        assert!(super::prefill_fp16_policy(apple, true, false, None));
+        assert!(!super::prefill_fp16_policy(apple, true, false, Some("0")));
+        assert!(!super::prefill_fp16_policy(apple, false, false, None));
+        assert!(!super::prefill_fp16_policy(apple, false, false, Some("1")));
+        assert!(!super::prefill_fp16_policy(apple, true, true, None));
+        assert!(!super::prefill_fp16_policy(apple, true, true, Some("1")));
+        assert!(!super::prefill_fp16_policy(0x1002, true, false, None));
+        assert!(super::prefill_fp16_policy(0x1002, true, false, Some("1")));
+        assert!(!super::prefill_fp16_policy(0x8086, true, false, Some("0")));
     }
 
     #[test]

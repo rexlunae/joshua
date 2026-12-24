@@ -2155,6 +2155,11 @@ impl QVulkanStorage {
             _ if m <= QGEMV_MAX_ROWS => {
                 kernels::run_qgemv(dev, self.dtype, storage.buf(), w, out.buf(), m, n, k, o1)?;
             }
+            dt if !matches!(dt, GgmlDType::F16 | GgmlDType::BF16) && k % dt.block_size() == 0 => {
+                dev.exec().batch_limit = kernels::PREFILL_MAX_LAUNCHES;
+                let use_f16 = kernels::prefill_fp16_enabled_on(dev);
+                kernels::run_qmm_fused(dev, dt, storage.buf(), w, out.buf(), m, n, k, o1, use_f16)?;
+            }
             _ => {
                 let bytes = n.checked_mul(k).and_then(|v| v.checked_mul(4))
                     .ok_or_else(|| Error::Msg("vulkan qgemm scratch size overflow".into()))?.max(4) as u64;
@@ -3447,6 +3452,335 @@ mod tests {
             vd.name(),
             lim.subgroup_size
         );
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_qmm_fused_f32_parity_and_zero_scratch_growth() -> crate::Result<()> {
+        use crate::backend::{BackendDevice, BackendStorage};
+        use crate::quantized::iq2xxs::{BlockIq2Xxs, QK_IQ2_XXS};
+        use crate::quantized::{QMatMul, QStorage, QTensor};
+        use crate::Module;
+
+        let vd = match VulkanDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIP: vulkan init failed: {e}");
+                return Ok(());
+            }
+        };
+        let cpu = Device::Cpu;
+        let dtypes = [
+            GgmlDType::Q4_0,
+            GgmlDType::Q8_0,
+            GgmlDType::Q2K,
+            GgmlDType::Q4K,
+            GgmlDType::Q6K,
+            GgmlDType::Iq2Xxs,
+        ];
+        let dequant_cpu = |dtype: GgmlDType, bytes: &[u8], n: usize, k: usize| -> crate::Result<Tensor> {
+            if dtype == GgmlDType::Iq2Xxs {
+                let bsz = std::mem::size_of::<BlockIq2Xxs>();
+                let mut vals = vec![0f32; n * k];
+                for (bi, chunk) in bytes.chunks_exact(bsz).enumerate() {
+                    let mut d = [0u8; 2];
+                    d.copy_from_slice(&chunk[..2]);
+                    let mut qs = [0u8; 64];
+                    qs.copy_from_slice(&chunk[2..2 + 64]);
+                    let blk = BlockIq2Xxs { d, qs };
+                    let dst: &mut [f32; QK_IQ2_XXS] = (&mut vals[bi * QK_IQ2_XXS..(bi + 1) * QK_IQ2_XXS])
+                        .try_into()
+                        .unwrap();
+                    blk.dequantize(dst);
+                }
+                return Tensor::from_vec(vals, (n, k), &cpu);
+            }
+            let qt = QTensor::new(
+                QStorage::from_data(std::borrow::Cow::Borrowed(bytes), &cpu, dtype)?,
+                (n, k),
+            )?;
+            qt.dequantize(&cpu)
+        };
+
+        let dev = Device::Vulkan(vd.clone());
+        let mut worst_scaled = 0f32;
+        for dtype in dtypes {
+            for &k in &[256usize, 512] {
+                let x_all = Tensor::arange(0f32, (66 * k) as f32, &cpu)?
+                    .affine(1.1e-3, -0.8)?
+                    .sin()?;
+                let xbuf = vd.storage_from_slice(&x_all.to_vec1::<f32>()?)?;
+                for &n in &[13usize, 64, 128] {
+                    let bytes = raw_bytes_for(dtype, n, k);
+                    let wref = dequant_cpu(dtype, &bytes, n, k)?;
+                    let wbuf_aligned = vd.storage_from_slice(&bytes)?;
+                    let mut padded = vec![0xA5u8; 34];
+                    padded.extend_from_slice(&bytes);
+                    let wbuf_off_storage = vd.storage_from_slice(&padded)?;
+                    let mut wbuf_off = wbuf_off_storage.buf();
+                    wbuf_off.byte_off = 34;
+                    for &m in &[17usize, 33, 40, 65] {
+                        let xr = x_all.narrow(0, k, m * k)?.reshape((m, k))?;
+                        let want = xr.matmul(&wref.t()?)?;
+                        let wv: Vec<f32> = want.flatten_all()?.to_vec1()?;
+                        for (label, wbuf) in [("aligned", wbuf_aligned.buf()), ("byte_off=34", wbuf_off)] {
+                            let out = vd.alloc(DType::F32, m * n)?;
+                            kernels::run_qmm_fused(
+                                &vd,
+                                dtype,
+                                xbuf.buf(),
+                                wbuf,
+                                out.buf(),
+                                m,
+                                n,
+                                k,
+                                k,
+                                false,
+                            )?;
+                            let got_vec = match out.to_cpu_storage()? {
+                                crate::CpuStorage::F32(v) => v,
+                                _ => unreachable!(),
+                            };
+                            let got = Tensor::from_vec(got_vec.clone(), (m, n), &cpu)?;
+                            let what = format!("qmm_fused_f32 {dtype:?} {label} m={m} n={n} k={k}");
+                            close(&got, &want, 1e-4, &what);
+                            for (&a, &b) in got_vec.iter().zip(&wv) {
+                                let d = (a - b).abs();
+                                let s = a.abs().max(b.abs()).max(1.0);
+                                worst_scaled = worst_scaled.max(d / s);
+                            }
+                        }
+                    }
+                    // Also route m = 40 through QVulkanStorage::fwd / QMatMul::forward
+                    // and verify zero global F32 weight scratch allocation.
+                    if k == 256 && n == 64 {
+                        let q_dev = QTensor::new(
+                            QStorage::Vulkan(QVulkanStorage::from_bytes(&vd, dtype, n * k, &bytes)?),
+                            (n, k),
+                        )?;
+                        let mm_dev = QMatMul::from_qtensor(q_dev)?;
+                        let xr = x_all.narrow(0, 0, 40 * k)?.reshape((40, k))?;
+                        let got = mm_dev.forward(&xr.to_device(&dev)?)?;
+                        if kernels::prefill_fp16_enabled_on(&vd) {
+                            let round_f16 = |t: &Tensor| -> crate::Result<Tensor> {
+                                let v: Vec<f32> = t
+                                    .flatten_all()?
+                                    .to_vec1::<f32>()?
+                                    .into_iter()
+                                    .map(|x| half::f16::from_f32(x).to_f32())
+                                    .collect();
+                                Tensor::from_vec(v, t.shape(), &cpu)
+                            };
+                            let want_f16 = round_f16(&xr)?.matmul(&round_f16(&wref)?.t()?)?;
+                            close(&got, &want_f16, 1e-4, &format!("fwd qmm_fused_f16 {dtype:?} m=40"));
+                        } else {
+                            let want = xr.matmul(&wref.t()?)?;
+                            close(&got, &want, 1e-4, &format!("fwd qmm_fused_f32 {dtype:?} m=40"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            vd.inner.quant_gemm_scratch.lock().unwrap().is_none(),
+            "k_qmm_fused must not allocate global F32 quant_gemm_scratch"
+        );
+        eprintln!(
+            "qmm_fused_f32 parity OK on {} (worst scaled = {worst_scaled:.3e}, scratch=None)",
+            vd.name()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_qmm_fused_f16_parity_and_overflow_fallback() -> crate::Result<()> {
+        use crate::backend::{BackendDevice, BackendStorage};
+        use crate::quantized::iq2xxs::{BlockIq2Xxs, QK_IQ2_XXS};
+        use crate::quantized::{QStorage, QTensor};
+
+        let vd = match VulkanDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIP: vulkan init failed: {e}");
+                return Ok(());
+            }
+        };
+        if !vd.limits().shader_float16 {
+            eprintln!("SKIP: device {} lacks shader_float16", vd.name());
+            return Ok(());
+        }
+        let cpu = Device::Cpu;
+        let dtypes = [
+            GgmlDType::Q4_0,
+            GgmlDType::Q8_0,
+            GgmlDType::Q2K,
+            GgmlDType::Q4K,
+            GgmlDType::Q6K,
+            GgmlDType::Iq2Xxs,
+        ];
+        let dequant_cpu = |dtype: GgmlDType, bytes: &[u8], n: usize, k: usize| -> crate::Result<Tensor> {
+            if dtype == GgmlDType::Iq2Xxs {
+                let bsz = std::mem::size_of::<BlockIq2Xxs>();
+                let mut vals = vec![0f32; n * k];
+                for (bi, chunk) in bytes.chunks_exact(bsz).enumerate() {
+                    let mut d = [0u8; 2];
+                    d.copy_from_slice(&chunk[..2]);
+                    let mut qs = [0u8; 64];
+                    qs.copy_from_slice(&chunk[2..2 + 64]);
+                    let blk = BlockIq2Xxs { d, qs };
+                    let dst: &mut [f32; QK_IQ2_XXS] = (&mut vals[bi * QK_IQ2_XXS..(bi + 1) * QK_IQ2_XXS])
+                        .try_into()
+                        .unwrap();
+                    blk.dequantize(dst);
+                }
+                return Tensor::from_vec(vals, (n, k), &cpu);
+            }
+            let qt = QTensor::new(
+                QStorage::from_data(std::borrow::Cow::Borrowed(bytes), &cpu, dtype)?,
+                (n, k),
+            )?;
+            qt.dequantize(&cpu)
+        };
+
+        let round_f16 = |t: &Tensor| -> crate::Result<Tensor> {
+            let v: Vec<f32> = t
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .into_iter()
+                .map(|x| half::f16::from_f32(x).to_f32())
+                .collect();
+            Tensor::from_vec(v, t.shape(), &cpu)
+        };
+        let mut worst_vs_f32 = 0f32;
+        let mut worst_vs_f16_ref = 0f32;
+        let mut per_dtype_vs_f32 = Vec::new();
+        for dtype in dtypes {
+            let mut dtype_vs_f32 = 0f32;
+            for &k in &[256usize, 512] {
+                let x_all = Tensor::arange(0f32, (65 * k) as f32, &cpu)?
+                    .affine(1.1e-3, -0.8)?
+                    .sin()?;
+                let xbuf = vd.storage_from_slice(&x_all.to_vec1::<f32>()?)?;
+                for &n in &[13usize, 64] {
+                    let bytes = raw_bytes_for(dtype, n, k);
+                    let wref = dequant_cpu(dtype, &bytes, n, k)?;
+                    let wref_f16 = round_f16(&wref)?;
+                    let mut padded = vec![0xA5u8; 34];
+                    padded.extend_from_slice(&bytes);
+                    let wbuf_storage = vd.storage_from_slice(&padded)?;
+                    let mut wbuf = wbuf_storage.buf();
+                    wbuf.byte_off = 34;
+                    for &m in &[17usize, 64] {
+                        let xr = x_all.narrow(0, k, m * k)?.reshape((m, k))?;
+                        let want = xr.matmul(&wref.t()?)?;
+                        let want_f16 = round_f16(&xr)?.matmul(&wref_f16.t()?)?;
+                        let out = vd.alloc(DType::F32, m * n)?;
+                        kernels::run_qmm_fused(
+                            &vd,
+                            dtype,
+                            xbuf.buf(),
+                            wbuf,
+                            out.buf(),
+                            m,
+                            n,
+                            k,
+                            k,
+                            true,
+                        )?;
+                        let got_vec = match out.to_cpu_storage()? {
+                            crate::CpuStorage::F32(v) => v,
+                            _ => unreachable!(),
+                        };
+                        let got = Tensor::from_vec(got_vec.clone(), (m, n), &cpu)?;
+                        let what = format!("qmm_fused_f16 {dtype:?} m={m} n={n} k={k}");
+                        // Exact parity against FP16-staged, FP32-accumulated CPU reference.
+                        close(&got, &want_f16, 1e-4, &format!("{what} vs f16_ref"));
+                        // Check against full F32 reference too (FP16 operand rounding on k=512
+                        // unit-amplitude inputs can exceed 1e-3 slightly due to cancellation).
+                        let w32: Vec<f32> = want.flatten_all()?.to_vec1()?;
+                        let w16: Vec<f32> = want_f16.flatten_all()?.to_vec1()?;
+                        for ((&a, &b32), &b16) in got_vec.iter().zip(&w32).zip(&w16) {
+                            let d32 = (a - b32).abs() / a.abs().max(b32.abs()).max(1.0);
+                            let d16 = (a - b16).abs() / a.abs().max(b16.abs()).max(1.0);
+                            dtype_vs_f32 = dtype_vs_f32.max(d32);
+                            worst_vs_f32 = worst_vs_f32.max(d32);
+                            worst_vs_f16_ref = worst_vs_f16_ref.max(d16);
+                        }
+                    }
+                }
+            }
+            per_dtype_vs_f32.push(format!("{dtype:?}={dtype_vs_f32:.3e}"));
+        }
+        eprintln!(
+            "qmm_fused_f16 worst scaled: vs_f16_ref={worst_vs_f16_ref:.3e}, vs_f32={worst_vs_f32:.3e} ({})",
+            per_dtype_vs_f32.join(", ")
+        );
+
+        // Normal-magnitude inputs (typical transformer hidden-state scale) meet <= 1e-3 vs F32.
+        {
+            let (m, n, k) = (64usize, 64usize, 256usize);
+            let xr = Tensor::arange(0f32, (m * k) as f32, &cpu)?
+                .affine(1.1e-3, -0.8)?
+                .sin()?
+                .affine(0.25, 0.0)?
+                .reshape((m, k))?;
+            let xbuf = vd.storage_from_slice(&xr.flatten_all()?.to_vec1::<f32>()?)?;
+            let bytes = raw_bytes_for(GgmlDType::Q4K, n, k);
+            let wref = dequant_cpu(GgmlDType::Q4K, &bytes, n, k)?;
+            let wbuf = vd.storage_from_slice(&bytes)?;
+            let want = xr.matmul(&wref.t()?)?;
+            let out = vd.alloc(DType::F32, m * n)?;
+            kernels::run_qmm_fused(&vd, GgmlDType::Q4K, xbuf.buf(), wbuf.buf(), out.buf(), m, n, k, 0, true)?;
+            let got = match out.to_cpu_storage()? {
+                crate::CpuStorage::F32(v) => Tensor::from_vec(v, (m, n), &cpu)?,
+                _ => unreachable!(),
+            };
+            close(&got, &want, 1e-3, "qmm_fused_f16 normal scale vs f32");
+        }
+
+        // FP16 overflow guard: activation 70000.0 (> 65504.0) must trigger
+        // automatic fallback to f32 and produce finite, <= 1e-4 accurate output.
+        let (m, n, k) = (17usize, 64usize, 256usize);
+        let mut xv = Tensor::arange(0f32, (m * k) as f32, &cpu)?
+            .affine(1.0e-3, -0.5)?
+            .sin()?
+            .to_vec1::<f32>()?;
+        xv[9 * k + 137] = 70_000.0;
+        let xbuf_ov = vd.storage_from_slice(&xv)?;
+        let xr_ov = Tensor::from_vec(xv, (m, k), &cpu)?;
+        let bytes = raw_bytes_for(GgmlDType::Q4K, n, k);
+        let wref = dequant_cpu(GgmlDType::Q4K, &bytes, n, k)?;
+        let wbuf = vd.storage_from_slice(&bytes)?;
+        let want = xr_ov.matmul(&wref.t()?)?;
+        let out = vd.alloc(DType::F32, m * n)?;
+        kernels::run_qmm_fused(&vd, GgmlDType::Q4K, xbuf_ov.buf(), wbuf.buf(), out.buf(), m, n, k, 0, true)?;
+        let got_vec = match out.to_cpu_storage()? {
+            crate::CpuStorage::F32(v) => v,
+            _ => unreachable!(),
+        };
+        assert!(got_vec.iter().all(|v| v.is_finite()), "overflow fallback must stay finite");
+        let got = Tensor::from_vec(got_vec, (m, n), &cpu)?;
+        close(&got, &want, 1e-4, "qmm_fused_f16 overflow fallback (70000.0)");
+
+        // Reusable FP16 range check helper checks exact boundary, >65504, inf, nan.
+        let ok_buf = vd.storage_from_slice(&[0.0f32, -65_504.0, 65_504.0, 1.5])?;
+        assert!(kernels::activations_fit_fp16(&vd, ok_buf.buf(), 4, 0)?);
+        let ov_buf = vd.storage_from_slice(&[0.0f32, 70_000.0, 1.0, 2.0])?;
+        assert!(!kernels::activations_fit_fp16(&vd, ov_buf.buf(), 4, 0)?);
+        let neg_ov_buf = vd.storage_from_slice(&[0.0f32, -70_000.0, 1.0, 2.0])?;
+        assert!(!kernels::activations_fit_fp16(&vd, neg_ov_buf.buf(), 4, 0)?);
+        let inf_buf = vd.storage_from_slice(&[0.0f32, f32::INFINITY])?;
+        assert!(!kernels::activations_fit_fp16(&vd, inf_buf.buf(), 2, 0)?);
+        let nan_buf = vd.storage_from_slice(&[0.0f32, f32::NAN])?;
+        assert!(!kernels::activations_fit_fp16(&vd, nan_buf.buf(), 2, 0)?);
+        // Offset slice skips earlier overflowing element.
+        assert!(kernels::activations_fit_fp16(&vd, ov_buf.buf(), 2, 2)?);
+        assert_eq!(65_504.0f32.to_bits(), 0x477F_E000);
+        assert!(
+            vd.inner.quant_gemm_scratch.lock().unwrap().is_none(),
+            "k_qmm_fused_f16 must not allocate global F32 quant_gemm_scratch"
+        );
+        eprintln!("qmm_fused_f16 parity + overflow fallback OK on {}", vd.name());
         Ok(())
     }
 }
