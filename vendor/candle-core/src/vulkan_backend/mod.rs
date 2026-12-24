@@ -3902,13 +3902,36 @@ mod tests {
                 assert!(has_opcode(&words, 4457), "{label} missing OpCooperativeMatrixLoadKHR");
                 assert!(has_opcode(&words, 4458), "{label} missing OpCooperativeMatrixStoreKHR");
                 assert!(has_opcode(&words, 4459), "{label} missing OpCooperativeMatrixMulAddKHR");
-                // Walk all instructions cleanly to verify word-count framing.
+                assert!(has_capability(&words, 61), "{label} missing GroupNonUniform capability");
+                // Verify BuiltIn SubgroupId (40) and NumSubgroups (38) decorations.
+                let mut has_sg_id = false;
+                let mut has_num_sg = false;
                 let mut cursor = 5;
                 while cursor < words.len() {
                     let count = (words[cursor] >> 16) as usize;
+                    let op = words[cursor] & 0xffff;
                     assert!(count > 0 && cursor + count <= words.len(), "{label} malformed instruction at {cursor}");
+                    if op == 71 && count == 4 && words[cursor + 2] == 11 {
+                        if words[cursor + 3] == 40 {
+                            has_sg_id = true;
+                        } else if words[cursor + 3] == 38 {
+                            has_num_sg = true;
+                        }
+                    }
+                    // Every OpCooperativeMatrixLoadKHR (4457) and StoreKHR (4458) must
+                    // pass MemoryAccess::NON_PRIVATE_POINTER (0x20) under VulkanMemoryModel.
+                    if op == 4457 {
+                        assert_eq!(count, 7, "{label} OpCooperativeMatrixLoadKHR missing memory operand");
+                        assert_ne!(words[cursor + 6] & 0x20, 0, "{label} coop load missing NonPrivatePointer");
+                    }
+                    if op == 4458 {
+                        assert_eq!(count, 6, "{label} OpCooperativeMatrixStoreKHR missing memory operand");
+                        assert_ne!(words[cursor + 5] & 0x20, 0, "{label} coop store missing NonPrivatePointer");
+                    }
                     cursor += count;
                 }
+                assert!(has_sg_id, "{label} missing BuiltIn SubgroupId decoration");
+                assert!(has_num_sg, "{label} missing BuiltIn NumSubgroups decoration");
             }
         }
         for bf16 in [false, true] {

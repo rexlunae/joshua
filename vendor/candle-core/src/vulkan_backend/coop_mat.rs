@@ -106,6 +106,7 @@ mod op {
 mod spv {
     pub const CAP_SHADER: u32 = 1;
     pub const CAP_FLOAT16: u32 = 9;
+    pub const CAP_GROUP_NON_UNIFORM: u32 = 61;
     pub const CAP_VULKAN_MEMORY_MODEL: u32 = 5345;
     pub const CAP_COOP_MATRIX_KHR: u32 = 6022;
 
@@ -131,6 +132,10 @@ mod spv {
     pub const BUILTIN_WORKGROUP_ID: u32 = 26;
     pub const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
     pub const BUILTIN_LOCAL_INVOCATION_INDEX: u32 = 29;
+    pub const BUILTIN_NUM_SUBGROUPS: u32 = 38;
+    pub const BUILTIN_SUBGROUP_ID: u32 = 40;
+
+    pub const MEM_ACCESS_NON_PRIVATE_POINTER: u32 = 0x20;
 
     pub const SCOPE_DEVICE: u32 = 1;
     pub const SCOPE_WORKGROUP: u32 = 2;
@@ -308,6 +313,7 @@ impl SpirvBuilder {
         push_inst(&mut b.caps, op::CAPABILITY, &[spv::CAP_VULKAN_MEMORY_MODEL]);
         if use_coop_mat {
             push_inst(&mut b.caps, op::CAPABILITY, &[spv::CAP_FLOAT16]);
+            push_inst(&mut b.caps, op::CAPABILITY, &[spv::CAP_GROUP_NON_UNIFORM]);
             push_inst(&mut b.caps, op::CAPABILITY, &[spv::CAP_COOP_MATRIX_KHR]);
             let mut ext_ops = Vec::new();
             push_string(&mut ext_ops, "SPV_KHR_cooperative_matrix");
@@ -481,8 +487,26 @@ impl SpirvBuilder {
         r
     }
 
+    fn load_np(&mut self, ty: u32, ptr: u32) -> u32 {
+        let r = self.id();
+        push_inst(
+            &mut self.func_body,
+            op::LOAD,
+            &[ty, r, ptr, spv::MEM_ACCESS_NON_PRIVATE_POINTER],
+        );
+        r
+    }
+
     fn store(&mut self, ptr: u32, val: u32) {
         push_inst(&mut self.func_body, op::STORE, &[ptr, val]);
+    }
+
+    fn store_np(&mut self, ptr: u32, val: u32) {
+        push_inst(
+            &mut self.func_body,
+            op::STORE,
+            &[ptr, val, spv::MEM_ACCESS_NON_PRIVATE_POINTER],
+        );
     }
 
     fn access_chain(&mut self, ptr_ty: u32, base: u32, indices: &[u32]) -> u32 {
@@ -654,7 +678,7 @@ impl SpirvBuilder {
         let cff = self.cu32(0xFF);
         let widx = self.shr(byte_off, c2);
         let wp = self.sb_ptr(w_var, self.ty_u32, widx);
-        let w = self.load(self.ty_u32, wp);
+        let w = self.load_np(self.ty_u32, wp);
         let bo = self.band(byte_off, c3);
         let shift = self.shl(bo, c3);
         let shifted = self.shr(w, shift);
@@ -822,7 +846,7 @@ fn emit_dequant_to_bs(
                 let h = b.stage_f16(flag_var, wv);
                 let dst = b.iadd(bs_base, kk);
                 let ptr = b.wg_ptr(bs_var, f16_ty, dst);
-                b.store(ptr, h);
+                b.store_np(ptr, h);
             });
         }
         WeightFmt::Q4K => {
@@ -860,7 +884,7 @@ fn emit_dequant_to_bs(
                 let h = b.stage_f16(flag_var, wv);
                 let dst = b.iadd(bs_base, kk);
                 let ptr = b.wg_ptr(bs_var, f16_ty, dst);
-                b.store(ptr, h);
+                b.store_np(ptr, h);
             });
         }
         WeightFmt::Q6K => {
@@ -923,7 +947,7 @@ fn emit_dequant_to_bs(
                 let h = b.stage_f16(flag_var, wv);
                 let dst = b.iadd(bs_base, kk);
                 let ptr = b.wg_ptr(bs_var, f16_ty, dst);
-                b.store(ptr, h);
+                b.store_np(ptr, h);
             });
         }
         WeightFmt::Q2K => {
@@ -982,7 +1006,7 @@ fn emit_dequant_to_bs(
                 let h = b.stage_f16(flag_var, wv);
                 let dst = b.iadd(bs_base, kk);
                 let ptr = b.wg_ptr(bs_var, f16_ty, dst);
-                b.store(ptr, h);
+                b.store_np(ptr, h);
             });
         }
         WeightFmt::F16 | WeightFmt::BF16 => unreachable!("handled by flat half loader"),
@@ -1014,6 +1038,8 @@ fn build_coop_kernel(cfg: CoopMatConfig, subgroup_size: u32, fmt: WeightFmt) -> 
 
     let wid_var = b.add_input_builtin(b.ty_vec3_u32, spv::BUILTIN_WORKGROUP_ID);
     let tid_var = b.add_input_builtin(b.ty_u32, spv::BUILTIN_LOCAL_INVOCATION_INDEX);
+    let sg_id_var = b.add_input_builtin(b.ty_u32, spv::BUILTIN_SUBGROUP_ID);
+    let num_sg_var = b.add_input_builtin(b.ty_u32, spv::BUILTIN_NUM_SUBGROUPS);
 
     let as_var = b.add_workgroup_array(f16_ty, tl.bm * tl.bk);
     let bs_var = b.add_workgroup_array(f16_ty, tl.bn * tl.bk);
@@ -1034,6 +1060,8 @@ fn build_coop_kernel(cfg: CoopMatConfig, subgroup_size: u32, fmt: WeightFmt) -> 
     let w_byte_off = b.pc_load(pc_var, 8);
 
     let tid = b.load(b.ty_u32, tid_var);
+    let sg_id = b.load(b.ty_u32, sg_id_var);
+    let num_sg_rt = b.load(b.ty_u32, num_sg_var);
     let wid = b.load(b.ty_vec3_u32, wid_var);
     let wid_x = b.extract(b.ty_u32, wid, 0);
     let wid_y = b.extract(b.ty_u32, wid, 1);
@@ -1044,194 +1072,241 @@ fn build_coop_kernel(cfg: CoopMatConfig, subgroup_size: u32, fmt: WeightFmt) -> 
     let c_wg = b.cu32(tl.wg);
     let c_tm = b.cu32(tl.tm);
     let c_tn = b.cu32(tl.tn);
-    let c_sg = b.cu32(tl.sg);
     let c_sg_n = b.cu32(tl.sg_n);
+    let c_num_sg = b.cu32(tl.sg_m * tl.sg_n);
     let c0 = b.cu32(0);
     let c_f16_0 = b.cf16_zero();
 
     let m0 = b.imul(wid_y, c_bm);
     let n0 = b.imul(wid_x, c_bn);
-    let sg_idx = b.udiv(tid, c_sg);
-    let sg_row = b.udiv(sg_idx, c_sg_n);
-    let sg_col = b.umod(sg_idx, c_sg_n);
-    let a_row_m = b.imul(sg_row, c_tm);
-    let a_row_base = b.imul(a_row_m, c_bk);
-    let b_col_n = b.imul(sg_col, c_tn);
-    let b_row_base = b.imul(b_col_n, c_bk);
 
     let layout_row = b.cu32(spv::COOP_LAYOUT_ROW_MAJOR);
     let layout_col = b.cu32(spv::COOP_LAYOUT_COL_MAJOR);
 
-    // K-tile loop with SSA OpPhi accumulator so no cooperative matrix variable
-    // is ever spilled to Function storage.
-    let preheader = b.cur_label;
-    let k_header = b.id();
-    let k_body = b.id();
-    let k_cont = b.id();
-    let k_merge = b.id();
+    // Uniform outer loop over subgroup tiles handles any runtime subgroup size:
+    // - runtime_sg == sg: runs 1 pass, all subgroups active.
+    // - runtime_sg < sg (NumSubgroups > num_sg): runs 1 pass, sg_id >= num_sg
+    //   skip coop-mat ops while still participating in loads and barriers.
+    // - runtime_sg > sg (NumSubgroups < num_sg): runs multiple uniform passes
+    //   so every tile is computed without risking barrier divergence.
+    b.for_u32(c0, c_num_sg, num_sg_rt, |b, tile_base| {
+        let tile_idx = b.iadd(tile_base, sg_id);
+        let active_sg = b.ult(tile_idx, c_num_sg);
+        let sg_row = b.udiv(tile_idx, c_sg_n);
+        let sg_col = b.umod(tile_idx, c_sg_n);
+        let a_row_m = b.imul(sg_row, c_tm);
+        let a_row_base = b.imul(a_row_m, c_bk);
+        let b_col_n = b.imul(sg_col, c_tn);
+        let b_row_base = b.imul(b_col_n, c_bk);
 
-    b.branch(k_header);
-    b.label(k_header);
-    let k0 = b.id();
-    let acc_phi = b.id();
-    let k_next_id = b.id();
-    push_inst(&mut b.func_body, op::PHI, &[b.ty_u32, k0, c0, preheader, k_next_id, k_cont]);
-    let acc_phi_word_pos = b.func_body.len() + 5; // slot for acc_next incoming value
-    push_inst(&mut b.func_body, op::PHI, &[coop_c_ty, acc_phi, null_c, preheader, 0, k_cont]);
+        // K-tile loop with SSA OpPhi accumulator so no cooperative matrix variable
+        // is ever spilled to Function storage.
+        let preheader = b.cur_label;
+        let k_header = b.id();
+        let k_body = b.id();
+        let k_cont = b.id();
+        let k_merge = b.id();
 
-    let k_cond = b.ult(k0, k_dim);
-    push_inst(&mut b.func_body, op::LOOP_MERGE, &[k_merge, k_cont, 0]);
-    b.branch_cond(k_cond, k_body, k_merge);
+        b.branch(k_header);
+        b.label(k_header);
+        let k0 = b.id();
+        let acc_phi = b.id();
+        let k_next_id = b.id();
+        push_inst(&mut b.func_body, op::PHI, &[b.ty_u32, k0, c0, preheader, k_next_id, k_cont]);
+        let acc_phi_word_pos = b.func_body.len() + 5; // slot for acc_next incoming value
+        push_inst(&mut b.func_body, op::PHI, &[coop_c_ty, acc_phi, null_c, preheader, 0, k_cont]);
 
-    b.label(k_body);
-    // 1. Load A[m0..m0+BM, k0..k0+BK] (f32) -> As[BM, BK] (f16).
-    let a_elems = b.cu32(tl.bm * tl.bk);
-    b.for_u32(tid, a_elems, c_wg, |b, i| {
-        let mm = b.udiv(i, c_bk);
-        let kk = b.umod(i, c_bk);
-        let gm = b.iadd(m0, mm);
-        let gk = b.iadd(k0, kk);
-        let in_m = b.ult(gm, m_dim);
-        let in_k = b.ult(gk, k_dim);
-        let in_b = b.land(in_m, in_k);
-        let as_ptr = b.wg_ptr(as_var, f16_ty, i);
-        b.if_else(
-            in_b,
-            |b| {
-                let gm_k = b.imul(gm, k_dim);
-                let x_rel = b.iadd(gm_k, gk);
-                let x_idx = b.iadd(xoff, x_rel);
-                let xp = b.sb_ptr(x_var, b.ty_f32, x_idx);
-                let xv = b.load(b.ty_f32, xp);
-                let h = b.stage_f16(flag_var, xv);
-                b.store(as_ptr, h);
-            },
-            |b| {
-                b.store(as_ptr, c_f16_0);
-            },
+        let k_cond = b.ult(k0, k_dim);
+        push_inst(&mut b.func_body, op::LOOP_MERGE, &[k_merge, k_cont, 0]);
+        b.branch_cond(k_cond, k_body, k_merge);
+
+        b.label(k_body);
+        // 1. Load A[m0..m0+BM, k0..k0+BK] (f32) -> As[BM, BK] (f16).
+        let a_elems = b.cu32(tl.bm * tl.bk);
+        b.for_u32(tid, a_elems, c_wg, |b, i| {
+            let mm = b.udiv(i, c_bk);
+            let kk = b.umod(i, c_bk);
+            let gm = b.iadd(m0, mm);
+            let gk = b.iadd(k0, kk);
+            let in_m = b.ult(gm, m_dim);
+            let in_k = b.ult(gk, k_dim);
+            let in_b = b.land(in_m, in_k);
+            let as_ptr = b.wg_ptr(as_var, f16_ty, i);
+            b.if_else(
+                in_b,
+                |b| {
+                    let gm_k = b.imul(gm, k_dim);
+                    let x_rel = b.iadd(gm_k, gk);
+                    let x_idx = b.iadd(xoff, x_rel);
+                    let xp = b.sb_ptr(x_var, b.ty_f32, x_idx);
+                    let xv = b.load_np(b.ty_f32, xp);
+                    let h = b.stage_f16(flag_var, xv);
+                    b.store_np(as_ptr, h);
+                },
+                |b| {
+                    b.store_np(as_ptr, c_f16_0);
+                },
+            );
+        });
+
+        // 2. Load/dequantize B[n0..n0+BN, k0..k0+BK] -> Bs[BN, BK] (f16).
+        match fmt {
+            WeightFmt::F16 | WeightFmt::BF16 => {
+                let b_elems = b.cu32(tl.bn * tl.bk);
+                let c1 = b.cu32(1);
+                b.for_u32(tid, b_elems, c_wg, |b, i| {
+                    let nn = b.udiv(i, c_bk);
+                    let kk = b.umod(i, c_bk);
+                    let gn = b.iadd(n0, nn);
+                    let gk = b.iadd(k0, kk);
+                    let in_n = b.ult(gn, n_dim);
+                    let in_k = b.ult(gk, k_dim);
+                    let in_b = b.land(in_n, in_k);
+                    let bs_ptr = b.wg_ptr(bs_var, f16_ty, i);
+                    b.if_else(
+                        in_b,
+                        |b| {
+                            let gn_k = b.imul(gn, k_dim);
+                            let elem = b.iadd(gn_k, gk);
+                            let byte_rel = b.shl(elem, c1);
+                            let addr = b.iadd(w_byte_off, byte_rel);
+                            let wv = if fmt == WeightFmt::BF16 {
+                                b.bf16_at(w_var, addr)
+                            } else {
+                                b.f16_at(w_var, addr)
+                            };
+                            let h = b.stage_f16(flag_var, wv);
+                            b.store_np(bs_ptr, h);
+                        },
+                        |b| {
+                            b.store_np(bs_ptr, c_f16_0);
+                        },
+                    );
+                });
+            }
+            qfmt => {
+                let spb = b.udiv(qk, c_bk);
+                let bpr = b.udiv(k_dim, qk);
+                let s = b.udiv(k0, c_bk);
+                let blk = b.udiv(s, spb);
+                let blk_spb = b.imul(blk, spb);
+                let jj = b.isub(s, blk_spb);
+                let c1 = b.cu32(1);
+                b.for_u32(tid, c_bn, c_wg, |b, nn| {
+                    let gn = b.iadd(n0, nn);
+                    let in_n = b.ult(gn, n_dim);
+                    let bs_base = b.imul(nn, c_bk);
+                    b.if_else(
+                        in_n,
+                        |b| {
+                            let gn_bpr = b.imul(gn, bpr);
+                            let b_idx = b.iadd(gn_bpr, blk);
+                            let b_off = b.imul(b_idx, bsz);
+                            let p = b.iadd(w_byte_off, b_off);
+                            emit_dequant_to_bs(b, qfmt, w_var, bs_var, flag_var, p, jj, bs_base);
+                        },
+                        |b| {
+                            b.for_u32(c0, c_bk, c1, |b, kk| {
+                                let dst = b.iadd(bs_base, kk);
+                                let ptr = b.wg_ptr(bs_var, f16_ty, dst);
+                                b.store_np(ptr, c_f16_0);
+                            });
+                        },
+                    );
+                });
+            }
+        }
+
+        b.wg_barrier();
+
+        // 3. Cooperative matrix multiply-accumulate over BK / tk steps, guarded
+        //    uniformly per subgroup so extra subgroups never touch out-of-bounds tiles.
+        let if_pre = b.cur_label;
+        let then_lbl = b.id();
+        let merge_lbl = b.id();
+        push_inst(&mut b.func_body, op::SELECTION_MERGE, &[merge_lbl, 0]);
+        b.branch_cond(active_sg, then_lbl, merge_lbl);
+        b.label(then_lbl);
+        let mut cur_acc = acc_phi;
+        let k_steps = tl.bk / tl.tk;
+        for step in 0..k_steps {
+            let ks = b.cu32(step * tl.tk);
+            let a_off = b.iadd(a_row_base, ks);
+            let b_off = b.iadd(b_row_base, ks);
+            let a_ptr = b.wg_ptr(as_var, f16_ty, a_off);
+            let b_ptr = b.wg_ptr(bs_var, f16_ty, b_off);
+            let a_mat = b.id();
+            push_inst(
+                &mut b.func_body,
+                op::COOP_MATRIX_LOAD_KHR,
+                &[
+                    coop_a_ty,
+                    a_mat,
+                    a_ptr,
+                    layout_row,
+                    c_bk,
+                    spv::MEM_ACCESS_NON_PRIVATE_POINTER,
+                ],
+            );
+            let b_mat = b.id();
+            push_inst(
+                &mut b.func_body,
+                op::COOP_MATRIX_LOAD_KHR,
+                &[
+                    coop_b_ty,
+                    b_mat,
+                    b_ptr,
+                    layout_col,
+                    c_bk,
+                    spv::MEM_ACCESS_NON_PRIVATE_POINTER,
+                ],
+            );
+            let next_acc = b.id();
+            push_inst(
+                &mut b.func_body,
+                op::COOP_MATRIX_MUL_ADD_KHR,
+                &[coop_c_ty, next_acc, a_mat, b_mat, cur_acc],
+            );
+            cur_acc = next_acc;
+        }
+        let then_exit = b.cur_label;
+        b.branch(merge_lbl);
+        b.label(merge_lbl);
+        let acc_next = b.id();
+        push_inst(
+            &mut b.func_body,
+            op::PHI,
+            &[coop_c_ty, acc_next, cur_acc, then_exit, acc_phi, if_pre],
         );
+
+        b.wg_barrier();
+        b.branch(k_cont);
+
+        b.label(k_cont);
+        push_inst(&mut b.func_body, op::IADD, &[b.ty_u32, k_next_id, k0, c_bk]);
+        // Patch the accumulator Phi node's loop-back value.
+        b.func_body[acc_phi_word_pos] = acc_next;
+        b.branch(k_header);
+
+        b.label(k_merge);
+        // 4. Store each active subgroup's accumulator tile to Cs (RowMajor).
+        b.if_then(active_sg, |b| {
+            let c_row = b.imul(a_row_m, c_bn);
+            let c_off = b.iadd(c_row, b_col_n);
+            let cs_tile_ptr = b.wg_ptr(cs_var, b.ty_f32, c_off);
+            push_inst(
+                &mut b.func_body,
+                op::COOP_MATRIX_STORE_KHR,
+                &[
+                    cs_tile_ptr,
+                    acc_phi,
+                    layout_row,
+                    c_bn,
+                    spv::MEM_ACCESS_NON_PRIVATE_POINTER,
+                ],
+            );
+        });
     });
-
-    // 2. Load/dequantize B[n0..n0+BN, k0..k0+BK] -> Bs[BN, BK] (f16).
-    match fmt {
-        WeightFmt::F16 | WeightFmt::BF16 => {
-            let b_elems = b.cu32(tl.bn * tl.bk);
-            let c1 = b.cu32(1);
-            b.for_u32(tid, b_elems, c_wg, |b, i| {
-                let nn = b.udiv(i, c_bk);
-                let kk = b.umod(i, c_bk);
-                let gn = b.iadd(n0, nn);
-                let gk = b.iadd(k0, kk);
-                let in_n = b.ult(gn, n_dim);
-                let in_k = b.ult(gk, k_dim);
-                let in_b = b.land(in_n, in_k);
-                let bs_ptr = b.wg_ptr(bs_var, f16_ty, i);
-                b.if_else(
-                    in_b,
-                    |b| {
-                        let gn_k = b.imul(gn, k_dim);
-                        let elem = b.iadd(gn_k, gk);
-                        let byte_rel = b.shl(elem, c1);
-                        let addr = b.iadd(w_byte_off, byte_rel);
-                        let wv = if fmt == WeightFmt::BF16 {
-                            b.bf16_at(w_var, addr)
-                        } else {
-                            b.f16_at(w_var, addr)
-                        };
-                        let h = b.stage_f16(flag_var, wv);
-                        b.store(bs_ptr, h);
-                    },
-                    |b| {
-                        b.store(bs_ptr, c_f16_0);
-                    },
-                );
-            });
-        }
-        qfmt => {
-            let spb = b.udiv(qk, c_bk);
-            let bpr = b.udiv(k_dim, qk);
-            let s = b.udiv(k0, c_bk);
-            let blk = b.udiv(s, spb);
-            let blk_spb = b.imul(blk, spb);
-            let jj = b.isub(s, blk_spb);
-            let c1 = b.cu32(1);
-            b.for_u32(tid, c_bn, c_wg, |b, nn| {
-                let gn = b.iadd(n0, nn);
-                let in_n = b.ult(gn, n_dim);
-                let bs_base = b.imul(nn, c_bk);
-                b.if_else(
-                    in_n,
-                    |b| {
-                        let gn_bpr = b.imul(gn, bpr);
-                        let b_idx = b.iadd(gn_bpr, blk);
-                        let b_off = b.imul(b_idx, bsz);
-                        let p = b.iadd(w_byte_off, b_off);
-                        emit_dequant_to_bs(b, qfmt, w_var, bs_var, flag_var, p, jj, bs_base);
-                    },
-                    |b| {
-                        b.for_u32(c0, c_bk, c1, |b, kk| {
-                            let dst = b.iadd(bs_base, kk);
-                            let ptr = b.wg_ptr(bs_var, f16_ty, dst);
-                            b.store(ptr, c_f16_0);
-                        });
-                    },
-                );
-            });
-        }
-    }
-
-    b.wg_barrier();
-
-    // 3. Cooperative matrix multiply-accumulate over BK / tk steps.
-    let mut acc = acc_phi;
-    let k_steps = tl.bk / tl.tk;
-    for step in 0..k_steps {
-        let ks = b.cu32(step * tl.tk);
-        let a_off = b.iadd(a_row_base, ks);
-        let b_off = b.iadd(b_row_base, ks);
-        let a_ptr = b.wg_ptr(as_var, f16_ty, a_off);
-        let b_ptr = b.wg_ptr(bs_var, f16_ty, b_off);
-        let a_mat = b.id();
-        push_inst(
-            &mut b.func_body,
-            op::COOP_MATRIX_LOAD_KHR,
-            &[coop_a_ty, a_mat, a_ptr, layout_row, c_bk],
-        );
-        let b_mat = b.id();
-        push_inst(
-            &mut b.func_body,
-            op::COOP_MATRIX_LOAD_KHR,
-            &[coop_b_ty, b_mat, b_ptr, layout_col, c_bk],
-        );
-        let next_acc = b.id();
-        push_inst(
-            &mut b.func_body,
-            op::COOP_MATRIX_MUL_ADD_KHR,
-            &[coop_c_ty, next_acc, a_mat, b_mat, acc],
-        );
-        acc = next_acc;
-    }
-
-    b.wg_barrier();
-    b.branch(k_cont);
-
-    b.label(k_cont);
-    push_inst(&mut b.func_body, op::IADD, &[b.ty_u32, k_next_id, k0, c_bk]);
-    // Patch the accumulator Phi node's loop-back value.
-    b.func_body[acc_phi_word_pos] = acc;
-    b.branch(k_header);
-
-    b.label(k_merge);
-    // 4. Store each subgroup's accumulator tile to Cs (RowMajor), then copy
-    //    in-bounds elements to global C[coff + gm * N + gn].
-    let c_row = b.imul(a_row_m, c_bn);
-    let c_off = b.iadd(c_row, b_col_n);
-    let cs_tile_ptr = b.wg_ptr(cs_var, b.ty_f32, c_off);
-    push_inst(
-        &mut b.func_body,
-        op::COOP_MATRIX_STORE_KHR,
-        &[cs_tile_ptr, acc_phi, layout_row, c_bn],
-    );
     b.wg_barrier();
 
     let c_elems = b.cu32(tl.bm * tl.bn);
@@ -1245,12 +1320,12 @@ fn build_coop_kernel(cfg: CoopMatConfig, subgroup_size: u32, fmt: WeightFmt) -> 
         let in_b = b.land(in_m, in_n);
         b.if_then(in_b, |b| {
             let sp = b.wg_ptr(cs_var, b.ty_f32, i);
-            let val = b.load(b.ty_f32, sp);
+            let val = b.load_np(b.ty_f32, sp);
             let gm_n = b.imul(gm, n_dim);
             let c_rel = b.iadd(gm_n, gn);
             let dst_idx = b.iadd(coff, c_rel);
             let dp = b.sb_ptr(c_var, b.ty_f32, dst_idx);
-            b.store(dp, val);
+            b.store_np(dp, val);
         });
     });
 
@@ -1309,7 +1384,7 @@ pub fn build_hgemm_f32_cond(bf16: bool) -> Vec<u32> {
     let c1 = b.cu32(1);
     let c16 = b.cu32(16);
     let fp = b.sb_ptr(flag_var, b.ty_u32, c0);
-    let fv = b.load(b.ty_u32, fp);
+    let fv = b.load_np(b.ty_u32, fp);
     let triggered = b.ugt(fv, c0);
     b.if_then(triggered, |b| {
         let m_dim = b.pc_load(pc_var, 0);
@@ -1344,7 +1419,7 @@ pub fn build_hgemm_f32_cond(bf16: bool) -> Vec<u32> {
             b.for_u32(c0, k_dim, c1, |b, kk| {
                 let x_idx = b.iadd(x_row, kk);
                 let xp = b.sb_ptr(x_var, b.ty_f32, x_idx);
-                let xv = b.load(b.ty_f32, xp);
+                let xv = b.load_np(b.ty_f32, xp);
                 let w_idx = b.iadd(w_row, kk);
                 let w_off = b.shl(w_idx, c1);
                 let addr = b.iadd(w_byte_off, w_off);
@@ -1363,7 +1438,7 @@ pub fn build_hgemm_f32_cond(bf16: bool) -> Vec<u32> {
             let c_rel = b.iadd(gm_n, gn);
             let dst = b.iadd(coff, c_rel);
             let dp = b.sb_ptr(c_var, b.ty_f32, dst);
-            b.store(dp, sum);
+            b.store_np(dp, sum);
         });
     });
 
