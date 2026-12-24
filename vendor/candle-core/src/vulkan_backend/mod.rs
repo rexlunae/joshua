@@ -19,8 +19,10 @@
 pub mod coop_mat;
 pub mod glsl;
 pub mod kernels;
+pub mod sdpa;
 pub mod wgsl;
 pub use kernels::{fallback_count, native_enabled, native_exec_count};
+pub use sdpa::{sdpa_enabled, VulkanSplitScratch};
 
 /// Enabled only after the end-to-end B50 model qualification is complete.
 pub const VALIDATED_B50_PRECISE_MATH: bool = true;
@@ -736,6 +738,58 @@ impl VulkanDevice {
 
     pub fn vendor_id(&self) -> u32 {
         self.inner.adapter_id.0
+    }
+
+    /// Fused single-token Vulkan SDPA decode (`b = 1, seq_len = 1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_decode(
+        &self,
+        q: &VulkanStorage,
+        q_off: usize,
+        k_buf: &VulkanStorage,
+        k_off: usize,
+        v_buf: &VulkanStorage,
+        v_off: usize,
+        scratch: &mut Option<VulkanSplitScratch>,
+        n_head: usize,
+        n_kv: usize,
+        seq_total: usize,
+        cap: usize,
+        dk: usize,
+        dv: usize,
+        scale: f32,
+    ) -> Result<VulkanStorage> {
+        kernels::run_sdpa_decode(
+            self, q, q_off, k_buf, k_off, v_buf, v_off, scratch, n_head, n_kv, seq_total, cap, dk,
+            dv, scale,
+        )
+    }
+
+    /// Fused Vulkan FlashAttention-2 prefill (`Br = 32, Bc = 32`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_prefill(
+        &self,
+        q: &VulkanStorage,
+        q_off: usize,
+        k_buf: &VulkanStorage,
+        k_off: usize,
+        v_buf: &VulkanStorage,
+        v_off: usize,
+        batch: usize,
+        n_head: usize,
+        n_kv: usize,
+        seq_len: usize,
+        past: usize,
+        cap: usize,
+        dk: usize,
+        dv: usize,
+        scale: f32,
+        causal: bool,
+    ) -> Result<VulkanStorage> {
+        kernels::run_sdpa_prefill(
+            self, q, q_off, k_buf, k_off, v_buf, v_off, batch, n_head, n_kv, seq_len, past, cap,
+            dk, dv, scale, causal,
+        )
     }
 
     pub(crate) fn ash(&self) -> &ash::Device {

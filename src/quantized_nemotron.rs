@@ -761,7 +761,11 @@ impl AttentionBlock {
         // full width and rejects the mismatch; `apply_leading` rotates the first
         // `n_rot` and passes the rest through.
         let (q, k) = (self.rope.apply_leading(&q, offset)?, self.rope.apply_leading(&k, offset)?);
-        let ctx = crate::attention::cached_attention_typed(kv, self.kv_type, &q, k, v, mask, self.scale)?;
+        let attn_mask = match mask {
+            Some(_) => crate::attention::AttentionMask::Causal,
+            None => crate::attention::AttentionMask::None,
+        };
+        let ctx = crate::attention::cached_attention_with_mask(kv, self.kv_type, &q, k, v, attn_mask, self.scale)?;
         self.o.forward(&ctx.reshape((b, t, nh * hd))?)
     }
 }

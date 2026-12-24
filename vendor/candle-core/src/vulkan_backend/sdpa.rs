@@ -1,0 +1,949 @@
+//! Fused Vulkan FlashAttention / SDPA compute kernels (WGSL → SPIR-V via `naga`).
+//!
+//! - `k_sdpa_decode_f32`: single-pass decode (`seq_total <= 512`, 1 workgroup
+//!   per query head) with subgroup-reduced `Q·K^T` and online softmax.
+//! - `k_sdpa_decode_split_f32` + `k_sdpa_decode_combine_f32`: split-K
+//!   FlashDecoding (`seq_total > 512`), reusing [`VulkanSplitScratch`] stored
+//!   per layer on `SeqKvCache`.
+//! - `k_sdpa_prefill_f32`: FlashAttention-2 (`Br = 32, Bc = 32, Bd = 32`)
+//!   tiled online softmax with optional causal masking (`k_pos <= past + q_row`).
+//!
+//! Shared memory stays at `<= 13 KiB` across all kernels so every Vulkan 1.1+
+//! device fits within the guaranteed `16 KiB` minimum.  The decode kernels use
+//! `subgroupAdd` / `subgroupMax` and `@builtin(subgroup_*)` natively without
+//! `enable subgroups;` (matching `k_qgemv_agx` for `naga 27`).
+
+use super::kernels::{wgsl_to_spirv, Buf, Push};
+use super::{DeviceId, VulkanDevice, VulkanStorage};
+use crate::{DType, Error, Result};
+
+/// Maximum head dimension (`dk` or `dv`) supported by the fused SDPA kernels.
+pub const SDPA_MAX_HEAD_DIM: usize = 256;
+
+/// Sequence-length threshold above which decode switches to split-K FlashDecoding.
+pub const SDPA_SPLIT_THRESHOLD: usize = 512;
+
+/// Workgroup size of the decode and combine kernels.
+const DECODE_WG: usize = 64;
+
+/// Maximum split count produced by [`sdpa_decode_splits`].
+const MAX_SPLITS: usize = 32;
+
+/// Reusable device scratch buffers for split-K FlashDecoding (`seq_total > 512`).
+pub struct VulkanSplitScratch {
+    device_id: DeviceId,
+    /// `[n_head * n_splits * 2]` f32 storing `(max, sum_exp)` per `(head, split)`.
+    ml: VulkanStorage,
+    /// `[n_head * n_splits * dv]` f32 storing unnormalized weighted `V` sums.
+    v: VulkanStorage,
+    ml_cap: usize,
+    v_cap: usize,
+}
+
+impl VulkanSplitScratch {
+    /// Current element capacities `(ml_cap, v_cap)` of the cached scratch buffers.
+    pub fn caps(&self) -> (usize, usize) {
+        (self.ml_cap, self.v_cap)
+    }
+}
+
+/// Whether fused Vulkan SDPA is enabled (default `true`; `JOSHUA_VULKAN_SDPA=0` disables it).
+pub fn sdpa_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("JOSHUA_VULKAN_SDPA") {
+        Ok(s) => !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off")),
+        Err(_) => true,
+    })
+}
+
+/// Split count for decode: `1` for `seq_total <= 512`, otherwise `2..=32`
+/// scaled to occupy the GPU without producing empty splits.
+pub fn sdpa_decode_splits(n_head: usize, seq_total: usize) -> usize {
+    if seq_total <= SDPA_SPLIT_THRESHOLD {
+        1
+    } else {
+        256usize
+            .div_ceil(n_head.max(1))
+            .clamp(2, MAX_SPLITS)
+            .min(seq_total.div_ceil(64))
+            .max(2)
+    }
+}
+
+fn split_scratch_lens(n_head: usize, n_splits: usize, dv: usize) -> Result<(usize, usize)> {
+    let ml = n_head
+        .checked_mul(n_splits)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| Error::Msg("vulkan sdpa: split scratch ml size overflow".into()))?;
+    let v = n_head
+        .checked_mul(n_splits)
+        .and_then(|v| v.checked_mul(dv))
+        .ok_or_else(|| Error::Msg("vulkan sdpa: split scratch v size overflow".into()))?;
+    Ok((ml.max(2), v.max(1)))
+}
+
+fn ensure_split_scratch<'a>(
+    dev: &VulkanDevice,
+    scratch: &'a mut Option<VulkanSplitScratch>,
+    n_head: usize,
+    n_splits: usize,
+    dv: usize,
+) -> Result<&'a mut VulkanSplitScratch> {
+    let (need_ml, need_v) = split_scratch_lens(n_head, n_splits, dv)?;
+    let device_id = dev.id();
+    let reuse = scratch.as_ref().is_some_and(|s| {
+        s.device_id == device_id && s.ml_cap >= need_ml && s.v_cap >= need_v
+    });
+    if !reuse {
+        let (old_ml, old_v) = scratch
+            .as_ref()
+            .filter(|s| s.device_id == device_id)
+            .map_or((0, 0), |s| (s.ml_cap, s.v_cap));
+        let ml_cap = need_ml.max(old_ml);
+        let v_cap = need_v.max(old_v);
+        // Allocate both buffers before replacing `*scratch` so an error keeps
+        // any previously cached scratch intact.
+        let ml = dev.alloc(DType::F32, ml_cap)?;
+        let v = dev.alloc(DType::F32, v_cap)?;
+        *scratch = Some(VulkanSplitScratch {
+            device_id,
+            ml,
+            v,
+            ml_cap,
+            v_cap,
+        });
+    }
+    Ok(scratch.as_mut().expect("scratch initialized"))
+}
+
+fn check_f32_buf(
+    label: &str,
+    name: &str,
+    s: &VulkanStorage,
+    off: usize,
+    need: usize,
+) -> Result<Buf> {
+    if s.dtype != DType::F32 {
+        return Err(Error::Msg(format!(
+            "vulkan {label}: {name} must be f32, got {:?}",
+            s.dtype
+        )));
+    }
+    let buf = s.buf();
+    if buf.byte_off != 0 {
+        return Err(Error::Msg(format!(
+            "vulkan {label}: {name} has non-zero sub-alignment byte_off {}",
+            buf.byte_off
+        )));
+    }
+    let end = off
+        .checked_add(need)
+        .ok_or_else(|| Error::Msg(format!("vulkan {label}: {name} element offset overflow")))?;
+    if end > s.numel || (end as u64) * 4 > buf.bytes {
+        return Err(Error::Msg(format!(
+            "vulkan {label}: {name} range [{off}..{end}) out of bounds (numel={}, bytes={})",
+            s.numel, buf.bytes
+        )));
+    }
+    Ok(buf)
+}
+
+fn wgsl_decode_reduce_helpers() -> &'static str {
+    r#"
+fn wg_reduce_max(val: f32, sg_size: u32, sg_lane: u32, sg_id: u32) -> f32 {
+    let sg_max = subgroupMax(val);
+    if (sg_size >= WG) {
+        return sg_max;
+    }
+    if (sg_lane == 0u) {
+        red[sg_id] = sg_max;
+    }
+    workgroupBarrier();
+    let n_sg = (WG + sg_size - 1u) / sg_size;
+    var acc = red[0];
+    for (var i = 1u; i < n_sg; i++) {
+        acc = max(acc, red[i]);
+    }
+    workgroupBarrier();
+    return acc;
+}
+
+fn wg_reduce_sum(val: f32, sg_size: u32, sg_lane: u32, sg_id: u32) -> f32 {
+    let sg_sum = subgroupAdd(val);
+    if (sg_size >= WG) {
+        return sg_sum;
+    }
+    if (sg_lane == 0u) {
+        red[sg_id] = sg_sum;
+    }
+    workgroupBarrier();
+    let n_sg = (WG + sg_size - 1u) / sg_size;
+    var acc = 0.0;
+    for (var i = 0u; i < n_sg; i++) {
+        acc += red[i];
+    }
+    workgroupBarrier();
+    return acc;
+}
+"#
+}
+
+/// WGSL source for `k_sdpa_decode_f32` (`split = false`) or
+/// `k_sdpa_decode_split_f32` (`split = true`).
+///
+/// Push constants: `n_head, n_kv, seq_total, cap, dk, dv, n_splits, q_off, k_off, v_off, scale`.
+/// Bindings:
+/// - `split = false`: `Q, K, V, O`
+/// - `split = true`: `Q, K, V, ML, PV`
+pub fn k_sdpa_decode_wgsl(split: bool) -> String {
+    let out_bindings = if split {
+        r#"@group(0) @binding(3) var<storage, read_write> ML: array<f32>;
+@group(0) @binding(4) var<storage, read_write> PV: array<f32>;"#
+    } else {
+        r#"@group(0) @binding(3) var<storage, read_write> O: array<f32>;"#
+    };
+    let range_init = if split {
+        r#"let chunk = (pc.seq_total + pc.n_splits - 1u) / pc.n_splits;
+    let t_start = s * chunk;
+    let t_end = min(t_start + chunk, pc.seq_total);"#
+    } else {
+        r#"let t_start = 0u;
+    let t_end = pc.seq_total;"#
+    };
+    let epilogue = if split {
+        r#"let ml_base = (h * pc.n_splits + s) * 2u;
+    if (tid == 0u) {
+        ML[ml_base] = m_cur;
+        ML[ml_base + 1u] = l_cur;
+    }
+    let pv_base = (h * pc.n_splits + s) * pc.dv;
+    if (d0 < pc.dv) { PV[pv_base + d0] = acc0; }
+    if (d1 < pc.dv) { PV[pv_base + d1] = acc1; }
+    if (d2 < pc.dv) { PV[pv_base + d2] = acc2; }
+    if (d3 < pc.dv) { PV[pv_base + d3] = acc3; }"#
+    } else {
+        r#"var inv_l = 0.0;
+    if (l_cur > 0.0) {
+        inv_l = 1.0 / l_cur;
+    }
+    let o_base = h * pc.dv;
+    if (d0 < pc.dv) { O[o_base + d0] = acc0 * inv_l; }
+    if (d1 < pc.dv) { O[o_base + d1] = acc1 * inv_l; }
+    if (d2 < pc.dv) { O[o_base + d2] = acc2 * inv_l; }
+    if (d3 < pc.dv) { O[o_base + d3] = acc3 * inv_l; }"#
+    };
+    let helpers = wgsl_decode_reduce_helpers();
+    format!(
+        r#"
+struct PC {{
+    n_head: u32,
+    n_kv: u32,
+    seq_total: u32,
+    cap: u32,
+    dk: u32,
+    dv: u32,
+    n_splits: u32,
+    q_off: u32,
+    k_off: u32,
+    v_off: u32,
+    scale: f32,
+}}
+var<push_constant> pc: PC;
+@group(0) @binding(0) var<storage, read> Q: array<f32>;
+@group(0) @binding(1) var<storage, read> K: array<f32>;
+@group(0) @binding(2) var<storage, read> V: array<f32>;
+{out_bindings}
+const WG: u32 = {DECODE_WG}u;
+const TILE: u32 = {DECODE_WG}u;
+const NEG_INF: f32 = -3.4028234663852886e38;
+var<workgroup> q_sh: array<f32, {SDPA_MAX_HEAD_DIM}>;
+var<workgroup> scores: array<f32, {DECODE_WG}>;
+var<workgroup> red: array<f32, {DECODE_WG}>;
+{helpers}
+@compute @workgroup_size({DECODE_WG}, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) sg_lane: u32,
+    @builtin(subgroup_id) sg_id: u32,
+) {{
+    let tid = lid.x;
+    let h = wid.x;
+    let s = wid.y;
+    let rep = pc.n_head / pc.n_kv;
+    let kv_h = h / rep;
+    let q_base = pc.q_off + h * pc.dk;
+    let k_base = pc.k_off + kv_h * pc.cap * pc.dk;
+    let v_base = pc.v_off + kv_h * pc.cap * pc.dv;
+    for (var d = tid; d < pc.dk; d += WG) {{
+        q_sh[d] = Q[q_base + d];
+    }}
+    workgroupBarrier();
+
+    {range_init}
+    let n_sg = (WG + sg_size - 1u) / sg_size;
+    let d0 = tid;
+    let d1 = tid + WG;
+    let d2 = tid + 2u * WG;
+    let d3 = tid + 3u * WG;
+    var acc0 = 0.0;
+    var acc1 = 0.0;
+    var acc2 = 0.0;
+    var acc3 = 0.0;
+    var m_cur = NEG_INF;
+    var l_cur = 0.0;
+
+    for (var t0 = t_start; t0 < t_end; t0 += TILE) {{
+        let tile_len = min(TILE, t_end - t0);
+        // Subgroup-uniform loop: every lane in a subgroup shares `sg_id`, `tile_len`, and `n_sg`.
+        for (var ti = sg_id; ti < tile_len; ti += n_sg) {{
+            let kb = k_base + (t0 + ti) * pc.dk;
+            var partial = 0.0;
+            for (var d = sg_lane; d < pc.dk; d += sg_size) {{
+                partial = fma(q_sh[d], K[kb + d], partial);
+            }}
+            let dot = subgroupAdd(partial) * pc.scale;
+            if (sg_lane == 0u) {{
+                scores[ti] = dot;
+            }}
+        }}
+        workgroupBarrier();
+
+        var local_s = NEG_INF;
+        if (tid < tile_len) {{
+            local_s = scores[tid];
+        }}
+        let tile_max = wg_reduce_max(local_s, sg_size, sg_lane, sg_id);
+        let new_m = max(m_cur, tile_max);
+        let has_prev = m_cur > NEG_INF;
+        let has_new = new_m > NEG_INF;
+        var alpha = 0.0;
+        if (has_prev && has_new) {{
+            alpha = exp(m_cur - new_m);
+        }}
+        var p_local = 0.0;
+        if (tid < tile_len && has_new) {{
+            p_local = exp(local_s - new_m);
+            scores[tid] = p_local;
+        }}
+        let tile_l = wg_reduce_sum(p_local, sg_size, sg_lane, sg_id);
+        // Ensure `scores` writes are visible across all lanes even when `sg_size >= WG`.
+        workgroupBarrier();
+
+        l_cur = fma(l_cur, alpha, tile_l);
+        m_cur = new_m;
+        acc0 *= alpha;
+        acc1 *= alpha;
+        acc2 *= alpha;
+        acc3 *= alpha;
+        for (var ti = 0u; ti < tile_len; ti++) {{
+            let p = scores[ti];
+            let vb = v_base + (t0 + ti) * pc.dv;
+            if (d0 < pc.dv) {{ acc0 = fma(p, V[vb + d0], acc0); }}
+            if (d1 < pc.dv) {{ acc1 = fma(p, V[vb + d1], acc1); }}
+            if (d2 < pc.dv) {{ acc2 = fma(p, V[vb + d2], acc2); }}
+            if (d3 < pc.dv) {{ acc3 = fma(p, V[vb + d3], acc3); }}
+        }}
+        workgroupBarrier();
+    }}
+
+    {epilogue}
+}}
+"#
+    )
+}
+
+/// WGSL source for `k_sdpa_decode_combine_f32`: reduces split-K partial `(m, l, pv)`
+/// rows into the final normalized output `O[h, d]`.
+///
+/// Push constants: `n_head, n_splits, dv`.
+/// Bindings: `ML, PV, O`.
+pub fn k_sdpa_decode_combine_wgsl() -> String {
+    format!(
+        r#"
+struct PC {{
+    n_head: u32,
+    n_splits: u32,
+    dv: u32,
+}}
+var<push_constant> pc: PC;
+@group(0) @binding(0) var<storage, read> ML: array<f32>;
+@group(0) @binding(1) var<storage, read> PV: array<f32>;
+@group(0) @binding(2) var<storage, read_write> O: array<f32>;
+const WG: u32 = {DECODE_WG}u;
+const NEG_INF: f32 = -3.4028234663852886e38;
+var<workgroup> w_sh: array<f32, {DECODE_WG}>;
+@compute @workgroup_size({DECODE_WG}, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {{
+    let tid = lid.x;
+    let h = wid.x;
+    let ml_head = h * pc.n_splits * 2u;
+    var m_global = NEG_INF;
+    for (var s = 0u; s < pc.n_splits; s++) {{
+        let m_s = ML[ml_head + s * 2u];
+        let l_s = ML[ml_head + s * 2u + 1u];
+        if (l_s > 0.0) {{
+            m_global = max(m_global, m_s);
+        }}
+    }}
+    if (tid < pc.n_splits) {{
+        let m_s = ML[ml_head + tid * 2u];
+        let l_s = ML[ml_head + tid * 2u + 1u];
+        var w = 0.0;
+        if (l_s > 0.0 && m_global > NEG_INF) {{
+            w = exp(m_s - m_global);
+        }}
+        w_sh[tid] = w;
+    }}
+    workgroupBarrier();
+    var l_global = 0.0;
+    for (var s = 0u; s < pc.n_splits; s++) {{
+        let l_s = ML[ml_head + s * 2u + 1u];
+        l_global = fma(l_s, w_sh[s], l_global);
+    }}
+    var inv_l = 0.0;
+    if (l_global > 0.0) {{
+        inv_l = 1.0 / l_global;
+    }}
+    let pv_head = h * pc.n_splits * pc.dv;
+    let o_base = h * pc.dv;
+    for (var d = tid; d < pc.dv; d += WG) {{
+        var acc = 0.0;
+        for (var s = 0u; s < pc.n_splits; s++) {{
+            acc = fma(PV[pv_head + s * pc.dv + d], w_sh[s], acc);
+        }}
+        O[o_base + d] = acc * inv_l;
+    }}
+}}
+"#
+    )
+}
+
+/// WGSL source for `k_sdpa_prefill_f32`: FlashAttention-2 with `Br = 32, Bc = 32, Bd = 32`
+/// tiled online softmax and optional causal masking (`k_pos <= past + q_row`).
+///
+/// Specialized on `n_chunks = ceil(dv / 32)` (`1..=8`) so output accumulators stay
+/// in scalar registers rather than dynamically indexed local arrays.
+/// Total workgroup shared memory is `13 KiB` (`3 × 4 KiB + 1 KiB`).
+///
+/// Push constants: `batch, n_head, n_kv, seq_len, past, cap, dk, dv, causal, q_off, k_off, v_off, scale`.
+/// Bindings: `Q, K, V, O`.
+pub fn k_sdpa_prefill_wgsl(n_chunks: usize) -> String {
+    assert!((1..=8).contains(&n_chunks), "n_chunks must be in 1..=8, got {n_chunks}");
+    let mut acc_decls = String::new();
+    let mut acc_rescale = String::new();
+    let mut pv_chunks = String::new();
+    let mut acc_store = String::new();
+    for c in 0..n_chunks {
+        let d0 = c * 32;
+        acc_decls.push_str(&format!(
+            "    var acc{c}_0 = 0.0; var acc{c}_1 = 0.0; var acc{c}_2 = 0.0; var acc{c}_3 = 0.0;\n"
+        ));
+        acc_rescale.push_str(&format!(
+            "        acc{c}_0 *= alpha; acc{c}_1 *= alpha; acc{c}_2 *= alpha; acc{c}_3 *= alpha;\n"
+        ));
+        pv_chunks.push_str(&format!(
+            r#"        if ({d0}u < pc.dv) {{
+            for (var i = tid; i < 1024u; i += 256u) {{
+                let vr = i >> 5u;
+                let vd = i & 31u;
+                let gk = k0 + vr;
+                let gd = {d0}u + vd;
+                var vv = 0.0;
+                if (gk < k_total && gd < pc.dv) {{
+                    vv = V[v_base + gk * pc.dv + gd];
+                }}
+                A_sh[i] = vv;
+            }}
+            workgroupBarrier();
+            var t0 = 0.0;
+            var t1 = 0.0;
+            var t2 = 0.0;
+            var t3 = 0.0;
+            let s_row = r * 32u;
+            let col_base = cg * 4u;
+            for (var kk = 0u; kk < 32u; kk++) {{
+                let p = S_sh[s_row + kk];
+                let vb = kk * 32u + col_base;
+                t0 = fma(p, A_sh[vb + 0u], t0);
+                t1 = fma(p, A_sh[vb + 1u], t1);
+                t2 = fma(p, A_sh[vb + 2u], t2);
+                t3 = fma(p, A_sh[vb + 3u], t3);
+            }}
+            acc{c}_0 += t0;
+            acc{c}_1 += t1;
+            acc{c}_2 += t2;
+            acc{c}_3 += t3;
+            workgroupBarrier();
+        }}
+"#
+        ));
+        acc_store.push_str(&format!(
+            r#"        let od{c}_0 = {d0}u + cg * 4u + 0u;
+        let od{c}_1 = {d0}u + cg * 4u + 1u;
+        let od{c}_2 = {d0}u + cg * 4u + 2u;
+        let od{c}_3 = {d0}u + cg * 4u + 3u;
+        if (od{c}_0 < pc.dv) {{ O[out_base + od{c}_0] = acc{c}_0 * inv_l; }}
+        if (od{c}_1 < pc.dv) {{ O[out_base + od{c}_1] = acc{c}_1 * inv_l; }}
+        if (od{c}_2 < pc.dv) {{ O[out_base + od{c}_2] = acc{c}_2 * inv_l; }}
+        if (od{c}_3 < pc.dv) {{ O[out_base + od{c}_3] = acc{c}_3 * inv_l; }}
+"#
+        ));
+    }
+    format!(
+        r#"
+struct PC {{
+    batch: u32,
+    n_head: u32,
+    n_kv: u32,
+    seq_len: u32,
+    past: u32,
+    cap: u32,
+    dk: u32,
+    dv: u32,
+    causal: u32,
+    q_off: u32,
+    k_off: u32,
+    v_off: u32,
+    scale: f32,
+}}
+var<push_constant> pc: PC;
+@group(0) @binding(0) var<storage, read> Q: array<f32>;
+@group(0) @binding(1) var<storage, read> K: array<f32>;
+@group(0) @binding(2) var<storage, read> V: array<f32>;
+@group(0) @binding(3) var<storage, read_write> O: array<f32>;
+const NEG_INF: f32 = -3.4028234663852886e38;
+var<workgroup> A_sh: array<f32, 1024>;
+var<workgroup> B_sh: array<f32, 1024>;
+var<workgroup> S_sh: array<f32, 1024>;
+var<workgroup> row_red: array<f32, 256>;
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {{
+    let tid = lid.x;
+    let r = tid >> 3u;
+    let cg = tid & 7u;
+    let q0 = wid.x * 32u;
+    let h = wid.y;
+    let b = wid.z;
+    let rep = pc.n_head / pc.n_kv;
+    let kv_h = h / rep;
+    let q_base = pc.q_off + ((b * pc.n_head + h) * pc.seq_len) * pc.dk;
+    let k_base = pc.k_off + ((b * pc.n_kv + kv_h) * pc.cap) * pc.dk;
+    let v_base = pc.v_off + ((b * pc.n_kv + kv_h) * pc.cap) * pc.dv;
+    let k_total = min(pc.past + pc.seq_len, pc.cap);
+    let q_max = min(q0 + 31u, pc.seq_len - 1u);
+    var k_limit = k_total;
+    if (pc.causal != 0u) {{
+        k_limit = min(pc.past + q_max + 1u, k_total);
+    }}
+    let g_qr = q0 + r;
+    let row_ok = g_qr < pc.seq_len;
+
+    var m_cur = NEG_INF;
+    var l_cur = 0.0;
+{acc_decls}
+    for (var k0 = 0u; k0 < k_limit; k0 += 32u) {{
+        var s0 = 0.0;
+        var s1 = 0.0;
+        var s2 = 0.0;
+        var s3 = 0.0;
+        for (var d0 = 0u; d0 < pc.dk; d0 += 32u) {{
+            for (var i = tid; i < 1024u; i += 256u) {{
+                let qr = i >> 5u;
+                let qd = i & 31u;
+                let gq = q0 + qr;
+                let gd = d0 + qd;
+                var qv = 0.0;
+                if (gq < pc.seq_len && gd < pc.dk) {{
+                    qv = Q[q_base + gq * pc.dk + gd];
+                }}
+                A_sh[i] = qv;
+
+                let gk = k0 + qr;
+                var kv = 0.0;
+                if (gk < k_total && gd < pc.dk) {{
+                    kv = K[k_base + gk * pc.dk + gd];
+                }}
+                B_sh[i] = kv;
+            }}
+            workgroupBarrier();
+            let q_row_off = r * 32u;
+            let k_col_off = (cg * 4u) * 32u;
+            for (var kk = 0u; kk < 32u; kk++) {{
+                let qv = A_sh[q_row_off + kk];
+                s0 = fma(qv, B_sh[k_col_off + kk], s0);
+                s1 = fma(qv, B_sh[k_col_off + 32u + kk], s1);
+                s2 = fma(qv, B_sh[k_col_off + 64u + kk], s2);
+                s3 = fma(qv, B_sh[k_col_off + 96u + kk], s3);
+            }}
+            workgroupBarrier();
+        }}
+
+        let c0 = k0 + cg * 4u;
+        let c1 = c0 + 1u;
+        let c2 = c0 + 2u;
+        let c3 = c0 + 3u;
+        let v0 = row_ok && c0 < k_total && (pc.causal == 0u || c0 <= pc.past + g_qr);
+        let v1 = row_ok && c1 < k_total && (pc.causal == 0u || c1 <= pc.past + g_qr);
+        let v2 = row_ok && c2 < k_total && (pc.causal == 0u || c2 <= pc.past + g_qr);
+        let v3 = row_ok && c3 < k_total && (pc.causal == 0u || c3 <= pc.past + g_qr);
+        s0 = select(NEG_INF, s0 * pc.scale, v0);
+        s1 = select(NEG_INF, s1 * pc.scale, v1);
+        s2 = select(NEG_INF, s2 * pc.scale, v2);
+        s3 = select(NEG_INF, s3 * pc.scale, v3);
+
+        row_red[tid] = max(max(s0, s1), max(s2, s3));
+        workgroupBarrier();
+        let rb = r * 8u;
+        var tile_max = row_red[rb];
+        for (var i = 1u; i < 8u; i++) {{
+            tile_max = max(tile_max, row_red[rb + i]);
+        }}
+        let new_m = max(m_cur, tile_max);
+        let has_prev = m_cur > NEG_INF;
+        let has_new = new_m > NEG_INF;
+        var alpha = 0.0;
+        if (has_prev && has_new) {{
+            alpha = exp(m_cur - new_m);
+        }}
+        var p0 = 0.0;
+        var p1 = 0.0;
+        var p2 = 0.0;
+        var p3 = 0.0;
+        if (has_new) {{
+            if (v0) {{ p0 = exp(s0 - new_m); }}
+            if (v1) {{ p1 = exp(s1 - new_m); }}
+            if (v2) {{ p2 = exp(s2 - new_m); }}
+            if (v3) {{ p3 = exp(s3 - new_m); }}
+        }}
+        let s_off = r * 32u + cg * 4u;
+        S_sh[s_off] = p0;
+        S_sh[s_off + 1u] = p1;
+        S_sh[s_off + 2u] = p2;
+        S_sh[s_off + 3u] = p3;
+        workgroupBarrier();
+        row_red[tid] = p0 + p1 + p2 + p3;
+        workgroupBarrier();
+        var tile_l = 0.0;
+        for (var i = 0u; i < 8u; i++) {{
+            tile_l += row_red[rb + i];
+        }}
+        l_cur = fma(l_cur, alpha, tile_l);
+        m_cur = new_m;
+{acc_rescale}
+{pv_chunks}    }}
+
+    if (row_ok) {{
+        var inv_l = 0.0;
+        if (l_cur > 0.0) {{
+            inv_l = 1.0 / l_cur;
+        }}
+        let out_base = (b * pc.seq_len + g_qr) * (pc.n_head * pc.dv) + h * pc.dv;
+{acc_store}    }}
+}}
+"#
+    )
+}
+
+/// Launch fused single-token GQA decode attention (`b = 1, seq_len = 1`).
+///
+/// Uses `k_sdpa_decode_f32` for `seq_total <= 512` and
+/// `k_sdpa_decode_split_f32` + `k_sdpa_decode_combine_f32` for
+/// `seq_total > 512`, returning `[1, 1, n_head * dv]` f32.
+#[allow(clippy::too_many_arguments)]
+pub fn run_sdpa_decode(
+    d: &VulkanDevice,
+    q: &VulkanStorage,
+    q_off: usize,
+    k_buf: &VulkanStorage,
+    k_off: usize,
+    v_buf: &VulkanStorage,
+    v_off: usize,
+    scratch: &mut Option<VulkanSplitScratch>,
+    n_head: usize,
+    n_kv: usize,
+    seq_total: usize,
+    cap: usize,
+    dk: usize,
+    dv: usize,
+    scale: f32,
+) -> Result<VulkanStorage> {
+    let lim = d.limits();
+    if !lim.subgroup_arithmetic {
+        return Err(Error::Msg(
+            "vulkan sdpa_decode requires compute subgroup arithmetic".into(),
+        ));
+    }
+    if n_head == 0
+        || n_kv == 0
+        || n_head % n_kv != 0
+        || dk == 0
+        || dk > SDPA_MAX_HEAD_DIM
+        || dv == 0
+        || dv > SDPA_MAX_HEAD_DIM
+        || seq_total > cap
+    {
+        return Err(Error::Msg(format!(
+            "vulkan sdpa_decode: invalid dims (n_head={n_head}, n_kv={n_kv}, seq_total={seq_total}, cap={cap}, dk={dk}, dv={dv})"
+        )));
+    }
+    let out_elems = n_head
+        .checked_mul(dv)
+        .ok_or_else(|| Error::Msg("vulkan sdpa_decode: output size overflow".into()))?;
+    let q_need = n_head
+        .checked_mul(dk)
+        .ok_or_else(|| Error::Msg("vulkan sdpa_decode: q size overflow".into()))?;
+    let k_need = n_kv
+        .checked_mul(cap)
+        .and_then(|v| v.checked_mul(dk))
+        .ok_or_else(|| Error::Msg("vulkan sdpa_decode: k size overflow".into()))?;
+    let v_need = n_kv
+        .checked_mul(cap)
+        .and_then(|v| v.checked_mul(dv))
+        .ok_or_else(|| Error::Msg("vulkan sdpa_decode: v size overflow".into()))?;
+
+    let qb = check_f32_buf("sdpa_decode", "q", q, q_off, q_need)?;
+    let kb = check_f32_buf("sdpa_decode", "k", k_buf, k_off, k_need)?;
+    let vb = check_f32_buf("sdpa_decode", "v", v_buf, v_off, v_need)?;
+
+    let out = d.alloc(DType::F32, out_elems)?;
+    if seq_total == 0 {
+        super::kernels::run_fill(d, 4, out.buf(), out_elems, &crate::Layout::contiguous(out_elems), 0)?;
+        return Ok(out);
+    }
+
+    let n_splits = sdpa_decode_splits(n_head, seq_total);
+    if n_head > lim.max_groups_x as usize || n_splits > lim.max_groups_x as usize {
+        return Err(Error::Msg(format!(
+            "vulkan sdpa_decode: grid ({n_head}, {n_splits}) exceeds max_groups_x {}",
+            lim.max_groups_x
+        )));
+    }
+
+    let push = Push::default()
+        .us(n_head)?
+        .us(n_kv)?
+        .us(seq_total)?
+        .us(cap)?
+        .us(dk)?
+        .us(dv)?
+        .us(n_splits)?
+        .us(q_off)?
+        .us(k_off)?
+        .us(v_off)?
+        .f(scale);
+
+    if n_splits == 1 {
+        d.launch_spirv(
+            "sdpa_decode_f32",
+            |_| wgsl_to_spirv(&k_sdpa_decode_wgsl(false)),
+            &[qb, kb, vb, out.buf()],
+            push,
+            &[],
+            [n_head as u32, 1, 1],
+        )?;
+    } else {
+        let sc = ensure_split_scratch(d, scratch, n_head, n_splits, dv)?;
+        d.launch_spirv(
+            "sdpa_decode_split_f32",
+            |_| wgsl_to_spirv(&k_sdpa_decode_wgsl(true)),
+            &[qb, kb, vb, sc.ml.buf(), sc.v.buf()],
+            push,
+            &[],
+            [n_head as u32, n_splits as u32, 1],
+        )?;
+        let combine_push = Push::default().us(n_head)?.us(n_splits)?.us(dv)?;
+        d.launch_spirv(
+            "sdpa_decode_combine_f32",
+            |_| wgsl_to_spirv(&k_sdpa_decode_combine_wgsl()),
+            &[sc.ml.buf(), sc.v.buf(), out.buf()],
+            combine_push,
+            &[],
+            [n_head as u32, 1, 1],
+        )?;
+    }
+    Ok(out)
+}
+
+/// Launch fused FlashAttention-2 prefill (`Br = 32, Bc = 32`).
+///
+/// Returns `[batch, seq_len, n_head * dv]` f32 directly in Joshua's output layout.
+#[allow(clippy::too_many_arguments)]
+pub fn run_sdpa_prefill(
+    d: &VulkanDevice,
+    q: &VulkanStorage,
+    q_off: usize,
+    k_buf: &VulkanStorage,
+    k_off: usize,
+    v_buf: &VulkanStorage,
+    v_off: usize,
+    batch: usize,
+    n_head: usize,
+    n_kv: usize,
+    seq_len: usize,
+    past: usize,
+    cap: usize,
+    dk: usize,
+    dv: usize,
+    scale: f32,
+    causal: bool,
+) -> Result<VulkanStorage> {
+    if batch == 0 || seq_len == 0 {
+        return d.alloc(DType::F32, 0);
+    }
+    let seq_total = past
+        .checked_add(seq_len)
+        .ok_or_else(|| Error::Msg("vulkan sdpa_prefill: seq_total overflow".into()))?;
+    if n_head == 0
+        || n_kv == 0
+        || n_head % n_kv != 0
+        || dk == 0
+        || dk > SDPA_MAX_HEAD_DIM
+        || dv == 0
+        || dv > SDPA_MAX_HEAD_DIM
+        || seq_total > cap
+    {
+        return Err(Error::Msg(format!(
+            "vulkan sdpa_prefill: invalid dims (batch={batch}, n_head={n_head}, n_kv={n_kv}, seq_len={seq_len}, past={past}, cap={cap}, dk={dk}, dv={dv})"
+        )));
+    }
+    let out_elems = batch
+        .checked_mul(seq_len)
+        .and_then(|v| v.checked_mul(n_head))
+        .and_then(|v| v.checked_mul(dv))
+        .ok_or_else(|| Error::Msg("vulkan sdpa_prefill: output size overflow".into()))?;
+    let q_need = batch
+        .checked_mul(n_head)
+        .and_then(|v| v.checked_mul(seq_len))
+        .and_then(|v| v.checked_mul(dk))
+        .ok_or_else(|| Error::Msg("vulkan sdpa_prefill: q size overflow".into()))?;
+    let k_need = batch
+        .checked_mul(n_kv)
+        .and_then(|v| v.checked_mul(cap))
+        .and_then(|v| v.checked_mul(dk))
+        .ok_or_else(|| Error::Msg("vulkan sdpa_prefill: k size overflow".into()))?;
+    let v_need = batch
+        .checked_mul(n_kv)
+        .and_then(|v| v.checked_mul(cap))
+        .and_then(|v| v.checked_mul(dv))
+        .ok_or_else(|| Error::Msg("vulkan sdpa_prefill: v size overflow".into()))?;
+
+    let qb = check_f32_buf("sdpa_prefill", "q", q, q_off, q_need)?;
+    let kb = check_f32_buf("sdpa_prefill", "k", k_buf, k_off, k_need)?;
+    let vb = check_f32_buf("sdpa_prefill", "v", v_buf, v_off, v_need)?;
+
+    let out = d.alloc(DType::F32, out_elems)?;
+    let lim = d.limits();
+    let gx = seq_len.div_ceil(32);
+    if gx > lim.max_groups_x as usize
+        || n_head > lim.max_groups_x as usize
+        || batch > lim.max_groups_x as usize
+    {
+        return Err(Error::Msg(format!(
+            "vulkan sdpa_prefill: grid ({gx}, {n_head}, {batch}) exceeds max_groups_x {}",
+            lim.max_groups_x
+        )));
+    }
+    let n_chunks = dv.div_ceil(32).clamp(1, 8);
+    let key = format!("sdpa_prefill_f32_c{n_chunks}");
+    let push = Push::default()
+        .us(batch)?
+        .us(n_head)?
+        .us(n_kv)?
+        .us(seq_len)?
+        .us(past)?
+        .us(cap)?
+        .us(dk)?
+        .us(dv)?
+        .u(u32::from(causal))
+        .us(q_off)?
+        .us(k_off)?
+        .us(v_off)?
+        .f(scale);
+    d.launch_spirv(
+        &key,
+        |_| wgsl_to_spirv(&k_sdpa_prefill_wgsl(n_chunks)),
+        &[qb, kb, vb, out.buf()],
+        push,
+        &[],
+        [gx as u32, n_head as u32, batch as u32],
+    )?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdpa_wgsl_compiles_to_spirv() -> Result<()> {
+        let _ = wgsl_to_spirv(&k_sdpa_decode_wgsl(false))?;
+        let _ = wgsl_to_spirv(&k_sdpa_decode_wgsl(true))?;
+        let _ = wgsl_to_spirv(&k_sdpa_decode_combine_wgsl())?;
+        for c in 1..=8 {
+            let _ = wgsl_to_spirv(&k_sdpa_prefill_wgsl(c))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdpa_decode_splits_policy() {
+        assert_eq!(sdpa_decode_splits(8, 1), 1);
+        assert_eq!(sdpa_decode_splits(8, 512), 1);
+        assert!(sdpa_decode_splits(8, 513) >= 2);
+        assert!(sdpa_decode_splits(1, 4096) <= MAX_SPLITS);
+        assert!(sdpa_decode_splits(1024, 513) >= 2);
+        // No split should ever be empty for seq_total > 512.
+        for n_head in [1usize, 4, 8, 32, 128] {
+            for seq_total in [513usize, 514, 1024, 2048] {
+                let s = sdpa_decode_splits(n_head, seq_total);
+                let chunk = seq_total.div_ceil(s);
+                assert!((s - 1) * chunk < seq_total, "empty split: n_head={n_head} seq={seq_total} s={s}");
+            }
+        }
+    }
+
+    #[test]
+    fn sdpa_decode_scratch_reuses_and_grows() -> Result<()> {
+        let dev = match VulkanDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skipping sdpa_decode_scratch_reuses_and_grows: no device ({e})");
+                return Ok(());
+            }
+        };
+        if !dev.limits().subgroup_arithmetic {
+            eprintln!("skipping sdpa_decode_scratch_reuses_and_grows: no subgroup arithmetic");
+            return Ok(());
+        }
+        let (n_head, n_kv, dk, dv, cap) = (8usize, 2usize, 64usize, 64usize, 2048usize);
+        let q = VulkanStorage::from_vec(vec![0.1f32; n_head * dk], &dev)?;
+        let k = VulkanStorage::from_vec(vec![0.05f32; n_kv * cap * dk], &dev)?;
+        let v = VulkanStorage::from_vec(vec![0.02f32; n_kv * cap * dv], &dev)?;
+        let scale = 1.0f32 / (dk as f32).sqrt();
+        let mut scratch: Option<VulkanSplitScratch> = None;
+
+        let _ = run_sdpa_decode(&dev, &q, 0, &k, 0, &v, 0, &mut scratch, n_head, n_kv, 512, cap, dk, dv, scale)?;
+        assert!(scratch.is_none(), "seq_total <= 512 must not allocate split scratch");
+
+        let _ = run_sdpa_decode(&dev, &q, 0, &k, 0, &v, 0, &mut scratch, n_head, n_kv, 513, cap, dk, dv, scale)?;
+        let first_caps = scratch.as_ref().expect("split scratch allocated").caps();
+        let first_ptr = scratch.as_ref().unwrap().ml.buffer;
+
+        let _ = run_sdpa_decode(&dev, &q, 0, &k, 0, &v, 0, &mut scratch, n_head, n_kv, 1024, cap, dk, dv, scale)?;
+        let second_caps = scratch.as_ref().unwrap().caps();
+        let second_ptr = scratch.as_ref().unwrap().ml.buffer;
+        assert!(second_caps.0 >= first_caps.0 && second_caps.1 >= first_caps.1);
+        if second_caps == first_caps {
+            assert_eq!(second_ptr, first_ptr, "scratch buffer should be reused");
+        }
+        Ok(())
+    }
+}

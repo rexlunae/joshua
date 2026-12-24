@@ -529,7 +529,11 @@ impl GqaAttention {
         let k = heads(&self.k, self.n_kv_head, self.head_dim)?;
         let v = heads(&self.v, self.n_kv_head, self.v_head_dim)?;
         let (q, k) = self.rotary.apply_pair(&q, &k, offset)?;
-        let ctx = crate::attention::cached_attention_typed(kv_cache, self.kv_type, &q, k, v, mask, self.softmax_scale)?;
+        let attn_mask = match mask {
+            Some(_) => crate::attention::AttentionMask::Causal,
+            None => crate::attention::AttentionMask::None,
+        };
+        let ctx = crate::attention::cached_attention_with_mask(kv_cache, self.kv_type, &q, k, v, attn_mask, self.softmax_scale)?;
         self.o_proj.forward(&ctx)
     }
 }
@@ -584,7 +588,11 @@ impl MlaAttention {
         mask: Option<&Tensor>,
         offset: usize,
     ) -> Result<Tensor> {
-        self.forward_q(kv_cache, xs, self.q.forward(xs)?, mask, offset)
+        let attn_mask = match mask {
+            Some(_) => crate::attention::AttentionMask::Causal,
+            None => crate::attention::AttentionMask::None,
+        };
+        self.forward_q(kv_cache, xs, self.q.forward(xs)?, attn_mask, offset)
     }
 
     /// [`Self::forward`] with the Q projection `q` (`[b, seq, n_head ·
@@ -594,7 +602,7 @@ impl MlaAttention {
         kv_cache: &mut KvCache,
         xs: &Tensor,
         q: Tensor,
-        mask: Option<&Tensor>,
+        mask: crate::attention::AttentionMask<'_>,
         offset: usize,
     ) -> Result<Tensor> {
         let (b, seq_len, _) = xs.dims3()?;
@@ -651,7 +659,7 @@ impl MlaAttention {
             None => k_nope.contiguous()?,
         };
 
-        let ctx = crate::attention::cached_attention_typed(kv_cache, self.kv_type, &q, k_new, v, mask, self.softmax_scale)?;
+        let ctx = crate::attention::cached_attention_with_mask(kv_cache, self.kv_type, &q, k_new, v, mask, self.softmax_scale)?;
         let ctx = match &self.gate {
             Some(g) => (ctx * candle_nn::ops::sigmoid(&g.forward(xs)?)?)?,
             None => ctx,
@@ -1067,7 +1075,12 @@ impl Weights {
                     Sparse::Dense => unreachable!(),
                 };
                 let sparse = selection.mask(x.device())?;
-                a.forward_q(&mut states[l].kv, x, q, sparse.as_ref().or(input.mask), offset)
+                let attn_mask = match (&sparse, input.mask) {
+                    (Some(s), _) => crate::attention::AttentionMask::Explicit(s),
+                    (None, Some(_)) => crate::attention::AttentionMask::Causal,
+                    (None, None) => crate::attention::AttentionMask::None,
+                };
+                a.forward_q(&mut states[l].kv, x, q, attn_mask, offset)
             }
             (attn, _) => attn.forward(&mut states[l].kv, x, input.mask, offset),
         }

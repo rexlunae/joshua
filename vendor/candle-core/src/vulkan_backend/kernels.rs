@@ -2197,6 +2197,8 @@ void main() {
     }
 }
 
+pub use super::sdpa::{run_sdpa_decode, run_sdpa_prefill, sdpa_enabled, VulkanSplitScratch};
+
 pub fn run_precise_unary(d:&VulkanDevice,x:Buf,out:Buf,n:usize,off:usize,op:u32)->Result<()> {
  let p=Push::default().us(n)?.us(off)?.i(op as i32);let lim=d.limits();
  d.launch("precise_unary",glsl::k_precise_unary,&[x,out],p,&[],grid(n,lim.wg,1,lim.max_groups_x))
