@@ -1,0 +1,28 @@
+[package]
+name = "joshua-ane-npu"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust NPU plugin bridging Joshua's joshua_npu_* ABI to omarchy-ane's libane"
+license-file = "../../LICENSE"
+repository = "https://github.com/rexlunae/joshua"
+documentation = "https://docs.rs/joshua-ane-npu"
+readme = "README.md"
+rust-version = "1.89"
+keywords = ["npu", "ane", "omarchy", "plugin", "joshua"]
+categories = ["hardware-support"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+half = "2"
+libc = "0.2"
+libloading = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+joshua = { path = "../.." }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mock_libane_legacy)'] }
