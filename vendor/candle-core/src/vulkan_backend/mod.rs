@@ -2283,10 +2283,75 @@ impl QVulkanStorage {
     }
 }
 
+/// Returns `true` when a `VulkanDevice::new` error reflects a loader,
+/// instance, enumeration, or end-of-list failure that makes probing higher
+/// `gpu_id`s futile.
+#[cfg(all(test, feature = "vulkan"))]
+pub(crate) fn is_fatal_vulkan_enum_error(msg: &str) -> bool {
+    msg.contains("out of range")
+        || msg.contains("no physical device")
+        || msg.contains("failed to load libvulkan.so")
+        || msg.contains("create_instance failed")
+        || msg.contains("enumerate_physical_devices failed")
+}
+
+/// Probe enumerated Vulkan adapters to find one matching `predicate`,
+/// skipping non-compute adapters without panicking.
+#[cfg(all(test, feature = "vulkan"))]
+pub(crate) fn find_vulkan_device(
+    qgemv: Option<kernels::Qgemv>,
+    predicate: impl Fn(&VulkanDevice) -> bool,
+) -> Option<VulkanDevice> {
+    for gpu_id in 0.. {
+        let vd = match qgemv {
+            Some(k) => VulkanDevice::new_with_qgemv(gpu_id, k),
+            None => VulkanDevice::new(gpu_id),
+        };
+        match vd {
+            Ok(d) if predicate(&d) => return Some(d),
+            Ok(_) => continue,
+            Err(e) => {
+                let msg = e.to_string();
+                if is_fatal_vulkan_enum_error(&msg) {
+                    break;
+                }
+                if msg.contains("no compute queue") {
+                    continue;
+                }
+                eprintln!("skipping vulkan gpu_id {gpu_id}: {msg}");
+            }
+        }
+    }
+    None
+}
+
 #[cfg(all(test, feature = "vulkan"))]
 mod tests {
     use super::*;
     use crate::{Device, Tensor};
+
+    #[test]
+    fn find_vulkan_device_fatal_error_classification() {
+        assert!(is_fatal_vulkan_enum_error(
+            "vulkan: failed to load libvulkan.so (not found)"
+        ));
+        assert!(is_fatal_vulkan_enum_error(
+            "vulkan: create_instance failed: ERROR_INCOMPATIBLE_DRIVER"
+        ));
+        assert!(is_fatal_vulkan_enum_error(
+            "vulkan: enumerate_physical_devices failed: ERROR_INITIALIZATION_FAILED"
+        ));
+        assert!(is_fatal_vulkan_enum_error(
+            "vulkan: gpu_id 2 out of range (2 physical device(s) available)"
+        ));
+        assert!(is_fatal_vulkan_enum_error("vulkan: no physical device found"));
+        assert!(!is_fatal_vulkan_enum_error(
+            "vulkan: device foo has no compute queue"
+        ));
+        assert!(!is_fatal_vulkan_enum_error(
+            "vulkan: create_device on bar failed: ERROR_DEVICE_LOST"
+        ));
+    }
 
     /// One device shared by every test in the module (they run on parallel
     /// threads; a context per test is not a real configuration).
@@ -2301,35 +2366,6 @@ mod tests {
                 }
             })
             .clone()
-    }
-
-    /// Probe enumerated Vulkan adapters to find one matching `predicate`,
-    /// skipping non-compute adapters without panicking.
-    fn find_vulkan_device(
-        qgemv: Option<kernels::Qgemv>,
-        predicate: impl Fn(&VulkanDevice) -> bool,
-    ) -> Option<VulkanDevice> {
-        for gpu_id in 0.. {
-            let vd = match qgemv {
-                Some(k) => VulkanDevice::new_with_qgemv(gpu_id, k),
-                None => VulkanDevice::new(gpu_id),
-            };
-            match vd {
-                Ok(d) if predicate(&d) => return Some(d),
-                Ok(_) => continue,
-                Err(e) => {
-                    let msg = e.to_string();
-                    if msg.contains("out of range") || msg.contains("no physical device") {
-                        break;
-                    }
-                    if msg.contains("no compute queue") {
-                        continue;
-                    }
-                    eprintln!("skipping vulkan gpu_id {gpu_id}: {msg}");
-                }
-            }
-        }
-        None
     }
 
     fn close(a: &Tensor, b: &Tensor, tol: f32, what: &str) {

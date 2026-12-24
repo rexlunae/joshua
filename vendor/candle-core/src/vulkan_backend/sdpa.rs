@@ -918,17 +918,11 @@ mod tests {
 
     #[test]
     fn sdpa_decode_scratch_reuses_and_grows() -> Result<()> {
-        let dev = match VulkanDevice::new(0) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("skipping sdpa_decode_scratch_reuses_and_grows: no device ({e})");
-                return Ok(());
-            }
-        };
-        if !dev.limits().subgroup_arithmetic {
-            eprintln!("skipping sdpa_decode_scratch_reuses_and_grows: no subgroup arithmetic");
+        let Some(dev) = super::super::find_vulkan_device(None, |d| d.limits().subgroup_arithmetic)
+        else {
+            eprintln!("skipping sdpa_decode_scratch_reuses_and_grows: no Vulkan device with subgroup arithmetic");
             return Ok(());
-        }
+        };
         let (n_head, n_kv, dk, dv, cap) = (8usize, 2usize, 64usize, 64usize, 2048usize);
         let q = VulkanStorage::from_vec(vec![0.1f32; n_head * dk], &dev)?;
         let k = VulkanStorage::from_vec(vec![0.05f32; n_kv * cap * dk], &dev)?;
@@ -958,17 +952,11 @@ mod tests {
 
     #[test]
     fn sdpa_decode_neg_inf_scores_stay_finite() -> Result<()> {
-        let dev = match VulkanDevice::new(0) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("skipping sdpa_decode_neg_inf_scores_stay_finite: no device ({e})");
-                return Ok(());
-            }
-        };
-        if !dev.limits().subgroup_arithmetic {
-            eprintln!("skipping sdpa_decode_neg_inf_scores_stay_finite: no subgroup arithmetic");
+        let Some(dev) = super::super::find_vulkan_device(None, |d| d.limits().subgroup_arithmetic)
+        else {
+            eprintln!("skipping sdpa_decode_neg_inf_scores_stay_finite: no Vulkan device with subgroup arithmetic");
             return Ok(());
-        }
+        };
         let (n_head, n_kv, dk, dv) = (4usize, 2usize, 64usize, 64usize);
         let scale = 1.0f32 / (dk as f32).sqrt();
         let read_f32 = |s: &VulkanStorage| -> Result<Vec<f32>> {

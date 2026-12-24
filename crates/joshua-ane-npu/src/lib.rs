@@ -4,8 +4,10 @@
 //! All four C ABI entry points wrap their body in `std::panic::catch_unwind`
 //! so a Rust panic can never unwind across the FFI boundary.
 
+pub mod drm;
 pub mod libane;
 pub mod manifest;
+pub mod uapi;
 
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_void};
