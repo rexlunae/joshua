@@ -566,6 +566,119 @@ impl Abi1Program {
         })
     }
 
+    /// Load an `.anec` artifact from `path` directly into the mapped `chans[0]`
+    /// GEM BO without staging the entire file in a separate heap allocation.
+    /// Channel bindings and DMA extents are validated on the same mapped
+    /// payload bytes that will be submitted to the accelerator.
+    pub fn open_file(
+        transport: Box<dyn AneTransport>,
+        path: &std::path::Path,
+        tile_shift: u32,
+    ) -> Result<Self, String> {
+        use std::io::Read;
+
+        validate_tile_shift(tile_shift)?;
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| format!("failed to open ANEC artifact {:?}: {e}", path))?;
+        let mut header_buf = [0u8; ANEC_HEADER_SIZE];
+        file.read_exact(&mut header_buf).map_err(|e| {
+            format!(
+                "failed to read {ANEC_HEADER_SIZE}-byte ANEC header from {:?}: {e}",
+                path
+            )
+        })?;
+        let header = parse_anec_header(&header_buf)?;
+        let chan0_size = header.tile_size(0, tile_shift)?;
+        if header.size > chan0_size {
+            return Err(format!(
+                "ANEC program size ({} bytes) exceeds chans[0] tile size ({chan0_size} bytes)",
+                header.size
+            ));
+        }
+        let prog_size = usize::try_from(header.size)
+            .map_err(|_| format!("ANEC program size {} overflows usize", header.size))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("failed to stat ANEC artifact {:?}: {e}", path))?
+            .len();
+        if file_len <= ANEC_HEADER_SIZE as u64 {
+            return Err("ANEC file missing payload after 0x1000-byte header".to_string());
+        }
+        let payload_len = usize::try_from(file_len - ANEC_HEADER_SIZE as u64)
+            .map_err(|_| format!("ANEC payload size overflows usize for {:?}", path))?;
+        let td_size = header.td_size as usize;
+        if payload_len < td_size {
+            return Err(format!(
+                "ANEC payload ({payload_len} bytes) shorter than td_size ({td_size} bytes)"
+            ));
+        }
+        let copy_len = payload_len.min(prog_size);
+
+        let btsp_size = tile_align(header.td_size as u64)?;
+        let btsp_len = usize::try_from(btsp_size)
+            .map_err(|_| format!("bootstrap BO size {btsp_size} overflows usize"))?;
+
+        let mut bos = BoTable::new(transport);
+        for bdx in 0..TILE_COUNT {
+            if header.tiles[bdx] != 0 {
+                let sz = header.tile_size(bdx, tile_shift)?;
+                bos.chans[bdx] = Some(bos.alloc_bo(sz)?);
+            }
+        }
+        bos.btsp_chan = Some(bos.alloc_bo(btsp_size)?);
+
+        // Read program payload directly into chans[0] and validate the exact
+        // mapped bytes before copying the bootstrap task descriptor.
+        let bind = {
+            let chan0 = bos.chans[0]
+                .as_mut()
+                .ok_or_else(|| "ABI 1 channel 0 not allocated".to_string())?
+                .region
+                .as_mut_slice()
+                .ok_or_else(|| "ABI 1 channel 0 mapping is read-only".to_string())?;
+            file.read_exact(&mut chan0[..copy_len]).map_err(|e| {
+                format!(
+                    "failed to read ANEC payload ({copy_len} bytes) from {:?}: {e}",
+                    path
+                )
+            })?;
+            if copy_len < prog_size {
+                chan0[copy_len..prog_size].fill(0);
+            }
+            let (bind, extent) = bind_channels_with_extents(&header, &chan0[..copy_len])?;
+            check_overrun(&header, &extent, tile_shift)?;
+            bind
+        };
+
+        // Copy first task descriptor from chans[0] into bootstrap channel and patch FIFO NID.
+        {
+            let chan0 = bos.chans[0]
+                .as_ref()
+                .ok_or_else(|| "ABI 1 channel 0 not allocated".to_string())?
+                .region
+                .as_slice();
+            let btsp = bos
+                .btsp_chan
+                .as_mut()
+                .ok_or_else(|| "ABI 1 bootstrap channel not allocated".to_string())?
+                .region
+                .as_mut_slice()
+                .ok_or_else(|| "ABI 1 bootstrap mapping is read-only".to_string())?;
+            btsp[..td_size].copy_from_slice(&chan0[..td_size]);
+            if td_size < btsp_len {
+                btsp[td_size..btsp_len].fill(0);
+            }
+            set_nid(&mut btsp[..td_size], ANE_FIFO_NID)?;
+        }
+
+        Ok(Self {
+            bos,
+            header,
+            bind,
+            tile_shift,
+        })
+    }
+
     pub fn header(&self) -> &AnecHeader {
         &self.header
     }
@@ -1299,6 +1412,79 @@ mod tests {
                 assert!(guard.freed.contains(&h), "handle {h} leaked");
             }
             assert_eq!(guard.freed.len(), 5);
+        }
+    }
+
+    #[test]
+    fn open_file_matches_open_and_rejects_truncated_files() {
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let (_, _, file) = synthetic_h13_container(256, 512, 1);
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let valid_path = dir.join(format!("joshua-abi1-valid-{pid}.anec"));
+        let trunc_path = dir.join(format!("joshua-abi1-trunc-{pid}.anec"));
+        let short_path = dir.join(format!("joshua-abi1-short-{pid}.anec"));
+        let _guards = (
+            RemoveOnDrop(valid_path.clone()),
+            RemoveOnDrop(trunc_path.clone()),
+            RemoveOnDrop(short_path.clone()),
+        );
+        std::fs::write(&valid_path, &file).unwrap();
+        std::fs::write(&trunc_path, &file[..ANEC_HEADER_SIZE]).unwrap();
+        std::fs::write(&short_path, &file[..ANEC_HEADER_SIZE + 8]).unwrap();
+
+        let st_slice = Arc::new(Mutex::new(MockState::default()));
+        let p_slice = Abi1Program::open(
+            Box::new(MockTransport {
+                state: Arc::clone(&st_slice),
+            }),
+            &file,
+            TILE_SHIFT_DEFAULT,
+        )
+        .unwrap();
+
+        let st_file = Arc::new(Mutex::new(MockState::default()));
+        let p_file = Abi1Program::open_file(
+            Box::new(MockTransport {
+                state: Arc::clone(&st_file),
+            }),
+            &valid_path,
+            TILE_SHIFT_DEFAULT,
+        )
+        .unwrap();
+
+        assert_eq!(p_file.src_count(), p_slice.src_count());
+        assert_eq!(p_file.dst_count(), p_slice.dst_count());
+        for i in 0..p_slice.src_count() {
+            assert_eq!(p_file.src_size(i), p_slice.src_size(i));
+        }
+        for i in 0..p_slice.dst_count() {
+            assert_eq!(p_file.dst_size(i), p_slice.dst_size(i));
+        }
+        assert_eq!(
+            p_file.bos.chans[0].as_ref().unwrap().region.as_slice(),
+            p_slice.bos.chans[0].as_ref().unwrap().region.as_slice()
+        );
+        assert_eq!(
+            p_file.bos.btsp_chan.as_ref().unwrap().region.as_slice(),
+            p_slice.bos.btsp_chan.as_ref().unwrap().region.as_slice()
+        );
+        drop(p_file);
+        drop(p_slice);
+
+        for bad in [&trunc_path, &short_path] {
+            let st = Arc::new(Mutex::new(MockState::default()));
+            let t = Box::new(MockTransport {
+                state: Arc::clone(&st),
+            });
+            assert!(Abi1Program::open_file(t, bad, TILE_SHIFT_DEFAULT).is_err());
+            assert!(st.lock().unwrap().allocated.is_empty());
         }
     }
 }

@@ -103,6 +103,32 @@ impl AneProgram {
         }
     }
 
+    /// Load an artifact from `artifact_path`, avoiding a full heap copy on
+    /// ABI 1 by reading directly into the mapped program BO.
+    pub fn open_file(
+        transport: Box<dyn AneTransport>,
+        info: DeviceInfo,
+        artifact_path: &Path,
+        tile_shift: Option<u32>,
+    ) -> Result<Self, String> {
+        if info.abi_major == 1 {
+            return Ok(Self::Abi1(abi1::Abi1Program::open_file(
+                transport,
+                artifact_path,
+                tile_shift.unwrap_or(abi1::TILE_SHIFT_DEFAULT),
+            )?));
+        }
+        let artifact_bytes = std::fs::read(artifact_path)
+            .map_err(|e| format!("failed to read ANE artifact {artifact_path:?}: {e}"))?;
+        Self::open(
+            transport,
+            info,
+            &artifact_bytes,
+            Some(artifact_path),
+            tile_shift,
+        )
+    }
+
     pub fn src_count(&self) -> u32 {
         match self {
             Self::Abi0(p) => p.src_count(),
@@ -231,17 +257,10 @@ impl AneSession {
         transport: Box<dyn AneTransport>,
         info: DeviceInfo,
     ) -> Result<Self, SessionErr> {
-        let artifact_bytes = std::fs::read(&resolved.anec_path).map_err(|e| {
-            SessionErr::new(
-                ERR_INIT_NETWORK,
-                format!("failed to read ANE artifact {:?}: {e}", resolved.anec_path),
-            )
-        })?;
-        let program = AneProgram::open(
+        let program = AneProgram::open_file(
             transport,
             info,
-            &artifact_bytes,
-            Some(&resolved.anec_path),
+            &resolved.anec_path,
             resolved.manifest.tile_shift,
         )
         .map_err(|msg| SessionErr::new(ERR_INIT_NETWORK, msg))?;
