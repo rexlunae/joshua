@@ -487,7 +487,7 @@ fn f32_overflows_f16(v: f32) -> bool {
 ///
 /// Push: `elem_count, xoff`.
 /// Bindings: `X, flag`.
-pub fn k_fp16_range_check() -> String {
+pub fn k_fp16_range_check(wg: usize) -> String {
     format!(
         r#"
 struct PC {{ elem_count: u32, xoff: u32 }}
@@ -495,13 +495,13 @@ var<push_constant> pc: PC;
 @group(0) @binding(0) var<storage, read> X: array<f32>;
 @group(0) @binding(1) var<storage, read_write> flag: array<atomic<u32>>;
 {ov}
-@compute @workgroup_size(256, 1, 1)
+@compute @workgroup_size({wg}, 1, 1)
 fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
 ) {{
-    let idx = (wid.x + wid.y * nwg.x) * 256u + lid.x;
+    let idx = (wid.x + wid.y * nwg.x) * {wg}u + lid.x;
     if (idx < pc.elem_count && f32_overflows_f16(X[pc.xoff + idx])) {{
         atomicStore(&flag[0], 1u);
     }}

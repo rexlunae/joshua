@@ -14,7 +14,7 @@
 //! or stores (even when `cooperativeMatrixRobustBufferAccess` is `false`).
 //!
 //! Any activation or dequantized weight outside finite FP16 range
-//! (`|v| > 65504.0`, `±Inf`, or `NaN`) sets `flag[0] = 1u` via relaxed device
+//! (`|v| > 65504.0`, `±Inf`, or `NaN`) sets `flag[0] = 1u` via relaxed queue-family
 //! `OpAtomicStore` and clamps the staged `f16` value to `0.0`, signaling the
 //! paired conditional `f32` fallback dispatch in the same command buffer.
 
@@ -137,9 +137,9 @@ mod spv {
 
     pub const MEM_ACCESS_NON_PRIVATE_POINTER: u32 = 0x20;
 
-    pub const SCOPE_DEVICE: u32 = 1;
     pub const SCOPE_WORKGROUP: u32 = 2;
     pub const SCOPE_SUBGROUP: u32 = 3;
+    pub const SCOPE_QUEUE_FAMILY: u32 = 5;
 
     pub const SEM_RELAXED: u32 = 0;
     pub const SEM_ACQUIRE_RELEASE_WG: u32 = 8 | 256;
@@ -604,10 +604,10 @@ impl SpirvBuilder {
     fn atomic_flag_set(&mut self, flag_var: u32) {
         let zero = self.cu32(0);
         let one = self.cu32(1);
-        let dev = self.cu32(spv::SCOPE_DEVICE);
+        let qf = self.cu32(spv::SCOPE_QUEUE_FAMILY);
         let sem = self.cu32(spv::SEM_RELAXED);
         let ptr = self.sb_ptr(flag_var, self.ty_u32, zero);
-        push_inst(&mut self.func_body, op::ATOMIC_STORE, &[ptr, dev, sem, one]);
+        push_inst(&mut self.func_body, op::ATOMIC_STORE, &[ptr, qf, sem, one]);
     }
 
     fn label(&mut self, id: u32) {
@@ -1444,4 +1444,62 @@ pub fn build_hgemm_f32_cond(bf16: bool) -> Vec<u32> {
 
     push_inst(&mut b.func_body, op::RETURN, &[]);
     b.finish(entry_fn, [16, 16, 1], entry_lbl)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atomic_store_scopes(words: &[u32]) -> Vec<u32> {
+        let mut consts = HashMap::new();
+        let mut scopes = Vec::new();
+        let mut cursor = 5;
+        while cursor < words.len() {
+            let count = (words[cursor] >> 16) as usize;
+            let op_code = words[cursor] & 0xffff;
+            if op_code == op::CONSTANT && count == 4 {
+                consts.insert(words[cursor + 2], words[cursor + 3]);
+            } else if op_code == op::ATOMIC_STORE && count == 5 {
+                let scope_id = words[cursor + 2];
+                if let Some(&val) = consts.get(&scope_id) {
+                    scopes.push(val);
+                }
+            }
+            cursor += count.max(1);
+        }
+        scopes
+    }
+
+    #[test]
+    fn coop_mat_overflow_atomic_uses_queue_family_scope() {
+        let cfg = CoopMatConfig {
+            m_tile: 8,
+            n_tile: 8,
+            k_tile: 8,
+        };
+        let gemm = build_coop_gemm_f16_f32(cfg, 32);
+        let gemm_scopes = atomic_store_scopes(&gemm);
+        assert!(
+            !gemm_scopes.is_empty(),
+            "build_coop_gemm_f16_f32 must emit OpAtomicStore"
+        );
+        assert!(
+            gemm_scopes.iter().all(|&s| s == spv::SCOPE_QUEUE_FAMILY),
+            "expected QueueFamily scope ({}), got {gemm_scopes:?}",
+            spv::SCOPE_QUEUE_FAMILY
+        );
+
+        let qmm = build_coop_qmm_f16_f32(cfg, 32, GgmlDType::Q4K)
+            .expect("Q4K cooperative matrix shader must build");
+        let qmm_scopes = atomic_store_scopes(&qmm);
+        assert!(
+            !qmm_scopes.is_empty(),
+            "build_coop_qmm_f16_f32 must emit OpAtomicStore"
+        );
+        assert!(
+            qmm_scopes.iter().all(|&s| s == spv::SCOPE_QUEUE_FAMILY),
+            "expected QueueFamily scope ({}), got {qmm_scopes:?}",
+            spv::SCOPE_QUEUE_FAMILY
+        );
+    }
 }

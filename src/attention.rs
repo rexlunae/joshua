@@ -639,21 +639,24 @@ pub fn cached_attention_with_mask(
                 );
             }
         } else if matches!(mask, AttentionMask::None | AttentionMask::Causal) {
-            let causal = matches!(mask, AttentionMask::Causal);
-            return cached_attention_vulkan_prefill(
-                q,
-                &cache.k,
-                &cache.v,
-                b,
-                n_head,
-                n_kv,
-                seq_len,
-                seq_total,
-                dk,
-                dv,
-                softmax_scale as f32,
-                causal,
-            );
+            let dev = q.device().as_vulkan_device()?;
+            if dev.limits().supports_workgroup([256, 1, 1]) {
+                let causal = matches!(mask, AttentionMask::Causal);
+                return cached_attention_vulkan_prefill(
+                    q,
+                    &cache.k,
+                    &cache.v,
+                    b,
+                    n_head,
+                    n_kv,
+                    seq_len,
+                    seq_total,
+                    dk,
+                    dv,
+                    softmax_scale as f32,
+                    causal,
+                );
+            }
         }
     }
     match mask {

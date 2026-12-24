@@ -847,6 +847,12 @@ pub fn run_sdpa_prefill(
 
     let out = d.alloc(DType::F32, out_elems)?;
     let lim = d.limits();
+    if !lim.supports_workgroup([256, 1, 1]) {
+        return Err(Error::Msg(format!(
+            "vulkan sdpa_prefill: workgroup (256, 1, 1) exceeds device limits (max_invocations={}, max_size={:?})",
+            lim.max_workgroup_invocations, lim.max_workgroup_size
+        )));
+    }
     let gx = seq_len.div_ceil(32);
     if gx > lim.max_groups_x as usize
         || n_head > lim.max_groups_x as usize

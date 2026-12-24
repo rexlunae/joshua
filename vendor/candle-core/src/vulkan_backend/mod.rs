@@ -62,6 +62,10 @@ pub struct Limits {
     pub max_storage_range: u64,
     /// `maxComputeWorkGroupCount[0]`.
     pub max_groups_x: u32,
+    /// `maxComputeWorkGroupInvocations`.
+    pub max_workgroup_invocations: u32,
+    /// `maxComputeWorkGroupSize`.
+    pub max_workgroup_size: [u32; 3],
     /// Whether tensor memory is device-local as well as host-visible
     /// (unified memory: an iGPU or a software device).
     pub host_unified: bool,
@@ -88,6 +92,21 @@ pub struct Limits {
     /// Selected `SUBGROUP`-scope `F16 × F16 → F32` cooperative-matrix tile when
     /// `VK_KHR_cooperative_matrix` is enabled.
     pub coop_mat: Option<CoopMatConfig>,
+}
+
+impl Limits {
+    /// Whether a compute shader with `@workgroup_size(xyz[0], xyz[1], xyz[2])`
+    /// fits within the device's invocation and per-axis workgroup limits.
+    pub fn supports_workgroup(&self, xyz: [u32; 3]) -> bool {
+        let total = (xyz[0] as u64)
+            .saturating_mul(xyz[1] as u64)
+            .saturating_mul(xyz[2] as u64);
+        total > 0
+            && total <= self.max_workgroup_invocations as u64
+            && xyz[0] <= self.max_workgroup_size[0]
+            && xyz[1] <= self.max_workgroup_size[1]
+            && xyz[2] <= self.max_workgroup_size[2]
+    }
 }
 
 // ─── Memory sub-allocator ────────────────────────────────────────────────────
@@ -609,15 +628,26 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
     };
     let lim = &props.limits;
     let max_inv = lim.max_compute_work_group_invocations.max(64) as usize;
+    let max_x = lim.max_compute_work_group_size[0].max(64) as usize;
     let mut wg = 1usize;
-    while wg * 2 <= max_inv.min(256) {
+    while wg * 2 <= max_inv.min(max_x).min(256) {
         wg *= 2;
     }
+    let gemm_tx = if lim.max_compute_work_group_invocations >= 256
+        && lim.max_compute_work_group_size[0] >= 16
+        && lim.max_compute_work_group_size[1] >= 16
+    {
+        16
+    } else {
+        8
+    };
     let limits = Limits {
         wg,
-        gemm_tx: if max_inv >= 256 { 16 } else { 8 },
+        gemm_tx,
         max_storage_range: lim.max_storage_buffer_range as u64,
         max_groups_x: lim.max_compute_work_group_count[0].max(1),
+        max_workgroup_invocations: lim.max_compute_work_group_invocations,
+        max_workgroup_size: lim.max_compute_work_group_size,
         host_unified,
         qgemv: qgemv.unwrap_or_else(|| kernels::Qgemv::for_adapter(props.vendor_id, props.device_id, int_dot, subgroup_arithmetic)),
         int_dot,
@@ -2231,7 +2261,10 @@ impl QVulkanStorage {
                 dev.exec().batch_limit = kernels::PREFILL_MAX_LAUNCHES;
                 kernels::run_coop_qmm_f16(dev, dt, storage.buf(), w, out.buf(), m, n, k, o1)?;
             }
-            dt if !matches!(dt, GgmlDType::F16 | GgmlDType::BF16) && k % dt.block_size() == 0 => {
+            dt if !matches!(dt, GgmlDType::F16 | GgmlDType::BF16)
+                && k % dt.block_size() == 0
+                && dev.limits().supports_workgroup([16, 16, 1]) =>
+            {
                 dev.exec().batch_limit = kernels::PREFILL_MAX_LAUNCHES;
                 let use_f16 = kernels::prefill_fp16_enabled_on(dev);
                 kernels::run_qmm_fused(dev, dt, storage.buf(), w, out.buf(), m, n, k, o1, use_f16)?;

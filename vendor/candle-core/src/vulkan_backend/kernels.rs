@@ -533,14 +533,20 @@ impl Exec {
         if self.recording {
             self.recording = false;
             unsafe {
-                // Make the batch's writes visible to the host.
+                // Make the batch's writes visible to the host and subsequent
+                // compute batches (waiting on the fence alone does not create
+                // a compute-to-compute memory dependency).
                 let barrier = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::HOST_READ)];
+                    .dst_access_mask(
+                        vk::AccessFlags::HOST_READ
+                            | vk::AccessFlags::SHADER_READ
+                            | vk::AccessFlags::SHADER_WRITE,
+                    )];
                 self.device.cmd_pipeline_barrier(
                     self.cmd,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::HOST,
+                    vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),
                     &barrier,
                     &[],
@@ -1771,11 +1777,11 @@ pub(crate) fn check_fp16_range(
         .u(u32::try_from(xoff).map_err(|_| Error::Msg("vulkan fp16 range check: xoff overflow".into()))?);
     d.launch_spirv(
         "fp16_range_check",
-        |_| wgsl_to_spirv(&super::wgsl::k_fp16_range_check()),
+        |wg| wgsl_to_spirv(&super::wgsl::k_fp16_range_check(wg)),
         &[x, flag],
         push,
         &[],
-        grid(elem_count, 256, 1, lim.max_groups_x),
+        grid(elem_count, lim.wg, 1, lim.max_groups_x),
     )
 }
 
@@ -1871,6 +1877,12 @@ pub fn run_qmm_fused(
         return Err(Error::Msg("vulkan qmm_fused: invalid buffer range".into()));
     }
     let lim = d.limits();
+    if !lim.supports_workgroup([16, 16, 1]) {
+        return Err(Error::Msg(format!(
+            "vulkan qmm_fused: workgroup (16, 16, 1) exceeds device limits (max_invocations={}, max_size={:?})",
+            lim.max_workgroup_invocations, lim.max_workgroup_size
+        )));
+    }
     let gx = n.div_ceil(super::wgsl::QMM_FUSED_BN);
     let gy = m.div_ceil(super::wgsl::QMM_FUSED_BM);
     if gx > lim.max_groups_x as usize || gy > lim.max_groups_x as usize {
@@ -1947,12 +1959,21 @@ pub(crate) fn coop_mat_policy(
     }
 }
 
+/// Whether the device's cooperative-matrix tile shader and its `(16, 16, 1)`
+/// conditional F32 fallback both fit within `lim`'s workgroup limits.
+pub(crate) fn coop_mat_fits_limits(lim: &super::Limits) -> bool {
+    lim.coop_mat.is_some_and(|cfg| {
+        let tl = super::coop_mat::tile_layout(cfg, lim.subgroup_size);
+        lim.supports_workgroup([tl.wg, 1, 1]) && lim.supports_workgroup([16, 16, 1])
+    })
+}
+
 /// Whether `VK_KHR_cooperative_matrix` prefill GEMM/QMM is enabled on `d`.
 pub fn coop_mat_enabled_on(d: &VulkanDevice) -> bool {
     let ov = std::env::var("JOSHUA_VULKAN_COOP_MAT").ok();
     coop_mat_policy(
         d.vendor_id(),
-        d.coop_mat().is_some(),
+        coop_mat_fits_limits(&d.limits()),
         d.precise_math(),
         ov.as_deref(),
     )
@@ -2012,6 +2033,12 @@ fn validate_and_push_coop(
     }
     let lim = d.limits();
     let tl = super::coop_mat::tile_layout(cfg, lim.subgroup_size);
+    if !lim.supports_workgroup([tl.wg, 1, 1]) || !lim.supports_workgroup([16, 16, 1]) {
+        return Err(Error::Msg(format!(
+            "vulkan {label}: workgroup ({}, 1, 1) / fallback (16, 16, 1) exceeds device limits (max_invocations={}, max_size={:?})",
+            tl.wg, lim.max_workgroup_invocations, lim.max_workgroup_size
+        )));
+    }
     let gx = n.div_ceil(tl.bn as usize);
     let gy = m.div_ceil(tl.bm as usize);
     if gx > lim.max_groups_x as usize || gy > lim.max_groups_x as usize {
@@ -2301,8 +2328,10 @@ mod barrier_tests {
 
     #[test]
     fn wgsl_qmm_fused_compiles_and_f16_emits_float16() {
-        let _ = super::wgsl_to_spirv(&super::super::wgsl::k_fp16_range_check())
-            .expect("k_fp16_range_check must compile");
+        let _ = super::wgsl_to_spirv(&super::super::wgsl::k_fp16_range_check(64))
+            .expect("k_fp16_range_check(64) must compile");
+        let _ = super::wgsl_to_spirv(&super::super::wgsl::k_fp16_range_check(256))
+            .expect("k_fp16_range_check(256) must compile");
         let _ = super::wgsl_to_spirv(&super::super::wgsl::k_qmm_fused_f32(false))
             .expect("k_qmm_fused_f32(false) must compile");
         let _ = super::wgsl_to_spirv(&super::super::wgsl::k_qmm_fused_f32(true))
@@ -2338,6 +2367,93 @@ mod barrier_tests {
         assert!(!super::prefill_fp16_policy(0x1002, true, false, None));
         assert!(super::prefill_fp16_policy(0x1002, true, false, Some("1")));
         assert!(!super::prefill_fp16_policy(0x8086, true, false, Some("0")));
+    }
+
+    #[test]
+    fn workgroup_limits_and_coop_mat_gate_respect_device_bounds() {
+        let make = |max_inv: u32, max_size: [u32; 3], coop_mat| super::super::Limits {
+            wg: 64,
+            gemm_tx: 8,
+            max_storage_range: 1 << 28,
+            max_groups_x: 65535,
+            max_workgroup_invocations: max_inv,
+            max_workgroup_size: max_size,
+            host_unified: true,
+            qgemv: super::Qgemv::Generic,
+            int_dot: false,
+            api_version: ash::vk::API_VERSION_1_2,
+            subgroup_size: 32,
+            subgroup_arithmetic: false,
+            shader_float16: true,
+            storage_buffer_16bit: true,
+            min_storage_offset_align: 16,
+            host_memory_import_align: None,
+            coop_mat,
+        };
+        let cfg = super::super::CoopMatConfig {
+            m_tile: 8,
+            n_tile: 8,
+            k_tile: 8,
+        };
+        // 128-invocation adapter cannot run 16x16 or 256x1x1 shaders.
+        let lim_128 = make(128, [128, 128, 64], Some(cfg));
+        assert!(!lim_128.supports_workgroup([16, 16, 1]));
+        assert!(!lim_128.supports_workgroup([256, 1, 1]));
+        assert!(lim_128.supports_workgroup([64, 1, 1]));
+        assert!(!super::coop_mat_fits_limits(&lim_128));
+
+        // Per-axis limit < 16 on Y blocks 16x16 fused/fallback shaders.
+        let lim_y8 = make(256, [256, 8, 64], Some(cfg));
+        assert!(!lim_y8.supports_workgroup([16, 16, 1]));
+        assert!(lim_y8.supports_workgroup([256, 1, 1]));
+        assert!(!super::coop_mat_fits_limits(&lim_y8));
+
+        // Per-axis limit < 256 on X blocks 256x1x1 SDPA prefill shader.
+        let lim_x128 = make(256, [128, 128, 64], Some(cfg));
+        assert!(lim_x128.supports_workgroup([16, 16, 1]));
+        assert!(!lim_x128.supports_workgroup([256, 1, 1]));
+        assert!(super::coop_mat_fits_limits(&lim_x128));
+
+        // Full 256-invocation adapter allows all three.
+        let lim_256 = make(256, [256, 256, 64], Some(cfg));
+        assert!(lim_256.supports_workgroup([16, 16, 1]));
+        assert!(lim_256.supports_workgroup([256, 1, 1]));
+        assert!(super::coop_mat_fits_limits(&lim_256));
+    }
+
+    #[test]
+    fn batch_flush_barrier_preserves_producer_consumer_across_batches() -> crate::Result<()> {
+        use crate::backend::BackendStorage;
+        let Some(dev) = super::super::find_vulkan_device(None, |_| true) else {
+            return Ok(());
+        };
+        let add_op = super::binary_code("add").unwrap();
+        for strict in [true, false] {
+            {
+                let mut exec = dev.exec();
+                exec.batch_limit = 1;
+                exec.set_strict_barriers(strict);
+            }
+            let n = 256usize;
+            let a_vals: Vec<f32> = (0..n).map(|i| i as f32 + 1.0).collect();
+            let b_vals: Vec<f32> = (0..n).map(|i| (i as f32) * 0.5).collect();
+            let a = crate::vulkan_backend::VulkanStorage::from_slice(&a_vals, &dev)?;
+            let b = crate::vulkan_backend::VulkanStorage::from_slice(&b_vals, &dev)?;
+            let mid = dev.alloc(crate::DType::F32, n)?;
+            let out = dev.alloc(crate::DType::F32, n)?;
+            let l = crate::Layout::contiguous(n);
+            // batch_limit=1 flushes between producer (mid = a + b) and consumer (out = mid + b).
+            super::run_binary(&dev, add_op, a.buf(), b.buf(), mid.buf(), n, &l, &l, false)?;
+            super::run_binary(&dev, add_op, mid.buf(), b.buf(), out.buf(), n, &l, &l, false)?;
+            let crate::CpuStorage::F32(got) = out.to_cpu_storage()? else {
+                unreachable!()
+            };
+            for i in 0..n {
+                let expected = a_vals[i] + 2.0 * b_vals[i];
+                assert_eq!(got[i], expected, "strict={strict} mismatch at {i}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
