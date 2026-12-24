@@ -1578,7 +1578,7 @@ impl Mlp {
             let fused = if crate::activation_trace::enabled() {
                 None
             } else {
-                crate::moe::mlp_cuda_silu_mul(&w1, &w3)?
+                cuda::swiglu(&w1, &w3)?
             };
             #[cfg(not(feature = "cuda"))]
             let fused: Option<Tensor> = None;
@@ -4972,6 +4972,63 @@ mod tests {
     }
 
     #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_q4k_cache_overlap_matches_host_with_duplicates() -> Result<()> {
+        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
+            return Ok(());
+        }
+        let dev = Device::new_cuda(0)?;
+        let (rows, hidden) = (512usize, 256usize);
+        let weight = |dtype, shape: (usize, usize)| -> Result<Weight> {
+            let t = Tensor::randn(0f32, 0.05, shape, &Device::Cpu)?;
+            Ok(Weight::Candle(QMatMul::from_qtensor(QTensor::quantize(&t, dtype)?)?))
+        };
+        for full in [true, false] {
+            let mut moe = tiny_moe(&Device::Cpu, true)?;
+            moe.parallel_decode = true;
+            moe.n_expert_used = 6;
+            for expert in &mut moe.experts {
+                expert.gate = Some(weight(GgmlDType::Q4K, (rows, hidden))?);
+                expert.up = weight(GgmlDType::Q4K, (rows, hidden))?;
+                expert.down = weight(GgmlDType::Q4K, (hidden, rows))?;
+            }
+            let x = Tensor::randn(0f32, 1f32, (1, hidden), &Device::Cpu)?.to_device(&dev)?;
+            // Mixed hits {3, 1} and misses {0, 2}, with duplicates on both sides.
+            let ids = Tensor::new(&[[3u32, 0, 1, 3, 0, 2]], &dev)?;
+            let w = Tensor::new(&[[0.30f32, 0.15, 0.20, 0.12, 0.13, 0.10]], &dev)?;
+            let (expected, exp_routes) = moe.dispatch(&x, &ids, &w, 1, false)?;
+            let norm = || rms_from_f32(&[1.0; 8], 8, &Device::Cpu);
+            let mut layers = [Layer {
+                mixer: Mixer::Attention(tiny_attention(&Device::Cpu, false, false)?),
+                residual: Residual::PreNorm { attn_norm: norm()?, ffn_norm: norm()? },
+                ffn: FeedForward::Moe(moe),
+            }];
+            let slot_bytes = ((rows * hidden + 512) / 256
+                * (2 * GgmlDType::Q4K.type_size() + if full { GgmlDType::Q4K.type_size() } else { 0 }))
+                as u64;
+            let cache = Arc::new(cuda::GateUpCache::new(&layers, &dev, slot_bytes * 2, full).unwrap());
+            let FeedForward::Moe(m) = &mut layers[0].ffn else { unreachable!() };
+            m.gate_up_cache = Some(cache.clone());
+            cache.acquire(0, 3);
+            cache.acquire(0, 1);
+
+            let (actual, got_routes) = cache.decode_row(m, &x, &ids, &w)?;
+            assert_eq!(got_routes, exp_routes);
+            let report = cache.report();
+            assert_eq!(report.stats.hits, 3, "full={full}: routes [3,1,3] should hit");
+            assert_eq!(report.stats.misses, 3, "full={full}: routes [0,0,2] should miss");
+            let g = actual.flatten_all()?.to_vec1::<f32>()?;
+            let e = expected.flatten_all()?.to_vec1::<f32>()?;
+            let max_diff = g.iter().zip(&e).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "full={full}: overlapped mixed MoE max_abs_diff={max_diff} >= 1e-4"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
     fn check_cuda_cache(dtype: GgmlDType, full: bool, rows: usize, hidden: usize) -> Result<()> {
         if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
             return Ok(());
@@ -5902,6 +5959,143 @@ mod tests {
             let diff: f32 = (got - want)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
             assert!(diff < 1e-4, "step {step} (offset={offset}): max_abs_diff={diff}");
         }
+        let replays = weights.cuda_graph.as_ref().unwrap().replays();
+        assert!(replays > 10, "expected >10 graph replays, got {replays}");
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_graph_decode_f16_kv_matches_f32_across_kv_growth() -> Result<()> {
+        let Ok(dev) = Device::new_cuda_with_stream(0) else {
+            return Ok(());
+        };
+        unsafe { dev.as_cuda_device()?.disable_event_tracking() };
+        let (h, inter, vocab) = (8usize, 16usize, 12usize);
+        let mk_lin = |rows: usize, cols: usize, seed: f32| -> Result<Linear> {
+            let v: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as f32) * 0.173 + seed).sin() * 0.15)
+                .collect();
+            let t = Tensor::from_vec(v, (rows, cols), &Device::Cpu)?.to_device(&dev)?;
+            Ok(Linear {
+                w: Weight::Candle(QMatMul::Tensor(t)),
+                b: None,
+            })
+        };
+        let mk_layer = |idx: usize| -> Result<Layer> {
+            let s = idx as f32 * 1.7;
+            let attn = tiny_attention(&dev, idx == 0, idx == 1)?;
+            let norm = || rms_from_f32(&[1.0; 8], h, &dev);
+            let mlp = Mlp {
+                gate: Some(mk_lin(inter, h, 1.0 + s)?.w),
+                up: mk_lin(inter, h, 2.0 + s)?.w,
+                down: mk_lin(h, inter, 3.0 + s)?.w,
+                prefetch: None,
+            };
+            Ok(Layer {
+                mixer: Mixer::Attention(attn),
+                residual: Residual::PreNorm {
+                    attn_norm: norm()?,
+                    ffn_norm: norm()?,
+                },
+                ffn: FeedForward::Dense(mlp),
+            })
+        };
+        let tok_w = Tensor::randn(0f32, 0.2f32, (vocab, h), &Device::Cpu)?.to_device(&dev)?;
+        let out_lin = mk_lin(vocab, h, 5.0)?;
+        let layers = vec![mk_layer(0)?, mk_layer(1)?];
+        let mut weights = Weights {
+            arch: "qwen3",
+            tok_embeddings: TokenEmbedding::Dense(tok_w),
+            layers,
+            norm: HeadNorm::Rms(rms_from_f32(&[1.0; 8], h, &dev)?),
+            output: out_lin,
+            streams: 1,
+            device: dev.clone(),
+            residency: Arc::new(crate::residency::CpuResidency::new(Vec::new())),
+            n_expert: 0,
+            mtp: None,
+            engram_residency: crate::placement::EngramResidency::ResolveFromMmap,
+            mega: None,
+            cuda_graph: None,
+        };
+        for l in &mut weights.layers {
+            if let Mixer::Attention(a) = &mut l.mixer {
+                a.kv_type = crate::kv_compress::KvCacheType::F16;
+            }
+        }
+        weights.cuda_graph = cuda_graph::CudaDecodeGraph::try_new(&weights);
+        assert!(weights.cuda_graph.is_some(), "expected CUDA graph to attach");
+
+        use crate::attention::{kv_bytes, SeqKvCache};
+        use crate::kv_compress::KvCacheType;
+        use crate::native_session::{LayerInput, LayerStack};
+        let prefill_x: Vec<f32> = (0..4 * h).map(|i| ((i as f32) * 0.23).cos() * 0.3).collect();
+        let xs_pre = Tensor::from_vec(prefill_x, (1, 4, h), &Device::Cpu)?.to_device(&dev)?;
+        let mask = crate::moe::causal_mask(4, 0, &dev)?;
+        let mut st_graph: Vec<LayerState> = (0..2).map(|_| LayerState::default()).collect();
+        let mut st_eager_f16: Vec<LayerState> = (0..2).map(|_| LayerState::default()).collect();
+        let mut st_eager_f32: Vec<LayerState> = (0..2).map(|_| LayerState::default()).collect();
+        let input_pre = LayerInput {
+            mask: Some(&mask),
+            offset: 0,
+            tokens: &[],
+            verify: false,
+            lora: None,
+        };
+        // Pre-seed `st_eager_f32` with F32 caches so `cached_attention_typed`
+        // keeps them F32 while `st_graph` and `st_eager_f16` allocate F16.
+        for l in 0..2 {
+            let dummy = Tensor::zeros((1, 1, 4, 4), DType::F32, &dev)?;
+            st_eager_f32[l].kv = Some(SeqKvCache::new_typed(&dummy, &dummy, KvCacheType::F32)?);
+            let _ = weights.layer(l, &mut st_graph, &xs_pre, &input_pre)?;
+            let _ = weights.layer(l, &mut st_eager_f16, &xs_pre, &input_pre)?;
+            let _ = weights.layer(l, &mut st_eager_f32, &xs_pre, &input_pre)?;
+        }
+        assert_eq!(st_graph[0].kv.as_ref().unwrap().cache_type(), KvCacheType::F16);
+        assert_eq!(st_eager_f32[0].kv.as_ref().unwrap().cache_type(), KvCacheType::F32);
+        assert_eq!(kv_bytes(&st_graph[0].kv) * 2, kv_bytes(&st_eager_f32[0].kv));
+
+        // Run 20 single-token decode steps (positions 4..24), crossing `SeqKvCache::grow()`.
+        for step in 0..20usize {
+            let offset = 4 + step;
+            let row: Vec<f32> = (0..h)
+                .map(|i| ((step * h + i) as f32 * 0.31).sin() * 0.4)
+                .collect();
+            let xs = Tensor::from_vec(row, (1, 1, h), &Device::Cpu)?.to_device(&dev)?;
+
+            let got = weights
+                .fused_decode(&mut st_graph, &xs, offset)?
+                .expect("CUDA graph F16 KV decode returned None");
+
+            let mut xe16 = xs.clone();
+            let mut xe32 = xs.clone();
+            let li = LayerInput {
+                mask: None,
+                offset,
+                tokens: &[],
+                verify: false,
+                lora: None,
+            };
+            for l in 0..2 {
+                xe16 = weights.layer(l, &mut st_eager_f16, &xe16, &li)?.0;
+                xe32 = weights.layer(l, &mut st_eager_f32, &xe32, &li)?.0;
+            }
+            let want_f16 = weights.head(&xe16.squeeze(1)?)?;
+            let want_f32 = weights.head(&xe32.squeeze(1)?)?;
+            let diff_f16: f32 = (&got - &want_f16)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
+            let diff_f32: f32 = (&got - &want_f32)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
+            assert!(
+                diff_f16 < 1e-4,
+                "step {step} (offset={offset}): graph vs eager F16 max_abs_diff={diff_f16}"
+            );
+            assert!(
+                diff_f32 < 5e-3,
+                "step {step} (offset={offset}): graph F16 vs eager F32 max_abs_diff={diff_f32}"
+            );
+        }
+        assert_eq!(st_graph[0].kv.as_ref().unwrap().cache_type(), KvCacheType::F16);
+        assert_eq!(kv_bytes(&st_graph[0].kv) * 2, kv_bytes(&st_eager_f32[0].kv));
         let replays = weights.cuda_graph.as_ref().unwrap().replays();
         assert!(replays > 10, "expected >10 graph replays, got {replays}");
         Ok(())

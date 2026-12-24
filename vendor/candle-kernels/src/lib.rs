@@ -6,10 +6,12 @@ mod ptx {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Id {
     Affine,
+    Argmax,
     Binary,
     Cast,
     Conv,
     Fill,
+    FlashAttn,
     GatedDelta,
     Indexing,
     MlpOps,
@@ -19,16 +21,19 @@ pub enum Id {
     Qwen4Hc,
     Reduce,
     Sort,
+    Swiglu,
     Ternary,
     Unary,
 }
 
-pub const ALL_IDS: [Id; 16] = [
+pub const ALL_IDS: [Id; 19] = [
     Id::Affine,
+    Id::Argmax,
     Id::Binary,
     Id::Cast,
     Id::Conv,
     Id::Fill,
+    Id::FlashAttn,
     Id::GatedDelta,
     Id::Indexing,
     Id::MlpOps,
@@ -38,6 +43,7 @@ pub const ALL_IDS: [Id; 16] = [
     Id::Qwen4Hc,
     Id::Reduce,
     Id::Sort,
+    Id::Swiglu,
     Id::Ternary,
     Id::Unary,
 ];
@@ -78,10 +84,12 @@ macro_rules! mdl {
 }
 
 mdl!(AFFINE, Affine);
+mdl!(ARGMAX, Argmax);
 mdl!(BINARY, Binary);
 mdl!(CAST, Cast);
 mdl!(CONV, Conv);
 mdl!(FILL, Fill);
+mdl!(FLASH_ATTN, FlashAttn);
 mdl!(GATED_DELTA, GatedDelta);
 mdl!(INDEXING, Indexing);
 mdl!(MLP_OPS, MlpOps);
@@ -91,6 +99,7 @@ mdl!(QWEN4DELTA, Qwen4Delta);
 mdl!(QWEN4HC, Qwen4Hc);
 mdl!(REDUCE, Reduce);
 mdl!(SORT, Sort);
+mdl!(SWIGLU, Swiglu);
 mdl!(TERNARY, Ternary);
 mdl!(UNARY, Unary);
 

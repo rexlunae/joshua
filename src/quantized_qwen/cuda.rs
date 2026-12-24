@@ -24,6 +24,53 @@ fn view<'a>(storage: &'a Storage, layout: &Layout) -> Result<CudaView<'a, f32>> 
     Ok(s.as_cuda_slice::<f32>()?.slice(layout.start_offset()..))
 }
 
+/// Fused vectorized dense SwiGLU: `out[i] = silu(gate[i]) * up[i]` in a single
+/// CUDA launch (`swiglu.cu`), returning `Ok(None)` for non-CUDA, mismatched,
+/// non-F32, non-contiguous, or empty tensors so callers fall back cleanly.
+pub(super) fn swiglu(gate: &Tensor, up: &Tensor) -> Result<Option<Tensor>> {
+    if !gate.device().is_cuda()
+        || !up.device().same_device(gate.device())
+        || gate.dtype() != DType::F32
+        || up.dtype() != DType::F32
+        || !gate.is_contiguous()
+        || !up.is_contiguous()
+        || gate.dims() != up.dims()
+    {
+        return Ok(None);
+    }
+    let n = gate.elem_count();
+    if n == 0 {
+        return Ok(None);
+    }
+    let dev = gate.device().as_cuda_device()?;
+    let func = dev.get_or_load_func("swiglu_f32", &kernels::SWIGLU)?;
+    let (gs, gl) = gate.storage_and_layout();
+    let (us, ul) = up.storage_and_layout();
+    let gv = view(&gs, &gl)?;
+    let uv = view(&us, &ul)?;
+    // SAFETY: kernel writes every element in 0..n before return.
+    let mut out = unsafe { dev.alloc::<f32>(n)? };
+    const BLOCK: u32 = 256;
+    let vec_elems = n.div_ceil(4);
+    let grid = u32::try_from(vec_elems.div_ceil(BLOCK as usize)).map_err(candle_core::Error::wrap)?;
+    let cfg = LaunchConfig {
+        grid_dim: (grid.max(1), 1, 1),
+        block_dim: (BLOCK, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut args = func.builder();
+    args.arg(&gv).arg(&uv).arg(&mut out).arg(&n);
+    // SAFETY: equal lengths, same CUDA device, contiguous F32 checked above;
+    // inputs stay live through the launch.
+    unsafe { args.launch(cfg) }.w()?;
+    Ok(Some(Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
+        gate.shape().clone(),
+        BackpropOp::none(),
+        false,
+    )))
+}
+
 pub(super) fn delta_rule(
     c: &SsmConfig,
     inputs: &DeltaInputs,
@@ -594,28 +641,157 @@ impl GateUpCache {
         draft: bool,
     ) -> Result<Vec<Tensor>> {
         let mut out = vec![None; ids.len()];
-        crate::simd::in_matmul_pool(|| -> Result<()> {
-            let (gpu, rest) = rayon::join(
-                || -> Result<Vec<_>> {
-                    if hits.is_empty() {
-                        return Ok(Vec::new());
-                    }
-                    if self.full {
-                        let dev = x.device().as_cuda_device()?;
-                        if x.dims() != [1, self.hidden] || !x.is_contiguous() {
-                            candle_core::bail!("invalid CUDA gate/up decode layout");
-                        }
-                        let mut scratch = self.acquire_scratch(dev)?;
-                        let (xs, xl) = x.storage_and_layout();
-                        let xv = view(&xs, xl)?;
-                        self.run_full_on_device(dev, &hits, &xv, &mut scratch)?;
-                        let ys = dev.clone_dtoh(&scratch.down.slice(0..hits.len() * self.hidden))?;
-                        let ys = Tensor::from_vec(ys, (hits.len(), self.hidden), &Device::Cpu)?;
-                        return hits.iter().enumerate()
-                            .map(|(i, (slot, _))| Ok((*slot, ys.narrow(0, i, 1)?)))
-                            .collect();
-                    }
-                    let pairs = self.project(&hits, x, false)?;
+        // Stage host / Tier-2 input copies BEFORE launching Tier-1 expert
+        // kernels: `on_device(x, Cpu)` runs on the same FIFO CUDA stream as
+        // Tier-1 and would otherwise block until those kernels finish.
+        let t0 = std::time::Instant::now();
+        let host = if misses.is_empty() {
+            None
+        } else {
+            Some(crate::moe::on_device(x, &Device::Cpu)?)
+        };
+        let x_t2 = if t2_hits.is_empty() {
+            None
+        } else {
+            let t2 = moe.overflow_cache.as_ref().expect("t2_hits implies overflow_cache");
+            Some(crate::moe::on_device(x, &t2.device)?)
+        };
+        let t1 = std::time::Instant::now();
+
+        // Enqueue Tier-1 CUDA hit experts asynchronously FIRST so the GPU
+        // executes while the host runs CPU miss experts (and Tier-2 runs).
+        // `scratch` and `hits` stay alive until after `clone_dtoh` completes.
+        let pending = if hits.is_empty() {
+            None
+        } else {
+            let dev = x.device().as_cuda_device()?;
+            if x.dims() != [1, self.hidden] || !x.is_contiguous() {
+                candle_core::bail!("invalid CUDA gate/up decode layout");
+            }
+            let mut scratch = self.acquire_scratch(dev)?;
+            {
+                let (xs, xl) = x.storage_and_layout();
+                let xv = view(&xs, xl)?;
+                if self.full {
+                    self.run_full_on_device(dev, &hits, &xv, &mut scratch)?;
+                } else {
+                    let mut pairs_out = scratch.pairs.slice_mut(0..2 * hits.len() * self.rows);
+                    self.launch_routed(dev, &hits, &xv, &mut pairs_out, false)?;
+                }
+            }
+            Some((dev, scratch, hits))
+        };
+
+        // Run Tier-2 hits and CPU misses using the full matmul pool (no worker
+        // thread wasted blocking in Tier-1 `clone_dtoh`).
+        let rest_res = (|| -> Result<Vec<(usize, Tensor)>> {
+            if t2_hits.is_empty() {
+                let Some(host) = host.as_ref() else {
+                    return Ok(Vec::new());
+                };
+                let _busy = moe
+                    .overflow_cache
+                    .as_ref()
+                    .and_then(|t2| t2.busy_guard_indexed(moe.layer, ids, &misses));
+                return crate::simd::in_matmul_pool(|| {
+                    misses
+                        .par_iter()
+                        .map(|&slot| {
+                            let y = moe.experts[ids[slot] as usize].forward(host)?;
+                            Ok((slot, y))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                });
+            }
+            let t2 = moe.overflow_cache.as_ref().expect("t2_hits implies overflow_cache");
+            let x_t2 = x_t2.as_ref().expect("x_t2 staged for non-empty t2_hits");
+            let grouped = if t2_hits.len() > 1 {
+                let t2_refs: Vec<&(dyn crate::moe::Expert + Send + Sync)> =
+                    t2_hits.iter().map(|(_, dev)| dev.as_ref()).collect();
+                super::DeviceExpert::forward_group(x_t2, &t2_refs)?
+            } else {
+                None
+            };
+            let t2_outs = if grouped.is_none() {
+                let mut outs = Vec::with_capacity(t2_hits.len());
+                for (_, dev) in &t2_hits {
+                    outs.push(dev.forward(x_t2)?);
+                }
+                outs
+            } else {
+                Vec::new()
+            };
+            let t2_t = std::time::Instant::now();
+            let mut combined = match &host {
+                Some(h) => {
+                    let _busy = t2.busy_guard_indexed(moe.layer, ids, &misses);
+                    crate::simd::in_matmul_pool(|| {
+                        misses
+                            .par_iter()
+                            .map(|&slot| {
+                                let y = moe.experts[ids[slot] as usize].forward(h)?;
+                                Ok((slot, y))
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })?
+                }
+                None => Vec::with_capacity(t2_hits.len()),
+            };
+            let t3 = std::time::Instant::now();
+            let rows = match grouped {
+                Some(g) => g,
+                None if t2_outs.len() == 1 => t2_outs[0].clone(),
+                None => Tensor::cat(&t2_outs, 0)?,
+            };
+            let rows = crate::moe::on_device(&rows, &Device::Cpu)?;
+            if t2_hits.len() == 1 && rows.dim(0)? == 1 {
+                combined.push((t2_hits[0].0, rows.into_owned()));
+            } else if !t2_outs.is_empty() {
+                let mut start = 0usize;
+                for (i, (slot, _)) in t2_hits.iter().enumerate() {
+                    let n = t2_outs[i].dim(0)?;
+                    combined.push((*slot, rows.narrow(0, start, n)?));
+                    start += n;
+                }
+            } else {
+                for (i, (slot, _)) in t2_hits.iter().enumerate() {
+                    combined.push((*slot, rows.narrow(0, i, 1)?));
+                }
+            }
+            let t4 = std::time::Instant::now();
+            if !draft {
+                t2.timing
+                    .record(true, [t0, t1, t2_t, t3, t4], t2_hits.len(), misses.len());
+            }
+            Ok(combined)
+        })();
+
+        // Synchronize/read back Tier-1 only after CPU misses and Tier-2 launch
+        // have finished. On CPU/T2 error, drain the stream before dropping
+        // `scratch` and `hits`.
+        let rest = match rest_res {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some((dev, _scratch, _hits)) = pending {
+                    let _ = candle_core::backend::BackendDevice::synchronize(dev);
+                }
+                return Err(e);
+            }
+        };
+
+        let gpu = if let Some((dev, scratch, hits)) = pending {
+            if self.full {
+                let ys = dev.clone_dtoh(&scratch.down.slice(0..hits.len() * self.hidden))?;
+                drop(scratch);
+                let ys = Tensor::from_vec(ys, (hits.len(), self.hidden), &Device::Cpu)?;
+                hits.iter()
+                    .enumerate()
+                    .map(|(i, (slot, _))| Ok((*slot, ys.narrow(0, i, 1)?)))
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                let pairs = dev.clone_dtoh(&scratch.pairs.slice(0..2 * hits.len() * self.rows))?;
+                drop(scratch);
+                crate::simd::in_matmul_pool(|| {
                     hits.par_iter()
                         .zip(pairs.par_chunks_exact(2 * self.rows))
                         .map(|(&(slot, _), pair)| {
@@ -625,99 +801,16 @@ impl GateUpCache {
                             let y = moe.experts[ids[slot] as usize].down.forward(&act)?;
                             Ok((slot, y))
                         })
-                        .collect()
-                },
-                || -> Result<Vec<_>> {
-                    if t2_hits.is_empty() {
-                        if misses.is_empty() {
-                            return Ok(Vec::new());
-                        }
-                        let host = crate::moe::on_device(x, &Device::Cpu)?;
-                        let _busy = moe
-                            .overflow_cache
-                            .as_ref()
-                            .and_then(|t2| t2.busy_guard_indexed(moe.layer, ids, &misses));
-                        return misses
-                            .par_iter()
-                            .map(|&slot| {
-                                let y = moe.experts[ids[slot] as usize].forward(&host)?;
-                                Ok((slot, y))
-                            })
-                            .collect::<Result<Vec<_>>>();
-                    }
-                    let t2 = moe.overflow_cache.as_ref().expect("t2_hits implies overflow_cache");
-                    let t0 = std::time::Instant::now();
-                    let host = if misses.is_empty() {
-                        None
-                    } else {
-                        Some(crate::moe::on_device(x, &Device::Cpu)?)
-                    };
-                    let t1 = std::time::Instant::now();
-                    let x_t2 = crate::moe::on_device(x, &t2.device)?;
-                    let grouped = if t2_hits.len() > 1 {
-                        let t2_refs: Vec<&(dyn crate::moe::Expert + Send + Sync)> =
-                            t2_hits.iter().map(|(_, dev)| dev.as_ref()).collect();
-                        super::DeviceExpert::forward_group(&x_t2, &t2_refs)?
-                    } else {
-                        None
-                    };
-                    let t2_outs = if grouped.is_none() {
-                        let mut outs = Vec::with_capacity(t2_hits.len());
-                        for (_, dev) in &t2_hits {
-                            outs.push(dev.forward(&x_t2)?);
-                        }
-                        outs
-                    } else {
-                        Vec::new()
-                    };
-                    let t2_t = std::time::Instant::now();
-                    let mut combined = match &host {
-                        Some(h) => {
-                            let _busy = t2.busy_guard_indexed(moe.layer, ids, &misses);
-                            misses
-                                .par_iter()
-                                .map(|&slot| {
-                                    let y = moe.experts[ids[slot] as usize].forward(h)?;
-                                    Ok((slot, y))
-                                })
-                                .collect::<Result<Vec<_>>>()?
-                        }
-                        None => Vec::with_capacity(t2_hits.len()),
-                    };
-                    let t3 = std::time::Instant::now();
-                    let rows = match grouped {
-                        Some(g) => g,
-                        None if t2_outs.len() == 1 => t2_outs[0].clone(),
-                        None => Tensor::cat(&t2_outs, 0)?,
-                    };
-                    let rows = crate::moe::on_device(&rows, &Device::Cpu)?;
-                    if t2_hits.len() == 1 && rows.dim(0)? == 1 {
-                        combined.push((t2_hits[0].0, rows.into_owned()));
-                    } else if !t2_outs.is_empty() {
-                        let mut start = 0usize;
-                        for (i, (slot, _)) in t2_hits.iter().enumerate() {
-                            let n = t2_outs[i].dim(0)?;
-                            combined.push((*slot, rows.narrow(0, start, n)?));
-                            start += n;
-                        }
-                    } else {
-                        for (i, (slot, _)) in t2_hits.iter().enumerate() {
-                            combined.push((*slot, rows.narrow(0, i, 1)?));
-                        }
-                    }
-                    let t4 = std::time::Instant::now();
-                    if !draft {
-                        t2.timing
-                            .record(true, [t0, t1, t2_t, t3, t4], t2_hits.len(), misses.len());
-                    }
-                    Ok(combined)
-                },
-            );
-            for (slot, y) in gpu?.into_iter().chain(rest?) {
-                out[slot] = Some(y);
+                        .collect::<Result<Vec<_>>>()
+                })?
             }
-            Ok(())
-        })?;
+        } else {
+            Vec::new()
+        };
+
+        for (slot, y) in gpu.into_iter().chain(rest) {
+            out[slot] = Some(y);
+        }
         Ok(out
             .into_iter()
             .map(|y| y.expect("every route is a hit or a miss"))
@@ -816,36 +909,60 @@ impl GateUpCache {
         }
         Ok(())
     }
-
-    fn project(&self, hits: &[(usize, Arc<GateUp>)], x: &Tensor, down: bool) -> Result<Vec<f32>> {
-        let (rows, cols, inputs) = if down {
-            (self.hidden, self.rows, hits.len())
-        } else {
-            (self.rows, self.hidden, 1)
-        };
-        if hits.is_empty()
-            || hits.len() > MAX_CACHED_ROUTES
-            || x.dims() != [inputs, cols]
-            || !x.is_contiguous()
-        {
-            candle_core::bail!("invalid CUDA gate/up decode layout");
-        }
-        let dev = x.device().as_cuda_device()?;
-        let n_weights = if down { hits.len() } else { 2 * hits.len() };
-        let (s, l) = x.storage_and_layout();
-        let xv = view(&s, l)?;
-        let mut scratch = self.acquire_scratch(dev)?;
-        let out_slice = if down { &mut scratch.down } else { &mut scratch.pairs };
-        let mut out_view = out_slice.slice_mut(0..n_weights * rows);
-        self.launch_routed(dev, hits, &xv, &mut out_view, down)?;
-        dev.clone_dtoh(&out_slice.slice(0..n_weights * rows))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::full_slots_default;
     use std::ffi::OsStr;
+
+    #[test]
+    fn swiglu_f32_matches_candle_silu_mul_and_edges() -> candle_core::Result<()> {
+        let Ok(dev) = candle_core::Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let edges: [f32; 18] = [
+            0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 10.0, -10.0, 25.0, -25.0, 88.0, -88.0, 100.0, -100.0,
+            1e-6, -1e-6, 1e-37, -1e-37,
+        ];
+        // Test aligned lengths (including non-multiple-of-4 tails and >BLOCK).
+        for n in [1usize, 2, 3, 4, 7, 16, 18, 257, 1024] {
+            let g_vec: Vec<f32> = (0..n).map(|i| edges[i % edges.len()]).collect();
+            let u_vec: Vec<f32> = (0..n)
+                .map(|i| edges[(i * 5 + 3) % edges.len()] * 0.75 + 0.125)
+                .collect();
+            let g = candle_core::Tensor::from_vec(g_vec, (1, n), &dev)?;
+            let u = candle_core::Tensor::from_vec(u_vec, (1, n), &dev)?;
+            let want = (candle_nn::ops::silu(&g)? * &u)?;
+            let got = super::swiglu(&g, &u)?.expect("swiglu_f32 fast path");
+            let gv = got.flatten_all()?.to_vec1::<f32>()?;
+            let wv = want.flatten_all()?.to_vec1::<f32>()?;
+            for (i, (&a, &b)) in gv.iter().zip(&wv).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "n={n} idx={i}: gpu={a} ref={b}");
+            }
+        }
+        // Unaligned start offset (narrow by 1 float so ptr % 16 != 0).
+        let g_big = candle_core::Tensor::randn(0f32, 3f32, 65, &dev)?;
+        let u_big = candle_core::Tensor::randn(0f32, 3f32, 65, &dev)?;
+        let g_un = g_big.narrow(0, 1, 61)?;
+        let u_un = u_big.narrow(0, 1, 61)?;
+        let want = (candle_nn::ops::silu(&g_un)? * &u_un)?;
+        let got = super::swiglu(&g_un, &u_un)?.expect("unaligned swiglu_f32");
+        let gv = got.to_vec1::<f32>()?;
+        let wv = want.to_vec1::<f32>()?;
+        for (i, (&a, &b)) in gv.iter().zip(&wv).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "unaligned idx={i}: gpu={a} ref={b}");
+        }
+        // Non-contiguous / CPU / mismatched fallbacks return Ok(None).
+        let nc = candle_core::Tensor::randn(0f32, 1f32, (4, 8), &dev)?.t()?;
+        let c = candle_core::Tensor::randn(0f32, 1f32, (8, 4), &dev)?;
+        assert!(super::swiglu(&nc, &c)?.is_none());
+        let cpu = candle_core::Tensor::zeros((1, 8), candle_core::DType::F32, &candle_core::Device::Cpu)?;
+        assert!(super::swiglu(&cpu, &cpu)?.is_none());
+        let wrong = candle_core::Tensor::zeros((1, 4), candle_core::DType::F32, &dev)?;
+        assert!(super::swiglu(&c, &wrong)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn full_slots_are_the_default_unless_explicitly_disabled() {

@@ -57,6 +57,60 @@ pub fn is_routed_expert(name: &str) -> bool {
 
 // ─── Per-session state ───────────────────────────────────────────────────────
 
+#[cfg(feature = "cuda")]
+const CAUSAL_MASK_RING: usize = 64;
+
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy)]
+struct CausalMaskEntry {
+    id: candle_core::TensorId,
+    seq_len: usize,
+    offset: usize,
+}
+
+#[cfg(feature = "cuda")]
+static CAUSAL_MASKS: std::sync::Mutex<[Option<CausalMaskEntry>; CAUSAL_MASK_RING]> =
+    std::sync::Mutex::new([const { None }; CAUSAL_MASK_RING]);
+#[cfg(feature = "cuda")]
+static CAUSAL_MASK_NEXT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "cuda")]
+fn register_causal_mask(mask: &Tensor, seq_len: usize, offset: usize) {
+    let idx = CAUSAL_MASK_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        % CAUSAL_MASK_RING;
+    if let Ok(mut ring) = CAUSAL_MASKS.lock() {
+        ring[idx] = Some(CausalMaskEntry {
+            id: mask.id(),
+            seq_len,
+            offset,
+        });
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+#[inline]
+fn register_causal_mask(_mask: &Tensor, _seq_len: usize, _offset: usize) {}
+
+/// Returns `true` iff `mask` was constructed by [`causal_mask`] or
+/// [`CausalMask::mask`] with the exact `(seq_len, offset)`.
+///
+/// Never synchronizes the device; custom, sparse, sliding-window, or
+/// reshaped masks return `false`.
+#[cfg(feature = "cuda")]
+pub(crate) fn is_causal_mask(mask: &Tensor, seq_len: usize, offset: usize) -> bool {
+    let id = mask.id();
+    let Ok(ring) = CAUSAL_MASKS.lock() else {
+        return false;
+    };
+    ring.iter().any(|slot| {
+        matches!(
+            slot,
+            Some(e) if e.id == id && e.seq_len == seq_len && e.offset == offset
+        )
+    })
+}
+
 /// Additive causal mask `[1, 1, seq_len, seq_len + offset]` for `seq_len`
 /// new positions appended after `offset` cached ones: `0` where a query may
 /// attend, `-inf` where it may not.
@@ -72,7 +126,9 @@ pub fn causal_mask(seq_len: usize, offset: usize, device: &Device) -> Result<Ten
             })
         })
         .collect();
-    Tensor::from_vec(mask, (1, 1, seq_len, seq_len + offset), device)
+    let m = Tensor::from_vec(mask, (1, 1, seq_len, seq_len + offset), device)?;
+    register_causal_mask(&m, seq_len, offset);
+    Ok(m)
 }
 
 /// Incremental causal-mask builder for one session's device.
@@ -180,9 +236,11 @@ impl CausalMask {
             .broadcast_sub(&rows)? // [seq, width]
             .gt(0f32)?;
         let shape = (seq, width);
-        blocked
+        let m = blocked
             .where_cond(&neg_inf.broadcast_as(shape)?, &zero.broadcast_as(shape)?)?
-            .reshape((1, 1, seq, width))
+            .reshape((1, 1, seq, width))?;
+        register_causal_mask(&m, seq, offset);
+        Ok(m)
     }
 }
 

@@ -52,8 +52,8 @@ fn linear_dims(w: &Weight) -> Option<(usize, usize)> {
 
 #[derive(Clone, PartialEq, Eq)]
 struct GraphKey {
-    /// `(k_ptr, v_ptr, cap)` per layer.
-    kv: Vec<(u64, u64, usize)>,
+    /// `(k_ptr, v_ptr, cap, is_f16)` per layer.
+    kv: Vec<(u64, u64, usize, bool)>,
     n_splits: usize,
 }
 
@@ -166,12 +166,20 @@ impl CudaDecodeGraph {
         for name in [
             "rope_single_pos_f32",
             "kv_append_pos_f32",
+            "kv_append_pos_f16",
             "gqa_decode_split_pos_f32",
+            "gqa_decode_split_pos_f16",
             "gqa_decode_reduce_f32",
         ] {
             if dev.get_or_load_func(name, mlp_ops).is_err() {
                 return None;
             }
+        }
+        if dev
+            .get_or_load_func("swiglu_f32", &candle_core::cuda_backend::kernels::SWIGLU)
+            .is_err()
+        {
+            return None;
         }
         tracing::info!(
             "CUDA Graph decode enabled ({} layers, hidden={hidden}, vocab={vocab}, max_pos={max_pos})",
@@ -227,8 +235,8 @@ impl CudaDecodeGraph {
             match &s.kv {
                 Some(c)
                     if c.len() == offset
-                        && c.k().dtype() == DType::F32
-                        && c.v().dtype() == DType::F32
+                        && ((c.k().dtype() == DType::F32 && c.v().dtype() == DType::F32)
+                            || (c.k().dtype() == DType::F16 && c.v().dtype() == DType::F16))
                         && c.k().is_contiguous()
                         && c.v().is_contiguous()
                         && c.k().device().is_cuda() => {}
@@ -243,19 +251,9 @@ impl CudaDecodeGraph {
             let c = s.kv.as_mut().expect("checked above");
             c.reserve(1)?;
             let cap = c.k().dim(2)?;
-            let k_ptr = {
-                let (ks, _) = c.k().storage_and_layout();
-                let Storage::Cuda(ks) = &*ks else { unreachable!() };
-                let (p, _g) = ks.as_cuda_slice::<f32>()?.device_ptr(&main_stream);
-                p
-            };
-            let v_ptr = {
-                let (vs, _) = c.v().storage_and_layout();
-                let Storage::Cuda(vs) = &*vs else { unreachable!() };
-                let (p, _g) = vs.as_cuda_slice::<f32>()?.device_ptr(&main_stream);
-                p
-            };
-            kv_sig.push((k_ptr, v_ptr, cap));
+            let k_ptr = kv_ptr(c.k(), &main_stream)?;
+            let v_ptr = kv_ptr(c.v(), &main_stream)?;
+            kv_sig.push((k_ptr, v_ptr, cap, c.k().dtype() == DType::F16));
         }
 
         let n_splits = if offset + 1 <= 128 {
@@ -450,6 +448,18 @@ impl CudaDecodeGraph {
         copy_tensor_to_slice(dev, &logits, &mut st.logits_buf, st.vocab)?;
         Ok(())
     }
+}
+
+fn kv_ptr(t: &Tensor, stream: &CudaStream) -> Result<u64> {
+    let (s, _) = t.storage_and_layout();
+    let Storage::Cuda(s) = &*s else {
+        candle_core::bail!("expected CUDA KV cache storage");
+    };
+    Ok(match t.dtype() {
+        DType::F32 => s.as_cuda_slice::<f32>()?.device_ptr(stream).0,
+        DType::F16 => s.as_cuda_slice::<half::f16>()?.device_ptr(stream).0,
+        dt => candle_core::bail!("unsupported KV cache dtype for CUDA graph: {dt:?}"),
+    })
 }
 
 fn copy_tensor_to_tensor(dev: &CudaDevice, src: &Tensor, dst: &Tensor, n: usize) -> Result<()> {
