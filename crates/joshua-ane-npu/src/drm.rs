@@ -3,7 +3,7 @@
 
 use std::ffi::CString;
 use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 use crate::uapi::{
     AneH18ResCallMultiIo, AneH18ResOneReq, AneH18ResRetainMemReq, AneH18ResRetainReq, AneV3GetCaps,
@@ -136,6 +136,55 @@ impl MappedRegion {
             Self::Mmap(buf) => buf.as_mut_slice(),
             Self::Owned(v) => Some(v.as_mut_slice()),
         }
+    }
+
+    /// Map `len` bytes starting at `offset` from an open descriptor using `MAP_SHARED`.
+    ///
+    /// Callers must ensure the backing object is not truncated while mapped.
+    pub fn mmap_fd(
+        fd: BorrowedFd<'_>,
+        offset: u64,
+        len: usize,
+        writable: bool,
+    ) -> Result<Self, String> {
+        if len == 0 {
+            return Err("mmap_region: length must be non-zero".into());
+        }
+        isize::try_from(len)
+            .map_err(|_| format!("mmap_region: length {len} exceeds isize::MAX"))?;
+        let off = libc::off_t::try_from(offset)
+            .map_err(|_| format!("mmap_region: offset {offset:#x} overflows off_t"))?;
+        let prot = if writable {
+            libc::PROT_READ | libc::PROT_WRITE
+        } else {
+            libc::PROT_READ
+        };
+        // SAFETY: `fd` is a valid open descriptor borrowed for this call.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                prot,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                off,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("mmap(len={len}, offset={offset:#x}) failed: {err}"));
+        }
+        if ptr.is_null() {
+            // SAFETY: kernel unexpectedly returned address 0 for a valid mapping.
+            unsafe {
+                libc::munmap(ptr, len);
+            }
+            return Err(format!("mmap(len={len}, offset={offset:#x}) returned null"));
+        }
+        // SAFETY: `ptr` is non-null, valid for `len <= isize::MAX` bytes from
+        // `libc::mmap`, and `writable` matches `PROT_WRITE`.
+        let buf = unsafe { MmapBuf::from_raw(ptr.cast::<u8>(), len, writable) };
+        Ok(Self::Mmap(buf))
     }
 }
 
@@ -413,46 +462,7 @@ impl AneTransport for LinuxDrmTransport {
     }
 
     fn mmap_region(&self, offset: u64, len: usize, writable: bool) -> Result<MappedRegion, String> {
-        if len == 0 {
-            return Err("mmap_region: length must be non-zero".into());
-        }
-        isize::try_from(len)
-            .map_err(|_| format!("mmap_region: length {len} exceeds isize::MAX"))?;
-        let off = libc::off_t::try_from(offset)
-            .map_err(|_| format!("mmap_region: offset {offset:#x} overflows off_t"))?;
-        let prot = if writable {
-            libc::PROT_READ | libc::PROT_WRITE
-        } else {
-            libc::PROT_READ
-        };
-        // SAFETY: `self.fd` is a valid open DRM accel descriptor.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                prot,
-                libc::MAP_SHARED,
-                self.fd.as_raw_fd(),
-                off,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            let err = std::io::Error::last_os_error();
-            return Err(format!("mmap(len={len}, offset={offset:#x}) failed: {err}"));
-        }
-        if ptr.is_null() {
-            // SAFETY: kernel unexpectedly returned address 0 for a valid mapping.
-            unsafe {
-                libc::munmap(ptr, len);
-            }
-            return Err(format!(
-                "mmap(len={len}, offset={offset:#x}) returned null"
-            ));
-        }
-        // SAFETY: `ptr` is non-null, valid for `len <= isize::MAX` bytes from
-        // `libc::mmap`, and `writable` matches `PROT_WRITE`.
-        let buf = unsafe { MmapBuf::from_raw(ptr.cast::<u8>(), len, writable) };
-        Ok(MappedRegion::Mmap(buf))
+        MappedRegion::mmap_fd(self.fd.as_fd(), offset, len, writable)
     }
 
     fn raw_fd_id(&self) -> i32 {

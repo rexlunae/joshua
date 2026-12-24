@@ -8,7 +8,9 @@
 //!   hardware (clean `Err`, zero panics, bad manifest rejection).
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -22,9 +24,9 @@ use joshua_ane_npu::abi1::{ANEC_HEADER_SIZE, ANE_BIND_DMA_DISABLED, TILE_COUNT};
 use joshua_ane_npu::abi3::ANE_V3_HWX_SUBTYPE_H17;
 use joshua_ane_npu::drm::{AneTransport, DeviceInfo, DrmVersionInfo, MappedRegion};
 use joshua_ane_npu::uapi::{
-    AneH18ResCallMultiIo, AneH18ResRetainMemReq, AneH18ResRetainReq, AneV3GetCaps, DrmAneBoInit,
-    DrmAneExec, DrmAneH16Buffer, DrmAneH16Exec, DrmAneH16Load, DrmAneProgLoad, DrmAneSubmit,
-    DrmAneSubmitSync, DRM_ANE_H16_EXEC_IN_PLACE,
+    drm_ane_h16_mmap_offset, AneH18ResCallMultiIo, AneH18ResRetainMemReq, AneH18ResRetainReq,
+    AneV3GetCaps, DrmAneBoInit, DrmAneExec, DrmAneExecIo, DrmAneH16Buffer, DrmAneH16Exec,
+    DrmAneH16Load, DrmAneProgLoad, DrmAneSubmit, DrmAneSubmitSync, DRM_ANE_H16_EXEC_IN_PLACE,
 };
 use joshua_ane_npu::{AneProgram, AneSession};
 
@@ -408,6 +410,7 @@ struct MockState {
     next_prog_id: u32,
     next_proc_id: u32,
     next_h18_handle: u64,
+    next_file_id: u64,
     h18_calls: usize,
     h18_freed: Vec<u64>,
     abi1_submits: Vec<DrmAneSubmit>,
@@ -421,9 +424,86 @@ struct MockState {
     use_pos: bool,
     f32_logits: bool,
     exec_err: Option<String>,
-    mmap_output_seed: Option<Vec<u8>>,
+    backing_dir: Option<PathBuf>,
+    bo_files: BTreeMap<u32, File>,
+    offset_to_handle: BTreeMap<u64, u32>,
+    abi3_surface_files: Vec<File>,
     abi3_surfaces: Vec<(u64, u32)>,
     allocated_handles: BTreeMap<u32, u64>,
+}
+
+impl MockState {
+    fn create_backing_file(&mut self, size: u64) -> Result<File, String> {
+        let dir = self
+            .backing_dir
+            .as_ref()
+            .ok_or_else(|| "MockState missing backing_dir for MAP_SHARED backing".to_string())?;
+        let id = self.next_file_id;
+        self.next_file_id += 1;
+        let path = dir.join(format!("bo-{id}.bin"));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| format!("create backing file {path:?}: {e}"))?;
+        file.set_len(size)
+            .map_err(|e| format!("size backing file {path:?} to {size}: {e}"))?;
+        Ok(file)
+    }
+}
+
+fn read_u32_at(file: &File, off: u64) -> Result<u32, String> {
+    let mut buf = [0u8; 4];
+    file.read_exact_at(&mut buf, off)
+        .map_err(|e| format!("read_exact_at u32@{off}: {e}"))?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn read_u64_at(file: &File, off: u64) -> Result<u64, String> {
+    let mut buf = [0u8; 8];
+    file.read_exact_at(&mut buf, off)
+        .map_err(|e| format!("read_exact_at u64@{off}: {e}"))?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn step_shared_files(
+    token_file: &File,
+    pos_file: &File,
+    kv_in_file: &File,
+    kv_in_off: u64,
+    logits_file: &File,
+    kv_out_file: &File,
+    kv_out_off: u64,
+    use_pos: bool,
+    f32_logits: bool,
+) -> Result<(), String> {
+    let token = read_u32_at(token_file, 0)?;
+    let pos = if use_pos { read_u32_at(pos_file, 0)? } else { 0 };
+    let sum = read_u64_at(kv_in_file, kv_in_off)?
+        .wrapping_add(token as u64)
+        .wrapping_add((pos as u64) * 100);
+    let count = read_u64_at(kv_in_file, kv_in_off + 8)? + 1;
+    let logits = expected_logits_from_state(VOCAB, sum, count);
+    if f32_logits {
+        let mut raw = vec![0u8; VOCAB * 4];
+        encode_f32_logits(&logits, &mut raw);
+        logits_file
+            .write_all_at(&raw, 0)
+            .map_err(|e| format!("write f32 logits: {e}"))?;
+    } else {
+        let mut raw = vec![0u8; VOCAB * 2];
+        encode_f16_logits(&logits, &mut raw);
+        logits_file
+            .write_all_at(&raw, 0)
+            .map_err(|e| format!("write f16 logits: {e}"))?;
+    }
+    let mut kv = [0u8; 16];
+    put_u64(&mut kv, 0, sum);
+    put_u64(&mut kv, 8, count);
+    kv_out_file
+        .write_all_at(&kv, kv_out_off)
+        .map_err(|e| format!("write kv state: {e}"))
 }
 
 struct MockDrmTransport {
@@ -472,6 +552,9 @@ impl AneTransport for MockDrmTransport {
         let handle = st.next_handle;
         let offset = st.next_offset;
         st.next_offset += (size + 0xfff) & !0xfff;
+        let file = st.create_backing_file(size)?;
+        st.bo_files.insert(handle, file);
+        st.offset_to_handle.insert(offset, handle);
         st.allocated_handles.insert(handle, size);
         if self.abi_major == 2 {
             st.abi2_bo_sizes.push(size);
@@ -494,6 +577,23 @@ impl AneTransport for MockDrmTransport {
         if let Some(err) = st.exec_err.clone() {
             return Err(err);
         }
+        // Synthetic H13 channel binding: dst=[4(logits), 5(kv_out)], src=[6(tok), 7(pos), 8(kv_in)].
+        let tok_file = st.bo_files.get(&req.handles[6]).ok_or("missing H13 src 0 BO")?;
+        let pos_file = st.bo_files.get(&req.handles[7]).ok_or("missing H13 src 1 BO")?;
+        let kv_in_file = st.bo_files.get(&req.handles[8]).ok_or("missing H13 src 2 BO")?;
+        let logits_file = st.bo_files.get(&req.handles[4]).ok_or("missing H13 dst 0 BO")?;
+        let kv_out_file = st.bo_files.get(&req.handles[5]).ok_or("missing H13 dst 1 BO")?;
+        step_shared_files(
+            tok_file,
+            pos_file,
+            kv_in_file,
+            0,
+            logits_file,
+            kv_out_file,
+            0,
+            st.use_pos,
+            st.f32_logits,
+        )?;
         st.abi1_submits.push(*req);
         Ok(())
     }
@@ -515,11 +615,33 @@ impl AneTransport for MockDrmTransport {
         Ok(st.next_proc_id)
     }
 
-    unsafe fn exec_m2(&self, _req: &mut DrmAneExec) -> Result<(), String> {
+    unsafe fn exec_m2(&self, req: &mut DrmAneExec) -> Result<(), String> {
         let mut st = self.state.lock().unwrap();
         if let Some(err) = st.exec_err.clone() {
             return Err(err);
         }
+        let ios = std::slice::from_raw_parts(req.io_ptr as *const DrmAneExecIo, req.count as usize);
+        let bo_for = |buf_id: u32| -> Result<&File, String> {
+            let io = ios
+                .iter()
+                .find(|entry| entry.buffer_id == buf_id)
+                .ok_or_else(|| format!("missing H14 IO buffer_id {buf_id}"))?;
+            st.bo_files
+                .get(&io.bo_handle)
+                .ok_or_else(|| format!("missing H14 BO handle {}", io.bo_handle))
+        };
+        // Synthetic H14 channel contract: inputs 5(tok), 6(pos), 7(kv_in), output 4(logits + kv@32).
+        step_shared_files(
+            bo_for(5)?,
+            bo_for(6)?,
+            bo_for(7)?,
+            32,
+            bo_for(4)?,
+            bo_for(4)?,
+            32,
+            st.use_pos,
+            st.f32_logits,
+        )?;
         st.abi2_execs += 1;
         Ok(())
     }
@@ -537,9 +659,15 @@ impl AneTransport for MockDrmTransport {
         let mut st = self.state.lock().unwrap();
         st.abi3_loads += 1;
         req.surface_count = st.abi3_surfaces.len() as u32;
-        for (i, &(sz, dir)) in st.abi3_surfaces.iter().enumerate() {
+        st.abi3_surface_files.clear();
+        let surfaces = st.abi3_surfaces.clone();
+        for (i, &(sz, dir)) in surfaces.iter().enumerate() {
             req.surface_size[i] = sz;
             req.surface_direction[i] = dir;
+            if self.abi_minor >= 1 {
+                let file = st.create_backing_file(sz)?;
+                st.abi3_surface_files.push(file);
+            }
         }
         Ok(())
     }
@@ -550,7 +678,22 @@ impl AneTransport for MockDrmTransport {
             return Err(err);
         }
         st.abi3_exec_flags.push(req.flags);
-        if (req.flags & DRM_ANE_H16_EXEC_IN_PLACE) == 0 {
+        if (req.flags & DRM_ANE_H16_EXEC_IN_PLACE) != 0 {
+            if st.abi3_surface_files.len() < 4 {
+                return Err("missing ABI 3 in-place shared surface files".into());
+            }
+            step_shared_files(
+                &st.abi3_surface_files[0],
+                &st.abi3_surface_files[1],
+                &st.abi3_surface_files[2],
+                32,
+                &st.abi3_surface_files[3],
+                &st.abi3_surface_files[3],
+                32,
+                st.use_pos,
+                st.f32_logits,
+            )?;
+        } else {
             let bufs =
                 std::slice::from_raw_parts(req.buffers_ptr as *const DrmAneH16Buffer, req.count as usize);
             let src0 = std::slice::from_raw_parts(bufs[0].ptr as *const u8, bufs[0].size as usize);
@@ -627,15 +770,25 @@ impl AneTransport for MockDrmTransport {
         let mut st = self.state.lock().unwrap();
         if self.abi_major == 3 {
             st.abi3_mmap_calls.push((offset, len, writable));
+            let idx = st
+                .abi3_surface_files
+                .iter()
+                .enumerate()
+                .find(|(i, _)| drm_ane_h16_mmap_offset(*i as u32) == offset)
+                .map(|(i, _)| i)
+                .ok_or_else(|| format!("unknown ABI 3 mmap offset {offset:#x}"))?;
+            return MappedRegion::mmap_fd(st.abi3_surface_files[idx].as_fd(), 0, len, writable);
         }
-        let mut buf = vec![0u8; len];
-        if let Some(seed) = st.mmap_output_seed.as_deref() {
-            if !writable || (self.abi_major == 1 || self.abi_major == 2) {
-                let copy_len = seed.len().min(len);
-                buf[..copy_len].copy_from_slice(&seed[..copy_len]);
-            }
-        }
-        Ok(MappedRegion::Owned(buf))
+        let handle = st
+            .offset_to_handle
+            .get(&offset)
+            .copied()
+            .ok_or_else(|| format!("unknown BO mmap offset {offset:#x}"))?;
+        let file = st
+            .bo_files
+            .get(&handle)
+            .ok_or_else(|| format!("missing backing file for BO handle {handle}"))?;
+        MappedRegion::mmap_fd(file.as_fd(), 0, len, writable)
     }
 
     fn raw_fd_id(&self) -> i32 {
@@ -687,34 +840,6 @@ fn run_stateful_sequence(session: &mut AneSession, use_pos: bool, label: &str) {
     );
 }
 
-fn run_seeded_mmap_sequence(
-    session: &mut AneSession,
-    expected_seed: &[f32],
-    label: &str,
-) {
-    assert_eq!(session.vocab_size(), VOCAB, "{label}: vocab size mismatch");
-    let mut out = vec![0.0f32; VOCAB];
-    let prefill = [2u32, 5, 3];
-    session
-        .forward(&prefill, 0, &mut out)
-        .unwrap_or_else(|e| panic!("{label}: prefill failed: {e}"));
-    assert_eq!(out, expected_seed, "{label}: seeded f16 prefill logits");
-    for (idx, &tok) in [7u32, 4, 11].iter().enumerate() {
-        let pos = (prefill.len() + idx) as u32;
-        session
-            .forward(&[tok], pos, &mut out)
-            .unwrap_or_else(|e| panic!("{label}: decode at pos {pos} failed: {e}"));
-        assert_eq!(out, expected_seed, "{label}: seeded f16 decode logits");
-    }
-    session
-        .reset()
-        .unwrap_or_else(|e| panic!("{label}: reset failed: {e}"));
-    session
-        .forward(&prefill, 0, &mut out)
-        .unwrap_or_else(|e| panic!("{label}: post-reset prefill failed: {e}"));
-    assert_eq!(out, expected_seed, "{label}: post-reset seeded logits");
-}
-
 #[test]
 fn ane_session_all_four_abis_end_to_end() {
     let dir = temp_dir("all-abis");
@@ -764,13 +889,11 @@ fn ane_session_all_four_abis_end_to_end() {
         assert_eq!(st.h18_freed, vec![1]);
     }
 
-    // 2. ABI 1 (M1 / H13 .anec): f16 logits + pos_input_idx + multi-token prefill + kv + reset.
-    let seed_logits = expected_logits(VOCAB, &[2, 5, 3], true);
-    let mut seed_bytes = vec![0u8; VOCAB * 2];
-    encode_f16_logits(&seed_logits, &mut seed_bytes);
-
+    // 2. ABI 1 (M1 / H13 .anec): full dynamic stateful f16 logits + pos + prefill + kv + reset.
     let abi1_dir = dir.join("abi1");
     fs::create_dir_all(&abi1_dir).unwrap();
+    let abi1_bo_dir = abi1_dir.join("bos");
+    fs::create_dir_all(&abi1_bo_dir).unwrap();
     let abi1_manifest = r#"{
         "version": 1,
         "anec_path": "model.anec",
@@ -790,7 +913,8 @@ fn ane_session_all_four_abis_end_to_end() {
     }"#;
     let abi1_model = write_model_bundle(&abi1_dir, "model.anec", &build_synthetic_h13_anec(), abi1_manifest);
     let abi1_state = Arc::new(Mutex::new(MockState {
-        mmap_output_seed: Some(seed_bytes.clone()),
+        use_pos: true,
+        backing_dir: Some(abi1_bo_dir),
         ..Default::default()
     }));
     let mut abi1_session = AneSession::open_with_transport(
@@ -806,7 +930,7 @@ fn ane_session_all_four_abis_end_to_end() {
     )
     .expect("ABI 1 session open");
     assert!(matches!(abi1_session.program(), AneProgram::Abi1(_)));
-    run_seeded_mmap_sequence(&mut abi1_session, &seed_logits, "abi1-f16-pos-kv");
+    run_stateful_sequence(&mut abi1_session, true, "abi1-f16-pos-kv");
     drop(abi1_session);
     {
         let st = abi1_state.lock().unwrap();
@@ -814,9 +938,11 @@ fn ane_session_all_four_abis_end_to_end() {
         assert_eq!(st.bo_frees.len(), st.allocated_handles.len());
     }
 
-    // 3. ABI 2 (M2 / H14 .anec): guard-page BO sizing + f16 logits + pos + prefill + kv + reset.
+    // 3. ABI 2 (M2 / H14 .anec): guard-page BO sizing + full dynamic stateful f16 logits + pos + prefill + kv + reset.
     let abi2_dir = dir.join("abi2");
     fs::create_dir_all(&abi2_dir).unwrap();
+    let abi2_bo_dir = abi2_dir.join("bos");
+    fs::create_dir_all(&abi2_bo_dir).unwrap();
     let abi2_manifest = r#"{
         "version": 1,
         "anec_path": "model.anec",
@@ -835,7 +961,8 @@ fn ane_session_all_four_abis_end_to_end() {
     }"#;
     let abi2_model = write_model_bundle(&abi2_dir, "model.anec", &build_synthetic_h14_anec(), abi2_manifest);
     let abi2_state = Arc::new(Mutex::new(MockState {
-        mmap_output_seed: Some(seed_bytes.clone()),
+        use_pos: true,
+        backing_dir: Some(abi2_bo_dir),
         ..Default::default()
     }));
     let mut abi2_session = AneSession::open_with_transport(
@@ -851,11 +978,7 @@ fn ane_session_all_four_abis_end_to_end() {
     )
     .expect("ABI 2 session open");
     assert!(matches!(abi2_session.program(), AneProgram::Abi2(_)));
-    // Abi2Program::open zero-initializes every IO BO after mmap_region, and
-    // MmapBuf::from_raw is private to `drm`, so MappedRegion::Owned cannot be
-    // mutated by MockDrmTransport::exec_m2; expect zeroed f16 logits while
-    // verifying the full prefill/decode/reset/kv/guard-page lifecycle.
-    run_seeded_mmap_sequence(&mut abi2_session, &vec![0.0f32; VOCAB], "abi2-f16-pos-kv");
+    run_stateful_sequence(&mut abi2_session, true, "abi2-f16-pos-kv");
     drop(abi2_session);
     {
         let st = abi2_state.lock().unwrap();
@@ -867,9 +990,11 @@ fn ane_session_all_four_abis_end_to_end() {
         assert_eq!(io_sizes, &[0x8000, 0x8000, 0x8000, 0x8000]);
     }
 
-    // 4a. ABI 3 (M5 / H17 HWX) mmap in-place mode (abi_minor = 1).
+    // 4a. ABI 3 (M5 / H17 HWX) mmap in-place mode (abi_minor = 1): full dynamic stateful f16 + pos + kv + reset.
     let abi3_dir = dir.join("abi3");
     fs::create_dir_all(&abi3_dir).unwrap();
+    let abi3_bo_dir = abi3_dir.join("surfaces");
+    fs::create_dir_all(&abi3_bo_dir).unwrap();
     let abi3_manifest = r#"{
         "version": 1,
         "anec_path": "model.hwx",
@@ -889,7 +1014,8 @@ fn ane_session_all_four_abis_end_to_end() {
     let abi3_model = write_model_bundle(&abi3_dir, "model.hwx", &build_synthetic_h17_hwx(), abi3_manifest);
     let abi3_mmap_state = Arc::new(Mutex::new(MockState {
         abi3_surfaces: vec![(64, 1), (64, 1), (64, 1), (64, 2)],
-        mmap_output_seed: Some(seed_bytes),
+        use_pos: true,
+        backing_dir: Some(abi3_bo_dir),
         ..Default::default()
     }));
     let mut abi3_mmap = AneSession::open_with_transport(
@@ -908,7 +1034,7 @@ fn ane_session_all_four_abis_end_to_end() {
         abi3_mmap.program(),
         AneProgram::Abi3(p) if p.is_in_place()
     ));
-    run_seeded_mmap_sequence(&mut abi3_mmap, &seed_logits, "abi3-mmap-f16-pos-kv");
+    run_stateful_sequence(&mut abi3_mmap, true, "abi3-mmap-f16-pos-kv");
     {
         let st = abi3_mmap_state.lock().unwrap();
         assert_eq!(st.abi3_mmap_calls.len(), 4);
