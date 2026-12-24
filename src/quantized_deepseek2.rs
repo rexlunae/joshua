@@ -1471,6 +1471,7 @@ impl ModelWeights {
                 reader,
                 device: device.clone(),
                 mmap,
+                file_backed: false,
                 arch,
                 extra: extra_shards,
             },

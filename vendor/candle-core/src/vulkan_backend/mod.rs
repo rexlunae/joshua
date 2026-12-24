@@ -223,6 +223,56 @@ struct QuantGemmScratch {
     capacity: u64,
 }
 
+/// One imported host-memory chunk shared by tensors falling within its byte range.
+pub struct HostImportChunk {
+    device: ash::Device,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    _keepalive: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+unsafe impl Send for HostImportChunk {}
+unsafe impl Sync for HostImportChunk {}
+
+impl Drop for HostImportChunk {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_buffer(self.buffer, None);
+            self.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// Host page size (bytes), used for aligning `VK_EXT_external_memory_host` chunks.
+fn page_size() -> usize {
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            let v = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if v > 0 {
+                return v as usize;
+            }
+        }
+        4096
+    })
+}
+
+/// Whether zero-copy host-mapped weight imports are enabled
+/// (`JOSHUA_VULKAN_ZERO_COPY=0` disables them).
+pub fn zero_copy_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("JOSHUA_VULKAN_ZERO_COPY") {
+        Ok(s) => !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off")),
+        Err(_) => true,
+    })
+}
+
+const FOUR_GIB: u64 = 4u64 << 30;
+const HOST_IMPORT_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    vk::BufferUsageFlags::STORAGE_BUFFER.as_raw() | vk::BufferUsageFlags::TRANSFER_SRC.as_raw(),
+);
+
 /// One Vulkan logical device with everything the storage and the kernels
 /// share, behind an `Arc` so every clone keeps the handles alive.
 struct VulkanContext {
@@ -236,7 +286,11 @@ struct VulkanContext {
     shader_float64: bool,
     limits: Limits,
     buffer_align: u64,
+    mem_props: vk::PhysicalDeviceMemoryProperties,
     mem: Mutex<Allocator>,
+    /// Leaf lock: weak cache of imported host-memory chunks keyed by
+    /// `(base_ptr as usize, chunk_start, chunk_len)`.
+    host_imports: Mutex<HashMap<(usize, u64, u64), std::sync::Weak<HostImportChunk>>>,
     // Lock order: quant_gemm_scratch -> exec -> mem. Hold this guard through
     // both dispatches so concurrent requests cannot overwrite another GEMM's
     // weights between dequantization and use.
@@ -586,7 +640,9 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
             shader_float64,
             limits,
             buffer_align: req.alignment.max(16),
+            mem_props,
             mem: Mutex::new(Allocator { blocks: Vec::new(), chunk: CHUNK_BYTES, mem_type }),
+            host_imports: Mutex::new(HashMap::new()),
             quant_gemm_scratch: Mutex::new(None),
             exec: std::mem::ManuallyDrop::new(Mutex::new(exec)),
             pipes: Mutex::new(HashMap::new()),
@@ -732,7 +788,7 @@ impl VulkanDevice {
         exec.batch_limit = kernels::MAX_LAUNCHES;
         drop(exec);
         if let Some(s) = scratch.take() {
-            garbage.push(kernels::Garbage { buffer: s.buffer, alloc: s.alloc });
+            garbage.push(kernels::Garbage::Buffer { buffer: s.buffer, alloc: s.alloc });
         }
         self.free_garbage(garbage);
         Ok(())
@@ -742,11 +798,19 @@ impl VulkanDevice {
         if garbage.is_empty() {
             return;
         }
+        let mut host_chunks = Vec::new();
         let mut mem = self.inner.mem.lock().unwrap_or_else(|p| p.into_inner());
         for g in garbage {
-            unsafe { self.inner.device.destroy_buffer(g.buffer, None) };
-            mem.free(&self.inner.device, g.alloc);
+            match g {
+                kernels::Garbage::Buffer { buffer, alloc } => {
+                    unsafe { self.inner.device.destroy_buffer(buffer, None) };
+                    mem.free(&self.inner.device, alloc);
+                }
+                kernels::Garbage::HostChunk(chunk) => host_chunks.push(chunk),
+            }
         }
+        drop(mem);
+        drop(host_chunks);
     }
 
     /// Release a storage's buffer: at once when nothing is recorded, else
@@ -754,13 +818,135 @@ impl VulkanDevice {
     fn release(&self, buffer: vk::Buffer, alloc: Alloc) {
         let mut exec = self.exec();
         if exec.recording {
-            exec.garbage.push(kernels::Garbage { buffer, alloc });
+            exec.garbage.push(kernels::Garbage::Buffer { buffer, alloc });
             return;
         }
         drop(exec);
         let mut mem = self.inner.mem.lock().unwrap_or_else(|p| p.into_inner());
         unsafe { self.inner.device.destroy_buffer(buffer, None) };
         mem.free(&self.inner.device, alloc);
+    }
+
+    /// Retain an imported host-memory chunk until the open batch finishes.
+    fn release_host_chunk(&self, chunk: Arc<HostImportChunk>) {
+        let mut exec = self.exec();
+        if exec.recording {
+            exec.garbage.push(kernels::Garbage::HostChunk(chunk));
+            return;
+        }
+        drop(exec);
+        drop(chunk);
+    }
+
+    fn pick_host_import_mem_type(&self, type_bits: u32) -> Option<u32> {
+        let types = &self.inner.mem_props.memory_types[..self.inner.mem_props.memory_type_count as usize];
+        let find = |want: vk::MemoryPropertyFlags| {
+            types
+                .iter()
+                .enumerate()
+                .find(|(i, mt)| (type_bits & (1 << i)) != 0 && mt.property_flags.contains(want))
+                .map(|(i, _)| i as u32)
+        };
+        let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let hv = vk::MemoryPropertyFlags::HOST_VISIBLE;
+        let hc = vk::MemoryPropertyFlags::HOST_COHERENT;
+        find(dl | hv | hc)
+            .or_else(|| find(dl | hv))
+            .or_else(|| find(hv | hc))
+            .or_else(|| find(hv))
+            .or_else(|| (0..types.len()).find(|&i| (type_bits & (1 << i)) != 0).map(|i| i as u32))
+    }
+
+    unsafe fn import_host_chunk(
+        &self,
+        base_ptr: *const u8,
+        chunk_start: u64,
+        chunk_len: u64,
+        keepalive: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<Arc<HostImportChunk>> {
+        let key = (base_ptr as usize, chunk_start, chunk_len);
+        let mut cache = self.inner.host_imports.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(chunk) = cache.get(&key).and_then(std::sync::Weak::upgrade) {
+            return Ok(chunk);
+        }
+        if cache.len() >= 64 {
+            cache.retain(|_, v| v.strong_count() > 0);
+        }
+
+        let dev = &self.inner.device;
+        let chunk_ptr = unsafe { base_ptr.add(chunk_start as usize) };
+        let mut ext_buf_info = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        let buf_info = vk::BufferCreateInfo::default()
+            .push_next(&mut ext_buf_info)
+            .size(chunk_len)
+            .usage(HOST_IMPORT_USAGE)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = unsafe { dev.create_buffer(&buf_info, None) }
+            .map_err(|e| Error::Msg(format!("vulkan create_buffer(host_import) failed: {e:?}")))?;
+        let req = unsafe { dev.get_buffer_memory_requirements(buffer) };
+        if req.size > chunk_len {
+            unsafe { dev.destroy_buffer(buffer, None) };
+            return Err(Error::Msg(format!(
+                "vulkan host import buffer requires {} bytes, exceeding chunk length {chunk_len}",
+                req.size
+            )));
+        }
+        let ext_mem_host = ash::ext::external_memory_host::Device::new(&self.inner.instance, dev);
+        let mut host_ptr_props = vk::MemoryHostPointerPropertiesEXT::default();
+        if let Err(e) = unsafe {
+            (ext_mem_host.fp().get_memory_host_pointer_properties_ext)(
+                dev.handle(),
+                vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+                chunk_ptr as *const std::ffi::c_void,
+                &mut host_ptr_props,
+            )
+            .result()
+        } {
+            unsafe { dev.destroy_buffer(buffer, None) };
+            return Err(Error::Msg(format!(
+                "vulkan get_memory_host_pointer_properties failed: {e:?}"
+            )));
+        }
+        let bits = req.memory_type_bits & host_ptr_props.memory_type_bits;
+        let Some(mem_type) = self.pick_host_import_mem_type(bits) else {
+            unsafe { dev.destroy_buffer(buffer, None) };
+            return Err(Error::Msg(format!(
+                "vulkan host import: no compatible memory type (req={:#x}, host={:#x})",
+                req.memory_type_bits, host_ptr_props.memory_type_bits
+            )));
+        };
+        let mut import_info = vk::ImportMemoryHostPointerInfoEXT::default()
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
+            .host_pointer(chunk_ptr as *mut std::ffi::c_void);
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .push_next(&mut import_info)
+            .allocation_size(chunk_len)
+            .memory_type_index(mem_type);
+        let memory = match unsafe { dev.allocate_memory(&alloc_info, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { dev.destroy_buffer(buffer, None) };
+                return Err(Error::Msg(format!(
+                    "vulkan allocate_memory(host_import, {chunk_len} bytes) failed: {e:?}"
+                )));
+            }
+        };
+        if let Err(e) = unsafe { dev.bind_buffer_memory(buffer, memory, 0) } {
+            unsafe {
+                dev.destroy_buffer(buffer, None);
+                dev.free_memory(memory, None);
+            }
+            return Err(Error::Msg(format!("vulkan bind_buffer_memory(host_import) failed: {e:?}")));
+        }
+        let chunk = Arc::new(HostImportChunk {
+            device: dev.clone(),
+            buffer,
+            memory,
+            _keepalive: keepalive,
+        });
+        cache.insert(key, Arc::downgrade(&chunk));
+        Ok(chunk)
     }
 
     /// Allocate an uninitialised buffer for `numel` elements of `dtype`.
@@ -773,7 +959,19 @@ impl VulkanDevice {
             .ok_or_else(|| Error::Msg("vulkan: overflow in storage size".into()))?;
         let capacity = bytes.div_ceil(4).max(1) * 4;
         let (buffer, alloc, mapped) = self.alloc_raw(capacity as u64)?;
-        Ok(VulkanStorage { buffer, alloc, mapped, capacity_bytes: capacity, dtype, numel, device: self.clone() })
+        Ok(VulkanStorage {
+            buffer,
+            alloc: Some(alloc),
+            host_chunk: None,
+            buf_offset: 0,
+            buf_bytes: capacity as u64,
+            buf_byte_off: 0,
+            mapped,
+            capacity_bytes: capacity,
+            dtype,
+            numel,
+            device: self.clone(),
+        })
     }
 
     fn alloc_raw(&self, capacity: u64) -> Result<(vk::Buffer, Alloc, *mut u8)> {
@@ -814,10 +1012,15 @@ impl VulkanDevice {
 // ─── Storage ─────────────────────────────────────────────────────────────────
 
 /// A Vulkan storage: a `VkBuffer` (+ its mapped host pointer) + dtype +
-/// element count.
+/// element count.  Quantized weights imported via `VK_EXT_external_memory_host`
+/// hold `host_chunk` instead of a sub-allocator `alloc`.
 pub struct VulkanStorage {
     pub buffer: vk::Buffer,
-    alloc: Alloc,
+    alloc: Option<Alloc>,
+    host_chunk: Option<Arc<HostImportChunk>>,
+    buf_offset: u64,
+    buf_bytes: u64,
+    buf_byte_off: u32,
     pub mapped: *mut u8,
     pub capacity_bytes: usize,
     pub dtype: DType,
@@ -831,6 +1034,7 @@ impl std::fmt::Debug for VulkanStorage {
             .field("capacity_bytes", &self.capacity_bytes)
             .field("dtype", &self.dtype)
             .field("numel", &self.numel)
+            .field("zero_copy", &self.host_chunk.is_some())
             .field("device", &self.device)
             .finish()
     }
@@ -841,7 +1045,11 @@ unsafe impl Sync for VulkanStorage {}
 
 impl Drop for VulkanStorage {
     fn drop(&mut self) {
-        self.device.release(self.buffer, self.alloc);
+        if let Some(chunk) = self.host_chunk.take() {
+            self.device.release_host_chunk(chunk);
+        } else if let Some(alloc) = self.alloc.take() {
+            self.device.release(self.buffer, alloc);
+        }
     }
 }
 
@@ -867,7 +1075,7 @@ impl VulkanStorage {
 
     /// The buffer as a kernel argument.
     pub fn buf(&self) -> Buf {
-        Buf::whole(self.buffer, self.capacity_bytes as u64)
+        Buf { buffer: self.buffer, offset: self.buf_offset, bytes: self.buf_bytes, byte_off: self.buf_byte_off }
     }
 
     fn elem_size(&self) -> usize {
@@ -880,6 +1088,9 @@ impl VulkanStorage {
     /// # Safety
     /// `src` must be at most `self.capacity_bytes` long.
     pub(crate) unsafe fn set_bytes(&self, src: &[u8]) -> Result<()> {
+        if self.host_chunk.is_some() {
+            return Err(Error::Msg("vulkan set_bytes: cannot write to read-only host-mapped storage".into()));
+        }
         if src.len() > self.capacity_bytes {
             return Err(Error::Msg(format!("vulkan set_bytes: {} bytes exceed capacity {}", src.len(), self.capacity_bytes)));
         }
@@ -1732,6 +1943,107 @@ impl QVulkanStorage {
         Ok(Self { inner, dtype, elem_count })
     }
 
+    /// Alias `elem_count` quantized elements at `byte_offset` inside a host
+    /// mapping (`base_ptr`, `map_len`) through `VK_EXT_external_memory_host`.
+    ///
+    /// # Safety
+    /// `base_ptr` must point to `map_len` readable bytes that remain valid and
+    /// unmodified for as long as `keepalive` is alive.
+    pub unsafe fn from_host_mapping(
+        device: &VulkanDevice,
+        dtype: GgmlDType,
+        elem_count: usize,
+        base_ptr: *const u8,
+        map_len: usize,
+        byte_offset: usize,
+        keepalive: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<Self> {
+        let import_align = device
+            .min_imported_host_pointer_alignment()
+            .ok_or_else(|| Error::Msg("vulkan: VK_EXT_external_memory_host unavailable".into()))?;
+        let align = (page_size() as u64).max(import_align);
+        if !align.is_power_of_two() || !(base_ptr as usize).is_multiple_of(align as usize) {
+            return Err(Error::Msg(format!(
+                "vulkan host import: base pointer {:p} is not aligned to {align}",
+                base_ptr
+            )));
+        }
+        if (base_ptr as usize).checked_add(map_len).is_none() {
+            return Err(Error::Msg("vulkan host import: mapping address range overflow".into()));
+        }
+        let bytes = Self::bytes_for(dtype, elem_count)?;
+        if bytes == 0 {
+            return Err(Error::Msg("vulkan host import: empty tensor".into()));
+        }
+        let lim = device.limits();
+        let off_align = lim.min_storage_offset_align.max(1);
+        if dtype == GgmlDType::F32 && !(byte_offset as u64).is_multiple_of(off_align) {
+            return Err(Error::Msg(format!(
+                "vulkan host import: F32 offset {byte_offset} is not aligned to {off_align}"
+            )));
+        }
+        let t_start = byte_offset as u64;
+        let t_end = t_start
+            .checked_add(bytes as u64)
+            .filter(|&e| e <= map_len as u64)
+            .ok_or_else(|| Error::Msg("vulkan host import: tensor range exceeds host mapping".into()))?;
+        let chunk_cap = (FOUR_GIB.min(lim.max_storage_range) / align) * align;
+        if chunk_cap == 0 {
+            return Err(Error::Msg("vulkan host import: maxStorageBufferRange below alignment".into()));
+        }
+        let fixed_start = (t_start / chunk_cap) * chunk_cap;
+        let fixed_end = fixed_start.saturating_add(chunk_cap);
+        let tail_end = (map_len as u64 / align) * align;
+        let aligned_start = (t_start / align) * align;
+        let aligned_end = t_end
+            .checked_add(align - 1)
+            .map(|v| (v / align) * align)
+            .ok_or_else(|| Error::Msg("vulkan host import: aligned tail overflow".into()))?;
+        let (chunk_start, chunk_len) = if t_end <= fixed_end && fixed_end <= map_len as u64 {
+            (fixed_start, chunk_cap)
+        } else if t_end <= tail_end && fixed_start < tail_end && tail_end - fixed_start <= chunk_cap {
+            (fixed_start, tail_end - fixed_start)
+        } else if aligned_end <= map_len as u64 && aligned_end - aligned_start <= chunk_cap {
+            (aligned_start, aligned_end - aligned_start)
+        } else {
+            return Err(Error::Msg(format!(
+                "vulkan host import: aligned range [{aligned_start}, {aligned_end}) exceeds mapping ({map_len}) or chunk cap ({chunk_cap})"
+            )));
+        };
+        let off_in_chunk = t_start - chunk_start;
+        let desc_offset = (off_in_chunk / off_align) * off_align;
+        let w_byte_off_u64 = off_in_chunk - desc_offset;
+        let w_byte_off = u32::try_from(w_byte_off_u64)
+            .map_err(|_| Error::Msg("vulkan host import: sub-alignment offset overflow".into()))?;
+        let desc_bytes = align_up(w_byte_off_u64 + bytes as u64, 4);
+        if desc_offset + desc_bytes > chunk_len || desc_bytes > lim.max_storage_range {
+            return Err(Error::Msg(format!(
+                "vulkan host import: descriptor range [{desc_offset}, + {desc_bytes}) exceeds chunk ({chunk_len}) or maxStorageBufferRange ({})",
+                lim.max_storage_range
+            )));
+        }
+        let chunk = unsafe { device.import_host_chunk(base_ptr, chunk_start, chunk_len, keepalive) }?;
+        let inner = VulkanStorage {
+            buffer: chunk.buffer,
+            alloc: None,
+            host_chunk: Some(chunk),
+            buf_offset: desc_offset,
+            buf_bytes: desc_bytes,
+            buf_byte_off: w_byte_off,
+            mapped: unsafe { base_ptr.add(byte_offset) as *mut u8 },
+            capacity_bytes: bytes,
+            dtype: DType::U8,
+            numel: bytes,
+            device: device.clone(),
+        };
+        Ok(Self { inner, dtype, elem_count })
+    }
+
+    /// Whether this weight aliases a host-mapped buffer instead of a device copy.
+    pub fn is_zero_copy(&self) -> bool {
+        self.inner.host_chunk.is_some()
+    }
+
     pub fn dtype(&self) -> GgmlDType {
         self.dtype
     }
@@ -1767,7 +2079,9 @@ impl QVulkanStorage {
     }
 
     pub fn grouped_q8_eligible(&self, groups: usize, n: usize, k: usize) -> bool {
-        self.dtype == GgmlDType::Q8_0 && kernels::grouped_q8_eligible(self.device(), groups, n, k)
+        self.dtype == GgmlDType::Q8_0
+            && self.inner.buf().byte_off == 0
+            && kernels::grouped_q8_eligible(self.device(), groups, n, k)
     }
 
     pub fn grouped_q8_fwd(&self, shape: &Shape, storage: &VulkanStorage,
@@ -1820,7 +2134,7 @@ impl QVulkanStorage {
         let dev = &self.inner.device;
         let out = dev.alloc(DType::F32, m * n)?;
         let w = self.inner.buf();
-        let wide_dot = kernels::f64_dot_enabled_on(dev) && (matches!(self.dtype,GgmlDType::Q8_0|GgmlDType::Q4K)
+        let wide_dot = w.byte_off == 0 && kernels::f64_dot_enabled_on(dev) && (matches!(self.dtype,GgmlDType::Q8_0|GgmlDType::Q4K)
             || (self.dtype == GgmlDType::Q2K && n == 24 && k == 20480));
         if wide_dot {
             if m > QGEMV_MAX_ROWS {
@@ -2595,6 +2909,293 @@ mod tests {
             let x = Tensor::arange(0f32, (m * k) as f32, &cpu)?.affine(0.002, -0.1)?.reshape((m, k))?;
             close(&mm_dev.forward(&x.to_device(&dev)?)?, &mm_cpu.forward(&x)?, 2e-3, "quantized matmul k=96");
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    struct AnonMap {
+        ptr: *mut u8,
+        len: usize,
+        on_drop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    }
+
+    #[cfg(unix)]
+    unsafe impl Send for AnonMap {}
+    #[cfg(unix)]
+    unsafe impl Sync for AnonMap {}
+
+    #[cfg(unix)]
+    impl AnonMap {
+        fn new(len: usize, fill: u8) -> Self {
+            Self::new_with_flag(len, fill, None)
+        }
+
+        fn new_with_flag(len: usize, fill: u8, on_drop: Option<Arc<std::sync::atomic::AtomicBool>>) -> Self {
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(ptr, libc::MAP_FAILED, "anonymous mmap failed");
+            let ptr = ptr as *mut u8;
+            unsafe { std::ptr::write_bytes(ptr, fill, len) };
+            Self { ptr, len, on_drop }
+        }
+
+        fn write_at(&self, offset: usize, bytes: &[u8]) {
+            assert!(offset + bytes.len() <= self.len);
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(offset), bytes.len()) };
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for AnonMap {
+        fn drop(&mut self) {
+            unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
+            if let Some(flag) = &self.on_drop {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    fn raw_bytes_for(dtype: GgmlDType, n: usize, k: usize) -> Vec<u8> {
+        let cpu = Device::Cpu;
+        if dtype == GgmlDType::Iq2Xxs {
+            let nblk = (n * k) / dtype.block_size();
+            let mut out = Vec::with_capacity(nblk * dtype.type_size());
+            let d = half::f16::from_f32(0.25).to_le_bytes();
+            for b in 0..nblk {
+                out.extend_from_slice(&d);
+                for j in 0..64 {
+                    out.push(((b * 37 + j * 13 + 7) & 0xff) as u8);
+                }
+            }
+            return out;
+        }
+        let w = Tensor::arange(0f32, (n * k) as f32, &cpu)
+            .unwrap()
+            .reshape((n, k))
+            .unwrap()
+            .affine(7e-4, -2.1)
+            .unwrap()
+            .sin()
+            .unwrap();
+        crate::quantized::QTensor::quantize(&w, dtype)
+            .unwrap()
+            .data()
+            .unwrap()
+            .into_owned()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vulkan_zero_copy_host_mapping_parity_and_subalignment() -> crate::Result<()> {
+        let Some(dev) = device() else { return Ok(()) };
+        let vd = dev.as_vulkan_device().unwrap();
+        if !vd.supports_host_memory_import() {
+            eprintln!("skipping zero-copy test: VK_EXT_external_memory_host unavailable");
+            return Ok(());
+        }
+        assert!(zero_copy_enabled());
+
+        let cpu = Device::Cpu;
+        let (n, k) = (12usize, 512usize);
+        let x1 = Tensor::arange(0f32, k as f32, &cpu)?.reshape((1, k))?.affine(3e-3, -0.7)?.cos()?;
+        let xm = Tensor::arange(0f32, (20 * k) as f32, &cpu)?.reshape((20, k))?.affine(1e-3, -0.9)?.sin()?;
+        let x1_dev = x1.to_device(&dev)?;
+        let xm_dev = xm.to_device(&dev)?;
+        let ids = Tensor::new(&[3u32, 0, 11, 3], &dev)?;
+        let off_align = vd.limits().min_storage_offset_align;
+        let page = page_size();
+        let mut saw_nonzero_byte_off = false;
+
+        for dtype in [GgmlDType::Q4K, GgmlDType::Q8_0, GgmlDType::F16, GgmlDType::Iq2Xxs] {
+            let bytes = raw_bytes_for(dtype, n, k);
+            let uploaded = QVulkanStorage::from_bytes(vd, dtype, n * k, &bytes)?;
+            let mm_ref = crate::quantized::QMatMul::from_qtensor(crate::quantized::QTensor::new(
+                crate::quantized::QStorage::Vulkan(uploaded),
+                (n, k),
+            )?)?;
+            let ref_dq = Tensor::from_storage(
+                crate::Storage::Vulkan(
+                    QVulkanStorage::from_bytes(vd, dtype, n * k, &bytes)?.dequantize(n * k)?,
+                ),
+                (n, k),
+                crate::op::BackpropOp::none(),
+                false,
+            )
+            .to_device(&cpu)?;
+            let ref_m1 = {
+                use crate::Module;
+                mm_ref.forward(&x1_dev)?.to_device(&cpu)?
+            };
+            let ref_mm = {
+                use crate::Module;
+                mm_ref.forward(&xm_dev)?.to_device(&cpu)?
+            };
+            let ref_emb = mm_ref.embedding(&ids)?.to_device(&cpu)?;
+
+            // Test aligned (0), non-256 (32), and non-4/non-16 (34) offsets.
+            for off in [0usize, 32, 34] {
+                let map_len = (off + bytes.len()).div_ceil(page).max(1) * page;
+                let map = Arc::new(AnonMap::new(map_len, 0xA5));
+                map.write_at(off, &bytes);
+                let zc = unsafe {
+                    QVulkanStorage::from_host_mapping(
+                        vd,
+                        dtype,
+                        n * k,
+                        map.ptr,
+                        map.len,
+                        off,
+                        map.clone(),
+                    )?
+                };
+                assert!(zc.is_zero_copy(), "{dtype:?} off={off} must be zero-copy");
+                if (off as u64) % off_align != 0 {
+                    assert_ne!(zc.inner.buf().byte_off, 0, "{dtype:?} off={off} must exercise w_byte_off");
+                    saw_nonzero_byte_off = true;
+                } else {
+                    assert_eq!(zc.inner.buf().byte_off, 0);
+                }
+                assert_eq!(zc.data()?, bytes, "{dtype:?} off={off} data()");
+
+                let dq = Tensor::from_storage(
+                    crate::Storage::Vulkan(zc.dequantize(n * k)?),
+                    (n, k),
+                    crate::op::BackpropOp::none(),
+                    false,
+                );
+                let mm_zc = crate::quantized::QMatMul::from_qtensor(crate::quantized::QTensor::new(
+                    crate::quantized::QStorage::Vulkan(zc),
+                    (n, k),
+                )?)?;
+                use crate::Module;
+                let got_m1 = mm_zc.forward(&x1_dev)?;
+                let got_mm = mm_zc.forward(&xm_dev)?;
+                let got_emb = mm_zc.embedding(&ids)?;
+                close(&dq, &ref_dq, 1e-5, &format!("{dtype:?} off={off} dequantize"));
+                close(&got_m1, &ref_m1, 1e-5, &format!("{dtype:?} off={off} gemv"));
+                close(&got_mm, &ref_mm, 1e-5, &format!("{dtype:?} off={off} gemm"));
+                close(&got_emb, &ref_emb, 1e-5, &format!("{dtype:?} off={off} embedding"));
+            }
+        }
+        assert!(saw_nonzero_byte_off, "test must exercise non-zero w_byte_off");
+
+        // F32 at a sub-aligned offset must decline cleanly (upload fallback).
+        let f32_bytes = raw_bytes_for(GgmlDType::F32, 4, 32);
+        let map = Arc::new(AnonMap::new(page * 2, 0xA5));
+        let bad_off = if off_align >= 4 { 2usize } else { 1usize };
+        map.write_at(bad_off, &f32_bytes);
+        let res = unsafe {
+            QVulkanStorage::from_host_mapping(vd, GgmlDType::F32, 4 * 32, map.ptr, map.len, bad_off, map.clone())
+        };
+        if off_align > 1 {
+            assert!(res.is_err(), "sub-aligned F32 must decline host import");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vulkan_zero_copy_tail_exceeding_mmap_declines_cleanly() -> crate::Result<()> {
+        let Some(dev) = device() else { return Ok(()) };
+        let vd = dev.as_vulkan_device().unwrap();
+        if !vd.supports_host_memory_import() {
+            return Ok(());
+        }
+        let align = vd.min_imported_host_pointer_alignment().unwrap().max(page_size() as u64) as usize;
+        // Allocate two full aligned pages so the underlying memory exists,
+        // while claiming map_len ends 100 bytes into the second page.
+        let map = Arc::new(AnonMap::new(align * 2, 0));
+        let claimed_len = align + 100;
+        let bytes = raw_bytes_for(GgmlDType::F16, 1, 32); // 64 bytes
+        map.write_at(align, &bytes);
+        let err = unsafe {
+            QVulkanStorage::from_host_mapping(
+                vd,
+                GgmlDType::F16,
+                32,
+                map.ptr,
+                claimed_len,
+                align,
+                map.clone(),
+            )
+        };
+        assert!(err.is_err(), "page-rounded tail exceeding map_len must return Err");
+        // Also decline when the tensor itself runs past map_len.
+        let oob = unsafe {
+            QVulkanStorage::from_host_mapping(
+                vd,
+                GgmlDType::F16,
+                32,
+                map.ptr,
+                claimed_len,
+                claimed_len - 16,
+                map,
+            )
+        };
+        assert!(oob.is_err(), "tensor ending past map_len must return Err");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vulkan_zero_copy_drop_in_flight_keeps_chunk_alive() -> crate::Result<()> {
+        let vk = VulkanDevice::new(0)?;
+        if !vk.supports_host_memory_import() {
+            return Ok(());
+        }
+        let dev = Device::Vulkan(vk.clone());
+        let cpu = Device::Cpu;
+        let (n, k) = (12usize, 512usize);
+        let bytes = raw_bytes_for(GgmlDType::Q8_0, n, k);
+        let ref_st = QVulkanStorage::from_bytes(&vk, GgmlDType::Q8_0, n * k, &bytes)?;
+        let ref_mm = crate::quantized::QMatMul::from_qtensor(crate::quantized::QTensor::new(
+            crate::quantized::QStorage::Vulkan(ref_st),
+            (n, k),
+        )?)?;
+        let x = Tensor::arange(0f32, k as f32, &cpu)?.reshape((1, k))?.affine(3e-3, -0.7)?.cos()?;
+        let x_dev = x.to_device(&dev)?;
+        use crate::Module;
+        let want = ref_mm.forward(&x_dev)?.to_device(&cpu)?;
+
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let map_len = (34 + bytes.len()).div_ceil(page_size()).max(1) * page_size();
+        let map = Arc::new(AnonMap::new_with_flag(map_len, 0x55, Some(dropped.clone())));
+        map.write_at(34, &bytes);
+        let zc = unsafe {
+            QVulkanStorage::from_host_mapping(
+                &vk,
+                GgmlDType::Q8_0,
+                n * k,
+                map.ptr,
+                map.len,
+                34,
+                map,
+            )?
+        };
+        let qt = crate::quantized::QTensor::new(crate::quantized::QStorage::Vulkan(zc), (n, k))?;
+        let mm = crate::quantized::QMatMul::from_qtensor(qt)?;
+        // Enqueue matmul and drop the zero-copy QTensor BEFORE flush().
+        let out = mm.forward(&x_dev)?;
+        drop(mm);
+        assert!(vk.exec().recording, "expected batch to still be recording before flush");
+        assert!(
+            !dropped.load(std::sync::atomic::Ordering::Acquire),
+            "host mapping was dropped before queued GPU batch flushed"
+        );
+        // Reading back triggers flush(), completes the GPU work, and frees garbage.
+        close(&out, &want, 1e-5, "drop-in-flight zero-copy matmul");
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::Acquire),
+            "host mapping must be released once batch fence completes"
+        );
         Ok(())
     }
 }

@@ -4248,6 +4248,7 @@ fn load_parts<R: Read + Seek>(
                 reader,
                 device: device.clone(),
                 mmap,
+                file_backed: file.is_some(),
                 arch: cfg.arch,
                 extra: extra_shards,
             },

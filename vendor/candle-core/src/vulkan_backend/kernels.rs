@@ -328,10 +328,10 @@ pub(super) const MAX_LAUNCHES: usize = 1024;
 // activations. Submission stays at the existing post-dispatch boundary.
 pub(super) const PREFILL_MAX_LAUNCHES: usize = 64;
 
-/// A device buffer that must outlive the batch that references it.
-pub struct Garbage {
-    pub buffer: vk::Buffer,
-    pub alloc: Alloc,
+/// A device buffer or imported host chunk that must outlive the batch that references it.
+pub enum Garbage {
+    Buffer { buffer: vk::Buffer, alloc: Alloc },
+    HostChunk(std::sync::Arc<super::HostImportChunk>),
 }
 
 /// The recording state of one device: a command buffer, its descriptor
@@ -1294,6 +1294,9 @@ pub fn run_fused_mhc(d:&VulkanDevice,x:Buf,base:Buf,out:Buf,rows:usize,xoff:usiz
 }
 
 pub fn run_qgemv_f64(d: &VulkanDevice, dtype: crate::quantized::GgmlDType, x: Buf, w: Buf, out: Buf, m: usize, n: usize, k: usize, off: usize, groups: usize) -> Result<()> {
+    if w.byte_off != 0 {
+        return Err(Error::Msg("vulkan qgemv_f64: non-zero w.byte_off unsupported".into()));
+    }
     let p = Push::default().us(n)?.us(k)?.i(qtype_code(dtype)).us(dtype.block_size())?.us(dtype.type_size())?.us(off)?.i(0).us(m)?;
     let lim=d.limits();
     let rows=if m>1 {4}else{1};
@@ -1352,6 +1355,10 @@ pub fn run_qgemv_with(
     xoff: usize,
 ) -> Result<()> {
     let lim = d.limits();
+    if w.byte_off != 0 {
+        let push = Push::default().us(n)?.us(k)?.i(qtype_code(dtype)).us(dtype.block_size())?.us(dtype.type_size())?.us(xoff)?.i(0).us(m)?.u(w.byte_off);
+        return d.launch("qgemv", glsl::k_qgemv, &[x, w, out], push, &[], row_grid(n, m, lim.max_groups_x));
+    }
     let cubecl = match dtype {
         crate::quantized::GgmlDType::Q4K => Some((256, 144, "q4k_cubecl_256", include_str!("q4k_cubecl.wgsl"), false)),
         crate::quantized::GgmlDType::Q8_0 => Some((32, 34, "q8_0_cubecl_256", include_str!("q8_0_cubecl.wgsl"), true)),
@@ -1390,7 +1397,9 @@ pub fn run_qgemv_with(
     }
     let push = Push::default().us(n)?.us(k)?.i(qtype_code(dtype)).us(dtype.block_size())?.us(dtype.type_size())?.us(xoff)?.i(0).us(m)?;
     match kernel {
-        Qgemv::CubeCl | Qgemv::CubeClExpanded | Qgemv::CubeClPacked | Qgemv::CubeClProduction | Qgemv::CubeClNext | Qgemv::CubeClFormat(_) | Qgemv::Generic => d.launch("qgemv", glsl::k_qgemv, &[x, w, out], push, &[], row_grid(n, m, lim.max_groups_x)),
+        Qgemv::CubeCl | Qgemv::CubeClExpanded | Qgemv::CubeClPacked | Qgemv::CubeClProduction | Qgemv::CubeClNext | Qgemv::CubeClFormat(_) | Qgemv::Generic => {
+            d.launch("qgemv", glsl::k_qgemv, &[x, w, out], push.u(w.byte_off), &[], row_grid(n, m, lim.max_groups_x))
+        }
         Qgemv::Mali => {
             let groups = row_grid(n.div_ceil(glsl::QGEMV_MALI_COLS), m.div_ceil(glsl::QGEMV_MALI_ROWS), lim.max_groups_x);
             d.launch("qgemv_mali", glsl::k_qgemv_mali, &[x, w, out], push, &[], groups)
@@ -1419,7 +1428,8 @@ pub fn run_grouped_q8(d: &VulkanDevice, x: Buf, w: Buf, out: Buf,
     let lim = d.limits();
     let weights = n.checked_mul(k / 32).and_then(|v| v.checked_mul(34));
     let inputs = groups.checked_mul(k).and_then(|v| v.checked_add(xoff)).and_then(|v| v.checked_mul(4));
-    if !grouped_q8_eligible(d, groups, n, k)
+    if w.byte_off != 0
+        || !grouped_q8_eligible(d, groups, n, k)
         || weights.is_none_or(|v| v as u64 > w.bytes || v > u32::MAX as usize)
         || inputs.is_none_or(|v| v as u64 > x.bytes || v > u32::MAX as usize)
         || n as u64 * 4 > out.bytes {
@@ -1449,7 +1459,8 @@ pub fn run_grouped_q8_prefill(d: &VulkanDevice, x: Buf, w: Buf, out: Buf,
     let weights = n.checked_mul(k / 32).and_then(|v| v.checked_mul(34));
     let inputs = rows.checked_mul(groups).and_then(|v| v.checked_mul(k)).and_then(|v| v.checked_add(xoff)).and_then(|v| v.checked_mul(4));
     let outputs = rows.checked_mul(n).and_then(|v|v.checked_mul(4));
-    if !precise_prefill_optimized(d, rows) || !grouped_q8_eligible(d, groups, n, k)
+    if w.byte_off != 0
+        || !precise_prefill_optimized(d, rows) || !grouped_q8_eligible(d, groups, n, k)
         || weights.is_none_or(|v| v as u64 > w.bytes || v > u32::MAX as usize)
         || inputs.is_none_or(|v| v as u64 > x.bytes || v > u32::MAX as usize)
         || outputs.is_none_or(|v| v as u64 > out.bytes || v > u32::MAX as usize) {
@@ -1478,7 +1489,7 @@ pub fn grouped_q8_eligible(d: &VulkanDevice, groups: usize, n: usize, k: usize) 
 
 /// `C[m, n] = sum_k X[m, k] * W[n, k]` over f16 / bf16 `W`.
 pub fn run_hgemv(d: &VulkanDevice, bf16: bool, x: Buf, w: Buf, out: Buf, m: usize, n: usize, k: usize, xoff: usize) -> Result<()> {
-    let push = Push::default().us(n)?.us(k)?.i(bf16 as i32).us(xoff)?.i(0).us(m)?;
+    let push = Push::default().us(n)?.us(k)?.i(bf16 as i32).us(xoff)?.i(0).us(m)?.u(w.byte_off);
     let lim = d.limits();
     d.launch("hgemv", glsl::k_hgemv, &[x, w, out], push, &[], row_grid(n, m, lim.max_groups_x))
 }
@@ -1489,13 +1500,13 @@ pub fn run_dequant(d: &VulkanDevice, dtype: crate::quantized::GgmlDType, w: Buf,
     let lim = d.limits();
     match dtype {
         F16 | BF16 => {
-            let push = Push::default().us(elem_count)?.i((dtype == BF16) as i32);
+            let push = Push::default().us(elem_count)?.i((dtype == BF16) as i32).u(w.byte_off);
             d.launch("dequant_half", glsl::k_dequant_half, &[w, out], push, &[], grid(elem_count, lim.wg, 1, lim.max_groups_x))
         }
         F32 => Err(Error::Msg("vulkan: f32 weights need no dequantization".into())),
         _ => {
             let nsub = elem_count / 32;
-            let push = Push::default().us(nsub)?.i(qtype_code(dtype)).us(dtype.block_size())?.us(dtype.type_size())?;
+            let push = Push::default().us(nsub)?.i(qtype_code(dtype)).us(dtype.block_size())?.us(dtype.type_size())?.u(w.byte_off);
             d.launch("dequant", glsl::k_dequant, &[w, out], push, &[], grid(nsub, lim.wg, 1, lim.max_groups_x))
         }
     }
@@ -1504,14 +1515,14 @@ pub fn run_dequant(d: &VulkanDevice, dtype: crate::quantized::GgmlDType, w: Buf,
 /// Gather rows of an f16 / bf16 `[vocab, K]` table into f32 `[n_ids, K]`.
 pub fn run_hembed(d: &VulkanDevice, bf16: bool, w: Buf, ids: Buf, out: Buf, n_ids: usize, k: usize, vocab: usize, ids_off: usize) -> Result<()> {
     let n = n_ids * k;
-    let push = Push::default().us(n)?.us(k)?.i(bf16 as i32).us(ids_off)?.us(vocab)?.i(fslot());
+    let push = Push::default().us(n)?.us(k)?.i(bf16 as i32).us(ids_off)?.us(vocab)?.i(fslot()).u(w.byte_off);
     let lim = d.limits();
     d.launch("hembed", glsl::k_hembed, &[w, ids, out, d.fault_buf()], push, &[], grid(n, lim.wg, 1, lim.max_groups_x))
 }
 
 /// Gather rows of a block-quantized `[vocab, K]` table into f32 `[n_ids, K]`.
 pub fn run_qembed(d: &VulkanDevice, dtype: crate::quantized::GgmlDType, w: Buf, ids: Buf, out: Buf, n_ids: usize, k: usize, vocab: usize, ids_off: usize) -> Result<()> {
-    let push = Push::default().us(n_ids)?.us(k)?.i(qtype_code(dtype)).us(dtype.block_size())?.us(dtype.type_size())?.us(ids_off)?.us(vocab)?.i(fslot());
+    let push = Push::default().us(n_ids)?.us(k)?.i(qtype_code(dtype)).us(dtype.block_size())?.us(dtype.type_size())?.us(ids_off)?.us(vocab)?.i(fslot()).u(w.byte_off);
     let lim = d.limits();
     d.launch("qembed", glsl::k_qembed, &[w, ids, out, d.fault_buf()], push, &[], row_grid(n_ids, 1, lim.max_groups_x))
 }
