@@ -431,22 +431,13 @@ impl CustomOp1 for Conv1dOp {
                     let out = storage.device.alloc(DType::F32, a.t * a.c)?;
                     // `b_on` decides whether the bias buffer is read, so a
                     // missing bias can bind any live buffer.
-                    let b_bind = bias.unwrap_or(Buf {
-                        buffer: out.buffer,
-                        bytes: 4,
-                    });
+                    let b_bind = bias.unwrap_or(Buf::whole(out.buffer, 4));
                     let rows = a.t + self.cfg.d_conv - 1;
                     let bufs = [
-                        Buf {
-                            buffer: storage.buffer,
-                            bytes: (a.x_off + rows * a.c) as u64 * 4,
-                        },
+                        Buf::whole(storage.buffer, (a.x_off + rows * a.c) as u64 * 4),
                         w,
                         b_bind,
-                        Buf {
-                            buffer: out.buffer,
-                            bytes: (a.t * a.c) as u64 * 4,
-                        },
+                        Buf::whole(out.buffer, (a.t * a.c) as u64 * 4),
                     ];
                     let push = Push::default()
                         .i(a.t as i32)
@@ -566,10 +557,10 @@ fn as_vulkan_buf(t: &Tensor) -> Option<candle_core::vulkan_backend::kernels::Buf
     use candle_core::Storage;
     let (storage, _) = t.storage_and_layout();
     match &*storage {
-        Storage::Vulkan(s) => Some(candle_core::vulkan_backend::kernels::Buf {
-            buffer: s.buffer,
-            bytes: s.capacity_bytes as u64,
-        }),
+        Storage::Vulkan(s) => Some(candle_core::vulkan_backend::kernels::Buf::whole(
+            s.buffer,
+            s.capacity_bytes as u64,
+        )),
         _ => None,
     }
 }

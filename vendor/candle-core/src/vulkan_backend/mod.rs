@@ -37,7 +37,18 @@ use std::sync::{Arc, Mutex, MutexGuard};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DeviceId(usize);
 
-/// Device limits the kernels are shaped by.
+/// Vulkan 1.4 API version constant (not yet named in `ash 0.38`).
+const VK_API_VERSION_1_4: u32 = vk::make_api_version(0, 1, 4, 0);
+
+/// Selected cooperative-matrix tile shape (`SUBGROUP` scope, `F16 × F16 → F32`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoopMatConfig {
+    pub m_tile: u32,
+    pub n_tile: u32,
+    pub k_tile: u32,
+}
+
+/// Device limits and negotiated capabilities the kernels are shaped by.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Work-group size of the 1-D kernels (a power of two ≤ 256).
@@ -56,6 +67,24 @@ pub struct Limits {
     /// Whether the `shaderIntegerDotProduct` feature is enabled (packed
     /// int8 dot products, SPIR-V `OpSDot`).
     pub int_dot: bool,
+    /// Effective Vulkan API version negotiated for this device (clamped instance
+    /// version capped by the physical device's `apiVersion`).
+    pub api_version: u32,
+    /// `VkPhysicalDeviceSubgroupProperties::subgroupSize` (0 if unreported).
+    pub subgroup_size: u32,
+    /// Whether `VK_SUBGROUP_FEATURE_ARITHMETIC_BIT` is supported in compute shaders.
+    pub subgroup_arithmetic: bool,
+    /// Whether `VkPhysicalDeviceVulkan12Features::shaderFloat16` is enabled.
+    pub shader_float16: bool,
+    /// Whether `VkPhysicalDeviceVulkan11Features::storageBuffer16BitAccess` is enabled.
+    pub storage_buffer_16bit: bool,
+    /// `VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment`.
+    pub min_storage_offset_align: u64,
+    /// `minImportedHostPointerAlignment` when `VK_EXT_external_memory_host` is enabled.
+    pub host_memory_import_align: Option<u64>,
+    /// Selected `SUBGROUP`-scope `F16 × F16 → F32` cooperative-matrix tile when
+    /// `VK_KHR_cooperative_matrix` is enabled.
+    pub coop_mat: Option<CoopMatConfig>,
 }
 
 // ─── Memory sub-allocator ────────────────────────────────────────────────────
@@ -283,15 +312,47 @@ const TENSOR_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
 /// concurrent instance creation).
 static INIT: Mutex<()> = Mutex::new(());
 
+/// Pick the preferred `SUBGROUP`-scope `F16 × F16 → F32` cooperative-matrix
+/// tile: `16×16×16` first, then `8×8×16`, else the first tile with
+/// `M, N, K ∈ {8, 16, 32}`.
+fn select_coop_mat(props: &[vk::CooperativeMatrixPropertiesKHR<'_>]) -> Option<CoopMatConfig> {
+    let eligible = |p: &&vk::CooperativeMatrixPropertiesKHR<'_>| {
+        p.scope == vk::ScopeKHR::SUBGROUP
+            && p.a_type == vk::ComponentTypeKHR::FLOAT16
+            && p.b_type == vk::ComponentTypeKHR::FLOAT16
+            && p.c_type == vk::ComponentTypeKHR::FLOAT32
+            && p.result_type == vk::ComponentTypeKHR::FLOAT32
+    };
+    let is_pow2_tile = |v: u32| matches!(v, 8 | 16 | 32);
+    props
+        .iter()
+        .filter(eligible)
+        .find(|p| (p.m_size, p.n_size, p.k_size) == (16, 16, 16))
+        .or_else(|| props.iter().filter(eligible).find(|p| (p.m_size, p.n_size, p.k_size) == (8, 8, 16)))
+        .or_else(|| {
+            props
+                .iter()
+                .filter(eligible)
+                .find(|p| is_pow2_tile(p.m_size) && is_pow2_tile(p.n_size) && is_pow2_tile(p.k_size))
+        })
+        .map(|p| CoopMatConfig { m_tile: p.m_size, n_tile: p.n_size, k_tile: p.k_size })
+}
+
 fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDevice> {
     let _guard = INIT.lock().unwrap_or_else(|p| p.into_inner());
     let entry = unsafe { ash::Entry::load() }
         .map_err(|e| Error::Msg(format!("vulkan: failed to load libvulkan.so ({e}); is a Vulkan loader + ICD installed?")))?;
+    let instance_api_version = match unsafe { entry.try_enumerate_instance_version() } {
+        Ok(Some(v)) => v,
+        Ok(None) => vk::API_VERSION_1_0,
+        Err(_) => vk::API_VERSION_1_2,
+    }
+    .clamp(vk::API_VERSION_1_2, VK_API_VERSION_1_4);
     let app_name = std::ffi::CString::new("candle-vulkan").unwrap();
     let app_info = vk::ApplicationInfo::default()
         .application_name(&app_name)
         .application_version(vk::make_api_version(0, 0, 1, 0))
-        .api_version(vk::API_VERSION_1_2);
+        .api_version(instance_api_version);
     let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app_info), None) }
         .map_err(|e| Error::Msg(format!("vulkan: create_instance failed: {e:?}")))?;
     macro_rules! fail {
@@ -309,6 +370,7 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
         fail!("vulkan: gpu_id {gpu_id} out of range ({} physical device(s) available)", phys_list.len())
     };
     let props = unsafe { instance.get_physical_device_properties(physical) };
+    let api_version = instance_api_version.min(props.api_version);
     let name = cstr_name(&props.device_name);
     let queues = unsafe { instance.get_physical_device_queue_family_properties(physical) };
     // Prefer a compute-only family (not shared with graphics), else any
@@ -320,19 +382,68 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
     let Some(queue_family) = queue_family.map(|i| i as u32) else { fail!("vulkan: device {name} has no compute queue") };
     let priorities = [1.0f32];
     let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(queue_family).queue_priorities(&priorities)];
-    // Packed int8 dot products (Mali's int8 GEMV): enabled when the device
-    // offers VK_KHR_shader_integer_dot_product and its feature.
-    let int_dot_ext = unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default().iter().any(|e| {
-        e.extension_name_as_c_str().is_ok_and(|n| n == ash::khr::shader_integer_dot_product::NAME)
-    });
-    let int_dot = int_dot_ext && {
-        let mut idp = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
-        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut idp);
-        unsafe { instance.get_physical_device_features2(physical, &mut f2) };
-        idp.shader_integer_dot_product == vk::TRUE
+
+    let device_exts = unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+    let has_ext = |ext_name: &std::ffi::CStr| {
+        device_exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == ext_name))
     };
-    let ext_names = [ash::khr::shader_integer_dot_product::NAME.as_ptr()];
-    let mut idp_on = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default().shader_integer_dot_product(true);
+    let int_dot_ext = has_ext(ash::khr::shader_integer_dot_product::NAME);
+    let has_ext_mem_host = has_ext(ash::ext::external_memory_host::NAME);
+    let coop_mat_ext = has_ext(ash::khr::cooperative_matrix::NAME);
+
+    // Query subgroup properties (Vulkan 1.1 core) and optional host-memory import alignment.
+    let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
+    let mut ext_mem_host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+    {
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup_props);
+        if has_ext_mem_host {
+            p2 = p2.push_next(&mut ext_mem_host_props);
+        }
+        unsafe { instance.get_physical_device_properties2(physical, &mut p2) };
+    }
+    let subgroup_size = subgroup_props.subgroup_size;
+    let subgroup_arithmetic = subgroup_props.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
+        && subgroup_props.supported_operations.contains(vk::SubgroupFeatureFlags::ARITHMETIC);
+    let host_memory_import_align = if has_ext_mem_host {
+        let a = ext_mem_host_props.min_imported_host_pointer_alignment;
+        (a >= 1 && a.is_power_of_two()).then_some(a)
+    } else {
+        None
+    };
+
+    // Query Vulkan 1.1/1.2 features and optional extension features.
+    // Note: keep PhysicalDeviceShaderIntegerDotProductFeatures separate from
+    // PhysicalDeviceVulkan13Features (which we do not chain) to satisfy Vulkan VUIDs.
+    let has_vk12 = api_version >= vk::API_VERSION_1_2;
+    let mut v11_query = vk::PhysicalDeviceVulkan11Features::default();
+    let mut v12_query = vk::PhysicalDeviceVulkan12Features::default();
+    let mut idp_query = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
+    let mut coop_query = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+    {
+        let mut f2 = vk::PhysicalDeviceFeatures2::default();
+        if has_vk12 {
+            f2 = f2.push_next(&mut v11_query).push_next(&mut v12_query);
+        }
+        if int_dot_ext {
+            f2 = f2.push_next(&mut idp_query);
+        }
+        if coop_mat_ext {
+            f2 = f2.push_next(&mut coop_query);
+        }
+        unsafe { instance.get_physical_device_features2(physical, &mut f2) };
+    }
+    let storage_buffer_16bit = has_vk12 && v11_query.storage_buffer16_bit_access == vk::TRUE;
+    let shader_float16 = has_vk12 && v12_query.shader_float16 == vk::TRUE;
+    let int_dot = int_dot_ext && idp_query.shader_integer_dot_product == vk::TRUE;
+    let coop_mat = if coop_mat_ext && coop_query.cooperative_matrix == vk::TRUE {
+        let cm_inst = ash::khr::cooperative_matrix::Instance::new(&entry, &instance);
+        unsafe { cm_inst.get_physical_device_cooperative_matrix_properties(physical) }
+            .ok()
+            .and_then(|list| select_coop_mat(&list))
+    } else {
+        None
+    };
+
     let f64_rms = kernels::f64_rms_enabled() || kernels::f64_dot_enabled();
     let supported = unsafe { instance.get_physical_device_features(physical) };
     if f64_rms && supported.shader_float64 != vk::TRUE {
@@ -342,10 +453,42 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
         && props.vendor_id==0x8086 && props.device_id==0xE212
         && supported.shader_float64==vk::TRUE);
     let features = vk::PhysicalDeviceFeatures::default().shader_float64(shader_float64);
-    let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci)
-        .enabled_features(&features);
+
+    // Keep all feature structs and extension pointers alive for `create_device`.
+    let mut enabled_exts: Vec<*const std::ffi::c_char> = Vec::new();
     if int_dot {
-        dci = dci.enabled_extension_names(&ext_names).push_next(&mut idp_on);
+        enabled_exts.push(ash::khr::shader_integer_dot_product::NAME.as_ptr());
+    }
+    if host_memory_import_align.is_some() {
+        enabled_exts.push(ash::ext::external_memory_host::NAME.as_ptr());
+    }
+    if coop_mat.is_some() {
+        enabled_exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+    }
+    let mut v11_on = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(storage_buffer_16bit);
+    let mut v12_on = vk::PhysicalDeviceVulkan12Features::default().shader_float16(shader_float16);
+    let mut idp_on = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default().shader_integer_dot_product(true);
+    let mut coop_on = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+
+    // `enabled_features` is mutually exclusive with PhysicalDeviceFeatures2 in pNext;
+    // only individual feature structs are chained here.
+    let mut dci = vk::DeviceCreateInfo::default()
+        .queue_create_infos(&qci)
+        .enabled_features(&features);
+    if !enabled_exts.is_empty() {
+        dci = dci.enabled_extension_names(&enabled_exts);
+    }
+    if storage_buffer_16bit {
+        dci = dci.push_next(&mut v11_on);
+    }
+    if shader_float16 {
+        dci = dci.push_next(&mut v12_on);
+    }
+    if int_dot {
+        dci = dci.push_next(&mut idp_on);
+    }
+    if coop_mat.is_some() {
+        dci = dci.push_next(&mut coop_on);
     }
     let device = match unsafe { instance.create_device(physical, &dci, None) } {
         Ok(d) => d,
@@ -405,6 +548,14 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
         host_unified,
         qgemv: qgemv.unwrap_or_else(|| kernels::Qgemv::for_adapter(props.vendor_id, props.device_id, int_dot)),
         int_dot,
+        api_version,
+        subgroup_size,
+        subgroup_arithmetic,
+        shader_float16,
+        storage_buffer_16bit,
+        min_storage_offset_align: lim.min_storage_buffer_offset_alignment.max(1),
+        host_memory_import_align,
+        coop_mat,
     };
     let exec = match kernels::Exec::new(&device, queue, queue_family, mem_type) {
         Ok(e) => e,
@@ -502,6 +653,22 @@ impl VulkanDevice {
 
     pub fn limits(&self) -> Limits {
         self.inner.limits
+    }
+
+    pub fn supports_host_memory_import(&self) -> bool {
+        self.inner.limits.host_memory_import_align.is_some()
+    }
+
+    pub fn min_imported_host_pointer_alignment(&self) -> Option<u64> {
+        self.inner.limits.host_memory_import_align
+    }
+
+    pub fn coop_mat(&self) -> Option<CoopMatConfig> {
+        self.inner.limits.coop_mat
+    }
+
+    pub fn vendor_id(&self) -> u32 {
+        self.inner.adapter_id.0
     }
 
     pub(crate) fn ash(&self) -> &ash::Device {
@@ -690,7 +857,7 @@ impl VulkanStorage {
 
     /// The buffer as a kernel argument.
     pub fn buf(&self) -> Buf {
-        Buf { buffer: self.buffer, bytes: self.capacity_bytes as u64 }
+        Buf::whole(self.buffer, self.capacity_bytes as u64)
     }
 
     fn elem_size(&self) -> usize {
@@ -1679,7 +1846,7 @@ impl QVulkanStorage {
                     }
                 }
                 let s = scratch.as_ref().unwrap();
-                let wf = Buf { buffer: s.buffer, bytes: s.capacity };
+                let wf = Buf::whole(s.buffer, s.capacity);
                 // The existing compute->compute barrier orders the previous
                 // GEMM's reads before this overwrite, then makes the new
                 // dequantized weights visible to GEMM. The recorder still governs submission; no additional copy.
@@ -1784,6 +1951,155 @@ mod tests {
     }
 
     /// Write f32 to a device buffer and read it back.
+    #[test]
+    fn vulkan_limits_report_negotiated_capabilities() {
+        let Some(dev) = device() else { return };
+        let vd = dev.as_vulkan_device().unwrap();
+        let lim = vd.limits();
+        assert!(lim.api_version >= vk::API_VERSION_1_2);
+        assert!(lim.min_storage_offset_align >= 1 && lim.min_storage_offset_align.is_power_of_two());
+        assert!(lim.subgroup_size == 0 || lim.subgroup_size.is_power_of_two());
+        if let Some(align) = lim.host_memory_import_align {
+            assert!(align >= 1 && align.is_power_of_two());
+        }
+        if let Some(cm) = lim.coop_mat {
+            assert!(cm.m_tile >= 8 && cm.n_tile >= 8 && cm.k_tile >= 8);
+        }
+        assert_eq!(vd.supports_host_memory_import(), lim.host_memory_import_align.is_some());
+        assert_eq!(vd.min_imported_host_pointer_alignment(), lim.host_memory_import_align);
+        assert_eq!(vd.coop_mat(), lim.coop_mat);
+        assert_eq!(vd.vendor_id(), vd.adapter_id().0);
+
+        // Probe every enumerated Vulkan device (including discrete, unified, and llvmpipe).
+        let mut probed = 0usize;
+        for gpu_id in 0.. {
+            let dev_i = match Device::new_vulkan(gpu_id) {
+                Ok(d) => d,
+                Err(e) if format!("{e}").contains("out of range") => break,
+                Err(e) => panic!("vulkan gpu_id {gpu_id} failed to initialize: {e}"),
+            };
+            let vdi = dev_i.as_vulkan_device().unwrap();
+            let limi = vdi.limits();
+            assert!(limi.api_version >= vk::API_VERSION_1_2, "gpu {gpu_id}: api_version");
+            assert!(
+                limi.min_storage_offset_align >= 1 && limi.min_storage_offset_align.is_power_of_two(),
+                "gpu {gpu_id}: min_storage_offset_align"
+            );
+            assert!(
+                limi.subgroup_size == 0 || limi.subgroup_size.is_power_of_two(),
+                "gpu {gpu_id}: subgroup_size"
+            );
+            if let Some(align) = limi.host_memory_import_align {
+                assert!(align >= 1 && align.is_power_of_two(), "gpu {gpu_id}: host_memory_import_align");
+            }
+            if let Some(cm) = limi.coop_mat {
+                assert!(cm.m_tile >= 8 && cm.n_tile >= 8 && cm.k_tile >= 8, "gpu {gpu_id}: coop_mat");
+            }
+            assert_eq!(vdi.supports_host_memory_import(), limi.host_memory_import_align.is_some());
+            assert_eq!(vdi.min_imported_host_pointer_alignment(), limi.host_memory_import_align);
+            assert_eq!(vdi.coop_mat(), limi.coop_mat);
+            assert_eq!(vdi.vendor_id(), vdi.adapter_id().0);
+            eprintln!(
+                "gpu {gpu_id} ({}, vendor={:#x}): api={}.{}.{} sg={} sg_arith={} f16={} sb16={} off_align={} host_import={:?} coop_mat={:?} int_dot={} unified={}",
+                vdi.name(),
+                vdi.vendor_id(),
+                vk::api_version_major(limi.api_version),
+                vk::api_version_minor(limi.api_version),
+                vk::api_version_patch(limi.api_version),
+                limi.subgroup_size,
+                limi.subgroup_arithmetic,
+                limi.shader_float16,
+                limi.storage_buffer_16bit,
+                limi.min_storage_offset_align,
+                limi.host_memory_import_align,
+                limi.coop_mat,
+                limi.int_dot,
+                limi.host_unified,
+            );
+            probed += 1;
+        }
+        assert!(probed >= 1);
+    }
+
+    #[test]
+    fn select_coop_mat_prefers_16_then_8_then_first_pow2() {
+        let prop = |scope, a, b, c, r, m, n, k| {
+            vk::CooperativeMatrixPropertiesKHR::default()
+                .scope(scope)
+                .a_type(a)
+                .b_type(b)
+                .c_type(c)
+                .result_type(r)
+                .m_size(m)
+                .n_size(n)
+                .k_size(k)
+        };
+        let f16 = vk::ComponentTypeKHR::FLOAT16;
+        let f32 = vk::ComponentTypeKHR::FLOAT32;
+        let i8 = vk::ComponentTypeKHR::SINT8;
+
+        // Ignores wrong scope, wrong types, and non-{8,16,32} tile sizes.
+        assert_eq!(
+            select_coop_mat(&[
+                prop(vk::ScopeKHR::WORKGROUP, f16, f16, f32, f32, 16, 16, 16),
+                prop(vk::ScopeKHR::SUBGROUP, i8, i8, f32, f32, 16, 16, 16),
+                prop(vk::ScopeKHR::SUBGROUP, f16, f16, f16, f16, 16, 16, 16),
+                prop(vk::ScopeKHR::SUBGROUP, f16, f16, f32, f32, 12, 16, 16),
+            ]),
+            None
+        );
+        // Prefers 16x16x16 even when 8x8x16 and 32x32x16 appear earlier.
+        assert_eq!(
+            select_coop_mat(&[
+                prop(vk::ScopeKHR::SUBGROUP, f16, f16, f32, f32, 32, 32, 16),
+                prop(vk::ScopeKHR::SUBGROUP, f16, f16, f32, f32, 8, 8, 16),
+                prop(vk::ScopeKHR::SUBGROUP, f16, f16, f32, f32, 16, 16, 16),
+            ]),
+            Some(CoopMatConfig { m_tile: 16, n_tile: 16, k_tile: 16 })
+        );
+        // Prefers 8x8x16 over other {8,16,32} shapes.
+        assert_eq!(
+            select_coop_mat(&[
+                prop(vk::ScopeKHR::SUBGROUP, f16, f16, f32, f32, 16, 8, 16),
+                prop(vk::ScopeKHR::SUBGROUP, f16, f16, f32, f32, 8, 8, 16),
+            ]),
+            Some(CoopMatConfig { m_tile: 8, n_tile: 8, k_tile: 16 })
+        );
+        // Falls back to the first power-of-two tile in {8,16,32}.
+        assert_eq!(
+            select_coop_mat(&[
+                prop(vk::ScopeKHR::SUBGROUP, f16, f16, f32, f32, 64, 16, 16),
+                prop(vk::ScopeKHR::SUBGROUP, f16, f16, f32, f32, 16, 8, 32),
+                prop(vk::ScopeKHR::SUBGROUP, f16, f16, f32, f32, 8, 32, 16),
+            ]),
+            Some(CoopMatConfig { m_tile: 16, n_tile: 8, k_tile: 32 })
+        );
+    }
+
+    #[test]
+    fn vulkan_buf_offset_binds_subrange() -> crate::Result<()> {
+        let Some(dev) = device() else { return Ok(()) };
+        let vd = dev.as_vulkan_device().unwrap();
+        let align = vd.limits().min_storage_offset_align.max(16);
+        let total_f32 = (align as usize / 4) + 4;
+        let storage = vd.alloc(DType::F32, total_f32)?;
+        unsafe { std::ptr::write_bytes(storage.mapped, 0, storage.capacity_bytes) };
+
+        let whole = Buf::whole(storage.buffer, storage.capacity_bytes as u64);
+        assert_eq!((whole.offset, whole.bytes, whole.byte_off), (0, storage.capacity_bytes as u64, 0));
+
+        let slice = Buf { buffer: storage.buffer, offset: align, bytes: 16, byte_off: 4 };
+        assert_eq!(slice.byte_off, 4);
+        let fill_bits = 42.5f32.to_bits() as u64;
+        kernels::run_fill(vd, 4, slice, 4, &Layout::contiguous(4), fill_bits)?;
+        let raw = storage.get_bytes(storage.capacity_bytes)?;
+        let vals: Vec<f32> = transmute_bytes(&raw, total_f32);
+        let start = align as usize / 4;
+        assert!(vals[..start].iter().all(|&v| v == 0.0), "prefix before descriptor offset must be untouched");
+        assert_eq!(&vals[start..start + 4], &[42.5; 4], "fill must land at descriptor offset");
+        Ok(())
+    }
+
     #[test]
     fn f32_roundtrip_via_tensor() -> crate::Result<()> {
         let Some(dev) = device() else { return Ok(()) };

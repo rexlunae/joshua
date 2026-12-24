@@ -500,7 +500,7 @@ impl Exec {
         let set = unsafe { dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.desc_pool).set_layouts(&set_layouts)) }
             .map_err(|e| Error::Msg(format!("vulkan allocate_descriptor_sets failed: {e:?}")))?[0];
         let mut infos: Vec<vk::DescriptorBufferInfo> =
-            bufs.iter().map(|b| vk::DescriptorBufferInfo { buffer: b.buffer, offset: 0, range: b.bytes.max(4) }).collect();
+            bufs.iter().map(|b| vk::DescriptorBufferInfo { buffer: b.buffer, offset: b.offset, range: b.bytes.max(4) }).collect();
         infos.push(vk::DescriptorBufferInfo { buffer: self.params_buf, offset: slot as u64, range: PARAM_SLOT as u64 });
         let writes: Vec<vk::WriteDescriptorSet> = infos
             .iter()
@@ -543,7 +543,7 @@ impl Exec {
 impl Exec {
     /// The fault word as a kernel argument.
     pub(super) fn fault(&self) -> Buf {
-        Buf { buffer: self.fault_buf, bytes: FAULT_BYTES as u64 }
+        Buf::whole(self.fault_buf, FAULT_BYTES as u64)
     }
 
     /// Clear fault `slot` (after a flush).
@@ -606,11 +606,21 @@ impl Drop for Exec {
     }
 }
 
-/// A buffer argument: the handle and the bytes the kernel may address.
+/// A buffer argument: the handle, aligned descriptor offset, addressable
+/// range in bytes, and optional sub-alignment residual byte offset.
 #[derive(Clone, Copy)]
 pub struct Buf {
     pub buffer: vk::Buffer,
+    pub offset: u64,
     pub bytes: u64,
+    pub byte_off: u32,
+}
+
+impl Buf {
+    /// Whole-buffer descriptor starting at byte offset 0.
+    pub const fn whole(buffer: vk::Buffer, bytes: u64) -> Self {
+        Self { buffer, offset: 0, bytes, byte_off: 0 }
+    }
 }
 
 /// Push-constant builder.
