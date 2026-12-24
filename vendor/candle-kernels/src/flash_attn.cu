@@ -1,9 +1,11 @@
+#include "kv_utils.cuh"
 #include <math.h>
 #include <stdint.h>
 
-// Tiled online-softmax FlashAttention-2 causal GQA prefill kernel (f32).
+// Tiled online-softmax FlashAttention-2 causal GQA prefill kernel (f32 Q/out,
+// f32 or f16 K/V cache).
 //
-// Shapes (b == 1, contiguous f32):
+// Shapes (b == 1, contiguous; Q and out are f32, K and V are both f32 or both f16):
 //   q:   [1, n_head, seq_len, dk]
 //   k:   [1, n_kv,   cap,     dk]   (reads rows 0..offset + seq_len)
 //   v:   [1, n_kv,   cap,     dv]   (reads rows 0..offset + seq_len)
@@ -33,11 +35,11 @@
 
 static constexpr float FA_LOG2E = 1.44269504088896340736f;
 
-template <int WARPS, int R_ROWS, int O_ELEMS, int BC>
-static __device__ __forceinline__ void flash_attn_prefill_f32_impl(
+template <typename KV, int WARPS, int R_ROWS, int O_ELEMS, int BC>
+static __device__ __forceinline__ void flash_attn_prefill_impl(
     const float * __restrict__ q,
-    const float * __restrict__ k,
-    const float * __restrict__ v,
+    const KV * __restrict__ k,
+    const KV * __restrict__ v,
     float * __restrict__ out,
     size_t n_head_sz,
     size_t n_kv_sz,
@@ -75,8 +77,8 @@ static __device__ __forceinline__ void flash_attn_prefill_f32_impl(
     const uint32_t block_idx_last = block_idx_last_raw < total_qr ? block_idx_last_raw : (total_qr - 1);
     const uint32_t block_max_k = offset + (block_idx_last / rep);
 
-    const float *k_base = k + (size_t)kv * cap_sz * dk_sz;
-    const float *v_base = v + (size_t)kv * cap_sz * dv_sz;
+    const KV *k_base = k + (size_t)kv * cap_sz * dk_sz;
+    const KV *v_base = v + (size_t)kv * cap_sz * dv_sz;
     const uint32_t sv_off = (dk * (uint32_t)SK_STRIDE + 3u) & ~3u;
     const uint32_t sq_off = sv_off + (uint32_t)BC * dv;
     float *s_k = smem;
@@ -84,8 +86,8 @@ static __device__ __forceinline__ void flash_attn_prefill_f32_impl(
     float *s_q = smem + sq_off;
 
     const bool dk_vec4 = (dk & 3u) == 0u;
-    const bool k_vec4 = dk_vec4 && ((((uintptr_t)k_base) & 15u) == 0u);
-    const bool v_vec4 = ((dv & 3u) == 0u) && ((((uintptr_t)v_base) & 15u) == 0u);
+    const bool k_vec4 = dk_vec4 && ((((uintptr_t)k_base) & kv_vec4_align_mask<KV>()) == 0u);
+    const bool v_vec4 = ((dv & 3u) == 0u) && ((((uintptr_t)v_base) & kv_vec4_align_mask<KV>()) == 0u);
     const float scale_log2 = scale * FA_LOG2E;
 
     // Warp-local query slot metadata (32-bit indices keep register pressure low).
@@ -140,10 +142,9 @@ static __device__ __forceinline__ void flash_attn_prefill_f32_impl(
         if (k_vec4) {
             const uint32_t dk4 = dk >> 2;
             for (int row = warp_id; row < tile_len; row += WARPS) {
-                const float4 *kr4 = reinterpret_cast<const float4 *>(
-                    k_base + (size_t)(kv_start + (uint32_t)row) * dk_sz);
+                const KV *kr = k_base + (size_t)(kv_start + (uint32_t)row) * dk_sz;
                 for (uint32_t d4 = (uint32_t)lane; d4 < dk4; d4 += 32u) {
-                    const float4 val = kr4[d4];
+                    const float4 val = kv_load4<KV>(kr, d4);
                     const uint32_t d = d4 << 2;
                     s_k[(d + 0u) * (uint32_t)SK_STRIDE + (uint32_t)row] = val.x;
                     s_k[(d + 1u) * (uint32_t)SK_STRIDE + (uint32_t)row] = val.y;
@@ -153,9 +154,9 @@ static __device__ __forceinline__ void flash_attn_prefill_f32_impl(
             }
         } else {
             for (int row = warp_id; row < tile_len; row += WARPS) {
-                const float *kr = k_base + (size_t)(kv_start + (uint32_t)row) * dk_sz;
+                const KV *kr = k_base + (size_t)(kv_start + (uint32_t)row) * dk_sz;
                 for (uint32_t d = (uint32_t)lane; d < dk; d += 32u) {
-                    s_k[d * (uint32_t)SK_STRIDE + (uint32_t)row] = kr[d];
+                    s_k[d * (uint32_t)SK_STRIDE + (uint32_t)row] = kv_to_f32<KV>(kr[d]);
                 }
             }
         }
@@ -164,16 +165,16 @@ static __device__ __forceinline__ void flash_attn_prefill_f32_impl(
         if (v_vec4) {
             const uint32_t dv4 = dv >> 2;
             const uint32_t total4 = (uint32_t)tile_len * dv4;
-            const float4 *src4 = reinterpret_cast<const float4 *>(v_base + (size_t)kv_start * dv_sz);
+            const KV *v_src = v_base + (size_t)kv_start * dv_sz;
             float4 *dst4 = reinterpret_cast<float4 *>(s_v);
             for (uint32_t i = (uint32_t)tid; i < total4; i += (uint32_t)BLOCK_THREADS) {
-                dst4[i] = src4[i];
+                dst4[i] = kv_load4<KV>(v_src, i);
             }
         } else {
             const uint32_t total = (uint32_t)tile_len * dv;
-            const float *v_src = v_base + (size_t)kv_start * dv_sz;
+            const KV *v_src = v_base + (size_t)kv_start * dv_sz;
             for (uint32_t i = (uint32_t)tid; i < total; i += (uint32_t)BLOCK_THREADS) {
-                s_v[i] = v_src[i];
+                s_v[i] = kv_to_f32<KV>(v_src[i]);
             }
         }
 
@@ -312,7 +313,7 @@ extern "C" __global__ void flash_attn_prefill_f32_d64(
     size_t dk,
     size_t dv,
     float scale) {
-    flash_attn_prefill_f32_impl<4, 4, 2, 32>(
+    flash_attn_prefill_impl<float, 4, 4, 2, 32>(
         q, k, v, out, n_head, n_kv, seq_len, offset, cap, dk, dv, scale);
 }
 
@@ -329,7 +330,7 @@ extern "C" __global__ void flash_attn_prefill_f32_d128(
     size_t dk,
     size_t dv,
     float scale) {
-    flash_attn_prefill_f32_impl<4, 4, 4, 32>(
+    flash_attn_prefill_impl<float, 4, 4, 4, 32>(
         q, k, v, out, n_head, n_kv, seq_len, offset, cap, dk, dv, scale);
 }
 
@@ -346,6 +347,57 @@ extern "C" __global__ void flash_attn_prefill_f32_d256(
     size_t dk,
     size_t dv,
     float scale) {
-    flash_attn_prefill_f32_impl<4, 2, 8, 16>(
+    flash_attn_prefill_impl<float, 4, 2, 8, 16>(
+        q, k, v, out, n_head, n_kv, seq_len, offset, cap, dk, dv, scale);
+}
+
+extern "C" __global__ void flash_attn_prefill_f16_d64(
+    const float * __restrict__ q,
+    const __half * __restrict__ k,
+    const __half * __restrict__ v,
+    float * __restrict__ out,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_len,
+    size_t offset,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    float scale) {
+    flash_attn_prefill_impl<__half, 4, 4, 2, 32>(
+        q, k, v, out, n_head, n_kv, seq_len, offset, cap, dk, dv, scale);
+}
+
+extern "C" __global__ void flash_attn_prefill_f16_d128(
+    const float * __restrict__ q,
+    const __half * __restrict__ k,
+    const __half * __restrict__ v,
+    float * __restrict__ out,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_len,
+    size_t offset,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    float scale) {
+    flash_attn_prefill_impl<__half, 4, 4, 4, 32>(
+        q, k, v, out, n_head, n_kv, seq_len, offset, cap, dk, dv, scale);
+}
+
+extern "C" __global__ void flash_attn_prefill_f16_d256(
+    const float * __restrict__ q,
+    const __half * __restrict__ k,
+    const __half * __restrict__ v,
+    float * __restrict__ out,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_len,
+    size_t offset,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    float scale) {
+    flash_attn_prefill_impl<__half, 4, 2, 8, 16>(
         q, k, v, out, n_head, n_kv, seq_len, offset, cap, dk, dv, scale);
 }
