@@ -42,32 +42,79 @@ pub struct DeviceInfo {
     pub node_index: u32,
 }
 
-/// Mapped GEM/surface memory or owned host staging buffer.
-pub enum MappedRegion {
-    Mmap { ptr: *mut u8, len: usize },
-    Owned(Vec<u8>),
-}
+mod mmap_buf {
+    /// Uniquely owned `libc::mmap` allocation; cannot be fabricated outside `drm`.
+    pub struct MmapBuf {
+        ptr: *mut u8,
+        len: usize,
+        writable: bool,
+    }
 
-// SAFETY: `MappedRegion` uniquely owns its mapping or Vec buffer.
-unsafe impl Send for MappedRegion {}
+    // SAFETY: `MmapBuf` uniquely owns its mapping.
+    unsafe impl Send for MmapBuf {}
 
-impl Drop for MappedRegion {
-    fn drop(&mut self) {
-        if let Self::Mmap { ptr, len } = *self {
-            if !ptr.is_null() && len > 0 {
+    impl MmapBuf {
+        /// # Safety
+        /// `ptr` must be a non-null mapping returned by `libc::mmap` valid for
+        /// `len` bytes (`len <= isize::MAX`), and `writable` must only be `true`
+        /// when mapped with `PROT_WRITE`.
+        pub(super) unsafe fn from_raw(ptr: *mut u8, len: usize, writable: bool) -> Self {
+            debug_assert!(!ptr.is_null());
+            debug_assert!(isize::try_from(len).is_ok());
+            Self { ptr, len, writable }
+        }
+
+        pub fn len(&self) -> usize {
+            self.len
+        }
+
+        pub fn as_slice(&self) -> &[u8] {
+            if self.len == 0 {
+                &[]
+            } else {
+                // SAFETY: `ptr` is valid for `len <= isize::MAX` bytes for `&self`.
+                unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+            }
+        }
+
+        pub fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
+            if !self.writable {
+                return None;
+            }
+            if self.len == 0 {
+                Some(&mut [])
+            } else {
+                // SAFETY: `writable` guarantees `PROT_WRITE`, and `&mut self`
+                // guarantees unique access to `len <= isize::MAX` bytes.
+                Some(unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) })
+            }
+        }
+    }
+
+    impl Drop for MmapBuf {
+        fn drop(&mut self) {
+            if self.len > 0 {
                 // SAFETY: `ptr` and `len` come from a successful `libc::mmap`.
                 unsafe {
-                    libc::munmap(ptr.cast::<libc::c_void>(), len);
+                    libc::munmap(self.ptr.cast::<libc::c_void>(), self.len);
                 }
             }
         }
     }
 }
 
+pub use mmap_buf::MmapBuf;
+
+/// Mapped GEM/surface memory or owned host staging buffer.
+pub enum MappedRegion {
+    Mmap(MmapBuf),
+    Owned(Vec<u8>),
+}
+
 impl MappedRegion {
     pub fn len(&self) -> usize {
         match self {
-            Self::Mmap { len, .. } => *len,
+            Self::Mmap(buf) => buf.len(),
             Self::Owned(v) => v.len(),
         }
     }
@@ -78,29 +125,16 @@ impl MappedRegion {
 
     pub fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Mmap { ptr, len } => {
-                if *len == 0 || ptr.is_null() {
-                    &[]
-                } else {
-                    // SAFETY: `ptr` is valid for `len` mapped bytes for `&self`.
-                    unsafe { std::slice::from_raw_parts(*ptr, *len) }
-                }
-            }
+            Self::Mmap(buf) => buf.as_slice(),
             Self::Owned(v) => v.as_slice(),
         }
     }
 
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+    /// Returns `None` for read-only (`PROT_READ`) mappings.
+    pub fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
         match self {
-            Self::Mmap { ptr, len } => {
-                if *len == 0 || ptr.is_null() {
-                    &mut []
-                } else {
-                    // SAFETY: `ptr` is uniquely owned and valid for `len` writable bytes.
-                    unsafe { std::slice::from_raw_parts_mut(*ptr, *len) }
-                }
-            }
-            Self::Owned(v) => v.as_mut_slice(),
+            Self::Mmap(buf) => buf.as_mut_slice(),
+            Self::Owned(v) => Some(v.as_mut_slice()),
         }
     }
 }
@@ -113,16 +147,41 @@ pub trait AneTransport: Send {
     fn bo_free(&self, handle: u32) -> Result<(), String>;
     fn submit(&self, req: &mut DrmAneSubmit) -> Result<(), String>;
     fn submit_sync(&self, req: &mut DrmAneSubmitSync) -> Result<(), String>;
-    fn prog_load(&self, req: &mut DrmAneProgLoad) -> Result<(), String>;
+    /// # Safety
+    /// All user-space pointer/count pairs inside `req` (`sections_ptr`,
+    /// `generic_ptr`) must remain valid for the duration of the ioctl.
+    unsafe fn prog_load(&self, req: &mut DrmAneProgLoad) -> Result<(), String>;
     fn proc_create(&self, prog_id: u32) -> Result<u32, String>;
-    fn exec_m2(&self, req: &mut DrmAneExec) -> Result<(), String>;
-    fn prog_lookup(&self, digest: &[u8; 32]) -> Result<Option<u32>, String>;
+    /// # Safety
+    /// All user-space pointer/count pairs inside `req` (`io_ptr`, `count`)
+    /// must remain valid for the duration of the ioctl.
+    unsafe fn exec_m2(&self, req: &mut DrmAneExec) -> Result<(), String>;
+    /// # Safety
+    /// `digest` must remain valid and readable for all 32 bytes for the
+    /// duration of the ioctl (its raw address is passed in `digest_ptr`).
+    unsafe fn prog_lookup(&self, digest: &[u8; 32]) -> Result<Option<u32>, String>;
     fn prog_release(&self, prog_id: u32) -> Result<bool, String>;
-    fn h16_load(&self, req: &mut DrmAneH16Load) -> Result<(), String>;
-    fn h16_exec(&self, req: &DrmAneH16Exec) -> Result<(), String>;
+    /// # Safety
+    /// All user-space pointer/length pairs inside `req` (`hwx_ptr`/`hwx_size`,
+    /// `sections_ptr`/`section_count`, and every referenced
+    /// `DrmAneH16Section::data_ptr`/`size`) must remain valid for the duration
+    /// of the ioctl.
+    unsafe fn h16_load(&self, req: &mut DrmAneH16Load) -> Result<(), String>;
+    /// # Safety
+    /// All user-space pointer/length pairs inside `req` (`buffers_ptr`/`count`
+    /// and every referenced `DrmAneH16Buffer::ptr`/`size`) must remain valid
+    /// for the duration of the ioctl.
+    unsafe fn h16_exec(&self, req: &DrmAneH16Exec) -> Result<(), String>;
     fn h18_retain(&self, req: &mut AneH18ResRetainReq) -> Result<(), String>;
-    fn h18_retain_mem(&self, req: &mut AneH18ResRetainMemReq) -> Result<(), String>;
-    fn h18_call_multi_io(&self, req: &mut AneH18ResCallMultiIo) -> Result<(), String>;
+    /// # Safety
+    /// `req.prog_ptr` must remain valid and readable for `req.prog_size` bytes
+    /// for the duration of the ioctl.
+    unsafe fn h18_retain_mem(&self, req: &mut AneH18ResRetainMemReq) -> Result<(), String>;
+    /// # Safety
+    /// All active `inputs[..in_count]` and `outputs[..out_count]` `ptr`/`len`
+    /// pairs inside `req` must remain valid (and outputs writable) for the
+    /// duration of the ioctl.
+    unsafe fn h18_call_multi_io(&self, req: &mut AneH18ResCallMultiIo) -> Result<(), String>;
     fn h18_free(&self, handle: u64) -> Result<(), String>;
     fn mmap_region(&self, offset: u64, len: usize, writable: bool) -> Result<MappedRegion, String>;
     fn raw_fd_id(&self) -> i32;
@@ -221,6 +280,9 @@ impl AneTransport for LinuxDrmTransport {
     }
 
     fn get_caps(&self) -> Result<AneV3GetCaps, String> {
+        // Matches `omarchy-ane/libane/ane.c::ane_read_chip_family`: zero-initialize
+        // `ane_v3_get_caps` (including `size = 0`) and validate `caps.size >= sizeof(caps)`
+        // on return.
         let mut caps = AneV3GetCaps::default();
         self.ioctl_mut(ANE_V3_GET_CAPS_IOCTL, &mut caps, "ANE_V3_GET_CAPS")?;
         Ok(caps)
@@ -250,7 +312,7 @@ impl AneTransport for LinuxDrmTransport {
         self.ioctl_mut(DRM_IOCTL_ANE_SUBMIT_SYNC, req, "DRM_IOCTL_ANE_SUBMIT_SYNC")
     }
 
-    fn prog_load(&self, req: &mut DrmAneProgLoad) -> Result<(), String> {
+    unsafe fn prog_load(&self, req: &mut DrmAneProgLoad) -> Result<(), String> {
         self.ioctl_mut(DRM_IOCTL_ANE_PROG_LOAD, req, "DRM_IOCTL_ANE_PROG_LOAD")
     }
 
@@ -267,11 +329,11 @@ impl AneTransport for LinuxDrmTransport {
         Ok(req.proc_id_out)
     }
 
-    fn exec_m2(&self, req: &mut DrmAneExec) -> Result<(), String> {
+    unsafe fn exec_m2(&self, req: &mut DrmAneExec) -> Result<(), String> {
         self.ioctl_mut(DRM_IOCTL_ANE_EXEC, req, "DRM_IOCTL_ANE_EXEC")
     }
 
-    fn prog_lookup(&self, digest: &[u8; 32]) -> Result<Option<u32>, String> {
+    unsafe fn prog_lookup(&self, digest: &[u8; 32]) -> Result<Option<u32>, String> {
         let mut req = DrmAneProgLookup {
             digest_ptr: digest.as_ptr() as u64,
             digest_len: 32,
@@ -301,11 +363,11 @@ impl AneTransport for LinuxDrmTransport {
         Ok(req.held_out != 0)
     }
 
-    fn h16_load(&self, req: &mut DrmAneH16Load) -> Result<(), String> {
+    unsafe fn h16_load(&self, req: &mut DrmAneH16Load) -> Result<(), String> {
         self.ioctl_mut(DRM_IOCTL_ANE_H16_LOAD, req, "DRM_IOCTL_ANE_H16_LOAD")
     }
 
-    fn h16_exec(&self, req: &DrmAneH16Exec) -> Result<(), String> {
+    unsafe fn h16_exec(&self, req: &DrmAneH16Exec) -> Result<(), String> {
         let mut copy = *req;
         self.ioctl_mut(DRM_IOCTL_ANE_H16_EXEC, &mut copy, "DRM_IOCTL_ANE_H16_EXEC")
     }
@@ -318,7 +380,7 @@ impl AneTransport for LinuxDrmTransport {
         )
     }
 
-    fn h18_retain_mem(&self, req: &mut AneH18ResRetainMemReq) -> Result<(), String> {
+    unsafe fn h18_retain_mem(&self, req: &mut AneH18ResRetainMemReq) -> Result<(), String> {
         self.ioctl_mut(
             DRM_IOCTL_ANE_H18_ACCEL_RETAIN_MEM,
             req,
@@ -326,7 +388,7 @@ impl AneTransport for LinuxDrmTransport {
         )
     }
 
-    fn h18_call_multi_io(&self, req: &mut AneH18ResCallMultiIo) -> Result<(), String> {
+    unsafe fn h18_call_multi_io(&self, req: &mut AneH18ResCallMultiIo) -> Result<(), String> {
         self.ioctl_mut(
             DRM_IOCTL_ANE_H18_ACCEL_CALL_MULTI_IO,
             req,
@@ -354,6 +416,8 @@ impl AneTransport for LinuxDrmTransport {
         if len == 0 {
             return Err("mmap_region: length must be non-zero".into());
         }
+        isize::try_from(len)
+            .map_err(|_| format!("mmap_region: length {len} exceeds isize::MAX"))?;
         let off = libc::off_t::try_from(offset)
             .map_err(|_| format!("mmap_region: offset {offset:#x} overflows off_t"))?;
         let prot = if writable {
@@ -385,14 +449,26 @@ impl AneTransport for LinuxDrmTransport {
                 "mmap(len={len}, offset={offset:#x}) returned null"
             ));
         }
-        Ok(MappedRegion::Mmap {
-            ptr: ptr.cast::<u8>(),
-            len,
-        })
+        // SAFETY: `ptr` is non-null, valid for `len <= isize::MAX` bytes from
+        // `libc::mmap`, and `writable` matches `PROT_WRITE`.
+        let buf = unsafe { MmapBuf::from_raw(ptr.cast::<u8>(), len, writable) };
+        Ok(MappedRegion::Mmap(buf))
     }
 
     fn raw_fd_id(&self) -> i32 {
         self.fd.as_raw_fd()
+    }
+}
+
+fn read_chip_family(transport: &dyn AneTransport, abi_major: i32) -> u32 {
+    // DRM dispatches driver-private ioctls on `_IOC_NR(cmd)` (`0x40`), which on
+    // ABI 0 (`ane_h18`) belongs to `DRM_ANE_H18_ACCEL_CALL_IO`, not `GET_CAPS`.
+    if !matches!(abi_major, 1..=3) {
+        return 0;
+    }
+    match transport.get_caps() {
+        Ok(caps) if caps.size as usize >= std::mem::size_of::<AneV3GetCaps>() => caps.chip_family,
+        _ => 0,
     }
 }
 
@@ -435,12 +511,7 @@ pub fn open_ane_device(dev_id: i32) -> Result<(LinuxDrmTransport, DeviceInfo), S
             continue;
         }
         if found == dev_id {
-            let chip_family = match transport.get_caps() {
-                Ok(caps) if caps.size as usize >= std::mem::size_of::<AneV3GetCaps>() => {
-                    caps.chip_family
-                }
-                _ => 0,
-            };
+            let chip_family = read_chip_family(&transport, ver.major);
             return Ok((
                 transport,
                 DeviceInfo {
@@ -460,6 +531,82 @@ pub fn open_ane_device(dev_id: i32) -> Result<(LinuxDrmTransport, DeviceInfo), S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CapsSpyTransport {
+        calls: AtomicUsize,
+        family: u32,
+    }
+
+    impl AneTransport for CapsSpyTransport {
+        fn version(&self) -> Result<DrmVersionInfo, String> {
+            unimplemented!()
+        }
+        fn get_caps(&self) -> Result<AneV3GetCaps, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(AneV3GetCaps {
+                size: std::mem::size_of::<AneV3GetCaps>() as u32,
+                chip_family: self.family,
+                ..Default::default()
+            })
+        }
+        fn bo_init(&self, _size: u64) -> Result<DrmAneBoInit, String> {
+            unimplemented!()
+        }
+        fn bo_free(&self, _handle: u32) -> Result<(), String> {
+            unimplemented!()
+        }
+        fn submit(&self, _req: &mut DrmAneSubmit) -> Result<(), String> {
+            unimplemented!()
+        }
+        fn submit_sync(&self, _req: &mut DrmAneSubmitSync) -> Result<(), String> {
+            unimplemented!()
+        }
+        unsafe fn prog_load(&self, _req: &mut DrmAneProgLoad) -> Result<(), String> {
+            unimplemented!()
+        }
+        fn proc_create(&self, _prog_id: u32) -> Result<u32, String> {
+            unimplemented!()
+        }
+        unsafe fn exec_m2(&self, _req: &mut DrmAneExec) -> Result<(), String> {
+            unimplemented!()
+        }
+        unsafe fn prog_lookup(&self, _digest: &[u8; 32]) -> Result<Option<u32>, String> {
+            unimplemented!()
+        }
+        fn prog_release(&self, _prog_id: u32) -> Result<bool, String> {
+            unimplemented!()
+        }
+        unsafe fn h16_load(&self, _req: &mut DrmAneH16Load) -> Result<(), String> {
+            unimplemented!()
+        }
+        unsafe fn h16_exec(&self, _req: &DrmAneH16Exec) -> Result<(), String> {
+            unimplemented!()
+        }
+        fn h18_retain(&self, _req: &mut AneH18ResRetainReq) -> Result<(), String> {
+            unimplemented!()
+        }
+        unsafe fn h18_retain_mem(&self, _req: &mut AneH18ResRetainMemReq) -> Result<(), String> {
+            unimplemented!()
+        }
+        unsafe fn h18_call_multi_io(&self, _req: &mut AneH18ResCallMultiIo) -> Result<(), String> {
+            unimplemented!()
+        }
+        fn h18_free(&self, _handle: u64) -> Result<(), String> {
+            unimplemented!()
+        }
+        fn mmap_region(
+            &self,
+            _offset: u64,
+            _len: usize,
+            _writable: bool,
+        ) -> Result<MappedRegion, String> {
+            unimplemented!()
+        }
+        fn raw_fd_id(&self) -> i32 {
+            -1
+        }
+    }
 
     #[test]
     fn ane_driver_name_matching() {
@@ -495,7 +642,74 @@ mod tests {
         let mut region = MappedRegion::Owned(vec![0u8; 8]);
         assert_eq!(region.len(), 8);
         assert!(!region.is_empty());
-        region.as_mut_slice().copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        region
+            .as_mut_slice()
+            .expect("owned buffer is writable")
+            .copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(region.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn mapped_region_mmap_enforces_writable_flag() {
+        let page_len = 4096usize;
+        // SAFETY: anonymous private mapping for unit test; owned and unmapped by `MmapBuf`.
+        let ro_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page_len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ro_ptr, libc::MAP_FAILED);
+        assert!(!ro_ptr.is_null());
+        let mut ro_region =
+            MappedRegion::Mmap(unsafe { MmapBuf::from_raw(ro_ptr.cast::<u8>(), page_len, false) });
+        assert_eq!(ro_region.as_slice().len(), page_len);
+        assert!(ro_region.as_mut_slice().is_none());
+
+        // SAFETY: anonymous private writable mapping for unit test; unmapped on drop.
+        let rw_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(rw_ptr, libc::MAP_FAILED);
+        assert!(!rw_ptr.is_null());
+        let mut rw_region =
+            MappedRegion::Mmap(unsafe { MmapBuf::from_raw(rw_ptr.cast::<u8>(), page_len, true) });
+        let dst = rw_region
+            .as_mut_slice()
+            .expect("writable mapping should return Some");
+        dst[..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(&rw_region.as_slice()[..4], &[0xde, 0xad, 0xbe, 0xef]);
+    }
+
+    #[test]
+    fn read_chip_family_skips_get_caps_on_abi0() {
+        let spy = CapsSpyTransport {
+            calls: AtomicUsize::new(0),
+            family: crate::uapi::ANE_CHIP_H17,
+        };
+        assert_eq!(read_chip_family(&spy, 0), 0);
+        assert_eq!(spy.calls.load(Ordering::SeqCst), 0);
+
+        assert_eq!(read_chip_family(&spy, 1), crate::uapi::ANE_CHIP_H17);
+        assert_eq!(read_chip_family(&spy, 2), crate::uapi::ANE_CHIP_H17);
+        assert_eq!(read_chip_family(&spy, 3), crate::uapi::ANE_CHIP_H17);
+        assert_eq!(spy.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn open_ane_device_rejects_out_of_range_dev_id() {
+        assert!(open_ane_device(-1).is_err());
+        assert!(open_ane_device(MAX_ANE_DEVICES).is_err());
     }
 }
