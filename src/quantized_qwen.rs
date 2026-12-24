@@ -1573,7 +1573,7 @@ impl Mlp {
             let fused = if crate::activation_trace::enabled() {
                 None
             } else {
-                crate::moe::mlp_cuda_silu_mul(&w1, &w3)?
+                cuda::swiglu(&w1, &w3)?
             };
             #[cfg(not(feature = "cuda"))]
             let fused: Option<Tensor> = None;
@@ -4963,6 +4963,63 @@ mod tests {
         check_cuda_cache(GgmlDType::Q6K, false, 256, 256)?;
         check_cuda_cache(GgmlDType::Q4K, true, 512, 256)?;
         check_cuda_cache(GgmlDType::Q6K, true, 512, 256)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_q4k_cache_overlap_matches_host_with_duplicates() -> Result<()> {
+        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
+            return Ok(());
+        }
+        let dev = Device::new_cuda(0)?;
+        let (rows, hidden) = (512usize, 256usize);
+        let weight = |dtype, shape: (usize, usize)| -> Result<Weight> {
+            let t = Tensor::randn(0f32, 0.05, shape, &Device::Cpu)?;
+            Ok(Weight::Candle(QMatMul::from_qtensor(QTensor::quantize(&t, dtype)?)?))
+        };
+        for full in [true, false] {
+            let mut moe = tiny_moe(&Device::Cpu, true)?;
+            moe.parallel_decode = true;
+            moe.n_expert_used = 6;
+            for expert in &mut moe.experts {
+                expert.gate = Some(weight(GgmlDType::Q4K, (rows, hidden))?);
+                expert.up = weight(GgmlDType::Q4K, (rows, hidden))?;
+                expert.down = weight(GgmlDType::Q4K, (hidden, rows))?;
+            }
+            let x = Tensor::randn(0f32, 1f32, (1, hidden), &Device::Cpu)?.to_device(&dev)?;
+            // Mixed hits {3, 1} and misses {0, 2}, with duplicates on both sides.
+            let ids = Tensor::new(&[[3u32, 0, 1, 3, 0, 2]], &dev)?;
+            let w = Tensor::new(&[[0.30f32, 0.15, 0.20, 0.12, 0.13, 0.10]], &dev)?;
+            let (expected, exp_routes) = moe.dispatch(&x, &ids, &w, 1, false)?;
+            let norm = || rms_from_f32(&[1.0; 8], 8, &Device::Cpu);
+            let mut layers = [Layer {
+                mixer: Mixer::Attention(tiny_attention(&Device::Cpu, false, false)?),
+                residual: Residual::PreNorm { attn_norm: norm()?, ffn_norm: norm()? },
+                ffn: FeedForward::Moe(moe),
+            }];
+            let slot_bytes = ((rows * hidden + 512) / 256
+                * (2 * GgmlDType::Q4K.type_size() + if full { GgmlDType::Q4K.type_size() } else { 0 }))
+                as u64;
+            let cache = Arc::new(cuda::GateUpCache::new(&layers, &dev, slot_bytes * 2, full).unwrap());
+            let FeedForward::Moe(m) = &mut layers[0].ffn else { unreachable!() };
+            m.gate_up_cache = Some(cache.clone());
+            cache.acquire(0, 3);
+            cache.acquire(0, 1);
+
+            let (actual, got_routes) = cache.decode_row(m, &x, &ids, &w)?;
+            assert_eq!(got_routes, exp_routes);
+            let report = cache.report();
+            assert_eq!(report.stats.hits, 3, "full={full}: routes [3,1,3] should hit");
+            assert_eq!(report.stats.misses, 3, "full={full}: routes [0,0,2] should miss");
+            let g = actual.flatten_all()?.to_vec1::<f32>()?;
+            let e = expected.flatten_all()?.to_vec1::<f32>()?;
+            let max_diff = g.iter().zip(&e).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "full={full}: overlapped mixed MoE max_abs_diff={max_diff} >= 1e-4"
+            );
+        }
+        Ok(())
     }
 
     #[cfg(feature = "cuda")]
