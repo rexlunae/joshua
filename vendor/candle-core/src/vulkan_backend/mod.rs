@@ -434,8 +434,16 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
     }
     let storage_buffer_16bit = has_vk12 && v11_query.storage_buffer16_bit_access == vk::TRUE;
     let shader_float16 = has_vk12 && v12_query.shader_float16 == vk::TRUE;
+    let vulkan_memory_model = has_vk12 && v12_query.vulkan_memory_model == vk::TRUE;
     let int_dot = int_dot_ext && idp_query.shader_integer_dot_product == vk::TRUE;
-    let coop_mat = if coop_mat_ext && coop_query.cooperative_matrix == vk::TRUE {
+    // SPV_KHR_cooperative_matrix requires VulkanMemoryModel; F16×F16→F32
+    // cooperative-matrix kernels also require shaderFloat16 and storageBuffer16BitAccess.
+    let coop_mat = if coop_mat_ext
+        && coop_query.cooperative_matrix == vk::TRUE
+        && shader_float16
+        && storage_buffer_16bit
+        && vulkan_memory_model
+    {
         let cm_inst = ash::khr::cooperative_matrix::Instance::new(&entry, &instance);
         unsafe { cm_inst.get_physical_device_cooperative_matrix_properties(physical) }
             .ok()
@@ -466,7 +474,9 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
         enabled_exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
     }
     let mut v11_on = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(storage_buffer_16bit);
-    let mut v12_on = vk::PhysicalDeviceVulkan12Features::default().shader_float16(shader_float16);
+    let mut v12_on = vk::PhysicalDeviceVulkan12Features::default()
+        .shader_float16(shader_float16)
+        .vulkan_memory_model(coop_mat.is_some());
     let mut idp_on = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default().shader_integer_dot_product(true);
     let mut coop_on = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
 
@@ -1994,6 +2004,7 @@ mod tests {
             }
             if let Some(cm) = limi.coop_mat {
                 assert!(cm.m_tile >= 8 && cm.n_tile >= 8 && cm.k_tile >= 8, "gpu {gpu_id}: coop_mat");
+                assert!(limi.shader_float16 && limi.storage_buffer_16bit, "gpu {gpu_id}: coop_mat requires f16 and sb16");
             }
             assert_eq!(vdi.supports_host_memory_import(), limi.host_memory_import_align.is_some());
             assert_eq!(vdi.min_imported_host_pointer_alignment(), limi.host_memory_import_align);
