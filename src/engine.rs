@@ -1221,6 +1221,12 @@ enum GenSession {
     Npu(Box<dyn NpuSession>),
 }
 
+enum DecodeStepOut {
+    Logits(Vec<f32>),
+    #[cfg(feature = "cuda")]
+    Argmax(u32),
+}
+
 impl GenSession {
     /// Feed `tokens` at absolute position `pos`, returning last-token logits.
     fn forward_tokens(&mut self, tokens: &[u32], pos: usize, device: &Device) -> Result<Vec<f32>> {
@@ -1236,6 +1242,42 @@ impl GenSession {
                 squeeze_batch_logits(&logits)
             }
             Self::Npu(session) => session.forward(tokens, pos).map_err(JoshuaError::Inference),
+        }
+    }
+
+    /// Feed a single decode token on the unconstrained greedy path, taking the
+    /// on-device CUDA `argmax_f32` fast path (4-byte D2H) when available and
+    /// all logits are finite.
+    fn forward_tokens_greedy(
+        &mut self,
+        tokens: &[u32],
+        pos: usize,
+        device: &Device,
+        #[cfg(feature = "cuda")] scratch: &mut Option<crate::cuda_argmax::ArgmaxScratch>,
+    ) -> Result<DecodeStepOut> {
+        match self {
+            Self::Candle(model) => {
+                let input_dev = model.input_device(device);
+                let input = Tensor::new(tokens, &input_dev)
+                    .and_then(|t| t.unsqueeze(0))
+                    .map_err(|e| JoshuaError::Inference(e.to_string()))?;
+                let logits = model
+                    .forward(&input, pos)
+                    .map_err(|e| JoshuaError::Inference(e.to_string()))?;
+                #[cfg(feature = "cuda")]
+                if let Some(tok) = crate::cuda_argmax::cuda_argmax_last_row_with_scratch(
+                    &logits, scratch,
+                )
+                .map_err(|e| JoshuaError::Inference(e.to_string()))?
+                {
+                    return Ok(DecodeStepOut::Argmax(tok));
+                }
+                squeeze_batch_logits(&logits).map(DecodeStepOut::Logits)
+            }
+            Self::Npu(session) => session
+                .forward(tokens, pos)
+                .map(DecodeStepOut::Logits)
+                .map_err(JoshuaError::Inference),
         }
     }
 
@@ -6009,6 +6051,16 @@ impl Engine {
         // A token already chosen by a rejected verification (the
         // correction), to emit before sampling anything new.
         let mut pending: Option<u32> = None;
+        let gpu_argmax_eligible = draft_model.is_none()
+            && can_gpu_argmax(
+                options,
+                &sampler.controls,
+                constraint.is_some(),
+                bad_words.is_empty(),
+            );
+        #[cfg(feature = "cuda")]
+        let mut argmax_scratch: Option<crate::cuda_argmax::ArgmaxScratch> = None;
+        let mut gpu_next_token: Option<u32> = None;
         let mut drafts = Vec::new();
         let mut block = Vec::new();
 
@@ -6046,7 +6098,8 @@ impl Engine {
                 }
                 None => None,
             };
-            let next_token = match pending.take().or_else(|| forced.pop_front()) {
+            let gpu_tok = gpu_next_token.take();
+            let next_token = match pending.take().or_else(|| forced.pop_front()).or(gpu_tok) {
                 Some(t) => t,
                 None => {
                     sampler.set_bans(options, &self.eos_token_ids, &text.decoded_ids, &bad_words);
@@ -6181,7 +6234,21 @@ impl Engine {
 
             if drafts.is_empty() {
                 // Single-token decode step.
-                logits_vec = model.forward_tokens(&[next_token], n_cur, &self.dense_device)?;
+                if gpu_argmax_eligible {
+                    match model.forward_tokens_greedy(
+                        &[next_token],
+                        n_cur,
+                        &self.dense_device,
+                        #[cfg(feature = "cuda")]
+                        &mut argmax_scratch,
+                    )? {
+                        #[cfg(feature = "cuda")]
+                        DecodeStepOut::Argmax(tok) => gpu_next_token = Some(tok),
+                        DecodeStepOut::Logits(v) => logits_vec = v,
+                    }
+                } else {
+                    logits_vec = model.forward_tokens(&[next_token], n_cur, &self.dense_device)?;
+                }
                 fed_tokens.push(next_token);
                 n_cur += 1;
                 if let Some(g) = gate.as_mut() {
@@ -8616,7 +8683,26 @@ fn argmax_allowed(logits: &[f32], mask: Option<&SimpleVob>) -> u32 {
     best.map(|(i, _)| i as u32).unwrap_or_else(|| argmax(logits))
 }
 
-fn argmax(logits: &[f32]) -> u32 {
+fn can_gpu_argmax(
+    options: &GenerationOptions,
+    controls: &LogitControls,
+    constraint_active: bool,
+    bad_words_empty: bool,
+) -> bool {
+    options.temperature <= 0.0
+        && !legacy_reppen()
+        && options.presence_penalty == 0.0
+        && options.frequency_penalty == 0.0
+        && !options.ignore_eos
+        && options.min_tokens == 0
+        && options.logprobs.is_none()
+        && !constraint_active
+        && bad_words_empty
+        && !controls.adjusts_logits()
+        && !debug_tokens()
+}
+
+pub(crate) fn argmax(logits: &[f32]) -> u32 {
     logits
         .iter()
         .enumerate()
@@ -8661,6 +8747,93 @@ mod tests {
             assert!(workspace.sample_at(&[0.0, 3.0, 1.0], &options, &[], None, 7, 43).is_ok());
         }
         assert_eq!(argmax(&[1.0, 3.0, 3.0]), 2);
+    }
+
+    #[test]
+    fn can_gpu_argmax_checks_every_guard() {
+        let base_opts = GenerationOptions {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let base_ctrl = LogitControls::default();
+        assert!(can_gpu_argmax(&base_opts, &base_ctrl, false, true));
+
+        // Non-greedy temperature (including NaN).
+        assert!(!can_gpu_argmax(
+            &GenerationOptions { temperature: 0.7, ..base_opts.clone() },
+            &base_ctrl,
+            false,
+            true,
+        ));
+        assert!(!can_gpu_argmax(
+            &GenerationOptions { temperature: f32::NAN, ..base_opts.clone() },
+            &base_ctrl,
+            false,
+            true,
+        ));
+
+        // Additive penalties (including NaN).
+        assert!(!can_gpu_argmax(
+            &GenerationOptions { presence_penalty: 0.1, ..base_opts.clone() },
+            &base_ctrl,
+            false,
+            true,
+        ));
+        assert!(!can_gpu_argmax(
+            &GenerationOptions { frequency_penalty: 0.1, ..base_opts.clone() },
+            &base_ctrl,
+            false,
+            true,
+        ));
+        assert!(!can_gpu_argmax(
+            &GenerationOptions { presence_penalty: f32::NAN, ..base_opts.clone() },
+            &base_ctrl,
+            false,
+            true,
+        ));
+
+        // Dynamic bans, min_tokens, ignore_eos, bad_words, logprobs, grammar mask.
+        assert!(!can_gpu_argmax(
+            &GenerationOptions { ignore_eos: true, ..base_opts.clone() },
+            &base_ctrl,
+            false,
+            true,
+        ));
+        assert!(!can_gpu_argmax(
+            &GenerationOptions { min_tokens: 1, ..base_opts.clone() },
+            &base_ctrl,
+            false,
+            true,
+        ));
+        assert!(!can_gpu_argmax(
+            &GenerationOptions { logprobs: Some(5), ..base_opts.clone() },
+            &base_ctrl,
+            false,
+            true,
+        ));
+        assert!(!can_gpu_argmax(&base_opts, &base_ctrl, true, true));
+        assert!(!can_gpu_argmax(&base_opts, &base_ctrl, false, false));
+
+        // LogitControls fields.
+        let mut with_bias = LogitControls::default();
+        with_bias.bias.push((1, 0.5));
+        assert!(!can_gpu_argmax(&base_opts, &with_bias, false, true));
+
+        let mut with_allowed = LogitControls::default();
+        with_allowed.allowed = Some(vec![1, 2]);
+        assert!(!can_gpu_argmax(&base_opts, &with_allowed, false, true));
+
+        let mut with_ban = LogitControls::default();
+        with_ban.ban.push(3);
+        assert!(!can_gpu_argmax(&base_opts, &with_ban, false, true));
+
+        let dry_opts = crate::sampling::DryOptions {
+            multiplier: 0.8,
+            ..Default::default()
+        };
+        let mut with_dry = LogitControls::default();
+        with_dry.dry = Some(crate::sampling::Dry::new(&dry_opts, 64, &[], &|_| Vec::new()));
+        assert!(!can_gpu_argmax(&base_opts, &with_dry, false, true));
     }
 
     fn sorted_top_k(probs: &mut [f32], k: usize, indexed: &mut Vec<(usize, f32)>) {

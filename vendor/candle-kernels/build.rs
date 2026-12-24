@@ -14,6 +14,7 @@ fn main() -> Result<()> {
     println!("cargo::rerun-if-changed=src/mlp_ops.cu");
     println!("cargo::rerun-if-changed=src/swiglu.cu");
     println!("cargo::rerun-if-changed=src/flash_attn.cu");
+    println!("cargo::rerun-if-changed=src/argmax.cu");
 
     // Build for PTX
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
