@@ -10,6 +10,7 @@ pub enum Id {
     Cast,
     Conv,
     Fill,
+    FlashAttn,
     GatedDelta,
     Indexing,
     MlpOps,
@@ -24,12 +25,13 @@ pub enum Id {
     Unary,
 }
 
-pub const ALL_IDS: [Id; 17] = [
+pub const ALL_IDS: [Id; 18] = [
     Id::Affine,
     Id::Binary,
     Id::Cast,
     Id::Conv,
     Id::Fill,
+    Id::FlashAttn,
     Id::GatedDelta,
     Id::Indexing,
     Id::MlpOps,
@@ -84,6 +86,7 @@ mdl!(BINARY, Binary);
 mdl!(CAST, Cast);
 mdl!(CONV, Conv);
 mdl!(FILL, Fill);
+mdl!(FLASH_ATTN, FlashAttn);
 mdl!(GATED_DELTA, GatedDelta);
 mdl!(INDEXING, Indexing);
 mdl!(MLP_OPS, MlpOps);
