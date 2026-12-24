@@ -140,8 +140,16 @@ impl MappedRegion {
 
     /// Map `len` bytes starting at `offset` from an open descriptor using `MAP_SHARED`.
     ///
-    /// Callers must ensure the backing object is not truncated while mapped.
-    pub fn mmap_fd(
+    /// # Safety
+    /// - The backing object referenced by `fd` must cover at least
+    ///   `offset + len` bytes and must not be truncated or shrunk while the
+    ///   returned `MappedRegion` is alive (otherwise accessing it can raise
+    ///   `SIGBUS` and cause UB).
+    /// - Callers must ensure no external or concurrent access violates Rust's
+    ///   aliasing rules for the slice views returned by `as_slice` and
+    ///   `as_mut_slice` (e.g., no overlapping mutable references to the same
+    ///   `MAP_SHARED` bytes, and device DMA synchronized around accesses).
+    pub unsafe fn mmap_fd(
         fd: BorrowedFd<'_>,
         offset: u64,
         len: usize,
@@ -462,7 +470,10 @@ impl AneTransport for LinuxDrmTransport {
     }
 
     fn mmap_region(&self, offset: u64, len: usize, writable: bool) -> Result<MappedRegion, String> {
-        MappedRegion::mmap_fd(self.fd.as_fd(), offset, len, writable)
+        // SAFETY: `self.fd` is an open ANE DRM node whose GEM/surface mappings
+        // are kernel-pinned for the requested range and never truncated while
+        // mapped; callers synchronize device access around ioctls.
+        unsafe { MappedRegion::mmap_fd(self.fd.as_fd(), offset, len, writable) }
     }
 
     fn raw_fd_id(&self) -> i32 {

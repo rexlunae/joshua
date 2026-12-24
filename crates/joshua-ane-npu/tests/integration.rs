@@ -777,7 +777,12 @@ impl AneTransport for MockDrmTransport {
                 .find(|(i, _)| drm_ane_h16_mmap_offset(*i as u32) == offset)
                 .map(|(i, _)| i)
                 .ok_or_else(|| format!("unknown ABI 3 mmap offset {offset:#x}"))?;
-            return MappedRegion::mmap_fd(st.abi3_surface_files[idx].as_fd(), 0, len, writable);
+            // SAFETY: `abi3_surface_files[idx]` is an exclusive test-owned
+            // backing file sized for the surface and never truncated or
+            // externally aliased while mapped.
+            return unsafe {
+                MappedRegion::mmap_fd(st.abi3_surface_files[idx].as_fd(), 0, len, writable)
+            };
         }
         let handle = st
             .offset_to_handle
@@ -788,7 +793,9 @@ impl AneTransport for MockDrmTransport {
             .bo_files
             .get(&handle)
             .ok_or_else(|| format!("missing backing file for BO handle {handle}"))?;
-        MappedRegion::mmap_fd(file.as_fd(), 0, len, writable)
+        // SAFETY: `file` is an exclusive test-owned BO backing file sized for
+        // `len` and never truncated or externally aliased while mapped.
+        unsafe { MappedRegion::mmap_fd(file.as_fd(), 0, len, writable) }
     }
 
     fn raw_fd_id(&self) -> i32 {

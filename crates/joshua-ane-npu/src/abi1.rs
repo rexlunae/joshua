@@ -4,6 +4,8 @@
 //! Faithfully mirrors `joshuaswarren/omarchy-ane`'s `libane/ane.h`,
 //! `libane/ane_bind.h`, and `libane/ane.c` ABI-1 path in safe Rust.
 
+use std::collections::HashSet;
+
 use crate::drm::{AneTransport, MappedRegion};
 use crate::uapi::{ANE_FIFO_NID, ANE_TILE_COUNT, DrmAneSubmit};
 
@@ -246,11 +248,17 @@ fn bind_walk(
     let mut is_src = [false; TILE_COUNT];
     let mut is_dst = [false; TILE_COUNT];
     let mut extent = [0u64; TILE_COUNT];
+    let mut visited = HashSet::new();
 
     let mut offset = 0usize;
     let mut bytes = anec.td_size as usize;
 
     for index in 0..anec.td_count {
+        if !visited.insert(offset) {
+            return Err(format!(
+                "H13 task stream contains a cycle at descriptor {index} (offset {offset:#x})"
+            ));
+        }
         if bytes < ANE_BIND_MIN_TASK_BYTES || offset > stream.len() || bytes > stream.len() - offset
         {
             return Err(format!(
@@ -1111,6 +1119,19 @@ mod tests {
         let mut unaligned_next = stream.clone();
         put_u32(&mut unaligned_next, 7 * 4, 42);
         assert!(bind_channels(&header, &unaligned_next).is_err());
+    }
+
+    #[test]
+    fn bind_channels_rejects_cyclic_task_stream() {
+        let (mut header, mut stream, _) = synthetic_h13_container(64, 64, 1);
+        put_u32(&mut stream, 7 * 4, 0);
+        header.td_count = u32::MAX;
+        let err = bind_channels(&header, &stream)
+            .expect_err("cyclic H13 task stream must be rejected");
+        assert!(
+            err.contains("cycle"),
+            "expected cycle error message, got: {err}"
+        );
     }
 
     #[test]
