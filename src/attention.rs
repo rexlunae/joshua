@@ -509,9 +509,9 @@ pub fn cached_attention_typed(
         && mask.is_none()
         && dk <= 256
         && dv <= 256
-        && q.dtype() == candle_core::DType::F32
-        && cache.k.dtype() == candle_core::DType::F32
-        && cache.v.dtype() == candle_core::DType::F32
+        && q.dtype() == DType::F32
+        && ((cache.k.dtype() == DType::F32 && cache.v.dtype() == DType::F32)
+            || (cache.k.dtype() == DType::F16 && cache.v.dtype() == DType::F16))
         && cache.k.is_contiguous()
         && cache.v.is_contiguous()
         && !crate::activation_trace::enabled()
@@ -588,9 +588,14 @@ fn launch_gqa_decode_split(
     let (Storage::Cuda(qs), Storage::Cuda(ks), Storage::Cuda(vs)) = (&*qs, &*ks, &*vs) else {
         bail!("expected CUDA storage for fused GQA decode attention");
     };
+    if k_buf.dtype() != v_buf.dtype() {
+        bail!(
+            "mismatched KV cache dtypes for fused GQA decode: k={:?}, v={:?}",
+            k_buf.dtype(),
+            v_buf.dtype()
+        );
+    }
     let qv = qs.as_cuda_slice::<f32>()?.slice(ql.start_offset()..);
-    let kv = ks.as_cuda_slice::<f32>()?.slice(kl.start_offset()..);
-    let vv = vs.as_cuda_slice::<f32>()?.slice(vl.start_offset()..);
     let (need_ml, need_v) = split_scratch_lens(n_head, n_splits, dv);
 
     // SAFETY: kernel writes every element in 0..n_head * dv before use.
@@ -603,9 +608,12 @@ fn launch_gqa_decode_split(
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
-        let kname = match pos_arg {
-            GqaPosArg::Host(_) => "gqa_decode_split_f32",
-            GqaPosArg::Device(_) => "gqa_decode_split_pos_f32",
+        let kname = match (k_buf.dtype(), &pos_arg) {
+            (DType::F32, GqaPosArg::Host(_)) => "gqa_decode_split_f32",
+            (DType::F32, GqaPosArg::Device(_)) => "gqa_decode_split_pos_f32",
+            (DType::F16, GqaPosArg::Host(_)) => "gqa_decode_split_f16",
+            (DType::F16, GqaPosArg::Device(_)) => "gqa_decode_split_pos_f16",
+            (dt, _) => bail!("unsupported KV cache dtype for fused GQA decode: {dt:?}"),
         };
         let func = dev.get_or_load_func(kname, &kernels::MLP_OPS)?;
         let host_seq = match pos_arg {
@@ -613,29 +621,60 @@ fn launch_gqa_decode_split(
             GqaPosArg::Device(_) => 0,
         };
         let mut args = func.builder();
-        args.arg(&qv)
-            .arg(&kv)
-            .arg(&vv)
-            .arg(&mut out)
-            .arg(&mut ml_view)
-            .arg(&mut pv_view)
-            .arg(&n_head)
-            .arg(&n_kv);
-        match pos_arg {
-            GqaPosArg::Host(_) => {
-                args.arg(&host_seq);
+        args.arg(&qv);
+        match k_buf.dtype() {
+            DType::F32 => {
+                let kv = ks.as_cuda_slice::<f32>()?.slice(kl.start_offset()..);
+                let vv = vs.as_cuda_slice::<f32>()?.slice(vl.start_offset()..);
+                args.arg(&kv).arg(&vv);
+                args.arg(&mut out)
+                    .arg(&mut ml_view)
+                    .arg(&mut pv_view)
+                    .arg(&n_head)
+                    .arg(&n_kv);
+                match pos_arg {
+                    GqaPosArg::Host(_) => {
+                        args.arg(&host_seq);
+                    }
+                    GqaPosArg::Device(pos_dev) => {
+                        args.arg(pos_dev);
+                    }
+                }
+                args.arg(&cap)
+                    .arg(&dk)
+                    .arg(&dv)
+                    .arg(&n_splits)
+                    .arg(&scale);
+                // SAFETY: dimensions validated (`dk <= 256`, `dv <= 256`, `b == 1`, `seq_len == 1`).
+                unsafe { args.launch(cfg) }.w()?;
             }
-            GqaPosArg::Device(pos_dev) => {
-                args.arg(pos_dev);
+            DType::F16 => {
+                let kv = ks.as_cuda_slice::<half::f16>()?.slice(kl.start_offset()..);
+                let vv = vs.as_cuda_slice::<half::f16>()?.slice(vl.start_offset()..);
+                args.arg(&kv).arg(&vv);
+                args.arg(&mut out)
+                    .arg(&mut ml_view)
+                    .arg(&mut pv_view)
+                    .arg(&n_head)
+                    .arg(&n_kv);
+                match pos_arg {
+                    GqaPosArg::Host(_) => {
+                        args.arg(&host_seq);
+                    }
+                    GqaPosArg::Device(pos_dev) => {
+                        args.arg(pos_dev);
+                    }
+                }
+                args.arg(&cap)
+                    .arg(&dk)
+                    .arg(&dv)
+                    .arg(&n_splits)
+                    .arg(&scale);
+                // SAFETY: dimensions validated (`dk <= 256`, `dv <= 256`, `b == 1`, `seq_len == 1`).
+                unsafe { args.launch(cfg) }.w()?;
             }
+            dt => bail!("unsupported KV cache dtype for fused GQA decode: {dt:?}"),
         }
-        args.arg(&cap)
-            .arg(&dk)
-            .arg(&dv)
-            .arg(&n_splits)
-            .arg(&scale);
-        // SAFETY: dimensions validated (`dk <= 256`, `dv <= 256`, `b == 1`, `seq_len == 1`).
-        unsafe { args.launch(cfg) }.w()?;
     }
     if n_splits > 1 {
         let ml_in = ml_buf.slice(0..need_ml);
@@ -800,16 +839,31 @@ fn cached_attention_gemm(
 ) -> Result<Tensor> {
     let rep = n_head / n_kv;
     let seq_total = cache.len;
-    // Views over the cached rows: keys transposed to [b, n_kv, dk, seq_total],
-    // values as stored, [b, n_kv, seq_total, dv].  The gemm backends take
-    // these strides directly, so no copy of an f32 cache is made here; a
-    // compressed cache expands its rows into a transient f32 copy.
-    let (k_rows, v_rows) = cache.f32_rows()?;
+    let q_dtype = q.dtype();
+    // On CUDA with F16 KV caches, keep K/V in their compact F16 buffers and
+    // run the matmuls against narrowed F16 views (scaling Q in F32 before
+    // casting to F16 so scores stay in normal range, and keeping masking +
+    // softmax in F32).  Other compressed caches expand transiently via
+    // `f32_rows()`.
+    let cuda_f16_kv = q.device().is_cuda()
+        && cache.k.dtype() == DType::F16
+        && cache.v.dtype() == DType::F16;
+    let (k_rows, v_rows) = if cuda_f16_kv {
+        (cache.k.narrow(2, 0, seq_total)?, cache.v.narrow(2, 0, seq_total)?)
+    } else {
+        cache.f32_rows()?
+    };
     let k_cache = k_rows.transpose(2, 3)?;
 
     // Scaled dot-product attention over the whole cached context.
     let q = q.contiguous()?.reshape((b, n_kv, rep * seq_len, dk))?;
-    let scores = (q.matmul(&k_cache)? * softmax_scale)?.reshape((b, n_head, seq_len, seq_total))?;
+    let scores = if cuda_f16_kv {
+        let q_scaled = (q * softmax_scale)?.to_dtype(DType::F16)?;
+        q_scaled.matmul(&k_cache)?.to_dtype(DType::F32)?
+    } else {
+        (q.matmul(&k_cache)? * softmax_scale)?
+    }
+    .reshape((b, n_head, seq_len, seq_total))?;
     let device = scores.device().clone();
     let scores = match mask_for(mask, seq_len, seq_total, &device)? {
         Some(m) => scores.broadcast_add(&m)?,
@@ -836,7 +890,14 @@ fn cached_attention_gemm(
     // rather than the CPU gather above, and other operand layouts could
     // change their kernels' summation order.
     let v_cache = v_rows.transpose(2, 3)?; // [b, n_kv, dv, seq_total]
-    let ctx = v_cache.matmul(&probs.transpose(2, 3)?.contiguous()?)?; // [b, n_kv, dv, rep*seq]
+    let probs_t = probs.transpose(2, 3)?.contiguous()?;
+    let ctx = if cuda_f16_kv {
+        v_cache
+            .matmul(&probs_t.to_dtype(DType::F16)?)?
+            .to_dtype(q_dtype)?
+    } else {
+        v_cache.matmul(&probs_t)?
+    };
     ctx.reshape((b, n_kv, dv, rep, seq_len))?
         .permute((0, 4, 1, 3, 2))? // [b, seq, n_kv, rep, dv]
         .contiguous()?
@@ -1021,15 +1082,17 @@ impl SeqKvCache {
         Self::new_typed(k_new, v_new, KvCacheType::F32)
     }
 
-    /// [`Self::new`] storing the rows as `ty`.  A compressed type applies to
-    /// f32 rows on the CPU only; anywhere else the cache keeps the inputs'
-    /// dtype, as [`Self::new`] does (see [`crate::kv_compress`]).
+    /// [`Self::new`] storing the rows as `ty`.  CPU supports `F16` and `Q8`;
+    /// CUDA supports `F16` (for f32 inputs).  Any other combination keeps the
+    /// inputs' dtype, as [`Self::new`] does (see [`crate::kv_compress`]).
     pub fn new_typed(k_new: &Tensor, v_new: &Tensor, ty: KvCacheType) -> Result<Self> {
         let (b, n_kv, seq, dk) = k_new.dims4()?;
         let (_, _, _, dv) = v_new.dims4()?;
         let dev = k_new.device();
+        let supported_dev = dev.is_cpu()
+            || (cfg!(feature = "cuda") && dev.is_cuda() && ty == KvCacheType::F16);
         let ty = if ty.is_compressed()
-            && dev.is_cpu()
+            && supported_dev
             && k_new.dtype() == DType::F32
             && v_new.dtype() == DType::F32
         {
@@ -1143,15 +1206,31 @@ impl SeqKvCache {
         if b == 1
             && seq == 1
             && k_new.device().is_cuda()
-            && k_new.dtype() == candle_core::DType::F32
-            && v_new.dtype() == candle_core::DType::F32
-            && self.k.dtype() == candle_core::DType::F32
-            && self.v.dtype() == candle_core::DType::F32
+            && k_new.dtype() == DType::F32
+            && v_new.dtype() == DType::F32
+            && ((self.k.dtype() == DType::F32 && self.v.dtype() == DType::F32)
+                || (self.k.dtype() == DType::F16 && self.v.dtype() == DType::F16))
             && self.k.is_contiguous()
             && self.v.is_contiguous()
         {
             self.append_single_row_cuda(&k_new, &v_new, n_kv, cap, dk, vd)?;
             self.len += 1;
+            return Ok(());
+        }
+        #[cfg(feature = "cuda")]
+        if self.ty == KvCacheType::F16
+            && k_new.device().is_cuda()
+            && k_new.dtype() == DType::F32
+            && v_new.dtype() == DType::F32
+            && self.k.dtype() == DType::F16
+            && self.v.dtype() == DType::F16
+            && self.k.is_contiguous()
+            && self.v.is_contiguous()
+        {
+            let heads = b * n_kv;
+            Self::append_bulk_f16_cuda(&k_new, &self.k, heads, seq, cap, self.len, dk)?;
+            Self::append_bulk_f16_cuda(&v_new, &self.v, heads, seq, cap, self.len, vd)?;
+            self.len += seq;
             return Ok(());
         }
         if self.ty.is_compressed() {
@@ -1168,18 +1247,68 @@ impl SeqKvCache {
     }
 
     #[cfg(feature = "cuda")]
-    fn append_single_row_cuda(
+    #[allow(clippy::too_many_arguments)]
+    fn append_bulk_f16_cuda(
+        src: &Tensor,
+        dst: &Tensor,
+        heads: usize,
+        src_seq: usize,
+        dst_cap: usize,
+        dst_row: usize,
+        d: usize,
+    ) -> Result<()> {
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle_core::cuda_backend::{kernels, WrapErr};
+        let total = heads * src_seq * d;
+        if total == 0 {
+            return Ok(());
+        }
+        let dev = src.device().as_cuda_device()?;
+        let (ss, sl) = src.storage_and_layout();
+        let (mut ds, dl) = dst.storage_mut_and_layout();
+        let (Storage::Cuda(ss), Storage::Cuda(ds)) = (&*ss, &mut *ds) else {
+            bail!("expected CUDA storage for kv_append_bulk_f16");
+        };
+        let sv = ss.as_cuda_slice::<f32>()?.slice(sl.start_offset()..);
+        let mut dv = ds
+            .as_cuda_slice_mut::<half::f16>()?
+            .slice_mut(dl.start_offset()..);
+        let func = dev.get_or_load_func("kv_append_bulk_f16", &kernels::MLP_OPS)?;
+        let cfg = LaunchConfig::for_num_elems(total as u32);
+        let mut args = func.builder();
+        args.arg(&sv)
+            .arg(&mut dv)
+            .arg(&heads)
+            .arg(&src_seq)
+            .arg(&dst_cap)
+            .arg(&dst_row)
+            .arg(&d);
+        // SAFETY: shapes validated in `append` and `dst_cap >= dst_row + src_seq`.
+        unsafe { args.launch(cfg) }.w()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn launch_kv_append_cuda(
         &mut self,
         k_new: &Tensor,
         v_new: &Tensor,
         n_kv: usize,
         cap: usize,
+        pos_arg: GqaPosArg<'_>,
         dk: usize,
         dv: usize,
     ) -> Result<()> {
         use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
         use candle_core::cuda_backend::{kernels, WrapErr};
-        let dst_row = self.len;
+        if self.k.dtype() != self.v.dtype() {
+            bail!(
+                "mismatched KV cache dtypes for kv_append: k={:?}, v={:?}",
+                self.k.dtype(),
+                self.v.dtype()
+            );
+        }
         let dev = k_new.device().as_cuda_device()?;
         let (ks, kl) = k_new.storage_and_layout();
         let (vs, vl) = v_new.storage_and_layout();
@@ -1192,28 +1321,80 @@ impl SeqKvCache {
             Storage::Cuda(vds),
         ) = (&*ks, &*vs, &mut *kds, &mut *vds)
         else {
-            bail!("expected CUDA storage for kv_append_f32");
+            bail!("expected CUDA storage for kv_append");
         };
         let ksv = ks.as_cuda_slice::<f32>()?.slice(kl.start_offset()..);
         let vsv = vs.as_cuda_slice::<f32>()?.slice(vl.start_offset()..);
-        let mut kdv = kds.as_cuda_slice_mut::<f32>()?.slice_mut(kdl.start_offset()..);
-        let mut vdv = vds.as_cuda_slice_mut::<f32>()?.slice_mut(vdl.start_offset()..);
-        let func = dev.get_or_load_func("kv_append_f32", &kernels::MLP_OPS)?;
+        let kname = match (self.k.dtype(), &pos_arg) {
+            (DType::F32, GqaPosArg::Host(_)) => "kv_append_f32",
+            (DType::F32, GqaPosArg::Device(_)) => "kv_append_pos_f32",
+            (DType::F16, GqaPosArg::Host(_)) => "kv_append_f16",
+            (DType::F16, GqaPosArg::Device(_)) => "kv_append_pos_f16",
+            (dt, _) => bail!("unsupported KV cache dtype for kv_append: {dt:?}"),
+        };
+        let func = dev.get_or_load_func(kname, &kernels::MLP_OPS)?;
         let total = (n_kv * dk.max(dv)) as u32;
         let cfg = LaunchConfig::for_num_elems(total);
+        let host_row = match pos_arg {
+            GqaPosArg::Host(r) => r,
+            GqaPosArg::Device(_) => 0,
+        };
         let mut args = func.builder();
-        args.arg(&ksv)
-            .arg(&vsv)
-            .arg(&mut kdv)
-            .arg(&mut vdv)
-            .arg(&n_kv)
-            .arg(&cap)
-            .arg(&dst_row)
-            .arg(&dk)
-            .arg(&dv);
-        // SAFETY: shapes validated in `append` and capacity >= dst_row + 1.
-        unsafe { args.launch(cfg) }.w()?;
+        args.arg(&ksv).arg(&vsv);
+        match self.k.dtype() {
+            DType::F32 => {
+                let mut kdv = kds.as_cuda_slice_mut::<f32>()?.slice_mut(kdl.start_offset()..);
+                let mut vdv = vds.as_cuda_slice_mut::<f32>()?.slice_mut(vdl.start_offset()..);
+                args.arg(&mut kdv).arg(&mut vdv).arg(&n_kv).arg(&cap);
+                match pos_arg {
+                    GqaPosArg::Host(_) => {
+                        args.arg(&host_row);
+                    }
+                    GqaPosArg::Device(pos_dev) => {
+                        args.arg(pos_dev);
+                    }
+                }
+                args.arg(&dk).arg(&dv);
+                // SAFETY: shapes validated and capacity >= dst_row + 1.
+                unsafe { args.launch(cfg) }.w()?;
+            }
+            DType::F16 => {
+                let mut kdv = kds
+                    .as_cuda_slice_mut::<half::f16>()?
+                    .slice_mut(kdl.start_offset()..);
+                let mut vdv = vds
+                    .as_cuda_slice_mut::<half::f16>()?
+                    .slice_mut(vdl.start_offset()..);
+                args.arg(&mut kdv).arg(&mut vdv).arg(&n_kv).arg(&cap);
+                match pos_arg {
+                    GqaPosArg::Host(_) => {
+                        args.arg(&host_row);
+                    }
+                    GqaPosArg::Device(pos_dev) => {
+                        args.arg(pos_dev);
+                    }
+                }
+                args.arg(&dk).arg(&dv);
+                // SAFETY: shapes validated and capacity >= dst_row + 1.
+                unsafe { args.launch(cfg) }.w()?;
+            }
+            dt => bail!("unsupported KV cache dtype for kv_append: {dt:?}"),
+        }
         Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn append_single_row_cuda(
+        &mut self,
+        k_new: &Tensor,
+        v_new: &Tensor,
+        n_kv: usize,
+        cap: usize,
+        dk: usize,
+        dv: usize,
+    ) -> Result<()> {
+        let dst_row = self.len;
+        self.launch_kv_append_cuda(k_new, v_new, n_kv, cap, GqaPosArg::Host(dst_row), dk, dv)
     }
 
     /// Device-position-indirect single-row KV append for CUDA Graph capture.
@@ -1225,8 +1406,6 @@ impl SeqKvCache {
         v_new: &Tensor,
         pos_dev: &candle_core::cuda_backend::cudarc::driver::CudaSlice<u32>,
     ) -> Result<()> {
-        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
-        use candle_core::cuda_backend::{kernels, WrapErr};
         let (b, n_kv, seq, dk) = k_new.dims4()?;
         let dv = v_new.dim(3)?;
         let cap = self.k.dim(2)?;
@@ -1235,40 +1414,7 @@ impl SeqKvCache {
         }
         let k_new = k_new.contiguous()?;
         let v_new = v_new.contiguous()?;
-        let dev = k_new.device().as_cuda_device()?;
-        let (ks, kl) = k_new.storage_and_layout();
-        let (vs, vl) = v_new.storage_and_layout();
-        let (mut kds, kdl) = self.k.storage_mut_and_layout();
-        let (mut vds, vdl) = self.v.storage_mut_and_layout();
-        let (
-            Storage::Cuda(ks),
-            Storage::Cuda(vs),
-            Storage::Cuda(kds),
-            Storage::Cuda(vds),
-        ) = (&*ks, &*vs, &mut *kds, &mut *vds)
-        else {
-            bail!("expected CUDA storage for kv_append_pos_f32");
-        };
-        let ksv = ks.as_cuda_slice::<f32>()?.slice(kl.start_offset()..);
-        let vsv = vs.as_cuda_slice::<f32>()?.slice(vl.start_offset()..);
-        let mut kdv = kds.as_cuda_slice_mut::<f32>()?.slice_mut(kdl.start_offset()..);
-        let mut vdv = vds.as_cuda_slice_mut::<f32>()?.slice_mut(vdl.start_offset()..);
-        let func = dev.get_or_load_func("kv_append_pos_f32", &kernels::MLP_OPS)?;
-        let total = (n_kv * dk.max(dv)) as u32;
-        let cfg = LaunchConfig::for_num_elems(total);
-        let mut args = func.builder();
-        args.arg(&ksv)
-            .arg(&vsv)
-            .arg(&mut kdv)
-            .arg(&mut vdv)
-            .arg(&n_kv)
-            .arg(&cap)
-            .arg(pos_dev)
-            .arg(&dk)
-            .arg(&dv);
-        // SAFETY: caller reserved `cap >= *pos_dev + 1`.
-        unsafe { args.launch(cfg) }.w()?;
-        Ok(())
+        self.launch_kv_append_cuda(&k_new, &v_new, n_kv, cap, GqaPosArg::Device(pos_dev), dk, dv)
     }
 
     /// Make room for `n` more rows past [`Self::len`] without writing them,
@@ -1403,7 +1549,7 @@ fn warn_kv_type_unsupported(ty: KvCacheType, dev: &Device) {
         tracing::warn!(
             kv_cache_type = %ty,
             device = ?dev.location(),
-            "compressed KV cache applies to CPU caches only; this cache stays f32"
+            "compressed KV cache type is unsupported on this device/dtype; this cache stays f32"
         );
     });
 }
@@ -1703,7 +1849,7 @@ mod tests {
                 if ty == KvCacheType::F16 {
                     let mut h = vec![half::f16::ZERO; d];
                     crate::kv_compress::encode_f16(&src, &mut h);
-                    KvRows::F16(&h).row(0, d, row).len();
+                    let _ = KvRows::F16(&h).row(0, d, row);
                 } else {
                     let nb = q8_blocks(d);
                     let (mut c, mut sc) = (vec![0u8; d], vec![0f32; nb]);
@@ -2429,6 +2575,240 @@ mod tests {
         for h in handles {
             h.join().expect("worker thread panicked")?;
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_f16_kv_cache_type_bytes_clamp_and_fork() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        let (b, n_kv, dk, dv) = (1usize, 2usize, 8usize, 6usize);
+        let mk = |seq: usize, d: usize, val: f32| -> Result<Tensor> {
+            Tensor::full(val, (b, n_kv, seq, d), &cpu)?.to_device(&dev)
+        };
+        let k0 = mk(4, dk, 1.5)?;
+        let v0 = mk(4, dv, -0.5)?;
+
+        let mut kv_f32 = Some(SeqKvCache::new_typed(&k0, &v0, KvCacheType::F32)?);
+        let mut kv_f16 = Some(SeqKvCache::new_typed(&k0, &v0, KvCacheType::F16)?);
+        let kv_q8 = SeqKvCache::new_typed(&k0, &v0, KvCacheType::Q8)?;
+
+        assert_eq!(kv_f16.as_ref().unwrap().cache_type(), KvCacheType::F16);
+        assert_eq!(kv_f16.as_ref().unwrap().k().dtype(), DType::F16);
+        assert_eq!(kv_f16.as_ref().unwrap().v().dtype(), DType::F16);
+        // Q8 on CUDA remains unsupported and falls back to F32.
+        assert_eq!(kv_q8.cache_type(), KvCacheType::F32);
+        assert_eq!(kv_q8.k().dtype(), DType::F32);
+
+        // Bulk append with values beyond ±65504 and a NaN to verify clamping
+        // matches CPU `encode_f16` (finite clamp + NaN preservation).
+        let k_vals = [1.5f32, -0.333, 1e6, -1e6, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.0];
+        let mut k_bulk_vec = Vec::with_capacity(b * n_kv * 2 * dk);
+        for _ in 0..b * n_kv * 2 {
+            k_bulk_vec.extend_from_slice(&k_vals);
+        }
+        let k_bulk = Tensor::from_vec(k_bulk_vec, (b, n_kv, 2, dk), &cpu)?.to_device(&dev)?;
+        let v_bulk = mk(2, dv, 2.25)?;
+        kv_f32.as_mut().unwrap().append(&k_bulk, &v_bulk)?;
+        kv_f16.as_mut().unwrap().append(&k_bulk, &v_bulk)?;
+
+        // Single-row append with extreme values as well (`kv_append_f16`).
+        let k_one = Tensor::from_vec([k_vals, k_vals].concat(), (b, n_kv, 1, dk), &cpu)?.to_device(&dev)?;
+        let v_one = mk(1, dv, -1.75)?;
+        kv_f32.as_mut().unwrap().append(&k_one, &v_one)?;
+        kv_f16.as_mut().unwrap().append(&k_one, &v_one)?;
+
+        assert_eq!(kv_f16.as_ref().unwrap().len(), 3);
+        assert_eq!(kv_bytes(&kv_f16) * 2, kv_bytes(&kv_f32));
+
+        let k_got = kv_f16
+            .as_ref()
+            .unwrap()
+            .k()
+            .narrow(2, 0, 3)?
+            .to_dtype(DType::F32)?
+            .to_device(&cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        for row in k_got.chunks_exact(dk) {
+            assert_eq!(row[0], 1.5);
+            assert!((row[1] + 0.333).abs() < 1e-3);
+            assert_eq!(row[2], 65504.0);
+            assert_eq!(row[3], -65504.0);
+            assert_eq!(row[4], 65504.0);
+            assert_eq!(row[5], -65504.0);
+            assert!(row[6].is_nan());
+            assert_eq!(row[7], 0.0);
+        }
+
+        let forked = fork_kv(&kv_f16, 2, &dev)?;
+        assert_eq!(forked.as_ref().unwrap().cache_type(), KvCacheType::F16);
+        assert_eq!(forked.as_ref().unwrap().k().dtype(), DType::F16);
+        assert_eq!(kv_bytes(&forked) * 2, kv_bytes(&fork_kv(&kv_f32, 2, &dev)?));
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn gqa_cuda_decode_f16_matches_f32_reference() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        let round_f16 = |t: &Tensor| -> Result<Tensor> {
+            let d = t.dim(3)?;
+            let mut x: Vec<f32> = t.flatten_all()?.to_vec1()?;
+            for row in x.chunks_mut(d) {
+                let src = row.to_vec();
+                let mut h = vec![half::f16::ZERO; d];
+                crate::kv_compress::encode_f16(&src, &mut h);
+                let _ = KvRows::F16(&h).row(0, d, row);
+            }
+            Tensor::from_vec(x, t.shape(), &cpu)
+        };
+        let cases: &[(usize, usize, usize, usize, &[usize])] = &[
+            (32, 8, 128, 128, &[16, 128, 129, 256, 513]),
+            (16, 4, 192, 128, &[33, 257]),
+            (8, 4, 70, 66, &[17, 300]),
+        ];
+        for &(n_head, n_kv, dk, dv, lens) in cases {
+            let max_len = *lens.iter().max().unwrap();
+            let scale = 1.0 / (dk as f64).sqrt();
+            let make = |shape: (usize, usize, usize, usize), seed: f32| -> Result<Tensor> {
+                let n = shape.0 * shape.1 * shape.2 * shape.3;
+                let v: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.113 + seed).sin() * 0.5).collect();
+                Tensor::from_vec(v, shape, &cpu)
+            };
+            let k_all = make((1, n_kv, max_len, dk), 1.3)?;
+            let v_all = make((1, n_kv, max_len, dv), 2.7)?;
+            let k_f16_ref = round_f16(&k_all)?;
+            let v_f16_ref = round_f16(&v_all)?;
+            let q_step = make((1, n_head, 1, dk), 4.1)?;
+            let q_gpu = q_step.to_device(&dev)?;
+
+            let mut kv_gpu: KvCache = None;
+            let mut pos = 0usize;
+            for &target_len in lens {
+                let need = target_len - pos;
+                if need > 1 {
+                    let k_bulk = k_all.narrow(2, pos, need - 1)?.to_device(&dev)?;
+                    let v_bulk = v_all.narrow(2, pos, need - 1)?.to_device(&dev)?;
+                    if kv_gpu.is_none() {
+                        kv_gpu = Some(SeqKvCache::new_typed(&k_bulk, &v_bulk, KvCacheType::F16)?);
+                    }
+                    kv_gpu.as_mut().unwrap().append(&k_bulk, &v_bulk)?;
+                    pos += need - 1;
+                }
+                let k_one = k_all.narrow(2, pos, 1)?.to_device(&dev)?;
+                let v_one = v_all.narrow(2, pos, 1)?.to_device(&dev)?;
+                let got = cached_attention_typed(
+                    &mut kv_gpu,
+                    KvCacheType::F16,
+                    &q_gpu,
+                    k_one,
+                    v_one,
+                    None,
+                    scale,
+                )?
+                .to_device(&cpu)?;
+                pos += 1;
+                assert_eq!(pos, target_len);
+
+                let ref_exact = SeqKvCache {
+                    k: k_all.narrow(2, 0, target_len)?.contiguous()?,
+                    v: v_all.narrow(2, 0, target_len)?.contiguous()?,
+                    k_scale: None,
+                    v_scale: None,
+                    ty: KvCacheType::F32,
+                    len: target_len,
+                    #[cfg(feature = "cuda")]
+                    split_scratch: None,
+                };
+                let want_f32 = cached_attention_gemm(
+                    &ref_exact, &q_step, 1, n_head, n_kv, 1, dk, dv, None, scale,
+                )?;
+                let ref_rounded = SeqKvCache {
+                    k: k_f16_ref.narrow(2, 0, target_len)?.contiguous()?,
+                    v: v_f16_ref.narrow(2, 0, target_len)?.contiguous()?,
+                    k_scale: None,
+                    v_scale: None,
+                    ty: KvCacheType::F32,
+                    len: target_len,
+                    #[cfg(feature = "cuda")]
+                    split_scratch: None,
+                };
+                let want_rounded = cached_attention_gemm(
+                    &ref_rounded, &q_step, 1, n_head, n_kv, 1, dk, dv, None, scale,
+                )?;
+                let diff_rounded = max_abs_diff(&got, &want_rounded)?;
+                let diff_f32 = max_abs_diff(&got, &want_f32)?;
+                assert!(
+                    diff_rounded < 1e-4,
+                    "shape=({n_head},{n_kv},{dk},{dv}) seq_total={target_len}: vs rounded F32 max_abs_diff={diff_rounded}"
+                );
+                assert!(
+                    diff_f32 < 5e-3,
+                    "shape=({n_head},{n_kv},{dk},{dv}) seq_total={target_len}: vs exact F32 max_abs_diff={diff_f32}"
+                );
+            }
+
+            // Also verify the device-position-indirect `gqa_decode_split_pos_f16` kernel
+            // for both `n_splits == 1` and `n_splits > 1`.
+            let c = kv_gpu.as_ref().unwrap();
+            let cuda_dev = dev.as_cuda_device()?;
+            for &seq_check in &[16usize, max_len] {
+                let n_splits = if seq_check <= 128 { 1 } else { 4 };
+                let (need_ml, need_v) = split_scratch_lens(n_head, n_splits, dv);
+                let mut ml = cuda_dev.alloc_zeros::<f32>(need_ml)?;
+                let mut pv = cuda_dev.alloc_zeros::<f32>(need_v)?;
+                let pos_dev = cuda_dev.cuda_stream().clone_htod(&[(seq_check - 1) as u32]).map_err(candle_core::Error::wrap)?;
+                let got_pos = cached_attention_cuda_decode_pos(
+                    &q_gpu, c.k(), c.v(), n_head, n_kv, &pos_dev, n_splits, dk, dv, scale as f32, &mut ml, &mut pv,
+                )?.to_device(&cpu)?;
+                let ref_rounded = SeqKvCache {
+                    k: k_f16_ref.narrow(2, 0, seq_check)?.contiguous()?,
+                    v: v_f16_ref.narrow(2, 0, seq_check)?.contiguous()?,
+                    k_scale: None,
+                    v_scale: None,
+                    ty: KvCacheType::F32,
+                    len: seq_check,
+                    #[cfg(feature = "cuda")]
+                    split_scratch: None,
+                };
+                let want = cached_attention_gemm(
+                    &ref_rounded, &q_step, 1, n_head, n_kv, 1, dk, dv, None, scale,
+                )?;
+                let diff = max_abs_diff(&got_pos, &want)?;
+                assert!(
+                    diff < 1e-4,
+                    "pos kernel shape=({n_head},{n_kv},{dk},{dv}) seq={seq_check} n_splits={n_splits}: max_abs_diff={diff}"
+                );
+            }
+        }
+
+        // Verify bulk prefill (`cached_attention_gemm` path with mask) on CUDA F16 KV.
+        let (n_head, n_kv, dk, dv, seq) = (8usize, 2usize, 64usize, 64usize, 24usize);
+        let scale = 1.0 / (dk as f64).sqrt();
+        let make = |shape: (usize, usize, usize, usize), seed: f32| -> Result<Tensor> {
+            let n = shape.0 * shape.1 * shape.2 * shape.3;
+            let v: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.131 + seed).sin() * 0.5).collect();
+            Tensor::from_vec(v, shape, &cpu)?.to_device(&dev)
+        };
+        let q = make((1, n_head, seq, dk), 0.7)?;
+        let k = make((1, n_kv, seq, dk), 1.9)?;
+        let v = make((1, n_kv, seq, dv), 3.1)?;
+        let mask = crate::moe::causal_mask(seq, 0, &dev)?;
+        let mut kv_f32: KvCache = None;
+        let mut kv_f16: KvCache = None;
+        let out_f32 = cached_attention_typed(&mut kv_f32, KvCacheType::F32, &q, k.clone(), v.clone(), Some(&mask), scale)?.to_device(&cpu)?;
+        let out_f16 = cached_attention_typed(&mut kv_f16, KvCacheType::F16, &q, k, v, Some(&mask), scale)?.to_device(&cpu)?;
+        assert_eq!(kv_f16.as_ref().unwrap().cache_type(), KvCacheType::F16);
+        assert_eq!(kv_bytes(&kv_f16) * 2, kv_bytes(&kv_f32));
+        let prefill_diff = max_abs_diff(&out_f16, &out_f32)?;
+        assert!(prefill_diff < 5e-3, "CUDA F16 prefill max_abs_diff={prefill_diff}");
         Ok(())
     }
 }

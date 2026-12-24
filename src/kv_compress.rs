@@ -15,14 +15,14 @@
 //! the default stays [`KvCacheType::F32`], which leaves every path
 //! bit-identical.
 //!
-//! Only CPU caches are compressed.  The CPU single-token decode kernel reads
-//! the compressed rows directly, one row at a time, so decode attention
-//! streams 2x/3.6x fewer cache bytes.  Prefill chunks and other multi-row
-//! steps expand the cached rows to an f32 copy for the matmuls, which is
-//! transient (one layer at a time).  Accelerator caches stay f32, because
-//! their fused decode kernels, CUDA graphs and the SYCL megakernel read the
-//! f32 buffers in place and an expanded copy per step would cost more than
-//! the memory it saves.
+//! CPU caches support both [`KvCacheType::F16`] and [`KvCacheType::Q8`].
+//! The CPU single-token decode kernel reads the compressed rows directly, one
+//! row at a time, so decode attention streams 2x/3.6x fewer cache bytes;
+//! prefill chunks and other multi-row steps expand the cached rows to a
+//! transient f32 copy (one layer at a time).  CUDA caches support
+//! [`KvCacheType::F16`] natively in the fused decode kernels, bulk prefill
+//! append, GEMM prefill (narrowed F16 views with F32 softmax), and CUDA
+//! graphs; Q8 stays CPU-only.  Other accelerator backends stay f32.
 //!
 //! The type is chosen per loaded model: the engine wraps the load in
 //! [`with_kv_cache_type`] and each attention layer records
