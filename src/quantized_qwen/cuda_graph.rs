@@ -173,6 +173,12 @@ impl CudaDecodeGraph {
                 return None;
             }
         }
+        if dev
+            .get_or_load_func("swiglu_f32", &candle_core::cuda_backend::kernels::SWIGLU)
+            .is_err()
+        {
+            return None;
+        }
         tracing::info!(
             "CUDA Graph decode enabled ({} layers, hidden={hidden}, vocab={vocab}, max_pos={max_pos})",
             weights.layers.len()

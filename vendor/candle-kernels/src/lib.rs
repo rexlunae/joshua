@@ -19,11 +19,12 @@ pub enum Id {
     Qwen4Hc,
     Reduce,
     Sort,
+    Swiglu,
     Ternary,
     Unary,
 }
 
-pub const ALL_IDS: [Id; 16] = [
+pub const ALL_IDS: [Id; 17] = [
     Id::Affine,
     Id::Binary,
     Id::Cast,
@@ -38,6 +39,7 @@ pub const ALL_IDS: [Id; 16] = [
     Id::Qwen4Hc,
     Id::Reduce,
     Id::Sort,
+    Id::Swiglu,
     Id::Ternary,
     Id::Unary,
 ];
@@ -91,6 +93,7 @@ mdl!(QWEN4DELTA, Qwen4Delta);
 mdl!(QWEN4HC, Qwen4Hc);
 mdl!(REDUCE, Reduce);
 mdl!(SORT, Sort);
+mdl!(SWIGLU, Swiglu);
 mdl!(TERNARY, Ternary);
 mdl!(UNARY, Unary);
 
