@@ -1,5 +1,10 @@
-//! Pure-Rust NPU plugin bridging Joshua's `joshua_npu_*` C ABI to
-//! `joshuaswarren/omarchy-ane`'s `libane.so` runtime.
+//! Pure-Rust Linux DRM ANE driver plugin bridging Joshua's `joshua_npu_*`
+//! C ABI directly to Apple Silicon ANE kernel nodes (`/dev/accel/accel*`)
+//! across all four kernel ABIs:
+//! - ABI 0: M6 / H18 ANEP resident-call (`abi0`)
+//! - ABI 1: M1 / H13 `.anec` (`abi1`)
+//! - ABI 2: M2 / H14 / T6021 `.anec` (`abi2`)
+//! - ABI 3: M3–M5 / H15–H17 HWX (`abi3`)
 //!
 //! All four C ABI entry points wrap their body in `std::panic::catch_unwind`
 //! so a Rust panic can never unwind across the FFI boundary.
@@ -9,22 +14,22 @@ pub mod abi1;
 pub mod abi2;
 pub mod abi3;
 pub mod drm;
-pub mod libane;
 pub mod manifest;
 pub mod uapi;
 
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use libane::{AneNetwork, LibAne, ANE_CHAN_DIR_DST, ANE_CHAN_DIR_SRC};
-use manifest::{LogitsDtype, ScalarDtype};
+use drm::{open_ane_device, AneTransport, DeviceInfo};
+use manifest::{KvStatePair, LogitsDtype, ResolvedManifest, ScalarDtype};
 
 const ERR_INVALID_ARG: i32 = -1;
 const ERR_MANIFEST: i32 = -2;
-const ERR_LOAD_LIBANE: i32 = -3;
+const ERR_OPEN_DEVICE: i32 = -3;
 const ERR_INIT_NETWORK: i32 = -4;
 const ERR_CHANNEL_SIZE: i32 = -5;
 const ERR_BAD_POS: i32 = -6;
@@ -33,163 +38,408 @@ const ERR_EXEC: i32 = -8;
 const ERR_ENCODE: i32 = -9;
 const ERR_PANIC: i32 = -100;
 
-/// Backing storage for one ANE input or output channel.
-enum ChannelBuf {
-    /// Zero-copy pointer returned by `ane_chan_map`; valid for the lifetime of `AneNetwork`.
-    Mapped { ptr: *mut u8, len: usize },
-    /// Full-channel host buffer sized strictly to `__ane_src_size` / `__ane_dst_size`.
-    Staged(Vec<u8>),
+struct SessionErr {
+    code: i32,
+    message: String,
 }
 
-// SAFETY: `ChannelBuf` is exclusively owned by a single `AneSession` handle
-// accessed via `&mut` across the C ABI boundary.
-unsafe impl Send for ChannelBuf {}
+impl SessionErr {
+    fn new(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
 
-impl ChannelBuf {
-    fn open_src(network: &AneNetwork, idx: u32, size: usize) -> Self {
-        match network.chan_map(ANE_CHAN_DIR_SRC, idx, size) {
-            Some(ptr) => Self::Mapped { ptr, len: size },
-            None => Self::Staged(vec![0u8; size]),
+/// Returns the process-global mutex serializing `exec` calls on `dev_id`.
+fn dev_mutex(dev_id: i32) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<i32, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.entry(dev_id).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+/// Unified pure-Rust handle over all four Linux DRM ANE kernel ABIs.
+pub enum AneProgram {
+    Abi0(abi0::Abi0Program),
+    Abi1(abi1::Abi1Program),
+    Abi2(abi2::Abi2Program),
+    Abi3(abi3::Abi3Program),
+}
+
+impl AneProgram {
+    /// Dispatch program loading on `info.abi_major` (`0..=3`).
+    pub fn open(
+        transport: Box<dyn AneTransport>,
+        info: DeviceInfo,
+        artifact_bytes: &[u8],
+        artifact_path: Option<&Path>,
+        tile_shift: Option<u32>,
+    ) -> Result<Self, String> {
+        match info.abi_major {
+            0 => Ok(Self::Abi0(abi0::Abi0Program::open(
+                transport,
+                artifact_bytes,
+                artifact_path,
+            )?)),
+            1 => Ok(Self::Abi1(abi1::Abi1Program::open(
+                transport,
+                artifact_bytes,
+                tile_shift.unwrap_or(abi1::TILE_SHIFT_DEFAULT),
+            )?)),
+            2 => Ok(Self::Abi2(abi2::Abi2Program::open(
+                transport,
+                artifact_bytes,
+            )?)),
+            3 => Ok(Self::Abi3(abi3::Abi3Program::open(
+                transport,
+                artifact_bytes,
+                info.abi_minor,
+            )?)),
+            other => Err(format!(
+                "unsupported ANE DRM ABI major {other} (expected 0..=3)"
+            )),
         }
     }
 
-    fn open_dst(network: &AneNetwork, idx: u32, size: usize) -> Self {
-        match network.chan_map(ANE_CHAN_DIR_DST, idx, size) {
-            Some(ptr) => Self::Mapped { ptr, len: size },
-            None => Self::Staged(vec![0u8; size]),
-        }
-    }
-
-    fn write_scalar_and_send(
-        &mut self,
-        network: &AneNetwork,
-        idx: u32,
-        dtype: ScalarDtype,
-        value: u32,
-    ) -> Result<(), String> {
-        let mut encoded = [0u8; 4];
-        let width = dtype.encode_u32(value, &mut encoded)?;
+    pub fn src_count(&self) -> u32 {
         match self {
-            Self::Mapped { ptr, len } => {
-                debug_assert!(*len >= width);
-                // SAFETY: `ptr` is valid for `len >= width` bytes for `network`'s lifetime.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(encoded.as_ptr(), *ptr, width);
-                }
-            }
-            Self::Staged(buf) => {
-                buf[..width].copy_from_slice(&encoded[..width]);
-                // SAFETY: `buf` is allocated to the full `__ane_src_size(nn, idx)`.
-                unsafe {
-                    network.send(idx, buf.as_mut_ptr());
-                }
-            }
+            Self::Abi0(p) => p.src_count(),
+            Self::Abi1(p) => p.src_count(),
+            Self::Abi2(p) => p.src_count(),
+            Self::Abi3(p) => p.src_count(),
         }
-        Ok(())
     }
 
-    fn read_logits(
-        &mut self,
-        network: &AneNetwork,
-        idx: u32,
-        dtype: LogitsDtype,
-        out: &mut [f32],
-    ) -> Result<(), String> {
+    pub fn dst_count(&self) -> u32 {
         match self {
-            Self::Mapped { ptr, len } => {
-                // SAFETY: `ptr` is valid for `len` bytes for `network`'s lifetime.
-                let slice = unsafe { std::slice::from_raw_parts(*ptr, *len) };
-                dtype.decode_into(slice, out)
-            }
-            Self::Staged(buf) => {
-                // SAFETY: `buf` is allocated to the full `__ane_dst_size(nn, idx)`.
-                unsafe {
-                    network.read(idx, buf.as_mut_ptr());
-                }
-                dtype.decode_into(buf, out)
-            }
+            Self::Abi0(p) => p.dst_count(),
+            Self::Abi1(p) => p.dst_count(),
+            Self::Abi2(p) => p.dst_count(),
+            Self::Abi3(p) => p.dst_count(),
         }
     }
 
-    fn zero_src(&mut self, network: &AneNetwork, idx: u32) {
+    pub fn src_size(&self, idx: u32) -> u64 {
         match self {
-            Self::Mapped { ptr, len } => {
-                // SAFETY: `ptr` is valid for `len` writable bytes.
-                unsafe {
-                    std::ptr::write_bytes(*ptr, 0, *len);
-                }
-            }
-            Self::Staged(buf) => {
-                buf.fill(0);
-                // SAFETY: `buf` is allocated to the full `__ane_src_size(nn, idx)`.
-                unsafe {
-                    network.send(idx, buf.as_mut_ptr());
-                }
-            }
+            Self::Abi0(p) => p.src_size(idx),
+            Self::Abi1(p) => p.src_size(idx),
+            Self::Abi2(p) => p.src_size(idx),
+            Self::Abi3(p) => p.src_size(idx),
+        }
+    }
+
+    pub fn dst_size(&self, idx: u32) -> u64 {
+        match self {
+            Self::Abi0(p) => p.dst_size(idx),
+            Self::Abi1(p) => p.dst_size(idx),
+            Self::Abi2(p) => p.dst_size(idx),
+            Self::Abi3(p) => p.dst_size(idx),
+        }
+    }
+
+    pub fn src_mut(&mut self, idx: u32) -> Option<&mut [u8]> {
+        match self {
+            Self::Abi0(p) => p.src_mut(idx),
+            Self::Abi1(p) => p.src_mut(idx),
+            Self::Abi2(p) => p.src_mut(idx),
+            Self::Abi3(p) => p.src_mut(idx),
+        }
+    }
+
+    pub fn dst_slice(&self, idx: u32) -> Option<&[u8]> {
+        match self {
+            Self::Abi0(p) => p.dst_slice(idx),
+            Self::Abi1(p) => p.dst_slice(idx),
+            Self::Abi2(p) => p.dst_slice(idx),
+            Self::Abi3(p) => p.dst_slice(idx),
+        }
+    }
+
+    pub fn exec(&mut self) -> Result<(), String> {
+        match self {
+            Self::Abi0(p) => p.exec(),
+            Self::Abi1(p) => p.exec(),
+            Self::Abi2(p) => p.exec(),
+            Self::Abi3(p) => p.exec(),
         }
     }
 }
 
-struct KvChannel {
-    src_idx: u32,
-    dst_idx: u32,
-    byte_len: usize,
-    src: ChannelBuf,
-    dst: ChannelBuf,
-}
-
-impl KvChannel {
-    fn propagate(&mut self, network: &AneNetwork) {
-        let n = self.byte_len;
-        match (&mut self.src, &mut self.dst) {
-            (
-                ChannelBuf::Mapped { ptr: src_ptr, .. },
-                ChannelBuf::Mapped { ptr: dst_ptr, .. },
-            ) => {
-                // SAFETY: both mapped pointers cover at least `n` bytes; `copy` tolerates overlap.
-                unsafe {
-                    std::ptr::copy(*dst_ptr as *const u8, *src_ptr, n);
-                }
-            }
-            (ChannelBuf::Mapped { ptr: src_ptr, .. }, ChannelBuf::Staged(dst_buf)) => {
-                // SAFETY: `dst_buf` has full `__ane_dst_size`, `src_ptr` covers at least `n` bytes.
-                unsafe {
-                    network.read(self.dst_idx, dst_buf.as_mut_ptr());
-                    std::ptr::copy_nonoverlapping(dst_buf.as_ptr(), *src_ptr, n);
-                }
-            }
-            (ChannelBuf::Staged(src_buf), ChannelBuf::Mapped { ptr: dst_ptr, .. }) => {
-                // SAFETY: `src_buf` has full `__ane_src_size`, `dst_ptr` covers at least `n` bytes.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(*dst_ptr as *const u8, src_buf.as_mut_ptr(), n);
-                    network.send(self.src_idx, src_buf.as_mut_ptr());
-                }
-            }
-            (ChannelBuf::Staged(src_buf), ChannelBuf::Staged(dst_buf)) => {
-                // SAFETY: both buffers are allocated to their full channel sizes (`n`).
-                unsafe {
-                    network.read(self.dst_idx, dst_buf.as_mut_ptr());
-                    src_buf[..n].copy_from_slice(&dst_buf[..n]);
-                    network.send(self.src_idx, src_buf.as_mut_ptr());
-                }
-            }
-        }
+fn write_scalar(
+    program: &mut AneProgram,
+    idx: u32,
+    dtype: ScalarDtype,
+    value: u32,
+) -> Result<(), SessionErr> {
+    let mut encoded = [0u8; 4];
+    let width = dtype
+        .encode_u32(value, &mut encoded)
+        .map_err(|msg| SessionErr::new(ERR_ENCODE, msg))?;
+    let dst = program.src_mut(idx).ok_or_else(|| {
+        SessionErr::new(ERR_ENCODE, format!("input channel {idx} is not writable"))
+    })?;
+    if dst.len() < width {
+        return Err(SessionErr::new(
+            ERR_ENCODE,
+            format!(
+                "input channel {idx} too small (need {width} bytes, got {})",
+                dst.len()
+            ),
+        ));
     }
+    dst[..width].copy_from_slice(&encoded[..width]);
+    Ok(())
 }
 
-struct AneSession {
-    network: AneNetwork,
+/// Stateful inference session wrapping a loaded [`AneProgram`].
+pub struct AneSession {
+    program: AneProgram,
+    dev_lock: Arc<Mutex<()>>,
     vocab_size: usize,
     effective_max_ctx: u32,
     cur_pos: u32,
     token_input_idx: u32,
     token_dtype: ScalarDtype,
-    token_buf: ChannelBuf,
-    pos_input: Option<(u32, ScalarDtype, ChannelBuf)>,
+    pos_input: Option<(u32, ScalarDtype)>,
     logits_output_idx: u32,
     logits_dtype: LogitsDtype,
-    logits_buf: ChannelBuf,
-    kv_channels: Vec<KvChannel>,
+    kv_channels: Vec<(KvStatePair, usize)>,
+    kv_scratch: Vec<u8>,
+}
+
+impl AneSession {
+    /// Open a session from `model_path` (or its `.anec.json` sidecar) over an
+    /// explicit [`AneTransport`], dispatching on `info.abi_major`.
+    pub fn open_with_transport(
+        model_path: &Path,
+        n_ctx: u32,
+        transport: Box<dyn AneTransport>,
+        info: DeviceInfo,
+    ) -> Result<Self, String> {
+        if n_ctx == 0 {
+            return Err("n_ctx must be greater than zero".into());
+        }
+        let resolved = manifest::load_manifest(model_path)?;
+        Self::open_resolved(resolved, n_ctx, transport, info).map_err(|e| e.message)
+    }
+
+    fn open_resolved(
+        resolved: ResolvedManifest,
+        n_ctx: u32,
+        transport: Box<dyn AneTransport>,
+        info: DeviceInfo,
+    ) -> Result<Self, SessionErr> {
+        let artifact_bytes = std::fs::read(&resolved.anec_path).map_err(|e| {
+            SessionErr::new(
+                ERR_INIT_NETWORK,
+                format!("failed to read ANE artifact {:?}: {e}", resolved.anec_path),
+            )
+        })?;
+        let program = AneProgram::open(
+            transport,
+            info,
+            &artifact_bytes,
+            Some(&resolved.anec_path),
+            resolved.manifest.tile_shift,
+        )
+        .map_err(|msg| SessionErr::new(ERR_INIT_NETWORK, msg))?;
+
+        let sizes = resolved
+            .manifest
+            .validate_channel_sizes(|idx| program.src_size(idx), |idx| program.dst_size(idx))
+            .map_err(|msg| SessionErr::new(ERR_CHANNEL_SIZE, msg))?;
+
+        let max_kv_bytes = sizes.kv_bytes.iter().copied().max().unwrap_or(0);
+        let mut kv_scratch = Vec::new();
+        if max_kv_bytes > 0 {
+            kv_scratch.try_reserve_exact(max_kv_bytes).map_err(|e| {
+                SessionErr::new(
+                    ERR_CHANNEL_SIZE,
+                    format!("failed to allocate KV scratch buffer ({max_kv_bytes} bytes): {e}"),
+                )
+            })?;
+            kv_scratch.resize(max_kv_bytes, 0);
+        }
+
+        let kv_channels = resolved
+            .manifest
+            .kv_state_pairs
+            .iter()
+            .copied()
+            .zip(sizes.kv_bytes)
+            .collect();
+        let pos_input = resolved
+            .manifest
+            .pos_input_idx
+            .map(|idx| (idx, resolved.manifest.pos_dtype));
+        let vocab_size = resolved.manifest.vocab_size as usize;
+        let effective_max_ctx = std::cmp::min(n_ctx, resolved.manifest.max_ctx);
+
+        Ok(Self {
+            program,
+            dev_lock: dev_mutex(resolved.manifest.dev_id),
+            vocab_size,
+            effective_max_ctx,
+            cur_pos: 0,
+            token_input_idx: resolved.manifest.token_input_idx,
+            token_dtype: resolved.manifest.token_dtype,
+            pos_input,
+            logits_output_idx: resolved.manifest.logits_output_idx,
+            logits_dtype: resolved.manifest.logits_dtype,
+            kv_channels,
+            kv_scratch,
+        })
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    pub fn program(&self) -> &AneProgram {
+        &self.program
+    }
+
+    /// Step `tokens` sequentially starting at contiguous position `pos` and
+    /// decode the last token's logits into `out_logits`.
+    pub fn forward(&mut self, tokens: &[u32], pos: u32, out_logits: &mut [f32]) -> Result<(), String> {
+        self.forward_inner(tokens, pos, out_logits)
+            .map_err(|e| e.message)
+    }
+
+    fn forward_inner(
+        &mut self,
+        tokens: &[u32],
+        pos: u32,
+        out_logits: &mut [f32],
+    ) -> Result<(), SessionErr> {
+        if tokens.is_empty() || out_logits.len() != self.vocab_size {
+            return Err(SessionErr::new(
+                ERR_INVALID_ARG,
+                "tokens must be non-empty and out_logits must match vocab_size",
+            ));
+        }
+        if pos != self.cur_pos {
+            return Err(SessionErr::new(
+                ERR_BAD_POS,
+                format!("expected contiguous pos {}, got {pos}", self.cur_pos),
+            ));
+        }
+        let n_tokens_u32 = u32::try_from(tokens.len())
+            .map_err(|_| SessionErr::new(ERR_CTX_OVERFLOW, "token batch length overflows u32"))?;
+        let end_pos = pos
+            .checked_add(n_tokens_u32)
+            .ok_or_else(|| SessionErr::new(ERR_CTX_OVERFLOW, "position overflow"))?;
+        if end_pos > self.effective_max_ctx {
+            return Err(SessionErr::new(
+                ERR_CTX_OVERFLOW,
+                format!(
+                    "sequence end position {end_pos} exceeds effective max_ctx {}",
+                    self.effective_max_ctx
+                ),
+            ));
+        }
+
+        for (offset, &token) in tokens.iter().enumerate() {
+            let step_pos = pos + offset as u32;
+            write_scalar(
+                &mut self.program,
+                self.token_input_idx,
+                self.token_dtype,
+                token,
+            )?;
+            if let Some((pos_idx, pos_dtype)) = self.pos_input {
+                write_scalar(&mut self.program, pos_idx, pos_dtype, step_pos)?;
+            }
+            {
+                let _guard = self.dev_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.program
+                    .exec()
+                    .map_err(|msg| SessionErr::new(ERR_EXEC, msg))?;
+            }
+            for &(pair, byte_len) in &self.kv_channels {
+                let src = self.program.dst_slice(pair.dst_idx).ok_or_else(|| {
+                    SessionErr::new(
+                        ERR_CHANNEL_SIZE,
+                        format!("kv output channel {} not readable", pair.dst_idx),
+                    )
+                })?;
+                if src.len() < byte_len {
+                    return Err(SessionErr::new(
+                        ERR_CHANNEL_SIZE,
+                        format!(
+                            "kv output channel {} truncated ({} < {byte_len})",
+                            pair.dst_idx,
+                            src.len()
+                        ),
+                    ));
+                }
+                self.kv_scratch[..byte_len].copy_from_slice(&src[..byte_len]);
+
+                let dst = self.program.src_mut(pair.src_idx).ok_or_else(|| {
+                    SessionErr::new(
+                        ERR_CHANNEL_SIZE,
+                        format!("kv input channel {} not writable", pair.src_idx),
+                    )
+                })?;
+                if dst.len() < byte_len {
+                    return Err(SessionErr::new(
+                        ERR_CHANNEL_SIZE,
+                        format!(
+                            "kv input channel {} truncated ({} < {byte_len})",
+                            pair.src_idx,
+                            dst.len()
+                        ),
+                    ));
+                }
+                dst[..byte_len].copy_from_slice(&self.kv_scratch[..byte_len]);
+            }
+            self.cur_pos = step_pos + 1;
+        }
+
+        let logits_raw = self
+            .program
+            .dst_slice(self.logits_output_idx)
+            .ok_or_else(|| {
+                SessionErr::new(
+                    ERR_CHANNEL_SIZE,
+                    format!("logits output channel {} not readable", self.logits_output_idx),
+                )
+            })?;
+        self.logits_dtype
+            .decode_into(logits_raw, out_logits)
+            .map_err(|msg| SessionErr::new(ERR_CHANNEL_SIZE, msg))
+    }
+
+    /// Zero every KV-state `src_idx` buffer and reset `cur_pos` to `0`.
+    pub fn reset(&mut self) -> Result<(), String> {
+        self.reset_inner().map_err(|e| e.message)
+    }
+
+    fn reset_inner(&mut self) -> Result<(), SessionErr> {
+        for &(pair, byte_len) in &self.kv_channels {
+            let dst = self.program.src_mut(pair.src_idx).ok_or_else(|| {
+                SessionErr::new(
+                    ERR_CHANNEL_SIZE,
+                    format!("kv input channel {} not writable on reset", pair.src_idx),
+                )
+            })?;
+            if dst.len() < byte_len {
+                return Err(SessionErr::new(
+                    ERR_CHANNEL_SIZE,
+                    format!(
+                        "kv input channel {} truncated ({} < {byte_len})",
+                        pair.src_idx,
+                        dst.len()
+                    ),
+                ));
+            }
+            dst[..byte_len].fill(0);
+        }
+        self.cur_pos = 0;
+        Ok(())
+    }
 }
 
 fn init_inner(model_path: &Path, n_ctx: u32) -> Result<(u32, Box<AneSession>), i32> {
@@ -197,140 +447,15 @@ fn init_inner(model_path: &Path, n_ctx: u32) -> Result<(u32, Box<AneSession>), i
         return Err(ERR_INVALID_ARG);
     }
     let resolved = manifest::load_manifest(model_path).map_err(|_| ERR_MANIFEST)?;
-    let lib = Arc::new(LibAne::open().map_err(|_| ERR_LOAD_LIBANE)?);
-    let network = AneNetwork::init(
-        lib,
-        &resolved.anec_path,
-        resolved.manifest.dev_id,
-        resolved.manifest.tile_shift,
-    )
-    .map_err(|_| ERR_INIT_NETWORK)?;
-
-    let sizes = resolved
-        .manifest
-        .validate_channel_sizes(|idx| network.src_size(idx), |idx| network.dst_size(idx))
-        .map_err(|_| ERR_CHANNEL_SIZE)?;
-
-    let token_buf = ChannelBuf::open_src(
-        &network,
-        resolved.manifest.token_input_idx,
-        sizes.token_src,
-    );
-    let pos_input = match (resolved.manifest.pos_input_idx, sizes.pos_src) {
-        (Some(idx), Some(sz)) => Some((
-            idx,
-            resolved.manifest.pos_dtype,
-            ChannelBuf::open_src(&network, idx, sz),
-        )),
-        _ => None,
-    };
-    let logits_buf = ChannelBuf::open_dst(
-        &network,
-        resolved.manifest.logits_output_idx,
-        sizes.logits_dst,
-    );
-    let kv_channels = resolved
-        .manifest
-        .kv_state_pairs
-        .iter()
-        .zip(sizes.kv_bytes.iter())
-        .map(|(pair, &byte_len)| KvChannel {
-            src_idx: pair.src_idx,
-            dst_idx: pair.dst_idx,
-            byte_len,
-            src: ChannelBuf::open_src(&network, pair.src_idx, byte_len),
-            dst: ChannelBuf::open_dst(&network, pair.dst_idx, byte_len),
-        })
-        .collect();
-
-    let vocab = resolved.manifest.vocab_size;
-    let effective_max_ctx = std::cmp::min(n_ctx, resolved.manifest.max_ctx);
-    let session = Box::new(AneSession {
-        network,
-        vocab_size: vocab as usize,
-        effective_max_ctx,
-        cur_pos: 0,
-        token_input_idx: resolved.manifest.token_input_idx,
-        token_dtype: resolved.manifest.token_dtype,
-        token_buf,
-        pos_input,
-        logits_output_idx: resolved.manifest.logits_output_idx,
-        logits_dtype: resolved.manifest.logits_dtype,
-        logits_buf,
-        kv_channels,
-    });
-    Ok((vocab, session))
+    let (transport, info) =
+        open_ane_device(resolved.manifest.dev_id).map_err(|_| ERR_OPEN_DEVICE)?;
+    let session = AneSession::open_resolved(resolved, n_ctx, Box::new(transport), info)
+        .map_err(|e| e.code)?;
+    Ok((session.vocab_size as u32, Box::new(session)))
 }
 
-impl AneSession {
-    fn forward(&mut self, tokens: &[u32], pos: u32, out_logits: &mut [f32]) -> i32 {
-        if tokens.is_empty() || out_logits.len() != self.vocab_size {
-            return ERR_INVALID_ARG;
-        }
-        if pos != self.cur_pos {
-            return ERR_BAD_POS;
-        }
-        let Ok(n_tokens_u32) = u32::try_from(tokens.len()) else {
-            return ERR_CTX_OVERFLOW;
-        };
-        let Some(end_pos) = pos.checked_add(n_tokens_u32) else {
-            return ERR_CTX_OVERFLOW;
-        };
-        if end_pos > self.effective_max_ctx {
-            return ERR_CTX_OVERFLOW;
-        }
-
-        for (offset, &token) in tokens.iter().enumerate() {
-            let step_pos = pos + offset as u32;
-            if self
-                .token_buf
-                .write_scalar_and_send(&self.network, self.token_input_idx, self.token_dtype, token)
-                .is_err()
-            {
-                return ERR_ENCODE;
-            }
-            if let Some((pos_idx, pos_dtype, pos_buf)) = &mut self.pos_input {
-                if pos_buf
-                    .write_scalar_and_send(&self.network, *pos_idx, *pos_dtype, step_pos)
-                    .is_err()
-                {
-                    return ERR_ENCODE;
-                }
-            }
-            if self.network.exec().is_err() {
-                return ERR_EXEC;
-            }
-            for kv in &mut self.kv_channels {
-                kv.propagate(&self.network);
-            }
-            self.cur_pos = step_pos + 1;
-        }
-
-        if self
-            .logits_buf
-            .read_logits(
-                &self.network,
-                self.logits_output_idx,
-                self.logits_dtype,
-                out_logits,
-            )
-            .is_err()
-        {
-            return ERR_CHANNEL_SIZE;
-        }
-        0
-    }
-
-    fn reset(&mut self) -> i32 {
-        for kv in &mut self.kv_channels {
-            kv.src.zero_src(&self.network, kv.src_idx);
-        }
-        self.cur_pos = 0;
-        0
-    }
-}
-
-/// Initialise an `omarchy-ane` session from `model_path` (or its `.anec.json` sidecar).
+/// Initialise a pure-Rust Linux DRM ANE session from `model_path` (or its
+/// `.anec.json` sidecar).
 ///
 /// # Safety
 /// `model_path` must be a valid NUL-terminated string; `out_vocab` and
@@ -382,7 +507,10 @@ pub unsafe extern "C" fn joshua_npu_forward(
         let session = &mut *handle.cast::<AneSession>();
         let token_slice = std::slice::from_raw_parts(tokens, n_tokens as usize);
         let logit_slice = std::slice::from_raw_parts_mut(out_logits, session.vocab_size);
-        session.forward(token_slice, pos, logit_slice)
+        match session.forward_inner(token_slice, pos, logit_slice) {
+            Ok(()) => 0,
+            Err(e) => e.code,
+        }
     }))
     .unwrap_or(ERR_PANIC)
 }
@@ -398,7 +526,10 @@ pub unsafe extern "C" fn joshua_npu_reset(handle: *mut c_void) -> i32 {
             return ERR_INVALID_ARG;
         }
         let session = &mut *handle.cast::<AneSession>();
-        session.reset()
+        match session.reset_inner() {
+            Ok(()) => 0,
+            Err(e) => e.code,
+        }
     }))
     .unwrap_or(ERR_PANIC)
 }
