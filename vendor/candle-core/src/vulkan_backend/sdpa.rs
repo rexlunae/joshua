@@ -323,8 +323,10 @@ fn main(
             alpha = exp(m_cur - new_m);
         }}
         var p_local = 0.0;
-        if (tid < tile_len && has_new) {{
-            p_local = exp(local_s - new_m);
+        if (tid < tile_len) {{
+            if (has_new) {{
+                p_local = exp(local_s - new_m);
+            }}
             scores[tid] = p_local;
         }}
         let tile_l = wg_reduce_sum(p_local, sg_size, sg_lane, sg_id);
@@ -337,13 +339,15 @@ fn main(
         acc1 *= alpha;
         acc2 *= alpha;
         acc3 *= alpha;
-        for (var ti = 0u; ti < tile_len; ti++) {{
-            let p = scores[ti];
-            let vb = v_base + (t0 + ti) * pc.dv;
-            if (d0 < pc.dv) {{ acc0 = fma(p, V[vb + d0], acc0); }}
-            if (d1 < pc.dv) {{ acc1 = fma(p, V[vb + d1], acc1); }}
-            if (d2 < pc.dv) {{ acc2 = fma(p, V[vb + d2], acc2); }}
-            if (d3 < pc.dv) {{ acc3 = fma(p, V[vb + d3], acc3); }}
+        if (has_new) {{
+            for (var ti = 0u; ti < tile_len; ti++) {{
+                let p = scores[ti];
+                let vb = v_base + (t0 + ti) * pc.dv;
+                if (d0 < pc.dv) {{ acc0 = fma(p, V[vb + d0], acc0); }}
+                if (d1 < pc.dv) {{ acc1 = fma(p, V[vb + d1], acc1); }}
+                if (d2 < pc.dv) {{ acc2 = fma(p, V[vb + d2], acc2); }}
+                if (d3 < pc.dv) {{ acc3 = fma(p, V[vb + d3], acc3); }}
+            }}
         }}
         workgroupBarrier();
     }}
@@ -943,6 +947,71 @@ mod tests {
         assert!(second_caps.0 >= first_caps.0 && second_caps.1 >= first_caps.1);
         if second_caps == first_caps {
             assert_eq!(second_ptr, first_ptr, "scratch buffer should be reused");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdpa_decode_neg_inf_scores_stay_finite() -> Result<()> {
+        let dev = match VulkanDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skipping sdpa_decode_neg_inf_scores_stay_finite: no device ({e})");
+                return Ok(());
+            }
+        };
+        if !dev.limits().subgroup_arithmetic {
+            eprintln!("skipping sdpa_decode_neg_inf_scores_stay_finite: no subgroup arithmetic");
+            return Ok(());
+        }
+        let (n_head, n_kv, dk, dv) = (4usize, 2usize, 64usize, 64usize);
+        let scale = 1.0f32 / (dk as f32).sqrt();
+        let read_f32 = |s: &VulkanStorage| -> Result<Vec<f32>> {
+            let bytes = s.get_bytes(n_head * dv * 4)?;
+            Ok(bytes
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect())
+        };
+        let q = VulkanStorage::from_vec(vec![1.0f32; n_head * dk], &dev)?;
+        let mut scratch: Option<VulkanSplitScratch> = None;
+
+        for seq_total in [4usize, 513usize] {
+            // Case 1: all keys produce -inf scores (64 * -1e38 * 0.125 overflows f32 to -inf).
+            let k_all_neg = VulkanStorage::from_vec(vec![-1.0e38f32; n_kv * seq_total * dk], &dev)?;
+            let v_ones = VulkanStorage::from_vec(vec![1.0f32; n_kv * seq_total * dv], &dev)?;
+            let out = run_sdpa_decode(
+                &dev, &q, 0, &k_all_neg, 0, &v_ones, 0, &mut scratch,
+                n_head, n_kv, seq_total, seq_total, dk, dv, scale,
+            )?;
+            let vals = read_f32(&out)?;
+            assert!(
+                vals.iter().all(|&x| x.is_finite() && x == 0.0),
+                "seq_total={seq_total}: expected all 0.0 for all -inf scores, got {:?}",
+                &vals[..8.min(vals.len())]
+            );
+
+            // Case 2: earlier tiles/splits are all -inf, final key is finite (0.0 score, V=7.0).
+            let mut k_mix = vec![-1.0e38f32; n_kv * seq_total * dk];
+            let mut v_mix = vec![1.0f32; n_kv * seq_total * dv];
+            for kv in 0..n_kv {
+                let last_k = (kv * seq_total + seq_total - 1) * dk;
+                k_mix[last_k..last_k + dk].fill(0.0);
+                let last_v = (kv * seq_total + seq_total - 1) * dv;
+                v_mix[last_v..last_v + dv].fill(7.0);
+            }
+            let k_mix = VulkanStorage::from_vec(k_mix, &dev)?;
+            let v_mix = VulkanStorage::from_vec(v_mix, &dev)?;
+            let out = run_sdpa_decode(
+                &dev, &q, 0, &k_mix, 0, &v_mix, 0, &mut scratch,
+                n_head, n_kv, seq_total, seq_total, dk, dv, scale,
+            )?;
+            let vals = read_f32(&out)?;
+            assert!(
+                vals.iter().all(|&x| x.is_finite() && (x - 7.0).abs() <= 1e-4),
+                "seq_total={seq_total}: expected all 7.0 for mixed -inf/finite scores, got {:?}",
+                &vals[..8.min(vals.len())]
+            );
         }
         Ok(())
     }
