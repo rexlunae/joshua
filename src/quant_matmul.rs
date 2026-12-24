@@ -442,7 +442,9 @@ unsafe fn dot_row_simd(
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx2 => dot_row_avx2(m, k, n, lhs, wrow, row, dst),
         #[cfg(target_arch = "aarch64")]
-        SimdLevel::Neon => dot_row_neon(m, k, n, lhs, wrow, row, dst),
+        SimdLevel::Neon | SimdLevel::NeonDotProd | SimdLevel::NeonI8mm | SimdLevel::Sme => {
+            dot_row_neon(m, k, n, lhs, wrow, row, dst)
+        }
         _ => {
             for i in 0..m {
                 let mut acc = 0f32;
@@ -646,10 +648,57 @@ mod tests {
         // sequentially with two roundings per term.
         let mut w = vec![0f32; n * k];
         T::to_float(&blocks, &mut w);
-        let lanes: usize = match crate::simd::simd_level() {
+        let level = crate::simd::simd_level();
+        #[cfg(target_arch = "aarch64")]
+        if matches!(
+            level,
+            crate::simd::SimdLevel::NeonDotProd | crate::simd::SimdLevel::NeonI8mm
+        ) {
+            let act_bpr = k / 32;
+            let mut qact = vec![crate::kquant_dot::ActQ8_0::ZERO; m * act_bpr];
+            for i in 0..m {
+                crate::kquant_dot::quantize_row_q8_0_ref(
+                    &lhs[i * k..(i + 1) * k],
+                    &mut qact[i * act_bpr..(i + 1) * act_bpr],
+                );
+            }
+            for (i, fastv) in fast.iter().enumerate() {
+                let (ii, jj) = (i / n, i % n);
+                let mut q8_ref = 0f32;
+                let mut f32_ref = 0f64;
+                let mut f32_mag = 0f64;
+                for bi in 0..act_bpr {
+                    let ab = &qact[ii * act_bpr + bi];
+                    let mut s = 0f32;
+                    for t in 0..32 {
+                        let wv = w[jj * k + bi * 32 + t];
+                        s += ab.qs[t] as f32 * wv;
+                        let term = lhs[ii * k + bi * 32 + t] as f64 * wv as f64;
+                        f32_ref += term;
+                        f32_mag += term.abs();
+                    }
+                    q8_ref += ab.d * s;
+                }
+                let qtol = 1e-5 * q8_ref.abs().max(1.0);
+                assert!(
+                    (fastv - q8_ref).abs() <= qtol,
+                    "{dtype:?} ({level:?}): dst[{i}] fast={fastv} q8-ref={q8_ref} (tol {qtol})"
+                );
+                let ftol = 2e-3 * f32_mag.max(f32_ref.abs()).max(1.0);
+                assert!(
+                    (*fastv as f64 - f32_ref).abs() <= ftol,
+                    "{dtype:?} ({level:?}): dst[{i}] fast={fastv} f32-gemm={f32_ref} (tol {ftol})"
+                );
+            }
+            return;
+        }
+        let lanes: usize = match level {
             crate::simd::SimdLevel::Avx512 => 16,
             crate::simd::SimdLevel::Avx2 => 8,
-            crate::simd::SimdLevel::Neon => 4,
+            crate::simd::SimdLevel::Neon
+            | crate::simd::SimdLevel::NeonDotProd
+            | crate::simd::SimdLevel::NeonI8mm
+            | crate::simd::SimdLevel::Sme => 4,
             crate::simd::SimdLevel::Scalar => 1,
         };
         for (i, fastv) in fast.iter().enumerate() {

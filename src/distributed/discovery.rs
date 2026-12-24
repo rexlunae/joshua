@@ -497,7 +497,17 @@ fn parse_properties<'a>(
     );
     let simd = fields["simd"];
     ensure!(
-        matches!(simd, "scalar" | "sse2" | "avx2" | "avx512f" | "neon"),
+        matches!(
+            simd,
+            "scalar"
+                | "sse2"
+                | "avx2"
+                | "avx512f"
+                | "neon"
+                | "neon-dotprod"
+                | "neon-i8mm"
+                | "sme"
+        ),
         "invalid SIMD capability"
     );
     let ram_mb = decimal(fields["ram_mb"])?;
@@ -541,8 +551,19 @@ fn runtime_simd() -> &'static str {
         }
     }
     #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("neon") {
-        return "neon";
+    {
+        if crate::simd::sme_available() {
+            return "sme";
+        }
+        if crate::simd::neon_i8mm_available() {
+            return "neon-i8mm";
+        }
+        if crate::simd::neon_dotprod_available() {
+            return "neon-dotprod";
+        }
+        if crate::simd::neon_available() {
+            return "neon";
+        }
     }
     "scalar"
 }
@@ -803,6 +824,12 @@ mod tests {
         let original = node(2, 100);
         let properties = original.properties(123);
         assert_eq!(parse(&properties).unwrap(), (original, 123));
+        for simd in ["neon-dotprod", "neon-i8mm", "sme"] {
+            let mut props = properties.clone();
+            props.insert("simd".to_owned(), simd.to_owned());
+            let (parsed, _) = parse(&props).unwrap_or_else(|e| panic!("{simd} should be accepted: {e}"));
+            assert_eq!(parsed.simd, simd);
+        }
         for (key, value) in [
             ("uuid", "not-a-uuid"),
             ("uuid", "00000000-0000-0000-0000-000000000000"),

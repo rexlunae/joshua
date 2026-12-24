@@ -132,7 +132,10 @@ impl crate::raw_block::RawBlock for BlockMxfp4 {
             #[cfg(target_arch = "x86_64")]
             crate::simd::SimdLevel::Avx2 => Some(matmul_row_avx2),
             #[cfg(target_arch = "aarch64")]
-            crate::simd::SimdLevel::Neon => Some(matmul_row_neon),
+            crate::simd::SimdLevel::Neon
+            | crate::simd::SimdLevel::NeonDotProd
+            | crate::simd::SimdLevel::NeonI8mm
+            | crate::simd::SimdLevel::Sme => Some(matmul_row_neon),
             _ => None,
         }
     }
