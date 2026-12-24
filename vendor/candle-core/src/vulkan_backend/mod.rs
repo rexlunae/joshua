@@ -16,6 +16,7 @@
 //! the device ([`QVulkanStorage`]) and are dequantized inside the matmul.
 #![allow(clippy::missing_safety_doc)]
 
+pub mod coop_mat;
 pub mod glsl;
 pub mod kernels;
 pub mod wgsl;
@@ -2143,6 +2144,7 @@ impl QVulkanStorage {
             kernels::run_qgemv_f64(dev, self.dtype, storage.buf(), w, out.buf(), m, n, k, o1, 1)?;
             return Ok((out, dst_shape));
         }
+        let coop_mat_on = kernels::coop_mat_enabled_on(dev);
         match self.dtype {
             GgmlDType::F32 => {
                 let sa = MatStrides { row: k, col: 1, offset: o1, batch: 0 };
@@ -2154,6 +2156,20 @@ impl QVulkanStorage {
             }
             _ if m <= QGEMV_MAX_ROWS => {
                 kernels::run_qgemv(dev, self.dtype, storage.buf(), w, out.buf(), m, n, k, o1)?;
+            }
+            GgmlDType::F16 if coop_mat_on => {
+                dev.exec().batch_limit = kernels::PREFILL_MAX_LAUNCHES;
+                kernels::run_coop_gemm_f16(dev, storage.buf(), w, out.buf(), m, n, k, o1)?;
+            }
+            dt if coop_mat_on
+                && matches!(
+                    dt,
+                    GgmlDType::Q4K | GgmlDType::Q6K | GgmlDType::Q8_0 | GgmlDType::Q2K | GgmlDType::BF16
+                )
+                && k % dt.block_size() == 0 =>
+            {
+                dev.exec().batch_limit = kernels::PREFILL_MAX_LAUNCHES;
+                kernels::run_coop_qmm_f16(dev, dt, storage.buf(), w, out.buf(), m, n, k, o1)?;
             }
             dt if !matches!(dt, GgmlDType::F16 | GgmlDType::BF16) && k % dt.block_size() == 0 => {
                 dev.exec().batch_limit = kernels::PREFILL_MAX_LAUNCHES;
@@ -3781,6 +3797,368 @@ mod tests {
             "k_qmm_fused_f16 must not allocate global F32 quant_gemm_scratch"
         );
         eprintln!("qmm_fused_f16 parity + overflow fallback OK on {}", vd.name());
+        Ok(())
+    }
+
+    #[test]
+    fn spirv_coop_mat_header_and_capabilities_valid() {
+        fn has_extension(words: &[u32], ext: &str) -> bool {
+            let mut cursor = 5;
+            while cursor < words.len() {
+                let count = (words[cursor] >> 16) as usize;
+                let op = words[cursor] & 0xffff;
+                if count == 0 || cursor + count > words.len() {
+                    return false;
+                }
+                if op == 10 && count >= 2 {
+                    let bytes: Vec<u8> = words[cursor + 1..cursor + count]
+                        .iter()
+                        .flat_map(|w| w.to_le_bytes())
+                        .collect();
+                    let s = bytes.split(|&b| b == 0).next().unwrap_or(&[]);
+                    if s == ext.as_bytes() {
+                        return true;
+                    }
+                }
+                cursor += count;
+            }
+            false
+        }
+        fn has_capability(words: &[u32], cap: u32) -> bool {
+            let mut cursor = 5;
+            while cursor < words.len() {
+                let count = (words[cursor] >> 16) as usize;
+                let op = words[cursor] & 0xffff;
+                if count == 0 || cursor + count > words.len() {
+                    return false;
+                }
+                if op == 17 && count == 2 && words[cursor + 1] == cap {
+                    return true;
+                }
+                cursor += count;
+            }
+            false
+        }
+        fn has_opcode(words: &[u32], target_op: u32) -> bool {
+            let mut cursor = 5;
+            while cursor < words.len() {
+                let count = (words[cursor] >> 16) as usize;
+                let op = words[cursor] & 0xffff;
+                if count == 0 || cursor + count > words.len() {
+                    return false;
+                }
+                if op == target_op {
+                    return true;
+                }
+                cursor += count;
+            }
+            false
+        }
+
+        let cfgs = [
+            (CoopMatConfig { m_tile: 8, n_tile: 8, k_tile: 8 }, 8u32),
+            (CoopMatConfig { m_tile: 8, n_tile: 16, k_tile: 16 }, 32u32),
+            (CoopMatConfig { m_tile: 16, n_tile: 16, k_tile: 16 }, 32u32),
+            (CoopMatConfig { m_tile: 32, n_tile: 32, k_tile: 32 }, 64u32),
+        ];
+        for (cfg, sg) in cfgs {
+            let mut modules = vec![("gemm_f16", coop_mat::build_coop_gemm_f16_f32(cfg, sg))];
+            for dt in [
+                GgmlDType::Q4K,
+                GgmlDType::Q6K,
+                GgmlDType::Q8_0,
+                GgmlDType::Q2K,
+                GgmlDType::BF16,
+            ] {
+                let spv = coop_mat::build_coop_qmm_f16_f32(cfg, sg, dt)
+                    .unwrap_or_else(|| panic!("build_coop_qmm_f16_f32 must support {dt:?}"));
+                modules.push(("qmm", spv));
+            }
+            assert!(coop_mat::build_coop_qmm_f16_f32(cfg, sg, GgmlDType::F32).is_none());
+            assert!(coop_mat::build_coop_qmm_f16_f32(cfg, sg, GgmlDType::F16).is_none());
+            assert!(coop_mat::build_coop_qmm_f16_f32(cfg, sg, GgmlDType::Q4_0).is_none());
+
+            for (label, words) in modules {
+                assert!(words.len() > 5, "{label} {cfg:?} too short");
+                assert_eq!(words[0], 0x0723_0203, "{label} bad magic");
+                assert_eq!(words[1], 0x0001_0600, "{label} expected SPIR-V 1.6");
+                assert!(words[3] > 0, "{label} bound must be non-zero");
+                assert_eq!(words[4], 0, "{label} schema must be 0");
+                assert!(
+                    has_extension(&words, "SPV_KHR_cooperative_matrix"),
+                    "{label} missing SPV_KHR_cooperative_matrix extension"
+                );
+                assert!(has_capability(&words, 1), "{label} missing Shader capability");
+                assert!(has_capability(&words, 9), "{label} missing Float16 capability");
+                assert!(
+                    has_capability(&words, 5345),
+                    "{label} missing VulkanMemoryModel capability"
+                );
+                assert!(
+                    has_capability(&words, 6022),
+                    "{label} missing CooperativeMatrixKHR capability"
+                );
+                assert!(has_opcode(&words, 4456), "{label} missing OpTypeCooperativeMatrixKHR");
+                assert!(has_opcode(&words, 4457), "{label} missing OpCooperativeMatrixLoadKHR");
+                assert!(has_opcode(&words, 4458), "{label} missing OpCooperativeMatrixStoreKHR");
+                assert!(has_opcode(&words, 4459), "{label} missing OpCooperativeMatrixMulAddKHR");
+                // Walk all instructions cleanly to verify word-count framing.
+                let mut cursor = 5;
+                while cursor < words.len() {
+                    let count = (words[cursor] >> 16) as usize;
+                    assert!(count > 0 && cursor + count <= words.len(), "{label} malformed instruction at {cursor}");
+                    cursor += count;
+                }
+            }
+        }
+        for bf16 in [false, true] {
+            let words = coop_mat::build_hgemm_f32_cond(bf16);
+            assert!(words.len() > 5);
+            assert_eq!(words[0], 0x0723_0203);
+            assert_eq!(words[1], 0x0001_0600);
+            assert!(has_capability(&words, 1), "hgemm fallback missing Shader capability");
+            assert!(
+                has_capability(&words, 5345),
+                "hgemm fallback missing VulkanMemoryModel capability"
+            );
+            let mut cursor = 5;
+            while cursor < words.len() {
+                let count = (words[cursor] >> 16) as usize;
+                assert!(count > 0 && cursor + count <= words.len());
+                cursor += count;
+            }
+        }
+        // Policy check: auto-enable on Apple AGX (0x106B) only, env override 0|1.
+        let apple = kernels::Qgemv::APPLE_VENDOR_ID;
+        assert!(kernels::coop_mat_policy(apple, true, false, None));
+        assert!(!kernels::coop_mat_policy(apple, true, false, Some("0")));
+        assert!(!kernels::coop_mat_policy(apple, false, false, None));
+        assert!(!kernels::coop_mat_policy(apple, false, false, Some("1")));
+        assert!(!kernels::coop_mat_policy(apple, true, true, None));
+        assert!(!kernels::coop_mat_policy(apple, true, true, Some("1")));
+        assert!(!kernels::coop_mat_policy(0x8086, true, false, None));
+        assert!(kernels::coop_mat_policy(0x8086, true, false, Some("1")));
+        assert!(!kernels::coop_mat_policy(0x10DE, true, false, Some("0")));
+    }
+
+    #[test]
+    fn vulkan_coop_mat_f16_gemm_and_qmm_parity() -> crate::Result<()> {
+        use crate::backend::{BackendDevice, BackendStorage};
+        use crate::quantized::{QStorage, QTensor};
+
+        let vd = match VulkanDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIP: vulkan init failed: {e}");
+                return Ok(());
+            }
+        };
+        let Some(cfg) = vd.coop_mat() else {
+            eprintln!("SKIP: device {} lacks VK_KHR_cooperative_matrix", vd.name());
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        let dtypes = [
+            GgmlDType::F16,
+            GgmlDType::BF16,
+            GgmlDType::Q8_0,
+            GgmlDType::Q4K,
+            GgmlDType::Q6K,
+            GgmlDType::Q2K,
+        ];
+        let round_f16 = |t: &Tensor| -> crate::Result<Tensor> {
+            let v: Vec<f32> = t
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .into_iter()
+                .map(|x| half::f16::from_f32(x).to_f32())
+                .collect();
+            Tensor::from_vec(v, t.shape(), &cpu)
+        };
+        let mut worst_vs_f16 = 0f32;
+        let mut worst_vs_f32 = 0f32;
+        for dtype in dtypes {
+            for &k in &[256usize, 512] {
+                let x_all = Tensor::arange(0f32, (130 * k) as f32, &cpu)?
+                    .affine(1.1e-3, -0.8)?
+                    .sin()?
+                    .affine(0.25, 0.0)?;
+                let xbuf = vd.storage_from_slice(&x_all.to_vec1::<f32>()?)?;
+                for &n in &[13usize, 64, 128] {
+                    let bytes = raw_bytes_for(dtype, n, k);
+                    let wref = QTensor::new(
+                        QStorage::from_data(std::borrow::Cow::Borrowed(&bytes), &cpu, dtype)?,
+                        (n, k),
+                    )?
+                    .dequantize(&cpu)?;
+                    let wref_f16 = round_f16(&wref)?;
+                    let wbuf_aligned = vd.storage_from_slice(&bytes)?;
+                    let mut padded = vec![0xA5u8; 34];
+                    padded.extend_from_slice(&bytes);
+                    let wbuf_off_storage = vd.storage_from_slice(&padded)?;
+                    let mut wbuf_off = wbuf_off_storage.buf();
+                    wbuf_off.byte_off = 34;
+
+                    for &m in &[17usize, 32, 64, 129] {
+                        let xr = x_all.narrow(0, k, m * k)?.reshape((m, k))?;
+                        let want = xr.matmul(&wref.t()?)?;
+                        let want_f16 = round_f16(&xr)?.matmul(&wref_f16.t()?)?;
+                        let w32: Vec<f32> = want.flatten_all()?.to_vec1()?;
+                        let w16: Vec<f32> = want_f16.flatten_all()?.to_vec1()?;
+                        for (label, wbuf) in [("aligned", wbuf_aligned.buf()), ("byte_off=34", wbuf_off)] {
+                            let out = vd.alloc(DType::F32, m * n)?;
+                            if dtype == GgmlDType::F16 {
+                                kernels::run_coop_gemm_f16(&vd, xbuf.buf(), wbuf, out.buf(), m, n, k, k)?;
+                            } else {
+                                kernels::run_coop_qmm_f16(&vd, dtype, xbuf.buf(), wbuf, out.buf(), m, n, k, k)?;
+                            }
+                            let got_vec = match out.to_cpu_storage()? {
+                                crate::CpuStorage::F32(v) => v,
+                                _ => unreachable!(),
+                            };
+                            let got = Tensor::from_vec(got_vec.clone(), (m, n), &cpu)?;
+                            let what = format!("coop_mat {dtype:?} {label} m={m} n={n} k={k}");
+                            // Exact parity against FP16-staged, FP32-accumulated CPU reference.
+                            close(&got, &want_f16, 1e-4, &format!("{what} vs f16_ref"));
+                            for ((&a, &b16), &b32) in got_vec.iter().zip(&w16).zip(&w32) {
+                                worst_vs_f16 = worst_vs_f16.max((a - b16).abs() / a.abs().max(b16.abs()).max(1.0));
+                                worst_vs_f32 = worst_vs_f32.max((a - b32).abs() / a.abs().max(b32.abs()).max(1.0));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Normal transformer-scale inputs also satisfy <= 1e-3 directly against CPU F32.
+        for dtype in dtypes {
+            let (m, n, k) = (64usize, 64usize, 256usize);
+            let xr = Tensor::arange(0f32, (m * k) as f32, &cpu)?
+                .affine(1.1e-3, -0.8)?
+                .sin()?
+                .affine(0.25, 0.0)?
+                .reshape((m, k))?;
+            let xbuf = vd.storage_from_slice(&xr.flatten_all()?.to_vec1::<f32>()?)?;
+            let bytes = raw_bytes_for(dtype, n, k);
+            let wref = QTensor::new(
+                QStorage::from_data(std::borrow::Cow::Borrowed(&bytes), &cpu, dtype)?,
+                (n, k),
+            )?
+            .dequantize(&cpu)?;
+            let wbuf = vd.storage_from_slice(&bytes)?;
+            let want = xr.matmul(&wref.t()?)?;
+            let out = vd.alloc(DType::F32, m * n)?;
+            if dtype == GgmlDType::F16 {
+                kernels::run_coop_gemm_f16(&vd, xbuf.buf(), wbuf.buf(), out.buf(), m, n, k, 0)?;
+            } else {
+                kernels::run_coop_qmm_f16(&vd, dtype, xbuf.buf(), wbuf.buf(), out.buf(), m, n, k, 0)?;
+            }
+            let got = match out.to_cpu_storage()? {
+                crate::CpuStorage::F32(v) => Tensor::from_vec(v, (m, n), &cpu)?,
+                _ => unreachable!(),
+            };
+            close(&got, &want, 1e-3, &format!("coop_mat {dtype:?} normal scale vs f32"));
+        }
+        assert!(
+            vd.inner.quant_gemm_scratch.lock().unwrap().is_none(),
+            "coop_mat must not allocate global F32 quant_gemm_scratch"
+        );
+        eprintln!(
+            "coop_mat parity OK on {} (cfg={cfg:?}, sg={}, worst_vs_f16={worst_vs_f16:.3e}, worst_vs_f32={worst_vs_f32:.3e})",
+            vd.name(),
+            vd.limits().subgroup_size
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_coop_mat_overflow_falls_back_to_f32() -> crate::Result<()> {
+        use crate::backend::{BackendDevice, BackendStorage};
+        use crate::quantized::{QStorage, QTensor};
+
+        let vd = match VulkanDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIP: vulkan init failed: {e}");
+                return Ok(());
+            }
+        };
+        if vd.coop_mat().is_none() {
+            eprintln!("SKIP: device {} lacks VK_KHR_cooperative_matrix", vd.name());
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        let (m, n, k) = (17usize, 64usize, 256usize);
+        let mut xv = Tensor::arange(0f32, (m * k) as f32, &cpu)?
+            .affine(1.0e-3, -0.5)?
+            .sin()?
+            .to_vec1::<f32>()?;
+        xv[9 * k + 137] = 70_000.0;
+        let xbuf = vd.storage_from_slice(&xv)?;
+        let xr = Tensor::from_vec(xv, (m, k), &cpu)?;
+
+        for dtype in [
+            GgmlDType::F16,
+            GgmlDType::BF16,
+            GgmlDType::Q8_0,
+            GgmlDType::Q4K,
+            GgmlDType::Q6K,
+            GgmlDType::Q2K,
+        ] {
+            let bytes = raw_bytes_for(dtype, n, k);
+            let wref = QTensor::new(
+                QStorage::from_data(std::borrow::Cow::Borrowed(&bytes), &cpu, dtype)?,
+                (n, k),
+            )?
+            .dequantize(&cpu)?;
+            let wbuf = vd.storage_from_slice(&bytes)?;
+            let want = xr.matmul(&wref.t()?)?;
+            let out = vd.alloc(DType::F32, m * n)?;
+            if dtype == GgmlDType::F16 {
+                kernels::run_coop_gemm_f16(&vd, xbuf.buf(), wbuf.buf(), out.buf(), m, n, k, 0)?;
+            } else {
+                kernels::run_coop_qmm_f16(&vd, dtype, xbuf.buf(), wbuf.buf(), out.buf(), m, n, k, 0)?;
+            }
+            let got_vec = match out.to_cpu_storage()? {
+                crate::CpuStorage::F32(v) => v,
+                _ => unreachable!(),
+            };
+            assert!(
+                got_vec.iter().all(|v| v.is_finite()),
+                "coop_mat overflow fallback for {dtype:?} must stay finite"
+            );
+            let got = Tensor::from_vec(got_vec, (m, n), &cpu)?;
+            close(&got, &want, 1e-4, &format!("coop_mat overflow fallback {dtype:?}"));
+        }
+        // Also test BF16 weight > 65504.0 overflows cleanly to F32.
+        let mut bf16_bytes = Vec::with_capacity(n * k * 2);
+        for i in 0..(n * k) {
+            let v = if i == 5 * k + 17 { 70_000.0f32 } else { ((i as f32) * 0.001).sin() * 0.25 };
+            bf16_bytes.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes());
+        }
+        let wref_bf16 = QTensor::new(
+            QStorage::from_data(std::borrow::Cow::Borrowed(&bf16_bytes), &cpu, GgmlDType::BF16)?,
+            (n, k),
+        )?
+        .dequantize(&cpu)?;
+        let xr_ok = Tensor::arange(0f32, (m * k) as f32, &cpu)?
+            .affine(1.0e-3, -0.5)?
+            .sin()?
+            .affine(0.25, 0.0)?
+            .reshape((m, k))?;
+        let xbuf_ok = vd.storage_from_slice(&xr_ok.flatten_all()?.to_vec1::<f32>()?)?;
+        let wbuf_bf16 = vd.storage_from_slice(&bf16_bytes)?;
+        let want_bf16 = xr_ok.matmul(&wref_bf16.t()?)?;
+        let out_bf16 = vd.alloc(DType::F32, m * n)?;
+        kernels::run_coop_qmm_f16(&vd, GgmlDType::BF16, xbuf_ok.buf(), wbuf_bf16.buf(), out_bf16.buf(), m, n, k, 0)?;
+        let got_bf16_vec = match out_bf16.to_cpu_storage()? {
+            crate::CpuStorage::F32(v) => v,
+            _ => unreachable!(),
+        };
+        assert!(got_bf16_vec.iter().all(|v| v.is_finite()), "coop_mat BF16 weight overflow must stay finite");
+        let got_bf16 = Tensor::from_vec(got_bf16_vec, (m, n), &cpu)?;
+        close(&got_bf16, &want_bf16, 1e-4, "coop_mat BF16 weight overflow fallback");
+
+        eprintln!("coop_mat overflow fallback OK on {}", vd.name());
         Ok(())
     }
 }

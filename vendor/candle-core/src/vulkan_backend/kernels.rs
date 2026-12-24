@@ -1747,6 +1747,268 @@ pub fn run_qmm_fused(
     }
 }
 
+/// Pure policy helper for `VK_KHR_cooperative_matrix` prefill dispatch.
+///
+/// Auto-enables only on Apple AGX (`0x106B`) when the device has negotiated
+/// cooperative matrix support (`coop_mat.is_some()`) and `!precise_math`;
+/// overridable with `JOSHUA_VULKAN_COOP_MAT=0|1`.
+pub(crate) fn coop_mat_policy(
+    vendor_id: u32,
+    has_coop_mat: bool,
+    precise_math: bool,
+    override_val: Option<&str>,
+) -> bool {
+    if !has_coop_mat || precise_math {
+        return false;
+    }
+    match override_val {
+        Some("0") => false,
+        Some("1") => true,
+        _ => vendor_id == Qgemv::APPLE_VENDOR_ID,
+    }
+}
+
+/// Whether `VK_KHR_cooperative_matrix` prefill GEMM/QMM is enabled on `d`.
+pub fn coop_mat_enabled_on(d: &VulkanDevice) -> bool {
+    let ov = std::env::var("JOSHUA_VULKAN_COOP_MAT").ok();
+    coop_mat_policy(
+        d.vendor_id(),
+        d.coop_mat().is_some(),
+        d.precise_math(),
+        ov.as_deref(),
+    )
+}
+
+fn validate_and_push_coop(
+    d: &VulkanDevice,
+    dtype: crate::quantized::GgmlDType,
+    x: Buf,
+    w: Buf,
+    out: Buf,
+    m: usize,
+    n: usize,
+    k: usize,
+    xoff: usize,
+    label: &str,
+) -> Result<(super::CoopMatConfig, Push, [u32; 3])> {
+    let cfg = d
+        .coop_mat()
+        .ok_or_else(|| Error::Msg(format!("vulkan {label}: device lacks VK_KHR_cooperative_matrix")))?;
+    let qk = dtype.block_size();
+    let bsz = dtype.type_size();
+    if k % qk != 0 {
+        return Err(Error::Msg(format!(
+            "vulkan {label}: k={k} is not divisible by {dtype:?} block size {qk}"
+        )));
+    }
+    let weight_bytes = n
+        .checked_mul(k / qk)
+        .and_then(|v| v.checked_mul(bsz))
+        .and_then(|v| v.checked_add(w.byte_off as usize))
+        .ok_or_else(|| Error::Msg(format!("vulkan {label}: weight buffer size overflow")))?;
+    let input_elems = m
+        .checked_mul(k)
+        .and_then(|v| v.checked_add(xoff))
+        .ok_or_else(|| Error::Msg(format!("vulkan {label}: input element count overflow")))?;
+    let input_bytes = input_elems
+        .checked_mul(4)
+        .ok_or_else(|| Error::Msg(format!("vulkan {label}: input buffer size overflow")))?;
+    let output_elems = m
+        .checked_mul(n)
+        .ok_or_else(|| Error::Msg(format!("vulkan {label}: output element count overflow")))?;
+    let output_bytes = output_elems
+        .checked_mul(4)
+        .ok_or_else(|| Error::Msg(format!("vulkan {label}: output buffer size overflow")))?;
+    if weight_bytes > u32::MAX as usize
+        || input_elems > u32::MAX as usize
+        || output_elems > u32::MAX as usize
+        || weight_bytes as u64 > w.bytes
+        || input_bytes as u64 > x.bytes
+        || output_bytes as u64 > out.bytes
+    {
+        return Err(Error::Msg(format!("vulkan {label}: invalid buffer range")));
+    }
+    let lim = d.limits();
+    let tl = super::coop_mat::tile_layout(cfg, lim.subgroup_size);
+    let gx = n.div_ceil(tl.bn as usize);
+    let gy = m.div_ceil(tl.bm as usize);
+    if gx > lim.max_groups_x as usize || gy > lim.max_groups_x as usize {
+        return Err(Error::Msg(format!(
+            "vulkan {label}: dispatch grid ({gx}, {gy}) exceeds max_groups_x {}",
+            lim.max_groups_x
+        )));
+    }
+    let push = Push::default()
+        .u(u32::try_from(m).map_err(|_| Error::Msg(format!("vulkan {label}: m overflow")))?)
+        .u(u32::try_from(n).map_err(|_| Error::Msg(format!("vulkan {label}: n overflow")))?)
+        .u(u32::try_from(k).map_err(|_| Error::Msg(format!("vulkan {label}: k overflow")))?)
+        .i(qtype_code(dtype))
+        .u(u32::try_from(qk).map_err(|_| Error::Msg(format!("vulkan {label}: qk overflow")))?)
+        .u(u32::try_from(bsz).map_err(|_| Error::Msg(format!("vulkan {label}: bsz overflow")))?)
+        .u(u32::try_from(xoff).map_err(|_| Error::Msg(format!("vulkan {label}: xoff overflow")))?)
+        .u(0)
+        .u(w.byte_off);
+    Ok((cfg, push, [gx as u32, gy as u32, 1]))
+}
+
+/// Pure-Rust SPIR-V `VK_KHR_cooperative_matrix` `F16` prefill GEMM:
+/// `C[m, n] = sum_k X[m, k] * W_f16[n, k]` with FP16 staging and FP32 accumulation.
+///
+/// Any activation or weight outside finite FP16 range (`|v| > 65504.0`, `±Inf`,
+/// or `NaN`) sets an atomic flag and executes a zero-sync conditional F32
+/// fallback in the same command buffer.
+pub fn run_coop_gemm_f16(
+    d: &VulkanDevice,
+    x: Buf,
+    w: Buf,
+    out: Buf,
+    m: usize,
+    n: usize,
+    k: usize,
+    xoff: usize,
+) -> Result<()> {
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    if k == 0 {
+        let n_out = m * n;
+        return run_fill(d, 4, out, n_out, &Layout::contiguous(n_out), 0);
+    }
+    let (cfg, push, groups) = validate_and_push_coop(
+        d,
+        crate::quantized::GgmlDType::F16,
+        x,
+        w,
+        out,
+        m,
+        n,
+        k,
+        xoff,
+        "coop_gemm_f16",
+    )?;
+    let sg = d.limits().subgroup_size;
+    let flag = d.alloc(crate::DType::U32, 1)?;
+    run_fill(d, 4, flag.buf(), 1, &Layout::contiguous(1), 0)?;
+    let push_fb = Push(push.0.clone());
+    let key = format!("coop_gemm_f16_{}x{}x{}_sg{sg}", cfg.m_tile, cfg.n_tile, cfg.k_tile);
+    d.launch_spirv(
+        &key,
+        |_| Ok(super::coop_mat::build_coop_gemm_f16_f32(cfg, sg)),
+        &[x, w, out, flag.buf()],
+        push,
+        &[],
+        groups,
+    )?;
+    let lim = d.limits();
+    let fb_groups = [n.div_ceil(16) as u32, m.div_ceil(16) as u32, 1];
+    if fb_groups[0] > lim.max_groups_x || fb_groups[1] > lim.max_groups_x {
+        return Err(Error::Msg(format!(
+            "vulkan coop_gemm_f16 fallback: dispatch grid ({}, {}) exceeds max_groups_x {}",
+            fb_groups[0], fb_groups[1], lim.max_groups_x
+        )));
+    }
+    d.launch_spirv(
+        "coop_hgemm_f32_cond_f16",
+        |_| Ok(super::coop_mat::build_hgemm_f32_cond(false)),
+        &[x, w, out, flag.buf()],
+        push_fb,
+        &[],
+        fb_groups,
+    )
+}
+
+/// Pure-Rust SPIR-V `VK_KHR_cooperative_matrix` quantized/BF16 prefill GEMM:
+/// `C[m, n] = sum_k X[m, k] * dequant(W[n, k])` for `Q4K`, `Q6K`, `Q8_0`,
+/// `Q2K`, and `BF16`, honoring `w.byte_off` with zero global F32 weight scratch.
+///
+/// Any activation or dequantized weight outside finite FP16 range sets an
+/// atomic flag and triggers a zero-sync conditional F32 fallback in the same
+/// command buffer (`k_qmm_fused_f32(true)` for block-quantized formats, or
+/// `build_hgemm_f32_cond(true)` for `BF16`).
+pub fn run_coop_qmm_f16(
+    d: &VulkanDevice,
+    dtype: crate::quantized::GgmlDType,
+    x: Buf,
+    w: Buf,
+    out: Buf,
+    m: usize,
+    n: usize,
+    k: usize,
+    xoff: usize,
+) -> Result<()> {
+    use crate::quantized::GgmlDType::*;
+    if !matches!(dtype, Q4K | Q6K | Q8_0 | Q2K | BF16) {
+        return Err(Error::Msg(format!("vulkan coop_qmm_f16: unsupported dtype {dtype:?}")));
+    }
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    if k == 0 {
+        let n_out = m * n;
+        return run_fill(d, 4, out, n_out, &Layout::contiguous(n_out), 0);
+    }
+    let (cfg, push, groups) =
+        validate_and_push_coop(d, dtype, x, w, out, m, n, k, xoff, "coop_qmm_f16")?;
+    let sg = d.limits().subgroup_size;
+    let flag = d.alloc(crate::DType::U32, 1)?;
+    run_fill(d, 4, flag.buf(), 1, &Layout::contiguous(1), 0)?;
+    let push_fb = Push(push.0.clone());
+    let key = format!(
+        "coop_qmm_f16_{dtype:?}_{}x{}x{}_sg{sg}",
+        cfg.m_tile, cfg.n_tile, cfg.k_tile
+    );
+    d.launch_spirv(
+        &key,
+        |_| {
+            super::coop_mat::build_coop_qmm_f16_f32(cfg, sg, dtype)
+                .ok_or_else(|| Error::Msg(format!("vulkan coop_qmm_f16: unsupported dtype {dtype:?}")))
+        },
+        &[x, w, out, flag.buf()],
+        push,
+        &[],
+        groups,
+    )?;
+    if dtype == BF16 {
+        let lim = d.limits();
+        let fb_groups = [n.div_ceil(16) as u32, m.div_ceil(16) as u32, 1];
+        if fb_groups[0] > lim.max_groups_x || fb_groups[1] > lim.max_groups_x {
+            return Err(Error::Msg(format!(
+                "vulkan coop_qmm_f16 fallback: dispatch grid ({}, {}) exceeds max_groups_x {}",
+                fb_groups[0], fb_groups[1], lim.max_groups_x
+            )));
+        }
+        d.launch_spirv(
+            "coop_hgemm_f32_cond_bf16",
+            |_| Ok(super::coop_mat::build_hgemm_f32_cond(true)),
+            &[x, w, out, flag.buf()],
+            push_fb,
+            &[],
+            fb_groups,
+        )
+    } else {
+        let lim = d.limits();
+        let fb_groups = [
+            n.div_ceil(super::wgsl::QMM_FUSED_BN) as u32,
+            m.div_ceil(super::wgsl::QMM_FUSED_BM) as u32,
+            1,
+        ];
+        if fb_groups[0] > lim.max_groups_x || fb_groups[1] > lim.max_groups_x {
+            return Err(Error::Msg(format!(
+                "vulkan coop_qmm_f16 fallback: dispatch grid ({}, {}) exceeds max_groups_x {}",
+                fb_groups[0], fb_groups[1], lim.max_groups_x
+            )));
+        }
+        d.launch_spirv(
+            "qmm_fused_f32_cond",
+            |_| wgsl_to_spirv(&super::wgsl::k_qmm_fused_f32(true)),
+            &[x, w, out, flag.buf()],
+            push_fb,
+            &[],
+            fb_groups,
+        )
+    }
+}
+
 /// Dequantize `elem_count` elements of blocks to f32.
 pub fn run_dequant(d: &VulkanDevice, dtype: crate::quantized::GgmlDType, w: Buf, out: Buf, elem_count: usize) -> Result<()> {
     use crate::quantized::GgmlDType::*;
