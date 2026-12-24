@@ -4,6 +4,7 @@
 //! All four C ABI entry points wrap their body in `std::panic::catch_unwind`
 //! so a Rust panic can never unwind across the FFI boundary.
 
+pub mod abi0;
 pub mod abi1;
 pub mod abi2;
 pub mod abi3;
