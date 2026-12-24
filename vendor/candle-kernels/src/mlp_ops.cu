@@ -27,11 +27,76 @@ extern "C" __global__ void mul_sigmoid_f32(
     }
 }
 
+template <typename T>
+__device__ __forceinline__ float kv_to_f32(T x);
+
+template <>
+__device__ __forceinline__ float kv_to_f32<float>(float x) {
+    return x;
+}
+
+template <>
+__device__ __forceinline__ float kv_to_f32<__half>(__half x) {
+    return __half2float(x);
+}
+
+template <typename T>
+__device__ __forceinline__ T f32_to_kv(float x);
+
+template <>
+__device__ __forceinline__ float f32_to_kv<float>(float x) {
+    return x;
+}
+
+template <>
+__device__ __forceinline__ __half f32_to_kv<__half>(float x) {
+    // Clamp to the finite F16 range while preserving NaN, matching CPU `encode_f16`.
+    if (x > 65504.0f) {
+        x = 65504.0f;
+    } else if (x < -65504.0f) {
+        x = -65504.0f;
+    }
+    return __float2half_rn(x);
+}
+
+template <typename T>
+__device__ __forceinline__ size_t kv_vec4_align_mask();
+
+template <>
+__device__ __forceinline__ size_t kv_vec4_align_mask<float>() {
+    return 15u;
+}
+
+template <>
+__device__ __forceinline__ size_t kv_vec4_align_mask<__half>() {
+    return 7u;
+}
+
+template <typename T>
+__device__ __forceinline__ float4 kv_load4(const T *row, size_t d4);
+
+template <>
+__device__ __forceinline__ float4 kv_load4<float>(const float *row, size_t d4) {
+    return ((const float4 *)row)[d4];
+}
+
+template <>
+__device__ __forceinline__ float4 kv_load4<__half>(const __half *row, size_t d4) {
+    const uint2 raw = ((const uint2 *)row)[d4];
+    __half2 h0, h1;
+    memcpy(&h0, &raw.x, sizeof(h0));
+    memcpy(&h1, &raw.y, sizeof(h1));
+    const float2 f0 = __half22float2(h0);
+    const float2 f1 = __half22float2(h1);
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+
+template <typename T>
 static __device__ __forceinline__ void kv_append_impl(
     const float * __restrict__ k_src,
     const float * __restrict__ v_src,
-    float * __restrict__ k_dst,
-    float * __restrict__ v_dst,
+    T * __restrict__ k_dst,
+    T * __restrict__ v_dst,
     size_t n_kv,
     size_t cap,
     size_t dst_row,
@@ -44,10 +109,10 @@ static __device__ __forceinline__ void kv_append_impl(
         const size_t h = idx / dmax;
         const size_t d = idx % dmax;
         if (d < dk) {
-            k_dst[(h * cap + dst_row) * dk + d] = k_src[h * dk + d];
+            k_dst[(h * cap + dst_row) * dk + d] = f32_to_kv<T>(k_src[h * dk + d]);
         }
         if (d < dv) {
-            v_dst[(h * cap + dst_row) * dv + d] = v_src[h * dv + d];
+            v_dst[(h * cap + dst_row) * dv + d] = f32_to_kv<T>(v_src[h * dv + d]);
         }
     }
 }
@@ -64,7 +129,7 @@ extern "C" __global__ void kv_append_f32(
     size_t dst_row,
     size_t dk,
     size_t dv) {
-    kv_append_impl(k_src, v_src, k_dst, v_dst, n_kv, cap, dst_row, dk, dv);
+    kv_append_impl<float>(k_src, v_src, k_dst, v_dst, n_kv, cap, dst_row, dk, dv);
 }
 
 // Device-position-indirect variant for CUDA Graph capture/replay.
@@ -78,7 +143,55 @@ extern "C" __global__ void kv_append_pos_f32(
     const unsigned int * __restrict__ pos_ptr,
     size_t dk,
     size_t dv) {
-    kv_append_impl(k_src, v_src, k_dst, v_dst, n_kv, cap, (size_t)(*pos_ptr), dk, dv);
+    kv_append_impl<float>(k_src, v_src, k_dst, v_dst, n_kv, cap, (size_t)(*pos_ptr), dk, dv);
+}
+
+// FP16 variants (convert F32 -> F16 in registers with ±65504 clamping).
+extern "C" __global__ void kv_append_f16(
+    const float * __restrict__ k_src,
+    const float * __restrict__ v_src,
+    __half * __restrict__ k_dst,
+    __half * __restrict__ v_dst,
+    size_t n_kv,
+    size_t cap,
+    size_t dst_row,
+    size_t dk,
+    size_t dv) {
+    kv_append_impl<__half>(k_src, v_src, k_dst, v_dst, n_kv, cap, dst_row, dk, dv);
+}
+
+extern "C" __global__ void kv_append_pos_f16(
+    const float * __restrict__ k_src,
+    const float * __restrict__ v_src,
+    __half * __restrict__ k_dst,
+    __half * __restrict__ v_dst,
+    size_t n_kv,
+    size_t cap,
+    const unsigned int * __restrict__ pos_ptr,
+    size_t dk,
+    size_t dv) {
+    kv_append_impl<__half>(k_src, v_src, k_dst, v_dst, n_kv, cap, (size_t)(*pos_ptr), dk, dv);
+}
+
+// Bulk prefill append for FP16 KV caches: converts `[heads, src_seq, d]` F32
+// rows directly into `[heads, dst_cap, d]` F16 at `dst_row` with ±65504 clamping.
+extern "C" __global__ void kv_append_bulk_f16(
+    const float * __restrict__ src,
+    __half * __restrict__ dst,
+    size_t heads,
+    size_t src_seq,
+    size_t dst_cap,
+    size_t dst_row,
+    size_t d) {
+    const size_t total = heads * src_seq * d;
+    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (size_t)blockDim.x * gridDim.x) {
+        const size_t j = idx % d;
+        const size_t row = idx / d;
+        const size_t t = row % src_seq;
+        const size_t h = row / src_seq;
+        dst[(h * dst_cap + dst_row + t) * d + j] = f32_to_kv<__half>(src[idx]);
+    }
 }
 
 // Device-position-indirect single-token RoPE (`[1, n_head, 1, hd]`) rotating
@@ -121,10 +234,11 @@ extern "C" __global__ void rope_single_pos_f32(
     }
 }
 
+template <typename T>
 static __device__ __forceinline__ void gqa_decode_split_impl(
     const float * __restrict__ q,
-    const float * __restrict__ k_cache,
-    const float * __restrict__ v_cache,
+    const T * __restrict__ k_cache,
+    const T * __restrict__ v_cache,
     float * __restrict__ out,
     float * __restrict__ partial_ml,
     float * __restrict__ partial_v,
@@ -161,11 +275,11 @@ static __device__ __forceinline__ void gqa_decode_split_impl(
 
     float m = -INFINITY;
     float l = 0.0f;
-    const float *k_base = k_cache + (kv_h * cap) * dk;
-    const float *v_base = v_cache + (kv_h * cap) * dv;
+    const T *k_base = k_cache + (kv_h * cap) * dk;
+    const T *v_base = v_cache + (kv_h * cap) * dv;
     const bool vec4 = ((dk & 3) == 0)
         && ((dv & 3) == 0)
-        && ((((uintptr_t)k_base | (uintptr_t)v_base) & 15u) == 0u);
+        && ((((uintptr_t)k_base | (uintptr_t)v_base) & kv_vec4_align_mask<T>()) == 0u);
 
     if (vec4) {
         const size_t dk4 = dk >> 2;
@@ -178,11 +292,11 @@ static __device__ __forceinline__ void gqa_decode_split_impl(
         }
 
         for (size_t t = t_start + (size_t)warp; t < t_end; t += 4) {
-            const float4 *k4 = (const float4 *)(k_base + t * dk);
+            const T *k_row = k_base + t * dk;
             float dot = 0.0f;
             for (size_t d4 = (size_t)lane; d4 < dk4; d4 += 32) {
                 const float4 qv = q4[d4];
-                const float4 kv = k4[d4];
+                const float4 kv = kv_load4<T>(k_row, d4);
                 dot = fmaf(qv.x, kv.x, dot);
                 dot = fmaf(qv.y, kv.y, dot);
                 dot = fmaf(qv.z, kv.z, dot);
@@ -199,12 +313,12 @@ static __device__ __forceinline__ void gqa_decode_split_impl(
             l = l * alpha + p;
             m = m_new;
 
-            const float4 *v4 = (const float4 *)(v_base + t * dv);
+            const T *v_row = v_base + t * dv;
             #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 const size_t d4 = (size_t)lane + (size_t)j * 32;
                 if (d4 < dv4) {
-                    const float4 vv = v4[d4];
+                    const float4 vv = kv_load4<T>(v_row, d4);
                     acc4[j].x = fmaf(p, vv.x, acc4[j].x * alpha);
                     acc4[j].y = fmaf(p, vv.y, acc4[j].y * alpha);
                     acc4[j].z = fmaf(p, vv.z, acc4[j].z * alpha);
@@ -229,10 +343,10 @@ static __device__ __forceinline__ void gqa_decode_split_impl(
         }
 
         for (size_t t = t_start + (size_t)warp; t < t_end; t += 4) {
-            const float *k_row = k_base + t * dk;
+            const T *k_row = k_base + t * dk;
             float dot = 0.0f;
             for (size_t d = (size_t)lane; d < dk; d += 32) {
-                dot = fmaf(q_sh[d], k_row[d], dot);
+                dot = fmaf(q_sh[d], kv_to_f32<T>(k_row[d]), dot);
             }
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
@@ -245,12 +359,12 @@ static __device__ __forceinline__ void gqa_decode_split_impl(
             l = l * alpha + p;
             m = m_new;
 
-            const float *v_row = v_base + t * dv;
+            const T *v_row = v_base + t * dv;
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const size_t d = (size_t)lane + (size_t)j * 32;
                 if (d < dv) {
-                    acc[j] = fmaf(p, v_row[d], acc[j] * alpha);
+                    acc[j] = fmaf(p, kv_to_f32<T>(v_row[d]), acc[j] * alpha);
                 }
             }
         }
@@ -338,7 +452,7 @@ extern "C" __global__ void gqa_decode_split_f32(
     size_t dv,
     size_t n_splits,
     float scale) {
-    gqa_decode_split_impl(
+    gqa_decode_split_impl<float>(
         q, k_cache, v_cache, out, partial_ml, partial_v,
         n_head, n_kv, seq_total, cap, dk, dv, n_splits, scale);
 }
@@ -359,7 +473,48 @@ extern "C" __global__ void gqa_decode_split_pos_f32(
     size_t dv,
     size_t n_splits,
     float scale) {
-    gqa_decode_split_impl(
+    gqa_decode_split_impl<float>(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, (size_t)(*pos_ptr) + 1, cap, dk, dv, n_splits, scale);
+}
+
+// FP16 KV cache variants (outputs and split partials remain F32).
+extern "C" __global__ void gqa_decode_split_f16(
+    const float * __restrict__ q,
+    const __half * __restrict__ k_cache,
+    const __half * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_total,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl<__half>(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, seq_total, cap, dk, dv, n_splits, scale);
+}
+
+extern "C" __global__ void gqa_decode_split_pos_f16(
+    const float * __restrict__ q,
+    const __half * __restrict__ k_cache,
+    const __half * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    const unsigned int * __restrict__ pos_ptr,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl<__half>(
         q, k_cache, v_cache, out, partial_ml, partial_v,
         n_head, n_kv, (size_t)(*pos_ptr) + 1, cap, dk, dv, n_splits, scale);
 }
