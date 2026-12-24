@@ -617,18 +617,17 @@ impl Abi1Program {
         let btsp_size = tile_align(header.td_size as u64)?;
         let btsp_len = usize::try_from(btsp_size)
             .map_err(|_| format!("bootstrap BO size {btsp_size} overflows usize"))?;
-
-        let mut bos = BoTable::new(transport);
-        for bdx in 0..TILE_COUNT {
-            if header.tiles[bdx] != 0 {
-                let sz = header.tile_size(bdx, tile_shift)?;
-                bos.chans[bdx] = Some(bos.alloc_bo(sz)?);
-            }
+        if header.tiles[0] == 0 {
+            return Err("ABI 1 channel 0 not allocated".to_string());
         }
-        bos.btsp_chan = Some(bos.alloc_bo(btsp_size)?);
 
-        // Read program payload directly into chans[0] and validate the exact
-        // mapped bytes before copying the bootstrap task descriptor.
+        // Allocate only chans[0] first so truncated or malformed task streams
+        // fail before zero-filling the tail or allocating auxiliary/bootstrap BOs.
+        let mut bos = BoTable::new(transport);
+        bos.chans[0] = Some(bos.alloc_bo(chan0_size)?);
+
+        // Read program payload directly into chans[0], validate the exact
+        // mapped bytes, and only then zero any short-file tail.
         let bind = {
             let chan0 = bos.chans[0]
                 .as_mut()
@@ -642,13 +641,21 @@ impl Abi1Program {
                     path
                 )
             })?;
+            let (bind, extent) = bind_channels_with_extents(&header, &chan0[..copy_len])?;
+            check_overrun(&header, &extent, tile_shift)?;
             if copy_len < prog_size {
                 chan0[copy_len..prog_size].fill(0);
             }
-            let (bind, extent) = bind_channels_with_extents(&header, &chan0[..copy_len])?;
-            check_overrun(&header, &extent, tile_shift)?;
             bind
         };
+
+        for bdx in 1..TILE_COUNT {
+            if header.tiles[bdx] != 0 {
+                let sz = header.tile_size(bdx, tile_shift)?;
+                bos.chans[bdx] = Some(bos.alloc_bo(sz)?);
+            }
+        }
+        bos.btsp_chan = Some(bos.alloc_bo(btsp_size)?);
 
         // Copy first task descriptor from chans[0] into bootstrap channel and patch FIFO NID.
         {
@@ -1486,5 +1493,21 @@ mod tests {
             assert!(Abi1Program::open_file(t, bad, TILE_SHIFT_DEFAULT).is_err());
             assert!(st.lock().unwrap().allocated.is_empty());
         }
+
+        // Multi-task artifact truncated after the first task descriptor must
+        // fail validation before allocating auxiliary/bootstrap BOs.
+        let (two_hdr, _, two_file) = synthetic_h13_container(256, 512, 2);
+        let cut_path = dir.join(format!("joshua-abi1-cut2-{pid}.anec"));
+        let _cut_guard = RemoveOnDrop(cut_path.clone());
+        std::fs::write(&cut_path, &two_file[..ANEC_HEADER_SIZE + two_hdr.td_size as usize])
+            .unwrap();
+        let st_cut = Arc::new(Mutex::new(MockState::default()));
+        let t_cut = Box::new(MockTransport {
+            state: Arc::clone(&st_cut),
+        });
+        assert!(Abi1Program::open_file(t_cut, &cut_path, TILE_SHIFT_DEFAULT).is_err());
+        let cut_guard = st_cut.lock().unwrap();
+        assert_eq!(cut_guard.allocated.len(), 1);
+        assert_eq!(cut_guard.freed, vec![1]);
     }
 }
