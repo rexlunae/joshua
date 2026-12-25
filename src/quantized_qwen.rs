@@ -6103,6 +6103,141 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     #[test]
+    fn cuda_graph_decode_q8_kv_matches_eager_across_kv_growth() -> Result<()> {
+        let Ok(dev) = Device::new_cuda_with_stream(0) else {
+            return Ok(());
+        };
+        unsafe { dev.as_cuda_device()?.disable_event_tracking() };
+        let (h, inter, vocab) = (8usize, 16usize, 12usize);
+        let mk_lin = |rows: usize, cols: usize, seed: f32| -> Result<Linear> {
+            let v: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as f32) * 0.173 + seed).sin() * 0.15)
+                .collect();
+            let t = Tensor::from_vec(v, (rows, cols), &Device::Cpu)?.to_device(&dev)?;
+            Ok(Linear {
+                w: Weight::Candle(QMatMul::Tensor(t)),
+                b: None,
+            })
+        };
+        let mk_layer = |idx: usize| -> Result<Layer> {
+            let s = idx as f32 * 1.7;
+            let attn = tiny_attention(&dev, idx == 0, idx == 1)?;
+            let norm = || rms_from_f32(&[1.0; 8], h, &dev);
+            let mlp = Mlp {
+                gate: Some(mk_lin(inter, h, 1.0 + s)?.w),
+                up: mk_lin(inter, h, 2.0 + s)?.w,
+                down: mk_lin(h, inter, 3.0 + s)?.w,
+                prefetch: None,
+            };
+            Ok(Layer {
+                mixer: Mixer::Attention(attn),
+                residual: Residual::PreNorm {
+                    attn_norm: norm()?,
+                    ffn_norm: norm()?,
+                },
+                ffn: FeedForward::Dense(mlp),
+            })
+        };
+        let tok_w = Tensor::randn(0f32, 0.2f32, (vocab, h), &Device::Cpu)?.to_device(&dev)?;
+        let out_lin = mk_lin(vocab, h, 5.0)?;
+        let layers = vec![mk_layer(0)?, mk_layer(1)?];
+        let mut weights = Weights {
+            arch: "qwen3",
+            tok_embeddings: TokenEmbedding::Dense(tok_w),
+            layers,
+            norm: HeadNorm::Rms(rms_from_f32(&[1.0; 8], h, &dev)?),
+            output: out_lin,
+            streams: 1,
+            device: dev.clone(),
+            residency: Arc::new(crate::residency::CpuResidency::new(Vec::new())),
+            n_expert: 0,
+            mtp: None,
+            engram_residency: crate::placement::EngramResidency::ResolveFromMmap,
+            mega: None,
+            cuda_graph: None,
+        };
+        for l in &mut weights.layers {
+            if let Mixer::Attention(a) = &mut l.mixer {
+                a.kv_type = crate::kv_compress::KvCacheType::Q8;
+            }
+        }
+        weights.cuda_graph = cuda_graph::CudaDecodeGraph::try_new(&weights);
+        assert!(weights.cuda_graph.is_some(), "expected CUDA graph to attach");
+
+        use crate::attention::SeqKvCache;
+        use crate::kv_compress::KvCacheType;
+        use crate::native_session::{LayerInput, LayerStack};
+        let prefill_x: Vec<f32> = (0..4 * h).map(|i| ((i as f32) * 0.23).cos() * 0.3).collect();
+        let xs_pre = Tensor::from_vec(prefill_x, (1, 4, h), &Device::Cpu)?.to_device(&dev)?;
+        let mask = crate::moe::causal_mask(4, 0, &dev)?;
+        let mut st_graph: Vec<LayerState> = (0..2).map(|_| LayerState::default()).collect();
+        let mut st_eager_q8: Vec<LayerState> = (0..2).map(|_| LayerState::default()).collect();
+        let mut st_eager_f32: Vec<LayerState> = (0..2).map(|_| LayerState::default()).collect();
+        let input_pre = LayerInput {
+            mask: Some(&mask),
+            offset: 0,
+            tokens: &[],
+            verify: false,
+            lora: None,
+        };
+        for l in 0..2 {
+            let dummy = Tensor::zeros((1, 1, 4, 4), DType::F32, &dev)?;
+            st_eager_f32[l].kv = Some(SeqKvCache::new_typed(&dummy, &dummy, KvCacheType::F32)?);
+            let _ = weights.layer(l, &mut st_graph, &xs_pre, &input_pre)?;
+            let _ = weights.layer(l, &mut st_eager_q8, &xs_pre, &input_pre)?;
+            let _ = weights.layer(l, &mut st_eager_f32, &xs_pre, &input_pre)?;
+        }
+        assert_eq!(st_graph[0].kv.as_ref().unwrap().cache_type(), KvCacheType::Q8);
+        assert_eq!(st_graph[0].kv.as_ref().unwrap().k().dtype(), DType::U8);
+        assert_eq!(st_eager_f32[0].kv.as_ref().unwrap().cache_type(), KvCacheType::F32);
+
+        // Run 20 single-token decode steps (positions 4..24), crossing `SeqKvCache::grow()`
+        // so both code and scale buffer pointers reallocate and trigger graph recapture.
+        for step in 0..20usize {
+            let offset = 4 + step;
+            let row: Vec<f32> = (0..h)
+                .map(|i| ((step * h + i) as f32 * 0.31).sin() * 0.4)
+                .collect();
+            let xs = Tensor::from_vec(row, (1, 1, h), &Device::Cpu)?.to_device(&dev)?;
+
+            let got = weights
+                .fused_decode(&mut st_graph, &xs, offset)?
+                .expect("CUDA graph Q8 KV decode returned None");
+
+            let mut xeq = xs.clone();
+            let mut xe32 = xs.clone();
+            let li = LayerInput {
+                mask: None,
+                offset,
+                tokens: &[],
+                verify: false,
+                lora: None,
+            };
+            for l in 0..2 {
+                xeq = weights.layer(l, &mut st_eager_q8, &xeq, &li)?.0;
+                xe32 = weights.layer(l, &mut st_eager_f32, &xe32, &li)?.0;
+            }
+            let want_q8 = weights.head(&xeq.squeeze(1)?)?;
+            let want_f32 = weights.head(&xe32.squeeze(1)?)?;
+            let diff_q8: f32 = (&got - &want_q8)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
+            let diff_f32: f32 = (&got - &want_f32)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
+            assert!(
+                diff_q8 < 1e-4,
+                "step {step} (offset={offset}): graph vs eager Q8 max_abs_diff={diff_q8}"
+            );
+            assert!(
+                diff_f32 < 2e-2,
+                "step {step} (offset={offset}): graph Q8 vs eager F32 max_abs_diff={diff_f32}"
+            );
+        }
+        assert_eq!(st_graph[0].kv.as_ref().unwrap().cache_type(), KvCacheType::Q8);
+        let replays = weights.cuda_graph.as_ref().unwrap().replays();
+        assert!(replays > 10, "expected >10 graph replays, got {replays}");
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
     fn cuda_graph_capture_does_not_interrupt_concurrent_prefill_and_readback() -> Result<()> {
         let Ok(dev) = Device::new_cuda_with_stream(0) else {
             return Ok(());

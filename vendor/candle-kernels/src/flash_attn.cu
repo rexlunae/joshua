@@ -3,12 +3,12 @@
 #include <stdint.h>
 
 // Tiled online-softmax FlashAttention-2 causal GQA prefill kernel (f32 Q/out,
-// f32 or f16 K/V cache).
+// f32, f16, or Q8 K/V cache).
 //
-// Shapes (b == 1, contiguous; Q and out are f32, K and V are both f32 or both f16):
+// Shapes (b == 1, contiguous; Q and out are f32, K and V are both f32, f16, or Q8):
 //   q:   [1, n_head, seq_len, dk]
-//   k:   [1, n_kv,   cap,     dk]   (reads rows 0..offset + seq_len)
-//   v:   [1, n_kv,   cap,     dv]   (reads rows 0..offset + seq_len)
+//   k:   [1, n_kv,   cap,     dk]   (reads rows 0..offset + seq_len; U8 codes + F32 scales for Q8)
+//   v:   [1, n_kv,   cap,     dv]   (reads rows 0..offset + seq_len; U8 codes + F32 scales for Q8)
 //   out: [1, seq_len, n_head * dv]
 //
 // Causal mask: query row `q_pos` attends to keys `0..=offset + q_pos`.
@@ -35,17 +35,177 @@
 
 static constexpr float FA_LOG2E = 1.44269504088896340736f;
 
-template <typename KV, int WARPS, int R_ROWS, int O_ELEMS, int BC>
-static __device__ __forceinline__ void flash_attn_prefill_impl(
+template <typename KV>
+struct KvDenseLoader {
+    const KV *k_base;
+    const KV *v_base;
+    bool k_vec4;
+    bool v_vec4;
+
+    __device__ __forceinline__ KvDenseLoader(
+        const KV *k,
+        const KV *v,
+        uint32_t kv,
+        size_t cap_sz,
+        size_t dk_sz,
+        size_t dv_sz,
+        uint32_t dk,
+        uint32_t dv) {
+        k_base = k + (size_t)kv * cap_sz * dk_sz;
+        v_base = v + (size_t)kv * cap_sz * dv_sz;
+        k_vec4 = ((dk & 3u) == 0u) && ((((uintptr_t)k_base) & kv_vec4_align_mask<KV>()) == 0u);
+        v_vec4 = ((dv & 3u) == 0u) && ((((uintptr_t)v_base) & kv_vec4_align_mask<KV>()) == 0u);
+    }
+
+    template <int WARPS, int SK_STRIDE>
+    __device__ __forceinline__ void load_k(
+        float *s_k, uint32_t kv_start, int tile_len, uint32_t dk, size_t dk_sz, int warp_id, int lane) const {
+        if (k_vec4) {
+            const uint32_t dk4 = dk >> 2;
+            for (int row = warp_id; row < tile_len; row += WARPS) {
+                const KV *kr = k_base + (size_t)(kv_start + (uint32_t)row) * dk_sz;
+                for (uint32_t d4 = (uint32_t)lane; d4 < dk4; d4 += 32u) {
+                    const float4 val = kv_load4<KV>(kr, d4);
+                    const uint32_t d = d4 << 2;
+                    s_k[(d + 0u) * (uint32_t)SK_STRIDE + (uint32_t)row] = val.x;
+                    s_k[(d + 1u) * (uint32_t)SK_STRIDE + (uint32_t)row] = val.y;
+                    s_k[(d + 2u) * (uint32_t)SK_STRIDE + (uint32_t)row] = val.z;
+                    s_k[(d + 3u) * (uint32_t)SK_STRIDE + (uint32_t)row] = val.w;
+                }
+            }
+        } else {
+            for (int row = warp_id; row < tile_len; row += WARPS) {
+                const KV *kr = k_base + (size_t)(kv_start + (uint32_t)row) * dk_sz;
+                for (uint32_t d = (uint32_t)lane; d < dk; d += 32u) {
+                    s_k[d * (uint32_t)SK_STRIDE + (uint32_t)row] = kv_to_f32<KV>(kr[d]);
+                }
+            }
+        }
+    }
+
+    template <int BLOCK_THREADS>
+    __device__ __forceinline__ void load_v(
+        float *s_v, uint32_t kv_start, int tile_len, uint32_t dv, size_t dv_sz, int tid, int /*warp_id*/, int /*lane*/) const {
+        if (v_vec4) {
+            const uint32_t dv4 = dv >> 2;
+            const uint32_t total4 = (uint32_t)tile_len * dv4;
+            const KV *v_src = v_base + (size_t)kv_start * dv_sz;
+            float4 *dst4 = reinterpret_cast<float4 *>(s_v);
+            for (uint32_t i = (uint32_t)tid; i < total4; i += (uint32_t)BLOCK_THREADS) {
+                dst4[i] = kv_load4<KV>(v_src, i);
+            }
+        } else {
+            const uint32_t total = (uint32_t)tile_len * dv;
+            const KV *v_src = v_base + (size_t)kv_start * dv_sz;
+            for (uint32_t i = (uint32_t)tid; i < total; i += (uint32_t)BLOCK_THREADS) {
+                s_v[i] = kv_to_f32<KV>(v_src[i]);
+            }
+        }
+    }
+};
+
+struct KvQ8Loader {
+    const uint8_t *k_base;
+    const float *ks_base;
+    const uint8_t *v_base;
+    const float *vs_base;
+    size_t k_nb;
+    size_t v_nb;
+    bool k_vec4;
+    bool v_vec4;
+
+    __device__ __forceinline__ KvQ8Loader(
+        const uint8_t *k_codes,
+        const float *k_scales,
+        const uint8_t *v_codes,
+        const float *v_scales,
+        size_t k_nb_in,
+        size_t v_nb_in,
+        uint32_t kv,
+        size_t cap_sz,
+        size_t dk_sz,
+        size_t dv_sz,
+        uint32_t dk,
+        uint32_t dv) {
+        k_nb = k_nb_in;
+        v_nb = v_nb_in;
+        k_base = k_codes + (size_t)kv * cap_sz * dk_sz;
+        ks_base = k_scales + (size_t)kv * cap_sz * k_nb;
+        v_base = v_codes + (size_t)kv * cap_sz * dv_sz;
+        vs_base = v_scales + (size_t)kv * cap_sz * v_nb;
+        k_vec4 = ((dk & 31u) == 0u) && (k_nb == (size_t)(dk >> 5)) && ((((uintptr_t)k_base) & 3u) == 0u);
+        v_vec4 = ((dv & 31u) == 0u) && (v_nb == (size_t)(dv >> 5)) && ((((uintptr_t)v_base) & 3u) == 0u);
+    }
+
+    template <int WARPS, int SK_STRIDE>
+    __device__ __forceinline__ void load_k(
+        float *s_k, uint32_t kv_start, int tile_len, uint32_t dk, size_t dk_sz, int warp_id, int lane) const {
+        if (k_vec4) {
+            const uint32_t dk4 = dk >> 2;
+            for (int row = warp_id; row < tile_len; row += WARPS) {
+                const size_t t = (size_t)(kv_start + (uint32_t)row);
+                const uint8_t *kr = k_base + t * dk_sz;
+                const float *ksr = ks_base + t * k_nb;
+                for (uint32_t d4 = (uint32_t)lane; d4 < dk4; d4 += 32u) {
+                    const float4 val = kv_load4_q8(kr, ksr, d4);
+                    const uint32_t d = d4 << 2;
+                    s_k[(d + 0u) * (uint32_t)SK_STRIDE + (uint32_t)row] = val.x;
+                    s_k[(d + 1u) * (uint32_t)SK_STRIDE + (uint32_t)row] = val.y;
+                    s_k[(d + 2u) * (uint32_t)SK_STRIDE + (uint32_t)row] = val.z;
+                    s_k[(d + 3u) * (uint32_t)SK_STRIDE + (uint32_t)row] = val.w;
+                }
+            }
+        } else {
+            for (int row = warp_id; row < tile_len; row += WARPS) {
+                const size_t t = (size_t)(kv_start + (uint32_t)row);
+                const uint8_t *kr = k_base + t * dk_sz;
+                const float *ksr = ks_base + t * k_nb;
+                for (uint32_t d = (uint32_t)lane; d < dk; d += 32u) {
+                    s_k[d * (uint32_t)SK_STRIDE + (uint32_t)row] = kv_load1_q8(kr, ksr, d, k_nb);
+                }
+            }
+        }
+    }
+
+    template <int BLOCK_THREADS>
+    __device__ __forceinline__ void load_v(
+        float *s_v, uint32_t kv_start, int tile_len, uint32_t dv, size_t dv_sz, int /*tid*/, int warp_id, int lane) const {
+        constexpr int WARPS = BLOCK_THREADS / 32;
+        if (v_vec4) {
+            const uint32_t dv4 = dv >> 2;
+            float4 *s_v4 = reinterpret_cast<float4 *>(s_v);
+            for (int row = warp_id; row < tile_len; row += WARPS) {
+                const size_t t = (size_t)(kv_start + (uint32_t)row);
+                const uint8_t *vr = v_base + t * dv_sz;
+                const float *vsr = vs_base + t * v_nb;
+                float4 *dst4 = s_v4 + (size_t)row * dv4;
+                for (uint32_t d4 = (uint32_t)lane; d4 < dv4; d4 += 32u) {
+                    dst4[d4] = kv_load4_q8(vr, vsr, d4);
+                }
+            }
+        } else {
+            for (int row = warp_id; row < tile_len; row += WARPS) {
+                const size_t t = (size_t)(kv_start + (uint32_t)row);
+                const uint8_t *vr = v_base + t * dv_sz;
+                const float *vsr = vs_base + t * v_nb;
+                float *dst = s_v + (size_t)row * dv;
+                for (uint32_t d = (uint32_t)lane; d < dv; d += 32u) {
+                    dst[d] = kv_load1_q8(vr, vsr, d, v_nb);
+                }
+            }
+        }
+    }
+};
+
+template <typename Loader, int WARPS, int R_ROWS, int O_ELEMS, int BC>
+static __device__ __forceinline__ void flash_attn_prefill_core(
     const float * __restrict__ q,
-    const KV * __restrict__ k,
-    const KV * __restrict__ v,
+    const Loader &loader,
     float * __restrict__ out,
     size_t n_head_sz,
     size_t n_kv_sz,
     size_t seq_len_sz,
     size_t offset_sz,
-    size_t cap_sz,
     size_t dk_sz,
     size_t dv_sz,
     float scale) {
@@ -77,8 +237,6 @@ static __device__ __forceinline__ void flash_attn_prefill_impl(
     const uint32_t block_idx_last = block_idx_last_raw < total_qr ? block_idx_last_raw : (total_qr - 1);
     const uint32_t block_max_k = offset + (block_idx_last / rep);
 
-    const KV *k_base = k + (size_t)kv * cap_sz * dk_sz;
-    const KV *v_base = v + (size_t)kv * cap_sz * dv_sz;
     const uint32_t sv_off = (dk * (uint32_t)SK_STRIDE + 3u) & ~3u;
     const uint32_t sq_off = sv_off + (uint32_t)BC * dv;
     float *s_k = smem;
@@ -86,8 +244,6 @@ static __device__ __forceinline__ void flash_attn_prefill_impl(
     float *s_q = smem + sq_off;
 
     const bool dk_vec4 = (dk & 3u) == 0u;
-    const bool k_vec4 = dk_vec4 && ((((uintptr_t)k_base) & kv_vec4_align_mask<KV>()) == 0u);
-    const bool v_vec4 = ((dv & 3u) == 0u) && ((((uintptr_t)v_base) & kv_vec4_align_mask<KV>()) == 0u);
     const float scale_log2 = scale * FA_LOG2E;
 
     // Warp-local query slot metadata (32-bit indices keep register pressure low).
@@ -137,46 +293,8 @@ static __device__ __forceinline__ void flash_attn_prefill_impl(
         const uint32_t rem = block_max_k + 1u - kv_start;
         const int tile_len = rem < (uint32_t)BC ? (int)rem : BC;
 
-        // Cooperatively load K[kv_start..kv_start+tile_len, 0..dk] transposed
-        // into s_k[d * SK_STRIDE + row]. Zero division; coalesced global loads.
-        if (k_vec4) {
-            const uint32_t dk4 = dk >> 2;
-            for (int row = warp_id; row < tile_len; row += WARPS) {
-                const KV *kr = k_base + (size_t)(kv_start + (uint32_t)row) * dk_sz;
-                for (uint32_t d4 = (uint32_t)lane; d4 < dk4; d4 += 32u) {
-                    const float4 val = kv_load4<KV>(kr, d4);
-                    const uint32_t d = d4 << 2;
-                    s_k[(d + 0u) * (uint32_t)SK_STRIDE + (uint32_t)row] = val.x;
-                    s_k[(d + 1u) * (uint32_t)SK_STRIDE + (uint32_t)row] = val.y;
-                    s_k[(d + 2u) * (uint32_t)SK_STRIDE + (uint32_t)row] = val.z;
-                    s_k[(d + 3u) * (uint32_t)SK_STRIDE + (uint32_t)row] = val.w;
-                }
-            }
-        } else {
-            for (int row = warp_id; row < tile_len; row += WARPS) {
-                const KV *kr = k_base + (size_t)(kv_start + (uint32_t)row) * dk_sz;
-                for (uint32_t d = (uint32_t)lane; d < dk; d += 32u) {
-                    s_k[d * (uint32_t)SK_STRIDE + (uint32_t)row] = kv_to_f32<KV>(kr[d]);
-                }
-            }
-        }
-
-        // Cooperatively load V[kv_start..kv_start+tile_len, 0..dv] row-major.
-        if (v_vec4) {
-            const uint32_t dv4 = dv >> 2;
-            const uint32_t total4 = (uint32_t)tile_len * dv4;
-            const KV *v_src = v_base + (size_t)kv_start * dv_sz;
-            float4 *dst4 = reinterpret_cast<float4 *>(s_v);
-            for (uint32_t i = (uint32_t)tid; i < total4; i += (uint32_t)BLOCK_THREADS) {
-                dst4[i] = kv_load4<KV>(v_src, i);
-            }
-        } else {
-            const uint32_t total = (uint32_t)tile_len * dv;
-            const KV *v_src = v_base + (size_t)kv_start * dv_sz;
-            for (uint32_t i = (uint32_t)tid; i < total; i += (uint32_t)BLOCK_THREADS) {
-                s_v[i] = kv_to_f32<KV>(v_src[i]);
-            }
-        }
+        loader.template load_k<WARPS, SK_STRIDE>(s_k, kv_start, tile_len, dk, dk_sz, warp_id, lane);
+        loader.template load_v<BLOCK_THREADS>(s_v, kv_start, tile_len, dv, dv_sz, tid, warp_id, lane);
 
         __syncthreads();
 
@@ -300,6 +418,51 @@ static __device__ __forceinline__ void flash_attn_prefill_impl(
     }
 }
 
+template <typename KV, int WARPS, int R_ROWS, int O_ELEMS, int BC>
+static __device__ __forceinline__ void flash_attn_prefill_impl(
+    const float * __restrict__ q,
+    const KV * __restrict__ k,
+    const KV * __restrict__ v,
+    float * __restrict__ out,
+    size_t n_head_sz,
+    size_t n_kv_sz,
+    size_t seq_len_sz,
+    size_t offset_sz,
+    size_t cap_sz,
+    size_t dk_sz,
+    size_t dv_sz,
+    float scale) {
+    KvDenseLoader<KV> loader(
+        k, v, (uint32_t)blockIdx.y, cap_sz, dk_sz, dv_sz, (uint32_t)dk_sz, (uint32_t)dv_sz);
+    flash_attn_prefill_core<KvDenseLoader<KV>, WARPS, R_ROWS, O_ELEMS, BC>(
+        q, loader, out, n_head_sz, n_kv_sz, seq_len_sz, offset_sz, dk_sz, dv_sz, scale);
+}
+
+template <int WARPS, int R_ROWS, int O_ELEMS, int BC>
+static __device__ __forceinline__ void flash_attn_prefill_q8_impl(
+    const float * __restrict__ q,
+    const uint8_t * __restrict__ k_codes,
+    const float * __restrict__ k_scales,
+    const uint8_t * __restrict__ v_codes,
+    const float * __restrict__ v_scales,
+    float * __restrict__ out,
+    size_t n_head_sz,
+    size_t n_kv_sz,
+    size_t seq_len_sz,
+    size_t offset_sz,
+    size_t cap_sz,
+    size_t dk_sz,
+    size_t dv_sz,
+    size_t k_nb,
+    size_t v_nb,
+    float scale) {
+    KvQ8Loader loader(
+        k_codes, k_scales, v_codes, v_scales, k_nb, v_nb,
+        (uint32_t)blockIdx.y, cap_sz, dk_sz, dv_sz, (uint32_t)dk_sz, (uint32_t)dv_sz);
+    flash_attn_prefill_core<KvQ8Loader, WARPS, R_ROWS, O_ELEMS, BC>(
+        q, loader, out, n_head_sz, n_kv_sz, seq_len_sz, offset_sz, dk_sz, dv_sz, scale);
+}
+
 extern "C" __global__ void flash_attn_prefill_f32_d64(
     const float * __restrict__ q,
     const float * __restrict__ k,
@@ -400,4 +563,70 @@ extern "C" __global__ void flash_attn_prefill_f16_d256(
     float scale) {
     flash_attn_prefill_impl<__half, 4, 2, 8, 16>(
         q, k, v, out, n_head, n_kv, seq_len, offset, cap, dk, dv, scale);
+}
+
+extern "C" __global__ void flash_attn_prefill_q8_d64(
+    const float * __restrict__ q,
+    const uint8_t * __restrict__ k_codes,
+    const float * __restrict__ k_scales,
+    const uint8_t * __restrict__ v_codes,
+    const float * __restrict__ v_scales,
+    float * __restrict__ out,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_len,
+    size_t offset,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t k_nb,
+    size_t v_nb,
+    float scale) {
+    flash_attn_prefill_q8_impl<4, 4, 2, 32>(
+        q, k_codes, k_scales, v_codes, v_scales, out,
+        n_head, n_kv, seq_len, offset, cap, dk, dv, k_nb, v_nb, scale);
+}
+
+extern "C" __global__ void flash_attn_prefill_q8_d128(
+    const float * __restrict__ q,
+    const uint8_t * __restrict__ k_codes,
+    const float * __restrict__ k_scales,
+    const uint8_t * __restrict__ v_codes,
+    const float * __restrict__ v_scales,
+    float * __restrict__ out,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_len,
+    size_t offset,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t k_nb,
+    size_t v_nb,
+    float scale) {
+    flash_attn_prefill_q8_impl<4, 4, 4, 32>(
+        q, k_codes, k_scales, v_codes, v_scales, out,
+        n_head, n_kv, seq_len, offset, cap, dk, dv, k_nb, v_nb, scale);
+}
+
+extern "C" __global__ void flash_attn_prefill_q8_d256(
+    const float * __restrict__ q,
+    const uint8_t * __restrict__ k_codes,
+    const float * __restrict__ k_scales,
+    const uint8_t * __restrict__ v_codes,
+    const float * __restrict__ v_scales,
+    float * __restrict__ out,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_len,
+    size_t offset,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t k_nb,
+    size_t v_nb,
+    float scale) {
+    flash_attn_prefill_q8_impl<4, 2, 8, 16>(
+        q, k_codes, k_scales, v_codes, v_scales, out,
+        n_head, n_kv, seq_len, offset, cap, dk, dv, k_nb, v_nb, scale);
 }

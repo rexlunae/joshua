@@ -32,6 +32,7 @@ use super::{
     per_head_norm, FeedForward, HeadNorm, LayerState, Mixer, Residual, Weight, Weights,
 };
 use crate::attention::cached_attention_cuda_decode_pos;
+use crate::kv_compress::KvCacheType;
 use crate::native_session::LayerStack;
 
 const MAX_SPLITS: usize = 32;
@@ -51,9 +52,18 @@ fn linear_dims(w: &Weight) -> Option<(usize, usize)> {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+struct KvKey {
+    k_ptr: u64,
+    v_ptr: u64,
+    k_scale_ptr: u64,
+    v_scale_ptr: u64,
+    cap: usize,
+    ty: KvCacheType,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct GraphKey {
-    /// `(k_ptr, v_ptr, cap, is_f16)` per layer.
-    kv: Vec<(u64, u64, usize, bool)>,
+    kv: Vec<KvKey>,
     n_splits: usize,
 }
 
@@ -167,8 +177,10 @@ impl CudaDecodeGraph {
             "rope_single_pos_f32",
             "kv_append_pos_f32",
             "kv_append_pos_f16",
+            "kv_append_pos_q8",
             "gqa_decode_split_pos_f32",
             "gqa_decode_split_pos_f16",
+            "gqa_decode_split_pos_q8",
             "gqa_decode_reduce_f32",
         ] {
             if dev.get_or_load_func(name, mlp_ops).is_err() {
@@ -235,11 +247,31 @@ impl CudaDecodeGraph {
             match &s.kv {
                 Some(c)
                     if c.len() == offset
-                        && ((c.k().dtype() == DType::F32 && c.v().dtype() == DType::F32)
-                            || (c.k().dtype() == DType::F16 && c.v().dtype() == DType::F16))
                         && c.k().is_contiguous()
                         && c.v().is_contiguous()
-                        && c.k().device().is_cuda() => {}
+                        && c.k().device().is_cuda()
+                        && match c.cache_type() {
+                            KvCacheType::F32 => {
+                                c.k().dtype() == DType::F32 && c.v().dtype() == DType::F32
+                            }
+                            KvCacheType::F16 => {
+                                c.k().dtype() == DType::F16 && c.v().dtype() == DType::F16
+                            }
+                            KvCacheType::Q8 => {
+                                c.k().dtype() == DType::U8
+                                    && c.v().dtype() == DType::U8
+                                    && c.k_scale().is_some_and(|t| {
+                                        t.dtype() == DType::F32
+                                            && t.is_contiguous()
+                                            && t.device().is_cuda()
+                                    })
+                                    && c.v_scale().is_some_and(|t| {
+                                        t.dtype() == DType::F32
+                                            && t.is_contiguous()
+                                            && t.device().is_cuda()
+                                    })
+                            }
+                        } => {}
                 _ => return Ok(None),
             }
         }
@@ -253,7 +285,22 @@ impl CudaDecodeGraph {
             let cap = c.k().dim(2)?;
             let k_ptr = kv_ptr(c.k(), &main_stream)?;
             let v_ptr = kv_ptr(c.v(), &main_stream)?;
-            kv_sig.push((k_ptr, v_ptr, cap, c.k().dtype() == DType::F16));
+            let (k_scale_ptr, v_scale_ptr) = if c.cache_type() == KvCacheType::Q8 {
+                (
+                    kv_ptr(c.k_scale().expect("checked above"), &main_stream)?,
+                    kv_ptr(c.v_scale().expect("checked above"), &main_stream)?,
+                )
+            } else {
+                (0, 0)
+            };
+            kv_sig.push(KvKey {
+                k_ptr,
+                v_ptr,
+                k_scale_ptr,
+                v_scale_ptr,
+                cap,
+                ty: c.cache_type(),
+            });
         }
 
         let n_splits = if offset + 1 <= 128 {
@@ -421,10 +468,15 @@ impl CudaDecodeGraph {
             let k = a.rope.apply_leading_cuda_pos(&k, &st.pos_dev)?;
             let kv = state.kv.as_mut().expect("checked above");
             kv.append_single_row_cuda_pos(&k, &v, &st.pos_dev)?;
+            let kv_scales = match (kv.k_scale(), kv.v_scale()) {
+                (Some(ks), Some(vs)) if kv.cache_type() == KvCacheType::Q8 => Some((ks, vs)),
+                _ => None,
+            };
             let mut ctx_out = cached_attention_cuda_decode_pos(
                 &q,
                 kv.k(),
                 kv.v(),
+                kv_scales,
                 a.n_head,
                 a.n_kv_head,
                 &st.pos_dev,
@@ -458,6 +510,7 @@ fn kv_ptr(t: &Tensor, stream: &CudaStream) -> Result<u64> {
     Ok(match t.dtype() {
         DType::F32 => s.as_cuda_slice::<f32>()?.device_ptr(stream).0,
         DType::F16 => s.as_cuda_slice::<half::f16>()?.device_ptr(stream).0,
+        DType::U8 => s.as_cuda_slice::<u8>()?.device_ptr(stream).0,
         dt => candle_core::bail!("unsupported KV cache dtype for CUDA graph: {dt:?}"),
     })
 }
