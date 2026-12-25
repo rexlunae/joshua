@@ -1447,6 +1447,7 @@ const FLASH_ATTN_TC_MIN_SEQ: usize = 128;
 #[cfg(feature = "cuda")]
 fn cuda_device_supports_flash_attn_tc(dev: &candle_core::CudaDevice) -> bool {
     use candle_core::cuda_backend::cudarc::driver::sys::CUdevice_attribute;
+    use candle_core::cuda_backend::kernels;
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
@@ -1460,9 +1461,18 @@ fn cuda_device_supports_flash_attn_tc(dev: &candle_core::CudaDevice) -> bool {
             return supported;
         }
     }
-    let supported = ctx
-        .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
-        .is_ok_and(|major| major >= 8);
+    let ptx = kernels::FLASH_ATTN_TC.ptx();
+    let ptx_has_kernels = ptx.contains("flash_attn_tc_prefill_f32_d64")
+        && ptx.contains("flash_attn_tc_prefill_f32_d128")
+        && ptx.contains("flash_attn_tc_prefill_f16_d64")
+        && ptx.contains("flash_attn_tc_prefill_f16_d128");
+    let supported = ptx_has_kernels
+        && ctx
+            .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .is_ok_and(|major| major >= 8)
+        && dev
+            .get_or_load_func("flash_attn_tc_prefill_f32_d64", &kernels::FLASH_ATTN_TC)
+            .is_ok();
     if let Ok(mut guard) = cache.lock() {
         guard.insert(ordinal, supported);
     }
@@ -1614,13 +1624,15 @@ fn cached_attention_cuda_flash_prefill(
     dv: usize,
     scale: f32,
 ) -> Result<Tensor> {
-    if should_use_cuda_flash_attn_tc(q.device().as_cuda_device()?, seq_len, dk, dv) {
+    if kv_scales.is_none()
+        && should_use_cuda_flash_attn_tc(q.device().as_cuda_device()?, seq_len, dk, dv)
+    {
         return cached_attention_cuda_flash_tc_prefill(
             q, k_buf, v_buf, n_head, n_kv, seq_len, offset, dk, scale,
         );
     }
     cached_attention_cuda_flash_scalar_prefill(
-        q, k_buf, v_buf, n_head, n_kv, seq_len, offset, dk, dv, scale,
+        q, k_buf, v_buf, kv_scales, n_head, n_kv, seq_len, offset, dk, dv, scale,
     )
 }
 
@@ -1630,6 +1642,7 @@ fn cached_attention_cuda_flash_scalar_prefill(
     q: &Tensor,
     k_buf: &Tensor,
     v_buf: &Tensor,
+    kv_scales: Option<(&Tensor, &Tensor)>,
     n_head: usize,
     n_kv: usize,
     seq_len: usize,
@@ -4411,6 +4424,7 @@ mod tests {
                             &q_gpu,
                             &k_gpu,
                             &v_gpu,
+                            None,
                             n_head,
                             n_kv,
                             seq_len,
@@ -4642,6 +4656,7 @@ mod tests {
                             &q_gpu,
                             &k_f16_gpu,
                             &v_f16_gpu,
+                            None,
                             n_head,
                             n_kv,
                             seq_len,
@@ -5635,11 +5650,11 @@ mod tests {
             let k_gpu = make((1, n_kv, seq_total, dk), 1.7)?.to_device(&dev)?;
             let v_gpu = make((1, n_kv, seq_total, dv), 2.5)?.to_device(&dev)?;
             let got = cached_attention_cuda_flash_prefill(
-                &q_gpu, &k_gpu, &v_gpu, n_head, n_kv, seq_len, offset, dk, dv, scale as f32,
+                &q_gpu, &k_gpu, &v_gpu, None, n_head, n_kv, seq_len, offset, dk, dv, scale as f32,
             )?
             .to_device(&cpu)?;
             let want_scalar = cached_attention_cuda_flash_scalar_prefill(
-                &q_gpu, &k_gpu, &v_gpu, n_head, n_kv, seq_len, offset, dk, dv, scale as f32,
+                &q_gpu, &k_gpu, &v_gpu, None, n_head, n_kv, seq_len, offset, dk, dv, scale as f32,
             )?
             .to_device(&cpu)?;
             assert_eq!(
@@ -5762,14 +5777,14 @@ mod tests {
 
                 for _ in 0..warmups {
                     let _ = cached_attention_cuda_flash_scalar_prefill(
-                        &q, &cache.k, &cache.v, n_head, n_kv, seq_len, offset, d, d, scale as f32,
+                        &q, &cache.k, &cache.v, None, n_head, n_kv, seq_len, offset, d, d, scale as f32,
                     )?;
                 }
                 cu_dev.synchronize()?;
                 let t1 = std::time::Instant::now();
                 for _ in 0..iters {
                     let _ = cached_attention_cuda_flash_scalar_prefill(
-                        &q, &cache.k, &cache.v, n_head, n_kv, seq_len, offset, d, d, scale as f32,
+                        &q, &cache.k, &cache.v, None, n_head, n_kv, seq_len, offset, d, d, scale as f32,
                     )?;
                 }
                 cu_dev.synchronize()?;

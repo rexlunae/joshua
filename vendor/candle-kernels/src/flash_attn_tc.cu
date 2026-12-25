@@ -143,8 +143,6 @@ static __device__ __forceinline__ void mma_m16n8k16_f32_f16(
           "r"(b0), "r"(b1));
 }
 
-#endif // __CUDA_ARCH__ >= 800
-
 template <typename KV, int D, int WARPS, int BC>
 static __device__ __forceinline__ void flash_attn_tc_prefill_impl(
     const float * __restrict__ q,
@@ -157,7 +155,6 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_impl(
     size_t offset_sz,
     size_t cap_sz,
     float scale) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(D == 64 || D == 128, "D must be 64 or 128");
     static_assert(BC % 16 == 0, "BC must be a multiple of 16");
 
@@ -516,18 +513,6 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_impl(
                 make_float2(o[dt][2] * inv_l1, o[dt][3] * inv_l1);
         }
     }
-#else
-    (void)q;
-    (void)k;
-    (void)v;
-    (void)out;
-    (void)n_head_sz;
-    (void)n_kv_sz;
-    (void)seq_len_sz;
-    (void)offset_sz;
-    (void)cap_sz;
-    (void)scale;
-#endif
 }
 
 extern "C" __global__ __launch_bounds__(128, 4) void flash_attn_tc_prefill_f32_d64(
@@ -589,3 +574,5 @@ extern "C" __global__ __launch_bounds__(128, 3) void flash_attn_tc_prefill_f16_d
     flash_attn_tc_prefill_impl<__half, 128, 4, 64>(
         q, k, v, out, n_head, n_kv, seq_len, offset, cap, scale);
 }
+
+#endif // __CUDA_ARCH__ >= 800
