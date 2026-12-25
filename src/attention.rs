@@ -1042,10 +1042,16 @@ fn launch_gqa_decode_split_q8(
     use candle_core::CudaStorage;
 
     let cap = k_buf.dim(2)?;
+    let v_cap = v_buf.dim(2)?;
+    if v_cap != cap {
+        bail!(
+            "Q8 KV cache capacity mismatch: k_cap={cap}, v_cap={v_cap}"
+        );
+    }
     let k_nb = q8_blocks(dk);
     let v_nb = q8_blocks(dv);
     if k_scale.dims() != [k_buf.dim(0)?, n_kv, cap, k_nb]
-        || v_scale.dims() != [v_buf.dim(0)?, n_kv, v_buf.dim(2)?, v_nb]
+        || v_scale.dims() != [v_buf.dim(0)?, n_kv, v_cap, v_nb]
     {
         bail!(
             "Q8 KV scale shape mismatch: k_scale={:?}, v_scale={:?}",
@@ -4228,12 +4234,15 @@ mod tests {
         kv_cpu.as_mut().unwrap().append(&k_bulk_cpu, &v_bulk_cpu)?;
         kv_cuda.as_mut().unwrap().append(&k_bulk_cpu.to_device(&dev)?, &v_bulk_cpu.to_device(&dev)?)?;
 
-        // Single-row append (`kv_append_q8`) with normal + zero block.
+        // Single-row append (`kv_append_q8`) with normal + zero block + all-NaN block.
         let mut k_one_vec = vec![0f32; b * n_kv * dk];
         for j in 0..32 {
             k_one_vec[j] = ((j as f32) * 0.19).cos() * 4.0;
         }
-        // Leave head 1 and head 0 block 1 as all zeros.
+        // Leave head 0 block 1 as all zeros; fill head 1 block 0 with all NaNs.
+        for j in 0..32 {
+            k_one_vec[dk + j] = f32::NAN;
+        }
         let k_one_cpu = Tensor::from_vec(k_one_vec, (b, n_kv, 1, dk), &cpu)?;
         let v_one_cpu = Tensor::from_vec(
             (0..b * n_kv * dv).map(|i| (i as f32) * 0.5 - 3.0).collect(),
@@ -4254,6 +4263,9 @@ mod tests {
         let ck_sc = ck.k_scale().unwrap().narrow(2, 0, 3)?.flatten_all()?.to_vec1::<f32>()?;
         let gk_sc = gk.k_scale().unwrap().narrow(2, 0, 3)?.to_device(&cpu)?.flatten_all()?.to_vec1::<f32>()?;
         assert_eq!(gk_sc, ck_sc, "CUDA vs CPU Q8 K scales differ");
+        // Verify all-NaN block on head 1 row 2 encoded to scale 0.0 and codes 0.
+        assert_eq!(gk_sc[(3 + 2) * 2], 0.0, "all-NaN block must have scale 0.0");
+        assert!(gk_codes[(3 + 2) * dk..(3 + 2) * dk + 32].iter().all(|&x| x == 0));
         for (i, (&g, &c)) in gk_codes.iter().zip(&ck_codes).enumerate() {
             assert!(
                 (g as i8 - c as i8).abs() <= 1,

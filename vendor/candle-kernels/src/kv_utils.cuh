@@ -98,7 +98,7 @@ __device__ __forceinline__ void kv_encode_q8_block(
     int lane) {
     if (block_len == 32u) {
         const float x = src_blk[lane];
-        float amax = fabsf(x);
+        float amax = fmaxf(0.0f, fabsf(x));
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
