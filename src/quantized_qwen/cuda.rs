@@ -186,18 +186,6 @@ const ROUTED_Q8_1_ROWS_PER_WARP: usize = 4;
 const ROUTED_Q8_1_WARPS_PER_BLOCK: usize = 4;
 const ROUTED_Q8_1_ROWS_PER_BLOCK: usize = ROUTED_Q8_1_ROWS_PER_WARP * ROUTED_Q8_1_WARPS_PER_BLOCK;
 
-fn is_routed_dtype(dt: GgmlDType) -> bool {
-    matches!(
-        dt,
-        GgmlDType::Q4K
-            | GgmlDType::Q5K
-            | GgmlDType::Q6K
-            | GgmlDType::Q2K
-            | GgmlDType::Q3K
-            | GgmlDType::Q8_0
-    )
-}
-
 fn routed_q8_1_kernel(dt: GgmlDType) -> Option<&'static str> {
     match dt {
         GgmlDType::Q4K => Some("routed_q4k_q8_1"),
@@ -404,7 +392,8 @@ impl GateUpCache {
                     };
                     let dims = q.shape().dims2().ok()?;
                     let dt = q.dtype();
-                    if !is_routed_dtype(dt)
+                    if !crate::moe::device_decodable(q)
+                        || !super::is_routed_cuda_dtype(dt)
                         || *layer_gu_dtype.get_or_insert(dt) != dt
                         || !q.device().is_cpu()
                         || dims.0 == 0
@@ -424,7 +413,8 @@ impl GateUpCache {
                     let (rows, hidden) = pair[0].shape().dims2().ok()?;
                     let dt = q.dtype();
                     if !q.device().is_cpu()
-                        || !is_routed_dtype(dt)
+                        || !crate::moe::device_decodable(q)
+                        || !super::is_routed_cuda_dtype(dt)
                         || *layer_down_dtype.get_or_insert(dt) != dt
                         || !rows.is_multiple_of(256)
                         || q.shape().dims2().ok()? != (hidden, rows)

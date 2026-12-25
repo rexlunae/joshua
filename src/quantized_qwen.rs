@@ -3450,8 +3450,23 @@ fn supports_whole_expert_cache_on(header: &crate::gguf_ext::GgufHeader, is_metal
     })
 }
 
-pub(crate) fn supports_gate_up_cache(header: &crate::gguf_ext::GgufHeader) -> bool {
+/// Quantized formats supported by the CUDA routed MoE `Q8_1` `dp4a` kernels
+/// (`vendor/candle-kernels/src/quantized.cu`). Shared between header-level
+/// auto-placement planning and runtime `GateUpCache::new`.
+pub(super) fn is_routed_cuda_dtype(dt: candle_core::quantized::GgmlDType) -> bool {
     use candle_core::quantized::GgmlDType;
+    matches!(
+        dt,
+        GgmlDType::Q4K
+            | GgmlDType::Q5K
+            | GgmlDType::Q6K
+            | GgmlDType::Q2K
+            | GgmlDType::Q3K
+            | GgmlDType::Q8_0
+    )
+}
+
+pub(crate) fn supports_gate_up_cache(header: &crate::gguf_ext::GgufHeader) -> bool {
     let meta = Meta::new(&header.metadata, "qwen4exp");
     let routes = meta.u32_or("expert_used_count", 0) as usize;
     (2..=MAX_CACHED_ROUTES).contains(&routes)
@@ -3461,11 +3476,7 @@ pub(crate) fn supports_gate_up_cache(header: &crate::gguf_ext::GgufHeader) -> bo
             if !crate::moe::is_routed_expert(name) {
                 return true;
             }
-            match crate::gguf_ext::ggml_dtype_from_id(tensor.dtype) {
-                Some(GgmlDType::Q4K) => true,
-                Some(GgmlDType::Q6K) => name.contains(".ffn_down_exps"),
-                _ => false,
-            }
+            crate::gguf_ext::ggml_dtype_from_id(tensor.dtype).is_some_and(is_routed_cuda_dtype)
         })
 }
 
@@ -4962,6 +4973,96 @@ mod tests {
         check_cuda_cache(GgmlDType::Q8_0, true, 512, 256)?;
         check_cuda_cache(GgmlDType::Q2K, true, 512, 256)?;
         check_cuda_cache(GgmlDType::Q3K, true, 512, 256)
+    }
+
+    #[test]
+    fn supports_gate_up_cache_accepts_q8_0_routed_header() {
+        use std::collections::HashMap;
+        use candle_core::quantized::gguf_file::Value;
+        use crate::gguf_ext::{GgufHeader, RawTensorInfo};
+        assert!(is_routed_cuda_dtype(GgmlDType::Q8_0));
+        assert!(is_routed_cuda_dtype(GgmlDType::Q5K));
+        assert!(is_routed_cuda_dtype(GgmlDType::Q2K));
+        assert!(is_routed_cuda_dtype(GgmlDType::Q3K));
+        assert!(!is_routed_cuda_dtype(GgmlDType::Q4_0));
+
+        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512
+            || crate::simd::pool_threads() <= 1
+        {
+            return;
+        }
+        let make_header = |dtype_id: u32| {
+            let mut metadata = HashMap::new();
+            metadata.insert("qwen4exp.expert_used_count".to_string(), Value::U32(8));
+            let mut tensors = HashMap::new();
+            for suffix in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                tensors.insert(
+                    format!("blk.0.{suffix}"),
+                    RawTensorInfo {
+                        dims: vec![4, 512, 256],
+                        dtype: dtype_id,
+                        offset: 0,
+                    },
+                );
+            }
+            GgufHeader {
+                version: 3,
+                metadata,
+                tensors,
+                tensor_data_offset: 0,
+            }
+        };
+        // GGML type id 8 = Q8_0 (supported), 2 = Q4_0 (unsupported).
+        assert!(supports_gate_up_cache(&make_header(8)));
+        assert!(!supports_gate_up_cache(&make_header(2)));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_gate_up_cache_rejects_raw_down_for_full_but_keeps_gu_only() -> Result<()> {
+        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
+            return Ok(());
+        }
+        let dev = Device::new_cuda(0)?;
+        let (rows, hidden) = (256usize, 256usize);
+        let q4k = |shape: (usize, usize)| -> Result<Weight> {
+            let t = Tensor::zeros(shape, DType::F32, &Device::Cpu)?;
+            Ok(Weight::Candle(QMatMul::from_qtensor(QTensor::quantize(&t, GgmlDType::Q4K)?)?))
+        };
+        let raw_down = || -> Result<Weight> {
+            let q = crate::mmap_tensor::owned_qtensor_raw::<crate::mxfp4::BlockMxfp4>(
+                &vec![0u8; hidden * 8 * 17],
+                (hidden, rows).into(),
+            )?;
+            assert_eq!(q.dtype(), GgmlDType::Q2K, "MXFP4 reports placeholder Q2_K dtype");
+            assert!(!crate::moe::device_decodable(&q));
+            Ok(Weight::Candle(QMatMul::from_qtensor(q)?))
+        };
+        let mut moe = tiny_moe(&Device::Cpu, true)?;
+        moe.parallel_decode = true;
+        moe.n_expert_used = 2;
+        for expert in &mut moe.experts {
+            expert.gate = Some(q4k((rows, hidden))?);
+            expert.up = q4k((rows, hidden))?;
+            expert.down = raw_down()?;
+            expert.prefetch = None;
+        }
+        let norm = || rms_from_f32(&[1.0; 8], 8, &Device::Cpu);
+        let layers = [Layer {
+            mixer: Mixer::Attention(tiny_attention(&Device::Cpu, false, false)?),
+            residual: Residual::PreNorm { attn_norm: norm()?, ffn_norm: norm()? },
+            ffn: FeedForward::Moe(moe),
+        }];
+        let budget = 64u64 << 20;
+        assert!(
+            cuda::GateUpCache::new(&layers, &dev, budget, true).is_none(),
+            "raw MXFP4 down tensor (placeholder Q2_K dtype) must reject full slots"
+        );
+        assert!(
+            cuda::GateUpCache::new(&layers, &dev, budget, false).is_some(),
+            "eligible Q4_K gate/up slots must remain usable when only down is raw"
+        );
+        Ok(())
     }
 
     #[cfg(feature = "cuda")]
