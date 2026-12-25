@@ -16,11 +16,13 @@
 //! the device ([`QVulkanStorage`]) and are dequantized inside the matmul.
 #![allow(clippy::missing_safety_doc)]
 
+pub mod argmax;
 pub mod coop_mat;
 pub mod glsl;
 pub mod kernels;
 pub mod sdpa;
 pub mod wgsl;
+pub use argmax::VulkanArgmaxScratch;
 pub use kernels::{barrier_count, fallback_count, native_enabled, native_exec_count, strict_barriers};
 pub use sdpa::{sdpa_enabled, VulkanSplitScratch};
 
@@ -826,6 +828,48 @@ impl VulkanDevice {
             self, q, q_off, k_buf, k_off, v_buf, v_off, batch, n_head, n_kv, seq_len, past, cap,
             dk, dv, scale, causal,
         )
+    }
+
+    /// Fused F32 → F16 KV cache append with NaN-preserving clamp to `±65504`
+    /// (requires even `dim` and even `dst_off`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_append_f16(
+        &self,
+        src: &VulkanStorage,
+        src_off: usize,
+        dst: &VulkanStorage,
+        dst_off: usize,
+        heads: usize,
+        src_seq: usize,
+        dst_cap: usize,
+        dst_row: usize,
+        dim: usize,
+    ) -> Result<()> {
+        kernels::run_kv_append_f16(
+            self, src, src_off, dst, dst_off, heads, src_seq, dst_cap, dst_row, dim,
+        )
+    }
+
+    /// Contiguous F32 → F16 cast with NaN-preserving clamp to `±65504`.
+    pub fn cast_f32_to_f16_clamped(
+        &self,
+        src: &VulkanStorage,
+        src_off: usize,
+        n: usize,
+    ) -> Result<VulkanStorage> {
+        kernels::run_cast_f32_to_f16_clamped(self, src, src_off, n)
+    }
+
+    /// On-device two-stage F32 `argmax` over `src[src_off..src_off + n]` (4-byte D2H).
+    pub fn argmax_f32(
+        &self,
+        src: &VulkanStorage,
+        src_off: usize,
+        n: usize,
+        reject_non_finite: bool,
+        scratch: &mut Option<VulkanArgmaxScratch>,
+    ) -> Result<Option<u32>> {
+        kernels::run_argmax_f32(self, src, src_off, n, reject_non_finite, scratch)
     }
 
     pub(crate) fn ash(&self) -> &ash::Device {

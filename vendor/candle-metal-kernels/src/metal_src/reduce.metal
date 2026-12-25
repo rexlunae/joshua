@@ -1552,3 +1552,192 @@ impl_rms_norm(rmsnorm_bf16, bfloat)
 impl_layer_norm(layernorm_bf16, bfloat)
 ROPE(rope_bf16, rope_i_bf16, rope_thd_bf16, bfloat)
 #endif
+
+// Two-stage exact F32 argmax matching Rust's Iterator::max_by with
+// partial_cmp().unwrap_or(Ordering::Equal) (highest index wins on ties,
+// -0.0 == +0.0) and optional non-finite sentinel fallback (0xFFFFFFFFu).
+// Uses IEEE-754 bit-level ordering so behavior is immune to fast-math.
+constant uint ARGMAX_F32_INVALID_IDX = 0xFFFFFFFFu;
+
+METAL_FUNC bool argmax_f32_is_non_finite(uint bits) {
+    return (bits & 0x7F800000u) == 0x7F800000u;
+}
+
+METAL_FUNC bool argmax_f32_is_nan(uint bits) {
+    return (bits & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+METAL_FUNC uint argmax_f32_is_bad(uint bits, uint reject_non_finite) {
+    return (reject_non_finite != 0u ? argmax_f32_is_non_finite(bits) : argmax_f32_is_nan(bits))
+        ? 1u
+        : 0u;
+}
+
+METAL_FUNC uint argmax_f32_to_ordered_u32(uint b) {
+    if (b == 0x80000000u) {
+        b = 0u;
+    }
+    return (b & 0x80000000u) != 0u ? (~b) : (b ^ 0x80000000u);
+}
+
+METAL_FUNC bool argmax_f32_is_better(uint cand_ord, uint cand_idx, uint best_ord, uint best_idx) {
+    if (cand_idx == ARGMAX_F32_INVALID_IDX) {
+        return false;
+    }
+    if (best_idx == ARGMAX_F32_INVALID_IDX) {
+        return true;
+    }
+    return (cand_ord > best_ord) || (cand_ord == best_ord && cand_idx > best_idx);
+}
+
+METAL_FUNC uint argmax_f32_exact_scan(device const float *src, uint n) {
+    if (n == 0u) {
+        return 0u;
+    }
+    uint best_i = 0u;
+    uint b0 = as_type<uint>(src[0]);
+    bool best_nan = argmax_f32_is_nan(b0);
+    uint best_ord = argmax_f32_to_ordered_u32(b0);
+    for (uint i = 1u; i < n; ++i) {
+        uint bi = as_type<uint>(src[i]);
+        bool v_nan = argmax_f32_is_nan(bi);
+        uint v_ord = argmax_f32_to_ordered_u32(bi);
+        bool gt = (!best_nan) && (!v_nan) && (best_ord > v_ord);
+        if (!gt) {
+            best_ord = v_ord;
+            best_nan = v_nan;
+            best_i = i;
+        }
+    }
+    return best_i;
+}
+
+[[kernel]] void argmax_f32_stage1(
+    device const float *src [[buffer(0)]],
+    device uint *partial_vals [[buffer(1)]],
+    device uint *partial_idxs [[buffer(2)]],
+    device uint *partial_flags [[buffer(3)]],
+    constant uint &n [[buffer(4)]],
+    constant uint &num_blocks [[buffer(5)]],
+    constant uint &reject_non_finite [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint bid [[threadgroup_position_in_grid]]
+) {
+    threadgroup uint sh_vals[256];
+    threadgroup uint sh_idxs[256];
+    threadgroup uint sh_bad[256];
+
+    const uint gid = bid * 256u + tid;
+    const uint stride = num_blocks * 256u;
+
+    uint best_ord = 0u;
+    uint best_idx = ARGMAX_F32_INVALID_IDX;
+    uint bad_flag = 0u;
+
+    for (uint i = gid; i < n; i += stride) {
+        const uint bits = as_type<uint>(src[i]);
+        bad_flag |= argmax_f32_is_bad(bits, reject_non_finite);
+        const uint ord = argmax_f32_to_ordered_u32(bits);
+        if (argmax_f32_is_better(ord, i, best_ord, best_idx)) {
+            best_ord = ord;
+            best_idx = i;
+        }
+    }
+
+    sh_vals[tid] = best_ord;
+    sh_idxs[tid] = best_idx;
+    sh_bad[tid] = bad_flag;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            const uint o_ord = sh_vals[tid + s];
+            const uint o_idx = sh_idxs[tid + s];
+            sh_bad[tid] |= sh_bad[tid + s];
+            if (argmax_f32_is_better(o_ord, o_idx, sh_vals[tid], sh_idxs[tid])) {
+                sh_vals[tid] = o_ord;
+                sh_idxs[tid] = o_idx;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        const uint final_ord = sh_vals[0];
+        const uint final_idx = sh_idxs[0];
+        const uint final_bad = sh_bad[0];
+        if (num_blocks == 1u) {
+            if (final_bad != 0u) {
+                partial_idxs[0] = (reject_non_finite != 0u)
+                    ? ARGMAX_F32_INVALID_IDX
+                    : argmax_f32_exact_scan(src, n);
+            } else {
+                partial_idxs[0] = (final_idx == ARGMAX_F32_INVALID_IDX) ? 0u : final_idx;
+            }
+        } else {
+            partial_vals[bid] = final_ord;
+            partial_idxs[bid] = final_idx;
+            partial_flags[bid] = final_bad;
+        }
+    }
+}
+
+[[kernel]] void argmax_f32_stage2(
+    device const float *src [[buffer(0)]],
+    device const uint *partial_vals [[buffer(1)]],
+    device const uint *partial_idxs [[buffer(2)]],
+    device const uint *partial_flags [[buffer(3)]],
+    constant uint &n [[buffer(4)]],
+    constant uint &num_blocks [[buffer(5)]],
+    constant uint &reject_non_finite [[buffer(6)]],
+    device uint *out_idx [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup uint sh_vals[256];
+    threadgroup uint sh_idxs[256];
+    threadgroup uint sh_bad[256];
+
+    uint best_ord = 0u;
+    uint best_idx = ARGMAX_F32_INVALID_IDX;
+    uint bad_flag = 0u;
+
+    for (uint i = tid; i < num_blocks; i += 256u) {
+        bad_flag |= partial_flags[i];
+        const uint ord = partial_vals[i];
+        const uint idx = partial_idxs[i];
+        if (argmax_f32_is_better(ord, idx, best_ord, best_idx)) {
+            best_ord = ord;
+            best_idx = idx;
+        }
+    }
+
+    sh_vals[tid] = best_ord;
+    sh_idxs[tid] = best_idx;
+    sh_bad[tid] = bad_flag;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            const uint o_ord = sh_vals[tid + s];
+            const uint o_idx = sh_idxs[tid + s];
+            sh_bad[tid] |= sh_bad[tid + s];
+            if (argmax_f32_is_better(o_ord, o_idx, sh_vals[tid], sh_idxs[tid])) {
+                sh_vals[tid] = o_ord;
+                sh_idxs[tid] = o_idx;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        const uint final_idx = sh_idxs[0];
+        const uint final_bad = sh_bad[0];
+        if (final_bad != 0u) {
+            out_idx[0] = (reject_non_finite != 0u)
+                ? ARGMAX_F32_INVALID_IDX
+                : argmax_f32_exact_scan(src, n);
+        } else {
+            out_idx[0] = (final_idx == ARGMAX_F32_INVALID_IDX) ? 0u : final_idx;
+        }
+    }
+}
