@@ -488,6 +488,244 @@ fn call_quantized_get_rows_impl(
     Ok(())
 }
 
+/// Output-row alignment (rows per threadgroup) required by `kernel_mul_mv_id_*`
+/// for `dtype`, or `None` when `dtype` has no `kernel_mul_mv_id` instantiation.
+pub fn mul_mv_id_align(dtype: GgmlDType) -> Option<usize> {
+    match dtype {
+        GgmlDType::Q4_0
+        | GgmlDType::Q4_1
+        | GgmlDType::Q5_0
+        | GgmlDType::Q5_1
+        | GgmlDType::Q8_0
+        | GgmlDType::Q2K => Some(8),
+        GgmlDType::Q3K | GgmlDType::Q4K | GgmlDType::Q5K => Some(4),
+        GgmlDType::Q6K => Some(2),
+        GgmlDType::F16 | GgmlDType::F32 => Some(1),
+        GgmlDType::Q8_1 | GgmlDType::Q8K | GgmlDType::BF16 => None,
+    }
+}
+
+/// Block size and byte size per block for `GgmlDType`.
+fn ggml_block_info(dtype: GgmlDType) -> (usize, usize) {
+    match dtype {
+        GgmlDType::F32 => (1, 4),
+        GgmlDType::F16 => (1, 2),
+        GgmlDType::BF16 => (1, 2),
+        GgmlDType::Q4_0 => (32, 18),
+        GgmlDType::Q4_1 => (32, 20),
+        GgmlDType::Q5_0 => (32, 22),
+        GgmlDType::Q5_1 => (32, 24),
+        GgmlDType::Q8_0 => (32, 34),
+        GgmlDType::Q8_1 => (32, 36),
+        GgmlDType::Q2K => (256, 84),
+        GgmlDType::Q3K => (256, 110),
+        GgmlDType::Q4K => (256, 144),
+        GgmlDType::Q5K => (256, 176),
+        GgmlDType::Q6K => (256, 210),
+        GgmlDType::Q8K => (256, 292),
+    }
+}
+
+/// Indexed multi-expert quantized GEMV (`kernel_mul_mv_id_*`):
+/// executes all `batch * topk` routed experts in one Metal dispatch over a
+/// contiguous 3D expert weight buffer `[n_experts, n, k]` with per-expert
+/// stride `expert_stride_bytes`.
+///
+/// `src1` has shape `[batch, x_dim1, k]` (`f32`) where `x_dim1 == 1` shares
+/// one input vector across all `topk` routed experts (reading `x` once per
+/// token into L2/SLC) and `x_dim1 == topk` supplies a per-route input row.
+/// `ids` has shape `[batch, topk]` (`u32`, contiguous or row-strided by
+/// `ids_stride_bytes`).  Writes `[batch, topk, n]` (`f32`) into `dst`.
+#[allow(clippy::too_many_arguments)]
+pub fn call_quantized_matmul_mv_id(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    dtype: GgmlDType,
+    (n_experts, n, k): (usize, usize, usize),
+    (batch, x_dim1, topk): (usize, usize, usize),
+    src0: &Buffer,
+    src1: &Buffer,
+    src1_offset: usize,
+    ids: &Buffer,
+    ids_offset: usize,
+    ids_stride_bytes: usize,
+    dst: &Buffer,
+    dst_offset: usize,
+) -> Result<(), MetalKernelError> {
+    let (block_size, type_size) = ggml_block_info(dtype);
+    let row_stride_bytes = (k / block_size) * type_size;
+    let expert_stride_bytes = n * row_stride_bytes;
+    call_quantized_matmul_mv_id_zc(
+        device,
+        ep,
+        kernels,
+        dtype,
+        (n_experts, n, k),
+        (batch, x_dim1, topk),
+        src0,
+        0,
+        expert_stride_bytes,
+        src1,
+        src1_offset,
+        ids,
+        ids_offset,
+        ids_stride_bytes,
+        dst,
+        dst_offset,
+    )
+}
+
+/// Offset- and stride-aware variant of [`call_quantized_matmul_mv_id`] for
+/// zero-copy mmap-backed Metal expert stacks.
+#[allow(clippy::too_many_arguments)]
+pub fn call_quantized_matmul_mv_id_zc(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    dtype: GgmlDType,
+    (n_experts, n, k): (usize, usize, usize),
+    (batch, x_dim1, topk): (usize, usize, usize),
+    src0: &Buffer,
+    src0_offset: usize,
+    expert_stride_bytes: usize,
+    src1: &Buffer,
+    src1_offset: usize,
+    ids: &Buffer,
+    ids_offset: usize,
+    ids_stride_bytes: usize,
+    dst: &Buffer,
+    dst_offset: usize,
+) -> Result<(), MetalKernelError> {
+    if n_experts == 0 || n == 0 || k == 0 || batch == 0 || topk == 0 {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "mul_mv_id requires non-empty dims: experts={n_experts} n={n} k={k} batch={batch} topk={topk}"
+        )));
+    }
+    if x_dim1 != 1 && x_dim1 != topk {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "mul_mv_id requires x_dim1 == 1 or topk ({topk}), got {x_dim1}"
+        )));
+    }
+    let (block_size, type_size) = ggml_block_info(dtype);
+    if !k.is_multiple_of(block_size) {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "mul_mv_id k={k} is not a multiple of block_size={block_size} for {dtype:?}"
+        )));
+    }
+    let (nth0, nth1, align, name) = match dtype {
+        GgmlDType::Q4_0 => (8usize, 8usize, 8usize, "kernel_mul_mv_id_q4_0_f32"),
+        GgmlDType::Q4_1 => (8, 8, 8, "kernel_mul_mv_id_q4_1_f32"),
+        GgmlDType::Q5_0 => (8, 8, 8, "kernel_mul_mv_id_q5_0_f32"),
+        GgmlDType::Q5_1 => (8, 8, 8, "kernel_mul_mv_id_q5_1_f32"),
+        GgmlDType::Q8_0 => (8, 8, 8, "kernel_mul_mv_id_q8_0_f32"),
+        // `kernel_mul_mv_q2_K_f32_impl` computes `(r0 * N_SIMDGROUP + sgitg) * N_DST`
+        // with N_SIMDGROUP=2, N_DST=4 -> 8 rows per threadgroup.
+        GgmlDType::Q2K => (2, 32, 8, "kernel_mul_mv_id_q2_K_f32"),
+        GgmlDType::Q3K => (2, 32, 4, "kernel_mul_mv_id_q3_K_f32"),
+        GgmlDType::Q4K => (4, 8, 4, "kernel_mul_mv_id_q4_K_f32"),
+        GgmlDType::Q5K => (2, 32, 4, "kernel_mul_mv_id_q5_K_f32"),
+        GgmlDType::Q6K => (2, 32, 2, "kernel_mul_mv_id_q6_K_f32"),
+        GgmlDType::F16 => (32, 1, 1, "kernel_mul_mv_id_f16_f32"),
+        GgmlDType::F32 => (32, 1, 1, "kernel_mul_mv_id_f32_f32"),
+        GgmlDType::Q8_1 => return Err(MetalKernelError::UnsupportedDTypeForOp("Q8_1", "mul_mv_id")),
+        GgmlDType::Q8K => return Err(MetalKernelError::UnsupportedDTypeForOp("Q8K", "mul_mv_id")),
+        GgmlDType::BF16 => return Err(MetalKernelError::UnsupportedDTypeForOp("BF16", "mul_mv_id")),
+    };
+    if !n.is_multiple_of(align) {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "mul_mv_id n={n} is not a multiple of rows_per_tg={align} for {dtype:?}"
+        )));
+    }
+    if matches!(dtype, GgmlDType::F16 | GgmlDType::F32) && k >= 128 && !k.is_multiple_of(4) {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "mul_mv_id {dtype:?} with k={k} >= 128 requires k divisible by 4 for vec4 loads"
+        )));
+    }
+
+    let row_stride_bytes = (k / block_size) * type_size;
+    let min_expert_bytes = n * row_stride_bytes;
+    if expert_stride_bytes < min_expert_bytes {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "mul_mv_id expert_stride_bytes={expert_stride_bytes} < n * row_stride_bytes ({min_expert_bytes})"
+        )));
+    }
+
+    let nei0 = topk as i64;
+    let nei1 = batch as i64;
+    let nbi1 = ids_stride_bytes as u64;
+    let ne00 = k as i64;
+    let ne01 = n as i64;
+    let ne02 = n_experts as i64;
+    let nb00 = type_size as u64;
+    let nb01 = row_stride_bytes as u64;
+    let nb02 = expert_stride_bytes as u64;
+    let ne10 = k as i64;
+    let ne11 = x_dim1 as i64;
+    let ne12 = batch as i64;
+    let ne13 = 1i64;
+    let nb10 = core::mem::size_of::<f32>() as u64;
+    let nb11 = (k * core::mem::size_of::<f32>()) as u64;
+    let nb12 = (x_dim1 * k * core::mem::size_of::<f32>()) as u64;
+    let ne0 = n as i64;
+    let ne1 = topk as i64;
+    let nb1 = (n * core::mem::size_of::<f32>()) as u64;
+
+    let thread_groups_count = MTLSize {
+        width: divide(n, align),
+        height: 1,
+        depth: batch * topk,
+    };
+    let threads_per_threadgroup = MTLSize {
+        width: nth0,
+        height: nth1,
+        depth: 1,
+    };
+
+    let pipeline = kernels.load_pipeline(device, Source::Quantized, name)?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    debug_group!(
+        encoder,
+        "qmm_mv_id {name} E={n_experts} B={batch} K_top={topk} X1={x_dim1} N={n} K={k}"
+    );
+
+    set_params!(
+        encoder,
+        (
+            (src0, src0_offset),
+            (src1, src1_offset),
+            Output::with_offset(dst, dst_offset),
+            (ids, ids_offset),
+            nei0,
+            nei1,
+            nbi1,
+            ne00,
+            ne01,
+            ne02,
+            nb00,
+            nb01,
+            nb02,
+            ne10,
+            ne11,
+            ne12,
+            ne13,
+            nb10,
+            nb11,
+            nb12,
+            ne0,
+            ne1,
+            nb1
+        )
+    );
+    // `kernel_mul_mv_id` declares `threadgroup int8_t * shared_values [[threadgroup(0)]]`.
+    // Bind a minimal 16-byte aligned allocation to satisfy Metal API validation.
+    encoder.set_threadgroup_memory_length(0, 16);
+    encoder.dispatch_thread_groups(thread_groups_count, threads_per_threadgroup);
+    Ok(())
+}
+
 fn divide(m: usize, b: usize) -> usize {
     m.div_ceil(b)
 }

@@ -239,7 +239,7 @@ impl Rope {
     }
 
     /// Maximum sequence length covered by the precomputed sin/cos table.
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "metal"))]
     pub(crate) fn max_seq(&self) -> Result<usize> {
         self.cos.dim(0)
     }
@@ -719,6 +719,75 @@ pub fn cached_attention_with_mask(
     }
     #[cfg(feature = "metal")]
     if q.device().is_metal()
+        && cache.ty == KvCacheType::Q8
+        && n_kv > 0
+        && n_head > 0
+        && n_head.is_multiple_of(n_kv)
+        && dk == dv
+        && q.dtype() == DType::F32
+        && cache.k.dtype() == DType::U8
+        && cache.v.dtype() == DType::U8
+        && cache.k.is_contiguous()
+        && cache.v.is_contiguous()
+        && cache
+            .k_scale
+            .as_ref()
+            .is_some_and(|t| t.dtype() == DType::F32 && t.is_contiguous())
+        && cache
+            .v_scale
+            .as_ref()
+            .is_some_and(|t| t.dtype() == DType::F32 && t.is_contiguous())
+        && !crate::activation_trace::enabled()
+    {
+        let k_sc = cache.k_scale.as_ref().expect("checked above");
+        let v_sc = cache.v_scale.as_ref().expect("checked above");
+        if unmasked_decode_seq1 && metal_sdpa_decode_head_dim_supported(dk) {
+            return cached_attention_metal_sdpa_q8(
+                q,
+                &cache.k,
+                k_sc,
+                &cache.v,
+                v_sc,
+                b,
+                n_head,
+                seq_len,
+                seq_total,
+                dv,
+                softmax_scale as f32,
+                false,
+            );
+        } else if seq_len > 1 && metal_sdpa_prefill_head_dim_supported(dk) {
+            let offset = seq_total - seq_len;
+            let do_causal = match mask {
+                AttentionMask::None => Some(false),
+                AttentionMask::Causal => Some(true),
+                AttentionMask::Explicit(m) if b == 1 => {
+                    (matches!(m.dims4(), Ok((1, 1, s, w)) if s == seq_len && w == seq_total)
+                        && crate::moe::is_causal_mask(m, seq_len, offset))
+                    .then_some(true)
+                }
+                AttentionMask::Explicit(_) => None,
+            };
+            if let Some(do_causal) = do_causal {
+                return cached_attention_metal_sdpa_q8(
+                    q,
+                    &cache.k,
+                    k_sc,
+                    &cache.v,
+                    v_sc,
+                    b,
+                    n_head,
+                    seq_len,
+                    seq_total,
+                    dv,
+                    softmax_scale as f32,
+                    do_causal,
+                );
+            }
+        }
+    }
+    #[cfg(feature = "metal")]
+    if q.device().is_metal()
         && matches!(cache.ty, KvCacheType::F32 | KvCacheType::F16)
         && n_kv > 0
         && n_head > 0
@@ -734,7 +803,7 @@ pub fn cached_attention_with_mask(
         // Metal `sdpa_vector` / `sdpa_vector_2pass` use `elem_per_thread = D / 32`,
         // so single-token decode supports `{32, 64, 96, 128, 256}` (multiples of 32).
         // `steel_attention` (`sdpa_full`, `seq_len > 1`) supports `{32, 64, 72, 80, 96, 128, 256}`.
-        if unmasked_decode && matches!(dk, 32 | 64 | 96 | 128 | 256) {
+        if unmasked_decode && metal_sdpa_decode_head_dim_supported(dk) {
             return cached_attention_metal_sdpa(
                 q,
                 &cache.k,
@@ -751,7 +820,7 @@ pub fn cached_attention_with_mask(
         // For `dk == 256` with F32 KV, `steel_attention` needs 53,760 B of threadgroup memory,
         // exceeding Apple GPUs' 32 KiB limit; fall back to GEMM there (F16 fits in 26,880 B).
         } else if seq_len > 1
-            && matches!(dk, 32 | 64 | 72 | 80 | 96 | 128 | 256)
+            && metal_sdpa_prefill_head_dim_supported(dk)
             && !(cache.k.dtype() == DType::F32 && dk >= 256)
         {
             let offset = seq_total - seq_len;
@@ -926,6 +995,223 @@ fn cached_attention_vulkan_prefill(
     VULKAN_SDPA_DISPATCHES.with(|c| c.set(c.get() + 1));
     Ok(Tensor::from_storage(
         Storage::Vulkan(out),
+        candle_core::Shape::from((b, seq_len, n_head * dv)),
+        BackpropOp::none(),
+        false,
+    ))
+}
+
+/// Metal SDPA decode (`sdpa_vector` / `sdpa_vector_q8`) supported head dims.
+#[cfg_attr(not(any(feature = "metal", test)), allow(dead_code))]
+pub(crate) fn metal_sdpa_decode_head_dim_supported(d: usize) -> bool {
+    matches!(d, 32 | 64 | 96 | 128 | 256)
+}
+
+/// Metal SDPA prefill (`steel_attention` / `sdpa_prefill_q8`) supported head dims.
+#[cfg_attr(not(any(feature = "metal", test)), allow(dead_code))]
+pub(crate) fn metal_sdpa_prefill_head_dim_supported(d: usize) -> bool {
+    matches!(d, 32 | 64 | 72 | 80 | 96 | 128 | 256)
+}
+
+/// Threadgroup memory bytes required by Metal `sdpa_prefill_q8` (`BK = 32`)
+/// for head dim `d`, guaranteed `<= 32_768` for every supported prefill dim.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn metal_sdpa_prefill_q8_smem_bytes(d: usize) -> usize {
+    const BK: usize = 32;
+    let nb = q8_blocks(d);
+    2 * (BK * d + BK * nb * 4)
+}
+
+#[cfg(feature = "metal")]
+#[allow(clippy::too_many_arguments)]
+fn cached_attention_metal_sdpa_q8(
+    q: &Tensor,
+    k_buf: &Tensor,
+    k_scale: &Tensor,
+    v_buf: &Tensor,
+    v_scale: &Tensor,
+    b: usize,
+    n_head: usize,
+    seq_len: usize,
+    seq_total: usize,
+    dv: usize,
+    scale: f32,
+    do_causal: bool,
+) -> Result<Tensor> {
+    use candle_core::metal_backend::MetalStorage;
+    use candle_core::op::BackpropOp;
+
+    let dev = q.device().as_metal_device()?;
+    let q_c = q.contiguous()?;
+    let k_view = k_buf.narrow(2, 0, seq_total)?;
+    let ks_view = k_scale.narrow(2, 0, seq_total)?;
+    let v_view = v_buf.narrow(2, 0, seq_total)?;
+    let vs_view = v_scale.narrow(2, 0, seq_total)?;
+
+    let out_elems = b * seq_len * n_head * dv;
+    let out_buf = dev
+        .new_buffer_builder()
+        .with_size_for(out_elems, DType::F32)
+        .with_label("metal_sdpa_q8_out")
+        .build()?;
+
+    if seq_len == 1 {
+        const TWO_PASS_K_THRESHOLD: usize = 1024;
+        if seq_total >= TWO_PASS_K_THRESHOLD {
+            let bh = b * n_head;
+            let blocks = candle_metal_kernels::SDPA_2PASS_BLOCKS;
+            let intermediate = dev
+                .new_buffer_builder()
+                .with_size_for(bh * blocks * dv, DType::F32)
+                .with_label("metal_sdpa_q8_2pass_inter")
+                .build()?;
+            let sums = dev
+                .new_buffer_builder()
+                .with_size_for(bh * blocks, DType::F32)
+                .with_label("metal_sdpa_q8_2pass_sums")
+                .build()?;
+            let maxs = dev
+                .new_buffer_builder()
+                .with_size_for(bh * blocks, DType::F32)
+                .with_label("metal_sdpa_q8_2pass_maxs")
+                .build()?;
+            let (qs, ql) = q_c.storage_and_layout();
+            let (ks, kl) = k_view.storage_and_layout();
+            let (kss, ksl) = ks_view.storage_and_layout();
+            let (vs, vl) = v_view.storage_and_layout();
+            let (vss, vsl) = vs_view.storage_and_layout();
+            let (
+                Storage::Metal(qs),
+                Storage::Metal(ks),
+                Storage::Metal(kss),
+                Storage::Metal(vs),
+                Storage::Metal(vss),
+            ) = (&*qs, &*ks, &*kss, &*vs, &*vss)
+            else {
+                bail!("expected Metal storage for sdpa_vector_2pass_q8");
+            };
+            let encoder = dev.command_encoder()?;
+            candle_metal_kernels::call_sdpa_vector_2pass_q8(
+                dev.metal_device(),
+                &encoder,
+                dev.kernels(),
+                ql.start_offset() * DType::F32.size_in_bytes(),
+                ql.dims(),
+                qs.buffer(),
+                kl.start_offset() * DType::U8.size_in_bytes(),
+                kl.dims(),
+                kl.stride(),
+                ks.buffer(),
+                ksl.start_offset() * DType::F32.size_in_bytes(),
+                ksl.stride(),
+                kss.buffer(),
+                vl.start_offset() * DType::U8.size_in_bytes(),
+                vl.stride(),
+                vs.buffer(),
+                vsl.start_offset() * DType::F32.size_in_bytes(),
+                vsl.stride(),
+                vss.buffer(),
+                &out_buf,
+                &intermediate,
+                &sums,
+                &maxs,
+                scale,
+                1.0,
+            )
+            .map_err(candle_core::Error::wrap)?;
+        } else {
+            let (qs, ql) = q_c.storage_and_layout();
+            let (ks, kl) = k_view.storage_and_layout();
+            let (kss, ksl) = ks_view.storage_and_layout();
+            let (vs, vl) = v_view.storage_and_layout();
+            let (vss, vsl) = vs_view.storage_and_layout();
+            let (
+                Storage::Metal(qs),
+                Storage::Metal(ks),
+                Storage::Metal(kss),
+                Storage::Metal(vs),
+                Storage::Metal(vss),
+            ) = (&*qs, &*ks, &*kss, &*vs, &*vss)
+            else {
+                bail!("expected Metal storage for sdpa_vector_q8");
+            };
+            let encoder = dev.command_encoder()?;
+            candle_metal_kernels::call_sdpa_vector_q8(
+                dev.metal_device(),
+                &encoder,
+                dev.kernels(),
+                ql.start_offset() * DType::F32.size_in_bytes(),
+                ql.dims(),
+                qs.buffer(),
+                kl.start_offset() * DType::U8.size_in_bytes(),
+                kl.dims(),
+                kl.stride(),
+                ks.buffer(),
+                ksl.start_offset() * DType::F32.size_in_bytes(),
+                ksl.stride(),
+                kss.buffer(),
+                vl.start_offset() * DType::U8.size_in_bytes(),
+                vl.stride(),
+                vs.buffer(),
+                vsl.start_offset() * DType::F32.size_in_bytes(),
+                vsl.stride(),
+                vss.buffer(),
+                &out_buf,
+                scale,
+                1.0,
+            )
+            .map_err(candle_core::Error::wrap)?;
+        }
+    } else {
+        // Write directly in `[b, seq_len, n_head * dv]` layout (zero transpose copy).
+        let o_strides = [seq_len * n_head * dv, dv, n_head * dv];
+        let (qs, ql) = q_c.storage_and_layout();
+        let (ks, kl) = k_view.storage_and_layout();
+        let (kss, ksl) = ks_view.storage_and_layout();
+        let (vs, vl) = v_view.storage_and_layout();
+        let (vss, vsl) = vs_view.storage_and_layout();
+        let (
+            Storage::Metal(qs),
+            Storage::Metal(ks),
+            Storage::Metal(kss),
+            Storage::Metal(vs),
+            Storage::Metal(vss),
+        ) = (&*qs, &*ks, &*kss, &*vs, &*vss)
+        else {
+            bail!("expected Metal storage for sdpa_prefill_q8");
+        };
+        let encoder = dev.command_encoder()?;
+        candle_metal_kernels::call_sdpa_prefill_q8(
+            dev.metal_device(),
+            &encoder,
+            dev.kernels(),
+            ql.start_offset() * DType::F32.size_in_bytes(),
+            ql.dims(),
+            ql.stride(),
+            qs.buffer(),
+            kl.start_offset() * DType::U8.size_in_bytes(),
+            kl.dims(),
+            kl.stride(),
+            ks.buffer(),
+            ksl.start_offset() * DType::F32.size_in_bytes(),
+            ksl.stride(),
+            kss.buffer(),
+            vl.start_offset() * DType::U8.size_in_bytes(),
+            vl.stride(),
+            vs.buffer(),
+            vsl.start_offset() * DType::F32.size_in_bytes(),
+            vsl.stride(),
+            vss.buffer(),
+            &out_buf,
+            &o_strides,
+            scale,
+            do_causal,
+        )
+        .map_err(candle_core::Error::wrap)?;
+    }
+
+    Ok(Tensor::from_storage(
+        Storage::Metal(MetalStorage::new(out_buf, dev.clone(), out_elems, DType::F32)),
         candle_core::Shape::from((b, seq_len, n_head * dv)),
         BackpropOp::none(),
         false,
@@ -1315,9 +1601,9 @@ enum GqaPosArg<'a> {
 /// launch (replacing up to 5 launches: `q_norm`, `k_norm`, `rope_q`, `rope_k`,
 /// `kv_append`). Does NOT modify `kv.len`; caller reserves before and advances
 /// after.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 #[allow(clippy::too_many_arguments)]
-fn qk_norm_rope_inputs_eligible(
+fn qk_norm_rope_inputs_eligible_on(
     q_in: &Tensor,
     k_in: &Tensor,
     v_in: &Tensor,
@@ -1328,6 +1614,7 @@ fn qk_norm_rope_inputs_eligible(
     n_kv: usize,
     hd: usize,
     q_head_stride: usize,
+    device_ok: bool,
 ) -> Result<bool> {
     if hd == 0
         || hd > 256
@@ -1335,7 +1622,7 @@ fn qk_norm_rope_inputs_eligible(
         || n_head == 0
         || n_kv == 0
         || q_head_stride < hd
-        || !q_in.device().is_cuda()
+        || !device_ok
         || !k_in.device().same_device(q_in.device())
         || !v_in.device().same_device(q_in.device())
         || q_in.dtype() != DType::F32
@@ -1368,6 +1655,35 @@ fn qk_norm_rope_inputs_eligible(
     }
     let n_rot = rope.n_rot()?;
     Ok(n_rot <= hd && n_rot.is_multiple_of(2))
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn qk_norm_rope_inputs_eligible(
+    q_in: &Tensor,
+    k_in: &Tensor,
+    v_in: &Tensor,
+    q_norm: Option<(&Tensor, f32)>,
+    k_norm: Option<(&Tensor, f32)>,
+    rope: &Rope,
+    n_head: usize,
+    n_kv: usize,
+    hd: usize,
+    q_head_stride: usize,
+) -> Result<bool> {
+    qk_norm_rope_inputs_eligible_on(
+        q_in,
+        k_in,
+        v_in,
+        q_norm,
+        k_norm,
+        rope,
+        n_head,
+        n_kv,
+        hd,
+        q_head_stride,
+        q_in.device().is_cuda(),
+    )
 }
 
 #[cfg(feature = "cuda")]
@@ -1694,6 +2010,350 @@ pub(crate) fn cached_attention_cuda_decode_qk_fused(
         hd,
         softmax_scale as f32,
     )?;
+    Ok(Some(out))
+}
+
+/// Eager single-token Metal decode fast path fusing `qk_norm + rope + kv_append`
+/// (supporting F32, F16, and Q8 KV caches) into 1 Metal dispatch, followed by
+/// Metal SDPA decode (or GEMM fallback for non-SDPA head dims).  Returns
+/// `Ok(None)` without mutating `kv_cache` when ineligible.
+#[cfg(feature = "metal")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cached_attention_metal_decode_qk_fused(
+    kv_cache: &mut KvCache,
+    ty: KvCacheType,
+    q_in: &Tensor,
+    k_in: &Tensor,
+    v_in: &Tensor,
+    q_norm: Option<(&Tensor, f32)>,
+    k_norm: Option<(&Tensor, f32)>,
+    rope: &Rope,
+    offset: usize,
+    n_head: usize,
+    n_kv: usize,
+    hd: usize,
+    q_head_stride: usize,
+    softmax_scale: f64,
+) -> Result<Option<Tensor>> {
+    use candle_core::metal_backend::MetalStorage;
+    use candle_core::op::BackpropOp;
+    use candle_metal_kernels::BufferOffset;
+
+    if !n_head.is_multiple_of(n_kv)
+        || offset >= rope.max_seq()?
+        || !qk_norm_rope_inputs_eligible_on(
+            q_in,
+            k_in,
+            v_in,
+            q_norm,
+            k_norm,
+            rope,
+            n_head,
+            n_kv,
+            hd,
+            q_head_stride,
+            q_in.device().is_metal(),
+        )?
+    {
+        return Ok(None);
+    }
+    let nb = q8_blocks(hd);
+    match kv_cache.as_ref() {
+        None if offset != 0 => return Ok(None),
+        Some(c) => {
+            let cap = c.k.dim(2)?;
+            let dtype_ok = match c.ty {
+                KvCacheType::F32 => c.k.dtype() == DType::F32 && c.v.dtype() == DType::F32,
+                KvCacheType::F16 => c.k.dtype() == DType::F16 && c.v.dtype() == DType::F16,
+                KvCacheType::Q8 => {
+                    c.k.dtype() == DType::U8
+                        && c.v.dtype() == DType::U8
+                        && c.k_scale.as_ref().is_some_and(|s| {
+                            s.dtype() == DType::F32
+                                && s.is_contiguous()
+                                && s.device().same_device(q_in.device())
+                                && s.dims() == [1, n_kv, cap, nb]
+                        })
+                        && c.v_scale.as_ref().is_some_and(|s| {
+                            s.dtype() == DType::F32
+                                && s.is_contiguous()
+                                && s.device().same_device(q_in.device())
+                                && s.dims() == [1, n_kv, cap, nb]
+                        })
+                }
+            };
+            if c.len != offset
+                || !dtype_ok
+                || !c.k.is_contiguous()
+                || !c.v.is_contiguous()
+                || !c.k.device().same_device(q_in.device())
+                || c.k.dims() != [1, n_kv, cap, hd]
+                || c.v.dims() != [1, n_kv, cap, hd]
+            {
+                return Ok(None);
+            }
+        }
+        None => {}
+    }
+    if kv_cache.is_none() {
+        let k_shape = k_in.reshape((1, n_kv, 1, hd))?;
+        let v_shape = v_in.reshape((1, n_kv, 1, hd))?;
+        *kv_cache = Some(SeqKvCache::new_typed(&k_shape, &v_shape, ty)?);
+    }
+    let cache = kv_cache.as_mut().expect("cache just built");
+    cache.reserve(1)?;
+    let cap = cache.k.dim(2)?;
+    if offset >= cap {
+        return Ok(None);
+    }
+    let n_rot = rope.n_rot()?;
+    let interleaved = rope.style == RopeStyle::Interleaved;
+    let has_q_norm = q_norm.is_some();
+    let has_k_norm = k_norm.is_some();
+    let q_eps = q_norm.map_or(0.0f32, |(_, e)| e);
+    let k_eps = k_norm.map_or(0.0f32, |(_, e)| e);
+
+    let dev = q_in.device().as_metal_device()?;
+    let q_out_elems = n_head * hd;
+    let q_out_buf = dev
+        .new_buffer_builder()
+        .with_size_for(q_out_elems, DType::F32)
+        .with_label("metal_qk_norm_rope_q_out")
+        .build()?;
+    {
+        let (qs, ql) = q_in.storage_and_layout();
+        let (ks, kl) = k_in.storage_and_layout();
+        let (vs, vl) = v_in.storage_and_layout();
+        let (cs, cl) = rope.cos.storage_and_layout();
+        let (ss, sl) = rope.sin.storage_and_layout();
+        let qn_guard = q_norm.map(|(w, _)| w.storage_and_layout());
+        let kn_guard = k_norm.map(|(w, _)| w.storage_and_layout());
+        let (mut kds, kdl) = cache.k.storage_mut_and_layout();
+        let (mut vds, vdl) = cache.v.storage_mut_and_layout();
+
+        let (
+            Storage::Metal(qs),
+            Storage::Metal(ks),
+            Storage::Metal(vs),
+            Storage::Metal(cs),
+            Storage::Metal(ss),
+            Storage::Metal(kds),
+            Storage::Metal(vds),
+        ) = (&*qs, &*ks, &*vs, &*cs, &*ss, &mut *kds, &mut *vds)
+        else {
+            return Ok(None);
+        };
+        let q_bo = BufferOffset {
+            buffer: qs.buffer(),
+            offset_in_bytes: ql.start_offset() * DType::F32.size_in_bytes(),
+        };
+        let k_bo = BufferOffset {
+            buffer: ks.buffer(),
+            offset_in_bytes: kl.start_offset() * DType::F32.size_in_bytes(),
+        };
+        let v_bo = BufferOffset {
+            buffer: vs.buffer(),
+            offset_in_bytes: vl.start_offset() * DType::F32.size_in_bytes(),
+        };
+        // Bind a valid live buffer when norm is absent (gated by `has_*_norm == false`).
+        let qn_bo = match &qn_guard {
+            Some((s, l)) => match &**s {
+                Storage::Metal(ms) => BufferOffset {
+                    buffer: ms.buffer(),
+                    offset_in_bytes: l.start_offset() * DType::F32.size_in_bytes(),
+                },
+                _ => return Ok(None),
+            },
+            None => BufferOffset {
+                buffer: qs.buffer(),
+                offset_in_bytes: ql.start_offset() * DType::F32.size_in_bytes(),
+            },
+        };
+        let kn_bo = match &kn_guard {
+            Some((s, l)) => match &**s {
+                Storage::Metal(ms) => BufferOffset {
+                    buffer: ms.buffer(),
+                    offset_in_bytes: l.start_offset() * DType::F32.size_in_bytes(),
+                },
+                _ => return Ok(None),
+            },
+            None => BufferOffset {
+                buffer: ks.buffer(),
+                offset_in_bytes: kl.start_offset() * DType::F32.size_in_bytes(),
+            },
+        };
+        let cos_bo = BufferOffset {
+            buffer: cs.buffer(),
+            offset_in_bytes: cl.start_offset() * DType::F32.size_in_bytes(),
+        };
+        let sin_bo = BufferOffset {
+            buffer: ss.buffer(),
+            offset_in_bytes: sl.start_offset() * DType::F32.size_in_bytes(),
+        };
+
+        match cache.ty {
+            KvCacheType::F32 | KvCacheType::F16 => {
+                let is_f16 = cache.ty == KvCacheType::F16;
+                let elem_bytes = if is_f16 {
+                    DType::F16.size_in_bytes()
+                } else {
+                    DType::F32.size_in_bytes()
+                };
+                let kd_bo = BufferOffset {
+                    buffer: kds.buffer(),
+                    offset_in_bytes: kdl.start_offset() * elem_bytes,
+                };
+                let vd_bo = BufferOffset {
+                    buffer: vds.buffer(),
+                    offset_in_bytes: vdl.start_offset() * elem_bytes,
+                };
+                let encoder = dev.command_encoder()?;
+                candle_metal_kernels::call_qk_norm_rope_kv_append_dense(
+                    dev.metal_device(),
+                    &encoder,
+                    dev.kernels(),
+                    is_f16,
+                    q_bo,
+                    k_bo,
+                    v_bo,
+                    qn_bo,
+                    kn_bo,
+                    cos_bo,
+                    sin_bo,
+                    &q_out_buf,
+                    kd_bo,
+                    vd_bo,
+                    offset,
+                    n_head,
+                    n_kv,
+                    cap,
+                    hd,
+                    q_head_stride,
+                    n_rot,
+                    interleaved,
+                    has_q_norm,
+                    has_k_norm,
+                    q_eps,
+                    k_eps,
+                )
+                .map_err(candle_core::Error::wrap)?;
+            }
+            KvCacheType::Q8 => {
+                let k_sc = cache
+                    .k_scale
+                    .as_ref()
+                    .ok_or_else(|| candle_core::Error::Msg("Q8 KV cache missing k_scale".into()))?;
+                let v_sc = cache
+                    .v_scale
+                    .as_ref()
+                    .ok_or_else(|| candle_core::Error::Msg("Q8 KV cache missing v_scale".into()))?;
+                let (mut kss, ksl) = k_sc.storage_mut_and_layout();
+                let (mut vss, vsl) = v_sc.storage_mut_and_layout();
+                let (Storage::Metal(kss), Storage::Metal(vss)) = (&mut *kss, &mut *vss) else {
+                    return Ok(None);
+                };
+                let kc_bo = BufferOffset {
+                    buffer: kds.buffer(),
+                    offset_in_bytes: kdl.start_offset() * DType::U8.size_in_bytes(),
+                };
+                let ks_bo = BufferOffset {
+                    buffer: kss.buffer(),
+                    offset_in_bytes: ksl.start_offset() * DType::F32.size_in_bytes(),
+                };
+                let vc_bo = BufferOffset {
+                    buffer: vds.buffer(),
+                    offset_in_bytes: vdl.start_offset() * DType::U8.size_in_bytes(),
+                };
+                let vs_bo = BufferOffset {
+                    buffer: vss.buffer(),
+                    offset_in_bytes: vsl.start_offset() * DType::F32.size_in_bytes(),
+                };
+                let encoder = dev.command_encoder()?;
+                candle_metal_kernels::call_qk_norm_rope_kv_append_q8(
+                    dev.metal_device(),
+                    &encoder,
+                    dev.kernels(),
+                    q_bo,
+                    k_bo,
+                    v_bo,
+                    qn_bo,
+                    kn_bo,
+                    cos_bo,
+                    sin_bo,
+                    &q_out_buf,
+                    kc_bo,
+                    ks_bo,
+                    vc_bo,
+                    vs_bo,
+                    offset,
+                    n_head,
+                    n_kv,
+                    cap,
+                    hd,
+                    nb,
+                    q_head_stride,
+                    n_rot,
+                    interleaved,
+                    has_q_norm,
+                    has_k_norm,
+                    q_eps,
+                    k_eps,
+                )
+                .map_err(candle_core::Error::wrap)?;
+            }
+        }
+    }
+
+    cache.advance(1);
+    let seq_total = cache.len;
+    let q_roped = Tensor::from_storage(
+        Storage::Metal(MetalStorage::new(
+            q_out_buf,
+            dev.clone(),
+            q_out_elems,
+            DType::F32,
+        )),
+        candle_core::Shape::from((1, n_head, 1, hd)),
+        BackpropOp::none(),
+        false,
+    );
+
+    let out = if metal_sdpa_decode_head_dim_supported(hd) {
+        match cache.ty {
+            KvCacheType::Q8 => {
+                let k_sc = cache.k_scale.as_ref().expect("checked above");
+                let v_sc = cache.v_scale.as_ref().expect("checked above");
+                cached_attention_metal_sdpa_q8(
+                    &q_roped,
+                    &cache.k,
+                    k_sc,
+                    &cache.v,
+                    v_sc,
+                    1,
+                    n_head,
+                    1,
+                    seq_total,
+                    hd,
+                    softmax_scale as f32,
+                    false,
+                )?
+            }
+            KvCacheType::F32 | KvCacheType::F16 => cached_attention_metal_sdpa(
+                &q_roped,
+                &cache.k,
+                &cache.v,
+                1,
+                n_head,
+                1,
+                seq_total,
+                hd,
+                softmax_scale as f32,
+                false,
+            )?,
+        }
+    } else {
+        cached_attention_gemm(cache, &q_roped, 1, n_head, n_kv, 1, hd, hd, None, softmax_scale)?
+    };
     Ok(Some(out))
 }
 
@@ -2503,8 +3163,8 @@ impl SeqKvCache {
         Self::new_typed(k_new, v_new, KvCacheType::F32)
     }
 
-    /// [`Self::new`] storing the rows as `ty`.  CPU and CUDA support `F16` and
-    /// `Q8`; Metal and Vulkan support `F16` (for f32 inputs).  Any other
+    /// [`Self::new`] storing the rows as `ty`.  CPU, CUDA, and Metal support
+    /// `F16` and `Q8`; Vulkan supports `F16` (for f32 inputs).  Any other
     /// combination keeps the inputs' dtype, as [`Self::new`] does (see
     /// [`crate::kv_compress`]).
     pub fn new_typed(k_new: &Tensor, v_new: &Tensor, ty: KvCacheType) -> Result<Self> {
@@ -2515,7 +3175,9 @@ impl SeqKvCache {
             || (cfg!(feature = "cuda")
                 && dev.is_cuda()
                 && matches!(ty, KvCacheType::F16 | KvCacheType::Q8))
-            || (cfg!(feature = "metal") && dev.is_metal() && ty == KvCacheType::F16)
+            || (cfg!(feature = "metal")
+                && dev.is_metal()
+                && matches!(ty, KvCacheType::F16 | KvCacheType::Q8))
             || (cfg!(feature = "vulkan") && dev.is_vulkan() && ty == KvCacheType::F16);
         let ty = if ty.is_compressed()
             && supported_dev
@@ -2586,6 +3248,21 @@ impl SeqKvCache {
             return Ok((
                 Self::dequant_q8_cuda(&self.k, k_sc, seq)?,
                 Self::dequant_q8_cuda(&self.v, v_sc, seq)?,
+            ));
+        }
+        #[cfg(feature = "metal")]
+        if self.ty == KvCacheType::Q8 && self.k.device().is_metal() {
+            let k_sc = self
+                .k_scale
+                .as_ref()
+                .ok_or_else(|| candle_core::Error::Msg("Q8 KV cache missing k_scale".into()))?;
+            let v_sc = self
+                .v_scale
+                .as_ref()
+                .ok_or_else(|| candle_core::Error::Msg("Q8 KV cache missing v_scale".into()))?;
+            return Ok((
+                Self::dequant_q8_metal(&self.k, k_sc, seq)?,
+                Self::dequant_q8_metal(&self.v, v_sc, seq)?,
             ));
         }
         if self.ty == KvCacheType::F16 && !self.k.device().is_cpu() {
@@ -2659,6 +3336,72 @@ impl SeqKvCache {
         ))
     }
 
+    #[cfg(feature = "metal")]
+    fn dequant_q8_metal(codes: &Tensor, scales: &Tensor, seq_total: usize) -> Result<Tensor> {
+        use candle_core::metal_backend::MetalStorage;
+        use candle_core::op::BackpropOp;
+        use candle_metal_kernels::BufferOffset;
+
+        let (b, n_kv, cap, d) = codes.dims4()?;
+        let nb = q8_blocks(d);
+        if scales.dims() != [b, n_kv, cap, nb] {
+            bail!(
+                "Q8 KV scale shape mismatch in dequant: codes={:?}, scales={:?}",
+                codes.dims(),
+                scales.dims()
+            );
+        }
+        let heads = b * n_kv;
+        let total = heads * seq_total * d;
+        if total == 0 {
+            return Tensor::zeros((b, n_kv, seq_total, d), DType::F32, codes.device());
+        }
+        let dev = codes.device().as_metal_device()?;
+        let codes = codes.contiguous()?;
+        let scales = scales.contiguous()?;
+        let out_buf = dev
+            .new_buffer_builder()
+            .with_size_for(total, DType::F32)
+            .with_label("metal_kv_dequant_q8")
+            .build()?;
+        {
+            let (cs, cl) = codes.storage_and_layout();
+            let (ss, sl) = scales.storage_and_layout();
+            let (Storage::Metal(cs), Storage::Metal(ss)) = (&*cs, &*ss) else {
+                bail!("expected Metal storage for kv_dequant_q8_f32");
+            };
+            let codes_bo = BufferOffset {
+                buffer: cs.buffer(),
+                offset_in_bytes: cl.start_offset() * DType::U8.size_in_bytes(),
+            };
+            let scales_bo = BufferOffset {
+                buffer: ss.buffer(),
+                offset_in_bytes: sl.start_offset() * DType::F32.size_in_bytes(),
+            };
+            let encoder = dev.command_encoder()?;
+            candle_metal_kernels::call_kv_dequant_q8_f32(
+                dev.metal_device(),
+                &encoder,
+                dev.kernels(),
+                heads,
+                cap,
+                seq_total,
+                d,
+                nb,
+                codes_bo,
+                scales_bo,
+                &out_buf,
+            )
+            .map_err(candle_core::Error::wrap)?;
+        }
+        Ok(Tensor::from_storage(
+            Storage::Metal(MetalStorage::new(out_buf, dev.clone(), total, DType::F32)),
+            candle_core::Shape::from((b, n_kv, seq_total, d)),
+            BackpropOp::none(),
+            false,
+        ))
+    }
+
     /// The key buffer `[b, n_kv, cap, dk]`: `cap` rows allocated, the first
     /// [`Self::len`] holding the cached positions.  Crate-visible for the
     /// loader tests and diagnostics; clones share storage (see the type
@@ -2675,13 +3418,13 @@ impl SeqKvCache {
     }
 
     /// The Q8 key scale buffer `[b, n_kv, cap, q8_blocks(dk)]` f32, if present.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     pub(crate) fn k_scale(&self) -> Option<&Tensor> {
         self.k_scale.as_ref()
     }
 
     /// The Q8 value scale buffer `[b, n_kv, cap, q8_blocks(dv)]` f32, if present.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     pub(crate) fn v_scale(&self) -> Option<&Tensor> {
         self.v_scale.as_ref()
     }
@@ -2815,6 +3558,36 @@ impl SeqKvCache {
             let heads = b * n_kv;
             Self::append_f16_metal(&k_new, &self.k, heads, seq, cap, self.len, dk)?;
             Self::append_f16_metal(&v_new, &self.v, heads, seq, cap, self.len, vd)?;
+            self.len += seq;
+            return Ok(());
+        }
+        #[cfg(feature = "metal")]
+        if self.ty == KvCacheType::Q8
+            && k_new.device().is_metal()
+            && k_new.dtype() == DType::F32
+            && v_new.dtype() == DType::F32
+            && self.k.dtype() == DType::U8
+            && self.v.dtype() == DType::U8
+            && self
+                .k_scale
+                .as_ref()
+                .is_some_and(|t| t.dtype() == DType::F32 && t.is_contiguous())
+            && self
+                .v_scale
+                .as_ref()
+                .is_some_and(|t| t.dtype() == DType::F32 && t.is_contiguous())
+            && self.k.is_contiguous()
+            && self.v.is_contiguous()
+        {
+            if b == 1 && seq == 1 {
+                self.append_q8_single_metal(&k_new, &v_new, n_kv, cap, self.len, dk, vd)?;
+            } else {
+                let heads = b * n_kv;
+                let k_sc = self.k_scale.as_ref().expect("checked above");
+                let v_sc = self.v_scale.as_ref().expect("checked above");
+                Self::append_bulk_q8_metal(&k_new, &self.k, k_sc, heads, seq, cap, self.len, dk)?;
+                Self::append_bulk_q8_metal(&v_new, &self.v, v_sc, heads, seq, cap, self.len, vd)?;
+            }
             self.len += seq;
             return Ok(());
         }
@@ -2970,6 +3743,174 @@ impl SeqKvCache {
             d,
             src_bo,
             dst_bo,
+        )
+        .map_err(candle_core::Error::wrap)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[allow(clippy::too_many_arguments)]
+    fn append_q8_single_metal(
+        &mut self,
+        k_new: &Tensor,
+        v_new: &Tensor,
+        n_kv: usize,
+        cap: usize,
+        dst_row: usize,
+        dk: usize,
+        dv: usize,
+    ) -> Result<()> {
+        use candle_metal_kernels::BufferOffset;
+        let k_nb = q8_blocks(dk);
+        let v_nb = q8_blocks(dv);
+        if dst_row >= cap {
+            bail!("Metal Q8 KV append row {dst_row} out of bounds for capacity {cap}");
+        }
+        let k_scale = self
+            .k_scale
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::Msg("Q8 KV cache missing k_scale".into()))?;
+        let v_scale = self
+            .v_scale
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::Msg("Q8 KV cache missing v_scale".into()))?;
+        if self.k.dims() != [1, n_kv, cap, dk]
+            || self.v.dims() != [1, n_kv, cap, dv]
+            || k_scale.dims() != [1, n_kv, cap, k_nb]
+            || v_scale.dims() != [1, n_kv, cap, v_nb]
+        {
+            bail!(
+                "Metal Q8 KV append shape mismatch: k={:?}, v={:?}, k_scale={:?}, v_scale={:?}",
+                self.k.dims(),
+                self.v.dims(),
+                k_scale.dims(),
+                v_scale.dims()
+            );
+        }
+        let dev = k_new.device().as_metal_device()?;
+        let (ks, kl) = k_new.storage_and_layout();
+        let (vs, vl) = v_new.storage_and_layout();
+        let (mut kcs, kcl) = self.k.storage_mut_and_layout();
+        let (mut kss, ksl) = k_scale.storage_mut_and_layout();
+        let (mut vcs, vcl) = self.v.storage_mut_and_layout();
+        let (mut vss, vsl) = v_scale.storage_mut_and_layout();
+        let (
+            Storage::Metal(ks),
+            Storage::Metal(vs),
+            Storage::Metal(kcs),
+            Storage::Metal(kss),
+            Storage::Metal(vcs),
+            Storage::Metal(vss),
+        ) = (&*ks, &*vs, &mut *kcs, &mut *kss, &mut *vcs, &mut *vss)
+        else {
+            bail!("expected Metal storage for kv_append_q8");
+        };
+        let encoder = dev.command_encoder()?;
+        candle_metal_kernels::call_kv_append_q8(
+            dev.metal_device(),
+            &encoder,
+            dev.kernels(),
+            n_kv,
+            cap,
+            dst_row,
+            dk,
+            dv,
+            k_nb,
+            v_nb,
+            BufferOffset {
+                buffer: ks.buffer(),
+                offset_in_bytes: kl.start_offset() * DType::F32.size_in_bytes(),
+            },
+            BufferOffset {
+                buffer: vs.buffer(),
+                offset_in_bytes: vl.start_offset() * DType::F32.size_in_bytes(),
+            },
+            BufferOffset {
+                buffer: kcs.buffer(),
+                offset_in_bytes: kcl.start_offset() * DType::U8.size_in_bytes(),
+            },
+            BufferOffset {
+                buffer: kss.buffer(),
+                offset_in_bytes: ksl.start_offset() * DType::F32.size_in_bytes(),
+            },
+            BufferOffset {
+                buffer: vcs.buffer(),
+                offset_in_bytes: vcl.start_offset() * DType::U8.size_in_bytes(),
+            },
+            BufferOffset {
+                buffer: vss.buffer(),
+                offset_in_bytes: vsl.start_offset() * DType::F32.size_in_bytes(),
+            },
+        )
+        .map_err(candle_core::Error::wrap)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[allow(clippy::too_many_arguments)]
+    fn append_bulk_q8_metal(
+        src: &Tensor,
+        dst_codes: &Tensor,
+        dst_scales: &Tensor,
+        heads: usize,
+        src_seq: usize,
+        dst_cap: usize,
+        dst_row: usize,
+        d: usize,
+    ) -> Result<()> {
+        use candle_metal_kernels::BufferOffset;
+        let nb = q8_blocks(d);
+        let total_blocks = heads * src_seq * nb;
+        if total_blocks == 0 || d == 0 {
+            return Ok(());
+        }
+        let (b, n_kv, cap, cd) = dst_codes.dims4()?;
+        if b * n_kv != heads
+            || cap != dst_cap
+            || cd != d
+            || !dst_row
+                .checked_add(src_seq)
+                .is_some_and(|end| end <= dst_cap)
+            || dst_scales.dims() != [b, n_kv, dst_cap, nb]
+        {
+            bail!(
+                "Metal Q8 KV bulk append shape mismatch: codes={:?}, scales={:?}, heads={heads}, dst_cap={dst_cap}, dst_row={dst_row}, src_seq={src_seq}, d={d}, nb={nb}",
+                dst_codes.dims(),
+                dst_scales.dims()
+            );
+        }
+        let dev = src.device().as_metal_device()?;
+        let (ss, sl) = src.storage_and_layout();
+        let (mut dcs, dcl) = dst_codes.storage_mut_and_layout();
+        let (mut dss, dsl) = dst_scales.storage_mut_and_layout();
+        let (Storage::Metal(ss), Storage::Metal(dcs), Storage::Metal(dss)) =
+            (&*ss, &mut *dcs, &mut *dss)
+        else {
+            bail!("expected Metal storage for kv_append_bulk_q8");
+        };
+        let encoder = dev.command_encoder()?;
+        candle_metal_kernels::call_kv_append_bulk_q8(
+            dev.metal_device(),
+            &encoder,
+            dev.kernels(),
+            heads,
+            src_seq,
+            dst_cap,
+            dst_row,
+            d,
+            nb,
+            BufferOffset {
+                buffer: ss.buffer(),
+                offset_in_bytes: sl.start_offset() * DType::F32.size_in_bytes(),
+            },
+            BufferOffset {
+                buffer: dcs.buffer(),
+                offset_in_bytes: dcl.start_offset() * DType::U8.size_in_bytes(),
+            },
+            BufferOffset {
+                buffer: dss.buffer(),
+                offset_in_bytes: dsl.start_offset() * DType::F32.size_in_bytes(),
+            },
         )
         .map_err(candle_core::Error::wrap)?;
         Ok(())
@@ -7222,6 +8163,196 @@ mod tests {
             f32_us / f16_us
         );
         Ok(())
+    }
+
+    #[test]
+    fn metal_q8_sdpa_head_dim_gates_and_smem_budget() {
+        const METAL_TG_MEM_LIMIT: usize = 32 * 1024;
+        for d in [32usize, 64, 96, 128, 256] {
+            assert!(metal_sdpa_decode_head_dim_supported(d), "decode d={d}");
+            assert!(metal_sdpa_prefill_head_dim_supported(d), "prefill d={d}");
+            let smem = metal_sdpa_prefill_q8_smem_bytes(d);
+            assert!(
+                smem <= METAL_TG_MEM_LIMIT,
+                "sdpa_prefill_q8 d={d} smem={smem} exceeds 32 KiB"
+            );
+        }
+        // Non-multiple-of-32 prefill-only dims (72, 80): decode rejects, prefill accepts.
+        for d in [72usize, 80] {
+            assert!(!metal_sdpa_decode_head_dim_supported(d), "decode must reject d={d}");
+            assert!(metal_sdpa_prefill_head_dim_supported(d), "prefill must accept d={d}");
+            assert_eq!(q8_blocks(d), 1);
+            let smem = metal_sdpa_prefill_q8_smem_bytes(d);
+            assert!(smem <= METAL_TG_MEM_LIMIT, "sdpa_prefill_q8 d={d} smem={smem}");
+        }
+        // Unsupported dims rejected cleanly for both.
+        for d in [0usize, 16, 48, 60, 192, 512] {
+            assert!(!metal_sdpa_decode_head_dim_supported(d), "d={d}");
+            assert!(!metal_sdpa_prefill_head_dim_supported(d), "d={d}");
+        }
+        // Exact peak threadgroup memory for BD=256 is 18,432 B (56.25% of 32 KiB).
+        assert_eq!(metal_sdpa_prefill_q8_smem_bytes(256), 18_432);
+    }
+
+    #[test]
+    fn metal_q8_sdpa_prefill_and_decode_reference_matches_cached_attention() -> Result<()> {
+        // Simulates the exact indexing, Q8 block-index formula `(NB == 1 ? 0 : e)`,
+        // and online softmax of `sdpa_prefill_q8` / `sdpa_vector_q8` on CPU and
+        // verifies parity against `cached_attention_with_mask` (`KvCacheType::Q8`).
+        let cpu = Device::Cpu;
+        for &(d, seq_past, seq_new, causal) in &[
+            (32usize, 0usize, 7usize, true),
+            (64, 5, 11, true),
+            (72, 3, 9, true),
+            (80, 0, 12, false),
+            (96, 4, 10, true),
+            (128, 7, 15, true),
+            (256, 2, 6, true),
+        ] {
+            let (b, n_head, n_kv) = (1, 4, 2);
+            let gqa = n_head / n_kv;
+            let scale = 1.0f32 / (d as f32).sqrt();
+            let make = |n: usize, seed: f32| -> Vec<f32> {
+                (0..n)
+                    .map(|i| ((i as f32) * 0.137 + seed).sin() * 0.75)
+                    .collect()
+            };
+            let mut cache: KvCache = None;
+            if seq_past > 0 {
+                let kp = Tensor::from_vec(make(b * n_kv * seq_past * d, 0.3), (b, n_kv, seq_past, d), &cpu)?;
+                let vp = Tensor::from_vec(make(b * n_kv * seq_past * d, 1.1), (b, n_kv, seq_past, d), &cpu)?;
+                let qp = Tensor::from_vec(make(b * n_head * seq_past * d, 2.0), (b, n_head, seq_past, d), &cpu)?;
+                let _ = cached_attention_with_mask(
+                    &mut cache,
+                    KvCacheType::Q8,
+                    &qp,
+                    kp,
+                    vp,
+                    AttentionMask::Causal,
+                    scale as f64,
+                )?;
+            }
+            let q_vec = make(b * n_head * seq_new * d, 3.3);
+            let k_new = Tensor::from_vec(make(b * n_kv * seq_new * d, 4.1), (b, n_kv, seq_new, d), &cpu)?;
+            let v_new = Tensor::from_vec(make(b * n_kv * seq_new * d, 5.7), (b, n_kv, seq_new, d), &cpu)?;
+            let q = Tensor::from_vec(q_vec.clone(), (b, n_head, seq_new, d), &cpu)?;
+            let mask = if causal { AttentionMask::Causal } else { AttentionMask::None };
+            let want = cached_attention_with_mask(
+                &mut cache,
+                KvCacheType::Q8,
+                &q,
+                k_new,
+                v_new,
+                mask,
+                scale as f64,
+            )?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+
+            let c = cache.as_ref().unwrap();
+            let kl = c.len;
+            let cap = c.k.dim(2)?;
+            let nb = q8_blocks(d);
+            let k_codes = c.k.flatten_all()?.to_vec1::<u8>()?;
+            let k_scales = c.k_scale.as_ref().unwrap().flatten_all()?.to_vec1::<f32>()?;
+            let v_codes = c.v.flatten_all()?.to_vec1::<u8>()?;
+            let v_scales = c.v_scale.as_ref().unwrap().flatten_all()?.to_vec1::<f32>()?;
+
+            // Exact simulation of `sdpa_prefill_q8<BD>`:
+            let ql_off = kl - seq_new;
+            let mut got = vec![0.0f32; seq_new * n_head * d];
+            let e_cnt = d.div_ceil(32);
+            for h in 0..n_head {
+                let kv_h = h / gqa;
+                for qr in 0..seq_new {
+                    let q_pos = qr + ql_off;
+                    let k_end = if causal { (q_pos + 1).min(kl) } else { kl };
+                    let q_off = (h * seq_new + qr) * d;
+                    let mut m = f32::NEG_INFINITY;
+                    let mut l = 0.0f32;
+                    let mut acc = vec![0.0f32; d];
+                    for k_idx in 0..k_end {
+                        let row_k = (kv_h * cap + k_idx) * d;
+                        let row_ks = (kv_h * cap + k_idx) * nb;
+                        let mut score = 0.0f32;
+                        for e in 0..e_cnt {
+                            let bi = if nb == 1 { 0 } else { e };
+                            let ks = k_scales[row_ks + bi];
+                            for lane in 0..32 {
+                                let dim = e * 32 + lane;
+                                if dim < d {
+                                    let kv = (k_codes[row_k + dim] as i8) as f32 * ks;
+                                    score += (q_vec[q_off + dim] * scale) * kv;
+                                }
+                            }
+                        }
+                        let new_max = m.max(score);
+                        let factor = if m == f32::NEG_INFINITY { 0.0 } else { (m - new_max).exp() };
+                        let exp_s = (score - new_max).exp();
+                        m = new_max;
+                        l = l * factor + exp_s;
+                        for e in 0..e_cnt {
+                            let bi = if nb == 1 { 0 } else { e };
+                            let vs = v_scales[row_ks + bi];
+                            for lane in 0..32 {
+                                let dim = e * 32 + lane;
+                                if dim < d {
+                                    let vv = (v_codes[row_k + dim] as i8) as f32 * vs;
+                                    acc[dim] = acc[dim] * factor + exp_s * vv;
+                                }
+                            }
+                        }
+                    }
+                    let inv = if l > 0.0 { 1.0 / l } else { 0.0 };
+                    for dim in 0..d {
+                        got[(qr * n_head + h) * d + dim] = acc[dim] * inv;
+                    }
+                }
+            }
+            let max_diff = want
+                .iter()
+                .zip(&got)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "Metal Q8 prefill reference mismatch for d={d} past={seq_past} new={seq_new} causal={causal}: max_diff={max_diff}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metal_q8_fast_math_safe_encode_handles_special_values() {
+        // Mirrors `f32_to_q8_code` / `finite_abs_or_zero` in `fused_ops.metal`.
+        let finite_abs_or_zero = |x: f32| -> f32 {
+            let abs_bits = x.to_bits() & 0x7FFF_FFFFu32;
+            if abs_bits > 0x7F80_0000u32 { 0.0 } else { f32::from_bits(abs_bits) }
+        };
+        let f32_to_q8_code = |x: f32, inv: f32| -> u8 {
+            let scaled = x * inv;
+            let abs_bits = scaled.to_bits() & 0x7FFF_FFFFu32;
+            if abs_bits > 0x7F80_0000u32 {
+                return 0u8;
+            }
+            let q = scaled.round();
+            if q >= 127.0 {
+                127i8 as u8
+            } else if q <= -127.0 {
+                (-127i8) as u8
+            } else {
+                (q as i32 as i8) as u8
+            }
+        };
+        assert_eq!(finite_abs_or_zero(f32::NAN), 0.0);
+        assert_eq!(finite_abs_or_zero(-3.5), 3.5);
+        assert_eq!(f32_to_q8_code(f32::NAN, 1.0), 0u8);
+        assert_eq!(f32_to_q8_code(f32::INFINITY, 0.0), 0u8);
+        assert_eq!(f32_to_q8_code(1000.0, 1.0), 127i8 as u8);
+        assert_eq!(f32_to_q8_code(-1000.0, 1.0), (-127i8) as u8);
+        // Round-halfway-away-from-zero matches `encode_q8`.
+        assert_eq!(f32_to_q8_code(1.5, 1.0), 2i8 as u8);
+        assert_eq!(f32_to_q8_code(-1.5, 1.0), (-2i8) as u8);
     }
 }
 

@@ -541,3 +541,373 @@ pub fn call_sdpa_vector_2pass(
     }
     Ok(())
 }
+
+/// Native Q8 KV cache single-token decode SDPA (1-pass, head dims `{32, 64, 96, 128, 256}`).
+#[allow(clippy::too_many_arguments)]
+pub fn call_sdpa_vector_q8(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    q_offset: usize,
+    q_shape: &[usize],
+    q_buffer: &Buffer,
+    k_offset: usize,
+    k_shape: &[usize],
+    k_stride: &[usize],
+    k_buffer: &Buffer,
+    ks_offset: usize,
+    ks_stride: &[usize],
+    ks_buffer: &Buffer,
+    v_offset: usize,
+    v_stride: &[usize],
+    v_buffer: &Buffer,
+    vs_offset: usize,
+    vs_stride: &[usize],
+    vs_buffer: &Buffer,
+    output: &Buffer,
+    alpha: f32,
+    softcapping: f32,
+) -> Result<(), MetalKernelError> {
+    let bk = *q_shape.last().unwrap();
+    let name = match bk {
+        32 => "sdpa_vector_q8_32",
+        64 => "sdpa_vector_q8_64",
+        96 => "sdpa_vector_q8_96",
+        128 => "sdpa_vector_q8_128",
+        256 => "sdpa_vector_q8_256",
+        other => {
+            return Err(MetalKernelError::SdpaHeadSizeMismatch {
+                variation: "vector_q8",
+                got: other,
+                expected: vec![32, 64, 96, 128, 256],
+            })
+        }
+    };
+    let gqa_factor = (q_shape[1] / k_shape[1]) as i32;
+    let n = k_shape[2] as i32;
+    let b = (q_shape[0] * q_shape[1]) as i32;
+    let kstride = k_stride[1];
+    let ksstride = ks_stride[1];
+    let vstride = v_stride[1];
+    let vsstride = vs_stride[1];
+    let alpha = if softcapping != 1.0 {
+        alpha / softcapping
+    } else {
+        alpha
+    };
+
+    let pipeline = kernels.load_pipeline(device, Source::Sdpa, name)?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    debug_group!(encoder, "sdpa_vector_q8 bk={bk} B={b} N={n}");
+
+    set_params!(
+        encoder,
+        (
+            (q_buffer, q_offset),
+            (k_buffer, k_offset),
+            (ks_buffer, ks_offset),
+            (v_buffer, v_offset),
+            (vs_buffer, vs_offset),
+            Output::new(output),
+            gqa_factor,
+            n,
+            kstride,
+            ksstride,
+            vstride,
+            vsstride,
+            alpha,
+            softcapping
+        )
+    );
+
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: 1,
+            height: b as usize,
+            depth: 1,
+        },
+        MTLSize {
+            width: 1024,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(())
+}
+
+/// Native Q8 KV cache single-token decode SDPA (2-pass for long contexts,
+/// head dims `{32, 64, 96, 128, 256}`).  Pass 2 reuses `sdpa_vector_2pass_2_float_*`.
+#[allow(clippy::too_many_arguments)]
+pub fn call_sdpa_vector_2pass_q8(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    q_offset: usize,
+    q_shape: &[usize],
+    q_buffer: &Buffer,
+    k_offset: usize,
+    k_shape: &[usize],
+    k_stride: &[usize],
+    k_buffer: &Buffer,
+    ks_offset: usize,
+    ks_stride: &[usize],
+    ks_buffer: &Buffer,
+    v_offset: usize,
+    v_stride: &[usize],
+    v_buffer: &Buffer,
+    vs_offset: usize,
+    vs_stride: &[usize],
+    vs_buffer: &Buffer,
+    output: &Buffer,
+    intermediate: &Buffer,
+    sums: &Buffer,
+    maxs: &Buffer,
+    alpha: f32,
+    softcapping: f32,
+) -> Result<(), MetalKernelError> {
+    let bk = *q_shape.last().unwrap();
+    let (name_pass1, name_pass2) = match bk {
+        32 => ("sdpa_vector_2pass_1_q8_32", "sdpa_vector_2pass_2_float_32"),
+        64 => ("sdpa_vector_2pass_1_q8_64", "sdpa_vector_2pass_2_float_64"),
+        96 => ("sdpa_vector_2pass_1_q8_96", "sdpa_vector_2pass_2_float_96"),
+        128 => (
+            "sdpa_vector_2pass_1_q8_128",
+            "sdpa_vector_2pass_2_float_128",
+        ),
+        256 => (
+            "sdpa_vector_2pass_1_q8_256",
+            "sdpa_vector_2pass_2_float_256",
+        ),
+        other => {
+            return Err(MetalKernelError::SdpaHeadSizeMismatch {
+                variation: "vector_2pass_q8",
+                got: other,
+                expected: vec![32, 64, 96, 128, 256],
+            })
+        }
+    };
+    let gqa_factor = (q_shape[1] / k_shape[1]) as i32;
+    let n = k_shape[2] as i32;
+    let b = q_shape[0] * q_shape[1];
+    let kstride = k_stride[1];
+    let ksstride = ks_stride[1];
+    let vstride = v_stride[1];
+    let vsstride = vs_stride[1];
+    let alpha = if softcapping != 1.0 {
+        alpha / softcapping
+    } else {
+        alpha
+    };
+
+    // Pass 1: Q8 KV -> float partials, sums, maxs.
+    {
+        let pipeline = kernels.load_pipeline(device, Source::Sdpa, name_pass1)?;
+        let encoder = ep.encoder();
+        let encoder: &ComputeCommandEncoder = encoder.as_ref();
+        encoder.set_compute_pipeline_state(&pipeline);
+        debug_group!(encoder, "sdpa_vector_2pass_q8 pass1 bk={bk} B={b} N={n}");
+
+        set_params!(
+            encoder,
+            (
+                (q_buffer, q_offset),
+                (k_buffer, k_offset),
+                (ks_buffer, ks_offset),
+                (v_buffer, v_offset),
+                (vs_buffer, vs_offset),
+                Output::new(intermediate),
+                Output::new(sums),
+                Output::new(maxs),
+                gqa_factor,
+                n,
+                kstride,
+                ksstride,
+                vstride,
+                vsstride,
+                alpha,
+                softcapping
+            )
+        );
+        encoder.dispatch_thread_groups(
+            MTLSize {
+                width: 1,
+                height: b,
+                depth: SDPA_2PASS_BLOCKS,
+            },
+            MTLSize {
+                width: 8 * 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    // Pass 2: combine float partials (reuses `sdpa_vector_2pass_2_float_*`).
+    {
+        let pipeline = kernels.load_pipeline(device, Source::Sdpa, name_pass2)?;
+        let encoder = ep.encoder();
+        let encoder: &ComputeCommandEncoder = encoder.as_ref();
+        encoder.set_compute_pipeline_state(&pipeline);
+        debug_group!(encoder, "sdpa_vector_2pass_q8 pass2 bk={bk} B={b}");
+        set_params!(encoder, (intermediate, sums, maxs, Output::new(output)));
+        encoder.dispatch_thread_groups(
+            MTLSize {
+                width: 1,
+                height: b,
+                depth: 1,
+            },
+            MTLSize {
+                width: 1024,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Native Q8 KV cache prefill SDPA (head dims `{32, 64, 72, 80, 96, 128, 256}`,
+/// max 18,432 B threadgroup memory <= 32 KiB).
+#[allow(clippy::too_many_arguments)]
+pub fn call_sdpa_prefill_q8(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    q_offset: usize,
+    q_shape: &[usize],
+    q_strides: &[usize],
+    q_buffer: &Buffer,
+    k_offset: usize,
+    k_shape: &[usize],
+    k_strides: &[usize],
+    k_buffer: &Buffer,
+    ks_offset: usize,
+    ks_strides: &[usize],
+    ks_buffer: &Buffer,
+    v_offset: usize,
+    v_strides: &[usize],
+    v_buffer: &Buffer,
+    vs_offset: usize,
+    vs_strides: &[usize],
+    vs_buffer: &Buffer,
+    output: &Buffer,
+    o_strides: &[usize],
+    scale: f32,
+    do_causal: bool,
+) -> Result<(), MetalKernelError> {
+    #[derive(Debug)]
+    #[repr(C)]
+    struct SdpaPrefillQ8Params {
+        b: i32,
+        h: i32,
+        ql: i32,
+        kl: i32,
+        gqa_factor: i32,
+        ql_off: i32,
+        scale: f32,
+        _pad: i32,
+        q_strides: [i64; 3],
+        k_strides: [i64; 3],
+        ks_strides: [i64; 3],
+        v_strides: [i64; 3],
+        vs_strides: [i64; 3],
+        o_strides: [i64; 3],
+    }
+
+    impl EncoderParam for SdpaPrefillQ8Params {
+        fn set_param(encoder: &ComputeCommandEncoder, position: usize, data: Self) {
+            encoder.set_bytes(position, &data);
+        }
+    }
+
+    let bd = q_shape[3];
+    let name = match bd {
+        32 => "sdpa_prefill_q8_32",
+        64 => "sdpa_prefill_q8_64",
+        72 => "sdpa_prefill_q8_72",
+        80 => "sdpa_prefill_q8_80",
+        96 => "sdpa_prefill_q8_96",
+        128 => "sdpa_prefill_q8_128",
+        256 => "sdpa_prefill_q8_256",
+        other => {
+            return Err(MetalKernelError::SdpaHeadSizeMismatch {
+                variation: "prefill_q8",
+                got: other,
+                expected: vec![32, 64, 72, 80, 96, 128, 256],
+            })
+        }
+    };
+
+    let b = q_shape[0];
+    let h = q_shape[1];
+    let ql = q_shape[2];
+    let kl = k_shape[2];
+    let gqa_factor = q_shape[1] / k_shape[1];
+
+    let constants = Some(ConstantValues::new(vec![(
+        301,
+        Value::Bool(/* do_causal */ do_causal),
+    )]));
+    let pipeline = kernels.load_pipeline_with_constants(device, Source::Sdpa, name, constants)?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    debug_group!(
+        encoder,
+        "sdpa_prefill_q8 {name} B={b} H={h} D={bd} QL={ql} KL={kl} causal={do_causal}"
+    );
+
+    let params = SdpaPrefillQ8Params {
+        b: b as i32,
+        h: h as i32,
+        ql: ql as i32,
+        kl: kl as i32,
+        gqa_factor: gqa_factor as i32,
+        ql_off: kl.wrapping_sub(ql) as i32,
+        scale,
+        _pad: 0,
+        q_strides: [q_strides[0] as i64, q_strides[1] as i64, q_strides[2] as i64],
+        k_strides: [k_strides[0] as i64, k_strides[1] as i64, k_strides[2] as i64],
+        ks_strides: [
+            ks_strides[0] as i64,
+            ks_strides[1] as i64,
+            ks_strides[2] as i64,
+        ],
+        v_strides: [v_strides[0] as i64, v_strides[1] as i64, v_strides[2] as i64],
+        vs_strides: [
+            vs_strides[0] as i64,
+            vs_strides[1] as i64,
+            vs_strides[2] as i64,
+        ],
+        o_strides: [o_strides[0] as i64, o_strides[1] as i64, o_strides[2] as i64],
+    };
+
+    set_params!(
+        encoder,
+        (
+            (q_buffer, q_offset),
+            (k_buffer, k_offset),
+            (ks_buffer, ks_offset),
+            (v_buffer, v_offset),
+            (vs_buffer, vs_offset),
+            Output::new(output),
+            params
+        )
+    );
+
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: ql.div_ceil(8),
+            height: h,
+            depth: b,
+        },
+        MTLSize {
+            width: 32,
+            height: 8,
+            depth: 1,
+        },
+    );
+    Ok(())
+}

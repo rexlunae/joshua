@@ -375,6 +375,21 @@ impl ZcWeight {
         self.dims
     }
 
+    /// Quantized GGUF dtype of this zero-copy weight.
+    pub fn dtype(&self) -> GgmlDType {
+        self.dtype
+    }
+
+    /// Index of the [`ZcContext`] chunk buffer backing this weight.
+    pub fn chunk(&self) -> usize {
+        self.chunk
+    }
+
+    /// Shared zero-copy context owning the underlying mmap and Metal buffers.
+    pub fn ctx(&self) -> &Arc<ZcContext> {
+        &self.ctx
+    }
+
     /// `xs @ W^T` with `W` the `[n, k]` weight, activations f32 on Metal.
     pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let (storage_guard, layout) = xs.storage_and_layout();

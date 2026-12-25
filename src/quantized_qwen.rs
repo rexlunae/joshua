@@ -79,6 +79,7 @@ mod cuda_graph;
 mod delta_cuda;
 #[cfg(feature = "cuda")]
 mod hc_cuda;
+mod metal;
 /// Whether the fused CUDA hyper-connection kernels can take this tensor.
 #[cfg(feature = "cuda")]
 fn hc_cuda_ready(t: &Tensor) -> bool {
@@ -943,10 +944,10 @@ impl Attention {
         crate::activation_trace::record("qwen-k-proj", &k)?;
         crate::activation_trace::record("qwen-v-proj", &v)?;
 
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "metal"))]
         if b == 1
             && seq_len == 1
-            && xs.device().is_cuda()
+            && (xs.device().is_cuda() || xs.device().is_metal())
             && matches!(
                 attn_mask,
                 crate::attention::AttentionMask::None | crate::attention::AttentionMask::Causal
@@ -964,22 +965,64 @@ impl Attention {
             };
             let q_norm = self.q_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
             let k_norm = self.k_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
-            if let Some(mut ctx) = crate::attention::cached_attention_cuda_decode_qk_fused(
-                kv_cache,
-                self.kv_type,
-                &q,
-                &k,
-                &v,
-                q_norm,
-                k_norm,
-                &self.rope,
-                offset,
-                self.n_head,
-                self.n_kv_head,
-                hd,
-                q_head_stride,
-                self.scale,
-            )? {
+            let fused_ctx = {
+                #[cfg(feature = "cuda")]
+                let cuda_res = if xs.device().is_cuda() {
+                    crate::attention::cached_attention_cuda_decode_qk_fused(
+                        kv_cache,
+                        self.kv_type,
+                        &q,
+                        &k,
+                        &v,
+                        q_norm,
+                        k_norm,
+                        &self.rope,
+                        offset,
+                        self.n_head,
+                        self.n_kv_head,
+                        hd,
+                        q_head_stride,
+                        self.scale,
+                    )?
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "cuda"))]
+                let cuda_res: Option<Tensor> = None;
+                match cuda_res {
+                    Some(c) => Some(c),
+                    None => {
+                        #[cfg(feature = "metal")]
+                        {
+                            if xs.device().is_metal() {
+                                crate::attention::cached_attention_metal_decode_qk_fused(
+                                    kv_cache,
+                                    self.kv_type,
+                                    &q,
+                                    &k,
+                                    &v,
+                                    q_norm,
+                                    k_norm,
+                                    &self.rope,
+                                    offset,
+                                    self.n_head,
+                                    self.n_kv_head,
+                                    hd,
+                                    q_head_stride,
+                                    self.scale,
+                                )?
+                            } else {
+                                None
+                            }
+                        }
+                        #[cfg(not(feature = "metal"))]
+                        {
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(mut ctx) = fused_ctx {
                 if let Some(gate) = gate {
                     ctx = (ctx * sigmoid(&gate)?)?;
                 }
@@ -1765,14 +1808,27 @@ impl Mlp {
                 None => (silu(&w1)? * w3)?,
             }
         } else {
-            #[cfg(feature = "cuda")]
-            let fused = if crate::activation_trace::enabled() {
+            let fused: Option<Tensor> = if crate::activation_trace::enabled() {
                 None
             } else {
-                cuda::swiglu(&w1, &w3)?
+                #[cfg(feature = "cuda")]
+                let res = cuda::swiglu(&w1, &w3)?;
+                #[cfg(not(feature = "cuda"))]
+                let res: Option<Tensor> = None;
+                match res {
+                    Some(t) => Some(t),
+                    None => {
+                        #[cfg(feature = "metal")]
+                        {
+                            metal::swiglu(&w1, &w3)?
+                        }
+                        #[cfg(not(feature = "metal"))]
+                        {
+                            None
+                        }
+                    }
+                }
             };
-            #[cfg(not(feature = "cuda"))]
-            let fused: Option<Tensor> = None;
             match fused {
                 Some(act) => act,
                 None => {
@@ -2344,6 +2400,8 @@ struct Moe {
     parallel_decode: bool,
     #[cfg(feature = "cuda")]
     gate_up_cache: Option<Arc<cuda::GateUpCache>>,
+    #[cfg(feature = "metal")]
+    metal_stacked: Option<metal::MetalStackedExperts>,
     shared: Option<SharedExpert>,
     n_expert_used: usize,
     weights_norm: bool,
@@ -2506,6 +2564,14 @@ impl Moe {
             if !crate::activation_trace::enabled() {
                 if let Some(cache) = &self.gate_up_cache {
                     return cache.decode_row(self, x2, topk_idx, weights);
+                }
+            }
+            #[cfg(feature = "metal")]
+            if !crate::activation_trace::enabled() {
+                if let Some(stacked) = &self.metal_stacked {
+                    if let Some(res) = stacked.decode_row(x2, topk_idx, weights)? {
+                        return Ok(res);
+                    }
                 }
             }
             if self.parallel_decode && !crate::activation_trace::enabled() {
@@ -2895,14 +2961,27 @@ impl Layer {
                     self.mixer_forward(state, &norm, mask, offset, lora)?
                 };
                 crate::activation_trace::record("qwen-attn-out", &h)?;
-                #[cfg(feature = "cuda")]
-                let fused_res_norm = if crate::activation_trace::enabled() {
+                let fused_res_norm: Option<(Tensor, Tensor)> = if crate::activation_trace::enabled() {
                     None
                 } else {
-                    cuda::residual_add_rms_norm(xs, &h, ffn_norm)?
+                    #[cfg(feature = "cuda")]
+                    let res = cuda::residual_add_rms_norm(xs, &h, ffn_norm)?;
+                    #[cfg(not(feature = "cuda"))]
+                    let res: Option<(Tensor, Tensor)> = None;
+                    match res {
+                        Some(pair) => Some(pair),
+                        None => {
+                            #[cfg(feature = "metal")]
+                            {
+                                metal::residual_add_rms_norm(xs, &h, ffn_norm)?
+                            }
+                            #[cfg(not(feature = "metal"))]
+                            {
+                                None
+                            }
+                        }
+                    }
                 };
-                #[cfg(not(feature = "cuda"))]
-                let fused_res_norm: Option<(Tensor, Tensor)> = None;
                 let (xs, norm) = match fused_res_norm {
                     Some(pair) => pair,
                     None => {
@@ -3780,6 +3859,13 @@ fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result
         })
         && crate::simd::pool_threads() > 1;
 
+    #[cfg(feature = "metal")]
+    let metal_stacked = if rd.expert_device.is_metal() {
+        metal::MetalStackedExperts::from_experts(&experts)
+    } else {
+        None
+    };
+
     Ok(Moe {
         gate_t,
         gate_bias: rd.f32_opt(&format!("{p}.exp_probs_b.bias"))?,
@@ -3788,6 +3874,8 @@ fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result
         parallel_decode,
         #[cfg(feature = "cuda")]
         gate_up_cache: None,
+        #[cfg(feature = "metal")]
+        metal_stacked,
         shared,
         n_expert_used: cfg.n_expert_used,
         weights_norm: cfg.expert_weights_norm,
