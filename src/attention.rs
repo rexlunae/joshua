@@ -1442,12 +1442,194 @@ fn cached_attention_cuda_decode(
 }
 
 #[cfg(feature = "cuda")]
+const FLASH_ATTN_TC_MIN_SEQ: usize = 128;
+
+#[cfg(feature = "cuda")]
+fn cuda_device_supports_flash_attn_tc(dev: &candle_core::CudaDevice) -> bool {
+    use candle_core::cuda_backend::cudarc::driver::sys::CUdevice_attribute;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<usize, bool>>> = OnceLock::new();
+    let stream = dev.cuda_stream();
+    let ctx = stream.context();
+    let ordinal = ctx.ordinal();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&supported) = guard.get(&ordinal) {
+            return supported;
+        }
+    }
+    let supported = ctx
+        .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+        .is_ok_and(|major| major >= 8);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(ordinal, supported);
+    }
+    supported
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn cached_attention_cuda_flash_tc_prefill(
+    q: &Tensor,
+    k_buf: &Tensor,
+    v_buf: &Tensor,
+    n_head: usize,
+    n_kv: usize,
+    seq_len: usize,
+    offset: usize,
+    d: usize,
+    scale: f32,
+) -> Result<Tensor> {
+    use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+    use candle_core::cuda_backend::{kernels, WrapErr};
+    use candle_core::op::BackpropOp;
+    use candle_core::CudaStorage;
+
+    let cap = k_buf.dim(2)?;
+    let v_cap = v_buf.dim(2)?;
+    let seq_total = offset
+        .checked_add(seq_len)
+        .ok_or_else(|| candle_core::Error::Msg("flash attention seq_total overflow".into()))?;
+    if cap < seq_total || v_cap < seq_total || v_cap != cap {
+        bail!(
+            "flash attention KV cache cap ({cap}, {v_cap}) invalid for seq_total ({seq_total})"
+        );
+    }
+    if n_kv == 0 || n_head == 0 || !n_head.is_multiple_of(n_kv) {
+        bail!("flash attention requires n_head ({n_head}) % n_kv ({n_kv}) == 0");
+    }
+    if d != 64 && d != 128 {
+        bail!("flash_attn_tc supports dk == dv in {{64, 128}}, got d={d}");
+    }
+    let kv_dtype = k_buf.dtype();
+    if kv_dtype != v_buf.dtype() || !matches!(kv_dtype, DType::F32 | DType::F16) {
+        bail!(
+            "flash attention requires matching F32 or F16 KV dtypes, got k={kv_dtype:?}, v={:?}",
+            v_buf.dtype()
+        );
+    }
+    let dev = q.device().as_cuda_device()?;
+    let q = q.contiguous()?;
+    let (qs, ql) = q.storage_and_layout();
+    let (ks, kl) = k_buf.storage_and_layout();
+    let (vs, vl) = v_buf.storage_and_layout();
+    let (Storage::Cuda(qs), Storage::Cuda(ks), Storage::Cuda(vs)) = (&*qs, &*ks, &*vs) else {
+        bail!("expected CUDA storage for flash_attn_tc_prefill");
+    };
+    let qv = qs.as_cuda_slice::<f32>()?.slice(ql.start_offset()..);
+
+    let kname: &str = match (kv_dtype, d) {
+        (DType::F32, 64) => "flash_attn_tc_prefill_f32_d64",
+        (DType::F32, 128) => "flash_attn_tc_prefill_f32_d128",
+        (DType::F16, 64) => "flash_attn_tc_prefill_f16_d64",
+        (DType::F16, 128) => "flash_attn_tc_prefill_f16_d128",
+        _ => unreachable!(),
+    };
+    const WARPS: usize = 4;
+    const BLOCK_M: usize = WARPS * 16;
+    const BC: usize = 64;
+    let rep = n_head / n_kv;
+    let total_qr = seq_len * rep;
+    let grid_x = total_qr.div_ceil(BLOCK_M) as u32;
+    let shared_mem_bytes = (BLOCK_M.max(2 * BC) * d * std::mem::size_of::<u16>()) as u32;
+
+    let func = dev.get_or_load_func(kname, &kernels::FLASH_ATTN_TC)?;
+    // SAFETY: kernel writes every element in 0..seq_len * n_head * d before use.
+    let mut out = unsafe { dev.alloc::<f32>(seq_len * n_head * d)? };
+    let cfg = LaunchConfig {
+        grid_dim: (grid_x, n_kv as u32, 1),
+        block_dim: ((WARPS * 32) as u32, 1, 1),
+        shared_mem_bytes,
+    };
+    let mut args = func.builder();
+    args.arg(&qv);
+    match kv_dtype {
+        DType::F32 => {
+            let kv = ks.as_cuda_slice::<f32>()?.slice(kl.start_offset()..);
+            let vv = vs.as_cuda_slice::<f32>()?.slice(vl.start_offset()..);
+            args.arg(&kv)
+                .arg(&vv)
+                .arg(&mut out)
+                .arg(&n_head)
+                .arg(&n_kv)
+                .arg(&seq_len)
+                .arg(&offset)
+                .arg(&cap)
+                .arg(&scale);
+            // SAFETY: shapes, head dims, alignment, and capacity validated above.
+            unsafe { args.launch(cfg) }.w()?;
+        }
+        DType::F16 => {
+            let kv = ks.as_cuda_slice::<half::f16>()?.slice(kl.start_offset()..);
+            let vv = vs.as_cuda_slice::<half::f16>()?.slice(vl.start_offset()..);
+            args.arg(&kv)
+                .arg(&vv)
+                .arg(&mut out)
+                .arg(&n_head)
+                .arg(&n_kv)
+                .arg(&seq_len)
+                .arg(&offset)
+                .arg(&cap)
+                .arg(&scale);
+            // SAFETY: shapes, head dims, alignment, and capacity validated above.
+            unsafe { args.launch(cfg) }.w()?;
+        }
+        dt => bail!("unsupported KV cache dtype for flash_attn_tc_prefill: {dt:?}"),
+    }
+    Ok(Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
+        candle_core::Shape::from((1, seq_len, n_head * d)),
+        BackpropOp::none(),
+        false,
+    ))
+}
+
+#[cfg(feature = "cuda")]
+fn should_use_cuda_flash_attn_tc(
+    dev: &candle_core::CudaDevice,
+    seq_len: usize,
+    dk: usize,
+    dv: usize,
+) -> bool {
+    seq_len >= FLASH_ATTN_TC_MIN_SEQ
+        && dk == dv
+        && (dk == 64 || dk == 128)
+        && cuda_device_supports_flash_attn_tc(dev)
+}
+
+#[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn cached_attention_cuda_flash_prefill(
     q: &Tensor,
     k_buf: &Tensor,
     v_buf: &Tensor,
     kv_scales: Option<(&Tensor, &Tensor)>,
+    n_head: usize,
+    n_kv: usize,
+    seq_len: usize,
+    offset: usize,
+    dk: usize,
+    dv: usize,
+    scale: f32,
+) -> Result<Tensor> {
+    if should_use_cuda_flash_attn_tc(q.device().as_cuda_device()?, seq_len, dk, dv) {
+        return cached_attention_cuda_flash_tc_prefill(
+            q, k_buf, v_buf, n_head, n_kv, seq_len, offset, dk, scale,
+        );
+    }
+    cached_attention_cuda_flash_scalar_prefill(
+        q, k_buf, v_buf, n_head, n_kv, seq_len, offset, dk, dv, scale,
+    )
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn cached_attention_cuda_flash_scalar_prefill(
+    q: &Tensor,
+    k_buf: &Tensor,
+    v_buf: &Tensor,
     n_head: usize,
     n_kv: usize,
     seq_len: usize,
@@ -1466,9 +1648,9 @@ fn cached_attention_cuda_flash_prefill(
     let seq_total = offset
         .checked_add(seq_len)
         .ok_or_else(|| candle_core::Error::Msg("flash attention seq_total overflow".into()))?;
-    if cap < seq_total || v_cap < seq_total {
+    if cap < seq_total || v_cap < seq_total || v_cap != cap {
         bail!(
-            "flash attention KV cache cap ({cap}, {v_cap}) < seq_total ({seq_total})"
+            "flash attention KV cache cap ({cap}, {v_cap}) invalid for seq_total ({seq_total})"
         );
     }
     if n_kv == 0 || n_head == 0 || !n_head.is_multiple_of(n_kv) {
@@ -4209,14 +4391,41 @@ mod tests {
 
                     let diff_direct = max_abs_diff(&got_direct, &want)?;
                     let diff_dispatch = max_abs_diff(&got_dispatch, &want)?;
+                    let uses_tc = should_use_cuda_flash_attn_tc(
+                        dev.as_cuda_device()?,
+                        seq_len,
+                        dk,
+                        dv,
+                    );
+                    let tol = if uses_tc { 2e-3 } else { 1e-4 };
                     assert!(
-                        diff_direct < 1e-4,
-                        "direct shape=({n_head},{n_kv},{dk},{dv}) seq={seq_len} off={offset}: {diff_direct}"
+                        diff_direct < tol,
+                        "direct shape=({n_head},{n_kv},{dk},{dv}) seq={seq_len} off={offset}: {diff_direct} (tol={tol})"
                     );
                     assert!(
-                        diff_dispatch < 1e-4,
-                        "dispatch shape=({n_head},{n_kv},{dk},{dv}) seq={seq_len} off={offset}: {diff_dispatch}"
+                        diff_dispatch < tol,
+                        "dispatch shape=({n_head},{n_kv},{dk},{dv}) seq={seq_len} off={offset}: {diff_dispatch} (tol={tol})"
                     );
+                    if uses_tc {
+                        let got_scalar = cached_attention_cuda_flash_scalar_prefill(
+                            &q_gpu,
+                            &k_gpu,
+                            &v_gpu,
+                            n_head,
+                            n_kv,
+                            seq_len,
+                            offset,
+                            dk,
+                            dv,
+                            scale as f32,
+                        )?
+                        .to_device(&cpu)?;
+                        let diff_scalar = max_abs_diff(&got_scalar, &want)?;
+                        assert!(
+                            diff_scalar < 1e-4,
+                            "scalar shape=({n_head},{n_kv},{dk},{dv}) seq={seq_len} off={offset}: {diff_scalar}"
+                        );
+                    }
                 }
             }
         }
@@ -4413,14 +4622,41 @@ mod tests {
                     .to_device(&cpu)?;
                     let diff_direct = max_abs_diff(&got_direct, &want)?;
                     let diff_dispatch = max_abs_diff(&got_dispatch, &want)?;
+                    let uses_tc = should_use_cuda_flash_attn_tc(
+                        dev.as_cuda_device()?,
+                        seq_len,
+                        dk,
+                        dv,
+                    );
+                    let tol = if uses_tc { 2e-3 } else { 1e-4 };
                     assert!(
-                        diff_direct < 1e-4,
-                        "f16 direct shape=({n_head},{n_kv},{dk},{dv}) seq={seq_len} off={offset}: {diff_direct}"
+                        diff_direct < tol,
+                        "f16 direct shape=({n_head},{n_kv},{dk},{dv}) seq={seq_len} off={offset}: {diff_direct} (tol={tol})"
                     );
                     assert!(
-                        diff_dispatch < 1e-4,
-                        "f16 dispatch shape=({n_head},{n_kv},{dk},{dv}) seq={seq_len} off={offset}: {diff_dispatch}"
+                        diff_dispatch < tol,
+                        "f16 dispatch shape=({n_head},{n_kv},{dk},{dv}) seq={seq_len} off={offset}: {diff_dispatch} (tol={tol})"
                     );
+                    if uses_tc {
+                        let got_scalar = cached_attention_cuda_flash_scalar_prefill(
+                            &q_gpu,
+                            &k_f16_gpu,
+                            &v_f16_gpu,
+                            n_head,
+                            n_kv,
+                            seq_len,
+                            offset,
+                            dk,
+                            dv,
+                            scale as f32,
+                        )?
+                        .to_device(&cpu)?;
+                        let diff_scalar = max_abs_diff(&got_scalar, &want)?;
+                        assert!(
+                            diff_scalar < 1e-4,
+                            "f16 scalar shape=({n_head},{n_kv},{dk},{dv}) seq={seq_len} off={offset}: {diff_scalar}"
+                        );
+                    }
                 }
             }
         }
@@ -5196,6 +5432,368 @@ mod tests {
                 eprintln!(
                     "{label:5} ({n_head:2},{n_kv:2},{dk:3},{dv:3}) {seq_len:3} {offset:3} | {gemm_us:7.1} | {flash_us:8.1} | {:6.2}x | {diff:.2e}",
                     gemm_us / flash_us
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn flash_attn_tc_cuda_prefill_matches_reference() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        if !cuda_device_supports_flash_attn_tc(dev.as_cuda_device()?) {
+            return Ok(());
+        }
+        let cpu = Device::Cpu;
+        let make = |shape: (usize, usize, usize, usize), seed: f32| -> Result<Tensor> {
+            let n = shape.0 * shape.1 * shape.2 * shape.3;
+            let v: Vec<f32> = (0..n)
+                .map(|i| ((i as f32) * 0.113 + seed).sin() * 0.5)
+                .collect();
+            Tensor::from_vec(v, shape, &cpu)
+        };
+
+        let shapes: &[(usize, usize, usize)] = &[
+            (4, 4, 64),   // MHA d=64
+            (8, 2, 64),   // GQA 4x d=64
+            (16, 4, 128), // GQA 4x d=128
+            (32, 4, 128), // GQA 8x d=128
+        ];
+        let seq_lens = [129usize, 193, 512];
+        let offsets = [0usize, 33, 256];
+
+        for &kv_ty in &[KvCacheType::F32, KvCacheType::F16] {
+            let kv_dt = match kv_ty {
+                KvCacheType::F32 => DType::F32,
+                KvCacheType::F16 => DType::F16,
+                KvCacheType::Q8 => unreachable!(),
+            };
+            for &(n_head, n_kv, d) in shapes {
+                let scale = 1.0 / (d as f64).sqrt();
+                let max_total = offsets.iter().max().unwrap() + seq_lens.iter().max().unwrap();
+                let k_cpu = make((1, n_kv, max_total, d), 1.3)?;
+                let v_cpu = make((1, n_kv, max_total, d), 2.7)?;
+                let k_kv_cpu = k_cpu.to_dtype(kv_dt)?;
+                let v_kv_cpu = v_cpu.to_dtype(kv_dt)?;
+                let k_kv_gpu = k_kv_cpu.to_device(&dev)?;
+                let v_kv_gpu = v_kv_cpu.to_device(&dev)?;
+                let k_ref_gpu = k_kv_cpu.to_dtype(DType::F32)?.to_device(&dev)?;
+                let v_ref_gpu = v_kv_cpu.to_dtype(DType::F32)?.to_device(&dev)?;
+
+                let mut mask_builder = crate::moe::CausalMask::new(&dev);
+                for &offset in &offsets {
+                    for &seq_len in &seq_lens {
+                        let seq_total = offset + seq_len;
+                        let q_cpu = make((1, n_head, seq_len, d), 0.7 + offset as f32 * 0.01)?;
+                        let q_gpu = q_cpu.to_device(&dev)?;
+                        let mask_gpu = mask_builder.mask(seq_len, offset)?;
+
+                        // 1) Direct TC kernel launch against oversized buffer (cap > seq_total).
+                        let got_direct = cached_attention_cuda_flash_tc_prefill(
+                            &q_gpu,
+                            &k_kv_gpu,
+                            &v_kv_gpu,
+                            n_head,
+                            n_kv,
+                            seq_len,
+                            offset,
+                            d,
+                            scale as f32,
+                        )?
+                        .to_device(&cpu)?;
+                        assert_eq!(got_direct.dims(), &[1, seq_len, n_head * d]);
+
+                        // 2) Full `cached_attention_typed` dispatch (hits TC path for seq_len >= 128).
+                        let mut kv_gpu: KvCache = None;
+                        if offset > 0 {
+                            let k_pre = k_cpu.narrow(2, 0, offset)?.to_device(&dev)?;
+                            let v_pre = v_cpu.narrow(2, 0, offset)?.to_device(&dev)?;
+                            let mut c = SeqKvCache::new_typed(&k_pre, &v_pre, kv_ty)?;
+                            c.append(&k_pre, &v_pre)?;
+                            kv_gpu = Some(c);
+                        }
+                        let k_new = k_cpu.narrow(2, offset, seq_len)?.to_device(&dev)?;
+                        let v_new = v_cpu.narrow(2, offset, seq_len)?.to_device(&dev)?;
+                        let got_dispatch = cached_attention_typed(
+                            &mut kv_gpu,
+                            kv_ty,
+                            &q_gpu,
+                            k_new,
+                            v_new,
+                            Some(&mask_gpu),
+                            scale,
+                        )?
+                        .to_device(&cpu)?;
+                        assert_eq!(got_dispatch.dims(), &[1, seq_len, n_head * d]);
+
+                        // Reference: F32 `cached_attention_gemm`.
+                        let ref_cache = SeqKvCache {
+                            k: k_ref_gpu.clone(),
+                            v: v_ref_gpu.clone(),
+                            k_scale: None,
+                            v_scale: None,
+                            ty: KvCacheType::F32,
+                            len: seq_total,
+                            split_scratch: None,
+                            #[cfg(feature = "vulkan")]
+                            vulkan_split_scratch: None,
+                        };
+                        let want = cached_attention_gemm(
+                            &ref_cache,
+                            &q_gpu,
+                            1,
+                            n_head,
+                            n_kv,
+                            seq_len,
+                            d,
+                            d,
+                            Some(&mask_gpu),
+                            scale,
+                        )?
+                        .to_device(&cpu)?;
+                        let diff_direct = max_abs_diff(&got_direct, &want)?;
+                        let diff_dispatch = max_abs_diff(&got_dispatch, &want)?;
+                        assert!(
+                            diff_direct < 2e-3,
+                            "tc direct kv={kv_ty:?} shape=({n_head},{n_kv},{d}) seq={seq_len} off={offset}: {diff_direct}"
+                        );
+                        assert!(
+                            diff_dispatch < 2e-3,
+                            "tc dispatch kv={kv_ty:?} shape=({n_head},{n_kv},{d}) seq={seq_len} off={offset}: {diff_dispatch}"
+                        );
+                        // Direct TC and dispatched TC must match bit-for-bit.
+                        assert_eq!(
+                            max_abs_diff(&got_direct, &got_dispatch)?,
+                            0.0,
+                            "tc dispatch must match direct TC launch for kv={kv_ty:?} d={d} seq={seq_len} off={offset}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Unaligned F16 and F32 start offsets exercise scalar load fallback in `load_kv_chunk8`.
+        for kv_dt in [DType::F32, DType::F16] {
+            let (n_head, n_kv, d, seq_len, offset) = (8usize, 2usize, 64usize, 131usize, 19usize);
+            let seq_total = offset + seq_len;
+            let scale = 1.0 / (d as f64).sqrt();
+            let q_gpu = make((1, n_head, seq_len, d), 0.5)?.to_device(&dev)?;
+            let n_kv_elems = n_kv * seq_total * d;
+            let k_vals: Vec<f32> = (0..n_kv_elems + 1)
+                .map(|i| ((i as f32) * 0.071 + 1.1).sin() * 0.5)
+                .collect();
+            let v_vals: Vec<f32> = (0..n_kv_elems + 1)
+                .map(|i| ((i as f32) * 0.083 + 2.2).sin() * 0.5)
+                .collect();
+            let k_flat = Tensor::from_vec(k_vals, n_kv_elems + 1, &cpu)?
+                .to_dtype(kv_dt)?
+                .to_device(&dev)?;
+            let v_flat = Tensor::from_vec(v_vals, n_kv_elems + 1, &cpu)?
+                .to_dtype(kv_dt)?
+                .to_device(&dev)?;
+            let k_unaligned = k_flat.narrow(0, 1, n_kv_elems)?.reshape((1, n_kv, seq_total, d))?;
+            let v_unaligned = v_flat.narrow(0, 1, n_kv_elems)?.reshape((1, n_kv, seq_total, d))?;
+            let got = cached_attention_cuda_flash_tc_prefill(
+                &q_gpu, &k_unaligned, &v_unaligned, n_head, n_kv, seq_len, offset, d, scale as f32,
+            )?
+            .to_device(&cpu)?;
+            let mask_gpu = crate::moe::causal_mask(seq_len, offset, &dev)?;
+            let ref_cache = SeqKvCache {
+                k: k_unaligned.to_dtype(DType::F32)?,
+                v: v_unaligned.to_dtype(DType::F32)?,
+                k_scale: None,
+                v_scale: None,
+                ty: KvCacheType::F32,
+                len: seq_total,
+                split_scratch: None,
+                #[cfg(feature = "vulkan")]
+                vulkan_split_scratch: None,
+            };
+            let want = cached_attention_gemm(
+                &ref_cache, &q_gpu, 1, n_head, n_kv, seq_len, d, d, Some(&mask_gpu), scale,
+            )?
+            .to_device(&cpu)?;
+            let diff = max_abs_diff(&got, &want)?;
+            assert!(diff < 2e-3, "tc unaligned kv={kv_dt:?} diff={diff}");
+        }
+
+        // Dispatch fallback cases (seq_len < 128, asymmetric dk != dv, non-64/128 head dim)
+        // must route to scalar `flash_attn.cu` bitwise.
+        let fallback_cases: &[(usize, usize, usize, usize, usize, usize)] = &[
+            (8, 2, 64, 64, 127, 17),
+            (16, 4, 128, 128, 127, 0),
+            (16, 4, 192, 128, 129, 33),
+            (8, 2, 96, 96, 129, 11),
+        ];
+        for &(n_head, n_kv, dk, dv, seq_len, offset) in fallback_cases {
+            let seq_total = offset + seq_len;
+            let scale = 1.0 / (dk as f64).sqrt();
+            let q_gpu = make((1, n_head, seq_len, dk), 0.9)?.to_device(&dev)?;
+            let k_gpu = make((1, n_kv, seq_total, dk), 1.7)?.to_device(&dev)?;
+            let v_gpu = make((1, n_kv, seq_total, dv), 2.5)?.to_device(&dev)?;
+            let got = cached_attention_cuda_flash_prefill(
+                &q_gpu, &k_gpu, &v_gpu, n_head, n_kv, seq_len, offset, dk, dv, scale as f32,
+            )?
+            .to_device(&cpu)?;
+            let want_scalar = cached_attention_cuda_flash_scalar_prefill(
+                &q_gpu, &k_gpu, &v_gpu, n_head, n_kv, seq_len, offset, dk, dv, scale as f32,
+            )?
+            .to_device(&cpu)?;
+            assert_eq!(
+                max_abs_diff(&got, &want_scalar)?,
+                0.0,
+                "fallback case ({n_head},{n_kv},{dk},{dv}) seq={seq_len} off={offset} must hit scalar kernel bitwise"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore]
+    fn flash_attn_tc_cuda_prefill_microbench() -> Result<()> {
+        use candle_core::backend::BackendDevice;
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        let cases: &[(usize, usize, usize, usize, usize)] = &[
+            (16, 4, 64, 128, 0),
+            (16, 4, 64, 512, 0),
+            (16, 4, 64, 1536, 0),
+            (16, 4, 128, 128, 0),
+            (16, 4, 128, 256, 0),
+            (16, 4, 128, 512, 0),
+            (32, 8, 128, 512, 0),
+            (32, 8, 128, 1536, 0),
+            (32, 8, 128, 4096, 0),
+        ];
+        let warmups = 3;
+        let make = |shape: (usize, usize, usize, usize), seed: f32| -> Result<Tensor> {
+            let n = shape.0 * shape.1 * shape.2 * shape.3;
+            let v: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.073 + seed).sin() * 0.4).collect();
+            Tensor::from_vec(v, shape, &cpu)?.to_device(&dev)
+        };
+        eprintln!(
+            "dtype shape(nh,nkv,d)   seq  off |   gemm_us | scalar_us |     tc_us | tc/gemm | tc/scal | max_diff"
+        );
+        for &kv_ty in &[KvCacheType::F32, KvCacheType::F16] {
+            let kv_dt = match kv_ty {
+                KvCacheType::F32 => DType::F32,
+                KvCacheType::F16 => DType::F16,
+                KvCacheType::Q8 => unreachable!(),
+            };
+            let label = match kv_ty {
+                KvCacheType::F32 => "f32",
+                KvCacheType::F16 => "f16",
+                KvCacheType::Q8 => unreachable!(),
+            };
+            for &(n_head, n_kv, d, seq_len, offset) in cases {
+                let iters = if seq_len >= 4096 { 5 } else if seq_len >= 1536 { 10 } else { 20 };
+                let seq_total = offset + seq_len;
+                let scale = 1.0 / (d as f64).sqrt();
+                let q = make((1, n_head, seq_len, d), 0.3)?;
+                let k = make((1, n_kv, seq_total, d), 1.1)?.to_dtype(kv_dt)?;
+                let v = make((1, n_kv, seq_total, d), 2.3)?.to_dtype(kv_dt)?;
+                let mask = crate::moe::causal_mask(seq_len, offset, &dev)?;
+                let cache = SeqKvCache {
+                    k,
+                    v,
+                    k_scale: None,
+                    v_scale: None,
+                    ty: kv_ty,
+                    len: seq_total,
+                    split_scratch: None,
+                    #[cfg(feature = "vulkan")]
+                    vulkan_split_scratch: None,
+                };
+                let ref_cache = if kv_ty == KvCacheType::F16 {
+                    SeqKvCache {
+                        k: cache.k.to_dtype(DType::F32)?,
+                        v: cache.v.to_dtype(DType::F32)?,
+                        k_scale: None,
+                        v_scale: None,
+                        ty: KvCacheType::F32,
+                        len: seq_total,
+                        split_scratch: None,
+                        #[cfg(feature = "vulkan")]
+                        vulkan_split_scratch: None,
+                    }
+                } else {
+                    SeqKvCache {
+                        k: cache.k.clone(),
+                        v: cache.v.clone(),
+                        k_scale: None,
+                        v_scale: None,
+                        ty: KvCacheType::F32,
+                        len: seq_total,
+                        split_scratch: None,
+                        #[cfg(feature = "vulkan")]
+                        vulkan_split_scratch: None,
+                    }
+                };
+                let out_ref = cached_attention_gemm(
+                    &ref_cache, &q, 1, n_head, n_kv, seq_len, d, d, Some(&mask), scale,
+                )?;
+                let out_tc = cached_attention_cuda_flash_tc_prefill(
+                    &q, &cache.k, &cache.v, n_head, n_kv, seq_len, offset, d, scale as f32,
+                )?;
+                let diff = max_abs_diff(&out_ref.to_device(&cpu)?, &out_tc.to_device(&cpu)?)?;
+
+                let cu_dev = dev.as_cuda_device()?;
+
+                for _ in 0..warmups {
+                    let _ = cached_attention_gemm(
+                        &cache, &q, 1, n_head, n_kv, seq_len, d, d, Some(&mask), scale,
+                    )?;
+                }
+                cu_dev.synchronize()?;
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let _ = cached_attention_gemm(
+                        &cache, &q, 1, n_head, n_kv, seq_len, d, d, Some(&mask), scale,
+                    )?;
+                }
+                cu_dev.synchronize()?;
+                let gemm_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+                for _ in 0..warmups {
+                    let _ = cached_attention_cuda_flash_scalar_prefill(
+                        &q, &cache.k, &cache.v, n_head, n_kv, seq_len, offset, d, d, scale as f32,
+                    )?;
+                }
+                cu_dev.synchronize()?;
+                let t1 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let _ = cached_attention_cuda_flash_scalar_prefill(
+                        &q, &cache.k, &cache.v, n_head, n_kv, seq_len, offset, d, d, scale as f32,
+                    )?;
+                }
+                cu_dev.synchronize()?;
+                let scalar_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+                for _ in 0..warmups {
+                    let _ = cached_attention_cuda_flash_tc_prefill(
+                        &q, &cache.k, &cache.v, n_head, n_kv, seq_len, offset, d, scale as f32,
+                    )?;
+                }
+                cu_dev.synchronize()?;
+                let t2 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let _ = cached_attention_cuda_flash_tc_prefill(
+                        &q, &cache.k, &cache.v, n_head, n_kv, seq_len, offset, d, scale as f32,
+                    )?;
+                }
+                cu_dev.synchronize()?;
+                let tc_us = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+                eprintln!(
+                    "{label:5} ({n_head:2},{n_kv:2},{d:3}) {seq_len:4} {offset:4} | {gemm_us:9.1} | {scalar_us:9.1} | {tc_us:9.1} | {:6.2}x | {:6.2}x | {diff:.2e}",
+                    gemm_us / tc_us,
+                    scalar_us / tc_us
                 );
             }
         }
