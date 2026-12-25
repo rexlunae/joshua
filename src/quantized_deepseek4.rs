@@ -486,13 +486,25 @@ impl Mlp {
 
     /// Combine `silu(gate) * up` and run the down projection.
     fn combine_and_down(&self, gate: Tensor, up: Tensor) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if !self.precise_cpu_silu {
+            if let Some(h) = crate::cuda_fusions::swiglu(&gate, &up)? {
+                return self.down.forward(&h);
+            }
+        }
         let h = (crate::precise::silu_with_policy(&gate, self.precise_cpu_silu)? * up)?;
         self.down.forward(&h)
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let gate = self.gate_forward(xs)?;
-        let up = self.up_forward(xs)?;
+        #[cfg(feature = "cuda")]
+        let (gate, up) =
+            match crate::cuda_fusions::shared_mmvq_qmatmuls(xs, [&self.gate, &self.up])? {
+                Some([g, u]) => (clamp_gate(g, self.clamp)?, clamp_up(u, self.clamp)?),
+                None => (self.gate_forward(xs)?, self.up_forward(xs)?),
+            };
+        #[cfg(not(feature = "cuda"))]
+        let (gate, up) = (self.gate_forward(xs)?, self.up_forward(xs)?);
         self.combine_and_down(gate, up)
     }
 
@@ -534,8 +546,24 @@ impl crate::residency::DeviceExpertSlot for Ds4DeviceExpert {
 impl Ds4DeviceExpert {
     /// `down(silu(clamp(gate·x)) ⊙ clamp(up·x))`, exactly [`Mlp::forward`].
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let gate = clamp_gate(self.gate.forward(xs)?, self.clamp)?;
-        let up = clamp_up(self.up.forward(xs)?, self.clamp)?;
+        #[cfg(feature = "cuda")]
+        let (gate, up) =
+            match crate::cuda_fusions::shared_mmvq_qmatmuls(xs, [&self.gate, &self.up])? {
+                Some([g, u]) => (clamp_gate(g, self.clamp)?, clamp_up(u, self.clamp)?),
+                None => (
+                    clamp_gate(self.gate.forward(xs)?, self.clamp)?,
+                    clamp_up(self.up.forward(xs)?, self.clamp)?,
+                ),
+            };
+        #[cfg(not(feature = "cuda"))]
+        let (gate, up) = (
+            clamp_gate(self.gate.forward(xs)?, self.clamp)?,
+            clamp_up(self.up.forward(xs)?, self.clamp)?,
+        );
+        #[cfg(feature = "cuda")]
+        if let Some(h) = crate::cuda_fusions::swiglu(&gate, &up)? {
+            return self.down.forward(&h);
+        }
         self.down.forward(&(silu(&gate)? * up)?)
     }
 }
@@ -1738,11 +1766,18 @@ impl Compressor {
 
     /// The `(kv, score)` rows `[seq, coff*head_dim]` of `x` (`[1, seq, n]`).
     fn project(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+        if let Some(g) = &self.wgate {
+            #[cfg(feature = "cuda")]
+            if let Some([kv, score]) = crate::cuda_fusions::shared_mmvq_qmatmuls(x, [&self.wkv, g])?
+            {
+                return Ok((kv.squeeze(0)?, score.squeeze(0)?));
+            }
+            let kv = self.wkv.forward(x)?.squeeze(0)?;
+            let score = g.forward(x)?.squeeze(0)?;
+            return Ok((kv, score));
+        }
         let kv = self.wkv.forward(x)?.squeeze(0)?;
-        let score = match &self.wgate {
-            Some(g) => g.forward(x)?.squeeze(0)?,
-            None => kv.clone(),
-        };
+        let score = kv.clone();
         Ok((kv, score))
     }
 
@@ -2240,9 +2275,22 @@ impl Attention {
             );
         }
 
+        // Share Q8_1 input quantization across q_a and wkv on CUDA decode.
+        #[cfg(feature = "cuda")]
+        let (qa_pre, kv_pre) =
+            match crate::cuda_fusions::shared_mmvq_qmatmuls(x, [&self.q_a, &self.wkv])? {
+                Some([qa, kv]) => (Some(qa), Some(kv)),
+                None => (None, None),
+            };
+        #[cfg(not(feature = "cuda"))]
+        let (qa_pre, kv_pre): (Option<Tensor>, Option<Tensor>) = (None, None);
+
         // Q: [seq, n_head, head_dim], RMS per head, then RoPE.
         let qr = {
-            let qa = self.q_a.forward(x)?;
+            let qa = match qa_pre {
+                Some(qa) => qa,
+                None => self.q_a.forward(x)?,
+            };
             crate::activation_trace::record("ds-q-a", &qa)?;
             self.q_norm.forward(&qa)?
         };
@@ -2264,7 +2312,10 @@ impl Attention {
 
         // Raw KV row (MLA has a single KV head), RoPE on the trailing slice.
         let kv_raw = {
-            let kv_proj = self.wkv.forward(x)?;
+            let kv_proj = match kv_pre {
+                Some(kv) => kv,
+                None => self.wkv.forward(x)?,
+            };
             crate::activation_trace::record("ds-kv-proj", &kv_proj)?;
             self.kv_norm.forward(&kv_proj)?.squeeze(0)?
         };

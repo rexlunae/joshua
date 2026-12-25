@@ -339,7 +339,16 @@ impl Kda {
 
         // Causal depthwise conv over [history ‖ new], then SiLU.
         let proj: [Tensor; 3] = match &self.qkv {
-            Qkv::Split(w) => [w[0].forward(x)?, w[1].forward(x)?, w[2].forward(x)?],
+            Qkv::Split(w) => {
+                #[cfg(feature = "cuda")]
+                let shared = crate::cuda_fusions::shared_mmvq_qmatmuls(x, [&w[0], &w[1], &w[2]])?;
+                #[cfg(not(feature = "cuda"))]
+                let shared: Option<[Tensor; 3]> = None;
+                match shared {
+                    Some(p) => p,
+                    None => [w[0].forward(x)?, w[1].forward(x)?, w[2].forward(x)?],
+                }
+            }
             Qkv::Fused(w) => {
                 let y = w.forward(x)?;
                 let part = |c: usize| y.narrow(D::Minus1, c * inner, inner);

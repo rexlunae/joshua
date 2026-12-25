@@ -673,6 +673,12 @@ impl Mamba2 {
         // that block to `[.., d_inner/n_group]` and using the stock RmsNorm
         // would normalise a different axis, so the grouped reduction is done
         // explicitly here.
+        #[cfg(feature = "cuda")]
+        let gated = match crate::cuda_fusions::swiglu(&y, &z)? {
+            Some(g) => g,
+            None => (z * silu(&y)?)?,
+        };
+        #[cfg(not(feature = "cuda"))]
         let gated = (z * silu(&y)?)?;
         let normed = self.grouped_rms_norm(&gated, t)?;
         let _ = hd;
@@ -741,31 +747,75 @@ impl AttentionBlock {
     ) -> Result<Tensor> {
         let (b, t, _) = xs.dims3()?;
         let (nh, nkv, hd) = (self.n_head, self.n_kv, self.head_dim);
-        let q = self
-            .q
-            .forward(xs)?
-            .reshape((b, t, nh, hd))?
-            .transpose(1, 2)?;
-        let k = self
-            .k
-            .forward(xs)?
-            .reshape((b, t, nkv, hd))?
-            .transpose(1, 2)?;
-        let v = self
-            .v
-            .forward(xs)?
-            .reshape((b, t, nkv, hd))?
-            .transpose(1, 2)?;
+        let apply_bias = |y: Tensor, lin: &Linear| -> Result<Tensor> {
+            match &lin.b {
+                Some(bias) => y.broadcast_add(bias),
+                None => Ok(y),
+            }
+        };
+        #[cfg(feature = "cuda")]
+        let (q_proj, k_proj, v_proj) = match (&self.q.w, &self.k.w, &self.v.w) {
+            (Weight::Quant(qw), Weight::Quant(kw), Weight::Quant(vw)) => {
+                match crate::cuda_fusions::shared_mmvq_qmatmuls(xs, [qw, kw, vw])? {
+                    Some([q, k, v]) => (
+                        apply_bias(q, &self.q)?,
+                        apply_bias(k, &self.k)?,
+                        apply_bias(v, &self.v)?,
+                    ),
+                    None => (self.q.forward(xs)?, self.k.forward(xs)?, self.v.forward(xs)?),
+                }
+            }
+            _ => (self.q.forward(xs)?, self.k.forward(xs)?, self.v.forward(xs)?),
+        };
+        #[cfg(not(feature = "cuda"))]
+        let (q_proj, k_proj, v_proj) = (
+            self.q.forward(xs)?,
+            self.k.forward(xs)?,
+            self.v.forward(xs)?,
+        );
+        let _ = apply_bias;
+        let attn_mask = match mask {
+            Some(_) => crate::attention::AttentionMask::Causal,
+            None => crate::attention::AttentionMask::None,
+        };
+        #[cfg(feature = "cuda")]
+        if b == 1
+            && t == 1
+            && xs.device().is_cuda()
+            && matches!(
+                attn_mask,
+                crate::attention::AttentionMask::None | crate::attention::AttentionMask::Causal
+            )
+            && !crate::activation_trace::enabled()
+        {
+            if let Some(ctx) = crate::attention::cached_attention_cuda_decode_qk_fused(
+                kv,
+                self.kv_type,
+                &q_proj,
+                &k_proj,
+                &v_proj,
+                None,
+                None,
+                &self.rope,
+                offset,
+                nh,
+                nkv,
+                hd,
+                hd,
+                self.scale,
+            )? {
+                return self.o.forward(&ctx);
+            }
+        }
+        let q = q_proj.reshape((b, t, nh, hd))?.transpose(1, 2)?;
+        let k = k_proj.reshape((b, t, nkv, hd))?.transpose(1, 2)?;
+        let v = v_proj.reshape((b, t, nkv, hd))?.transpose(1, 2)?;
         // The released Nemotron 3.5 RoPE is **partial**: the GGUF declares
         // `rope.dimension_count` 84 against `head_dim` 128, so only the leading
         // 84 dims rotate (`partial_rotary_factor`).  `apply_pair` assumes the
         // full width and rejects the mismatch; `apply_leading` rotates the first
         // `n_rot` and passes the rest through.
         let (q, k) = (self.rope.apply_leading(&q, offset)?, self.rope.apply_leading(&k, offset)?);
-        let attn_mask = match mask {
-            Some(_) => crate::attention::AttentionMask::Causal,
-            None => crate::attention::AttentionMask::None,
-        };
         let ctx = crate::attention::cached_attention_with_mask(kv, self.kv_type, &q, k, v, attn_mask, self.scale)?;
         self.o.forward(&ctx.reshape((b, t, nh * hd))?)
     }
@@ -1004,10 +1054,26 @@ impl MoeBlock {
             Ok,
         )?;
 
-        // The routed experts read the (optionally latent) block input.
-        let routed_in = match &self.latent_down {
-            Some(w) => w.forward(&x2)?,
-            None => x2.clone(),
+        // The routed experts read the (optionally latent) block input; share
+        // Q8_1 quantization with `shared_up` when both are quantized on CUDA.
+        let (routed_in, shared_up_pre) = match &self.latent_down {
+            Some(w) => {
+                #[cfg(feature = "cuda")]
+                if let (Weight::Quant(lw), Weight::Quant(sw)) = (w, &self.shared_up) {
+                    if let Some([ri, su]) =
+                        crate::cuda_fusions::shared_mmvq_qmatmuls(&x2, [lw, sw])?
+                    {
+                        (ri, Some(su))
+                    } else {
+                        (w.forward(&x2)?, None)
+                    }
+                } else {
+                    (w.forward(&x2)?, None)
+                }
+                #[cfg(not(feature = "cuda"))]
+                (w.forward(&x2)?, None)
+            }
+            None => (x2.clone(), None),
         };
         let (out, _ids) = if b * t == 1 {
             crate::moe::dispatch_decode(
@@ -1036,7 +1102,11 @@ impl MoeBlock {
             None => out,
         };
         // Shared expert, added to the routed output (no gate on it).
-        let shared = relu2(&self.shared_up.forward(&x2)?)?;
+        let shared_up = match shared_up_pre {
+            Some(su) => su,
+            None => self.shared_up.forward(&x2)?,
+        };
+        let shared = relu2(&shared_up)?;
         let shared = self.shared_down.forward(&shared)?;
         self.n_embd_guard(&out)?;
         (out + shared)?.reshape((b, t, h))
@@ -1124,11 +1194,22 @@ impl MtpBlock {
         let e = self.enorm.forward(emb)?;
         let h = self.hnorm.forward(seeds)?;
         let merged = Tensor::cat(&[&e, &h], D::Minus1)?;
-        let mut x = self.eh_proj.forward(&merged)?;
+        let x = self.eh_proj.forward(&merged)?;
         // attention sub-layer, then the MoE sub-layer, each pre-normed.
         let a = self.attn_norm.forward(&x)?;
-        x = x.add(&self.attn.forward(&mut state.kv, &a, input.mask, input.offset)?)?;
-        let m = self.post_norm.forward(&x)?;
+        let attn_out = self.attn.forward(&mut state.kv, &a, input.mask, input.offset)?;
+        #[cfg(feature = "cuda")]
+        let fused = crate::cuda_fusions::residual_add_rms_norm(&x, &attn_out, &self.post_norm)?;
+        #[cfg(not(feature = "cuda"))]
+        let fused: Option<(Tensor, Tensor)> = None;
+        let (mut x, m) = match fused {
+            Some((sum, norm)) => (sum, norm),
+            None => {
+                let sum = x.add(&attn_out)?;
+                let norm = self.post_norm.forward(&sum)?;
+                (sum, norm)
+            }
+        };
         x = x.add(&self.moe.forward(&m)?)?;
         match &self.head_norm {
             Some(n) => n.forward(&x),
@@ -1985,5 +2066,129 @@ mod tests {
             fb_before,
             "the layer's conv must not round-trip"
         );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn attention_block_cuda_matches_cpu_partial_rotary_and_kv_types() -> Result<()> {
+        use candle_core::quantized::GgmlDType;
+        use crate::kv_compress::KvCacheType;
+
+        let Ok(cuda) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        let (n_embd, n_head, n_kv, hd) = (256usize, 4usize, 2usize, 64usize);
+        let q_dim = n_head * hd;
+        let kv_dim = n_kv * hd;
+        let make_lin = |rows: usize, cols: usize, dt: GgmlDType, seed: u32, with_bias: bool| -> Result<(Linear, Linear)> {
+            let mut s = seed;
+            let data: Vec<f32> = (0..rows * cols)
+                .map(|_| {
+                    s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    (((s >> 16) as f32 / 65535.0) - 0.5) * 0.1
+                })
+                .collect();
+            let tc = Tensor::from_vec(data, (rows, cols), &cpu)?;
+            let qc = QTensor::quantize(&tc, dt)?;
+            let qg = QTensor::new(
+                candle_core::quantized::QStorage::from_data(qc.data()?, &cuda, dt)?,
+                qc.shape().clone(),
+            )?;
+            let (bc, bg) = if with_bias {
+                let b: Vec<f32> = (0..rows).map(|i| (i % 11) as f32 * 0.02 - 0.1).collect();
+                (
+                    Some(Tensor::from_vec(b.clone(), rows, &cpu)?),
+                    Some(Tensor::from_vec(b, rows, &cuda)?),
+                )
+            } else {
+                (None, None)
+            };
+            Ok((
+                Linear {
+                    w: Weight::Quant(QMatMul::from_qtensor(qc)?),
+                    b: bc,
+                },
+                Linear {
+                    w: Weight::Quant(QMatMul::from_qtensor(qg)?),
+                    b: bg,
+                },
+            ))
+        };
+
+        for &n_rot in &[hd, 42usize] {
+            let inv = crate::attention::inv_freq(n_rot, 10_000.0);
+            let rope_c = Arc::new(Rope::from_inv_freq(inv.clone(), 32, 1.0, RopeStyle::Neox, &cpu)?);
+            let rope_g = Arc::new(Rope::from_inv_freq(inv, 32, 1.0, RopeStyle::Neox, &cuda)?);
+            let (qc, qg) = make_lin(q_dim, n_embd, GgmlDType::Q4K, 1, true)?;
+            let (kc, kg) = make_lin(kv_dim, n_embd, GgmlDType::Q8_0, 2, false)?;
+            let (vc, vg) = make_lin(kv_dim, n_embd, GgmlDType::Q6K, 3, true)?;
+            let (oc, og) = make_lin(n_embd, q_dim, GgmlDType::Q4K, 4, false)?;
+            let scale = 1.0 / (hd as f64).sqrt();
+
+            for (ty, tol) in [
+                (KvCacheType::F32, 5e-3f32),
+                (KvCacheType::F16, 1e-2),
+                (KvCacheType::Q8, 5e-2),
+            ] {
+                let attn_c = AttentionBlock {
+                    q: qc.clone(),
+                    k: kc.clone(),
+                    v: vc.clone(),
+                    o: oc.clone(),
+                    rope: rope_c.clone(),
+                    n_head,
+                    n_kv,
+                    head_dim: hd,
+                    scale,
+                    kv_type: ty,
+                };
+                let attn_g = AttentionBlock {
+                    q: qg.clone(),
+                    k: kg.clone(),
+                    v: vg.clone(),
+                    o: og.clone(),
+                    rope: rope_g.clone(),
+                    n_head,
+                    n_kv,
+                    head_dim: hd,
+                    scale,
+                    kv_type: ty,
+                };
+                let mut kv_c = None;
+                let mut kv_g = None;
+                // Prefill 3 tokens (mask=Some for causal), then decode 4 single tokens.
+                let mut offset = 0usize;
+                for (step, seq_len) in [3usize, 1, 1, 1, 1].into_iter().enumerate() {
+                    let x_data: Vec<f32> = (0..seq_len * n_embd)
+                        .map(|i| (((i + step * 31) * 17) % 101) as f32 * 0.02 - 1.0)
+                        .collect();
+                    let xc = Tensor::from_vec(x_data.clone(), (1, seq_len, n_embd), &cpu)?;
+                    let xg = Tensor::from_vec(x_data, (1, seq_len, n_embd), &cuda)?;
+                    let mask_c = (seq_len > 1).then_some(Tensor::zeros((1, 1), DType::F32, &cpu)?);
+                    let mask_g = (seq_len > 1).then_some(Tensor::zeros((1, 1), DType::F32, &cuda)?);
+                    let yc = attn_c
+                        .forward(&mut kv_c, &xc, mask_c.as_ref(), offset)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    let yg = attn_g
+                        .forward(&mut kv_g, &xg, mask_g.as_ref(), offset)?
+                        .to_device(&cpu)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    let worst = yc
+                        .iter()
+                        .zip(&yg)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        worst <= tol,
+                        "nemotron attn CUDA vs CPU n_rot={n_rot} ty={ty} step={step}: worst={worst} > tol={tol}"
+                    );
+                    offset += seq_len;
+                }
+            }
+        }
+        Ok(())
     }
 }
