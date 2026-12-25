@@ -7,13 +7,13 @@
 // FlashAttention-2 causal GQA prefill kernel for SM >= 8.0 (Ampere, Ada, Hopper,
 // Blackwell).
 //
-// Shapes (b == 1, contiguous; Q and out are f32, K and V are both f32 or both f16):
+// Shapes (b == 1, contiguous; Q and out are f32, K and V are both f32, f16, or Q8):
 //   q:   [1, n_head, seq_len, D]
-//   k:   [1, n_kv,   cap,     D]   (reads rows 0..offset + seq_len)
-//   v:   [1, n_kv,   cap,     D]   (reads rows 0..offset + seq_len)
+//   k:   [1, n_kv,   cap,     D]   (reads rows 0..offset + seq_len; U8 codes + F32 scales for Q8)
+//   v:   [1, n_kv,   cap,     D]   (reads rows 0..offset + seq_len; U8 codes + F32 scales for Q8)
 //   out: [1, seq_len, n_head * D]
 //
-// Supported head dimensions: D in {64, 128} (dk == dv == D).
+// Supported head dimensions: D in {64, 128, 256} (dk == dv == D).
 // Causal mask: query row `q_pos` attends to keys `0..=offset + q_pos`.
 //
 // Design:
@@ -21,18 +21,28 @@
 //   - block = (WARPS * 32, 1, 1)  (WARPS = 4 => 128 threads, BLOCK_M = 64 rows)
 //   - Each warp owns 16 consecutive (q_pos, r) pairs packed with `r` varying
 //     fastest, sharing the block's KV head and tight causal bounds.
-//   - Q is staged once into XOR-swizzled shared memory as FP16, loaded into
-//     warp-private MMA A-fragments via `ldmatrix.x4`, and kept in registers
-//     across the entire KV loop (zero Q smem traffic per KV tile).
+//   - For D in {64, 128} (`KEEP_Q_IN_REGS = true`, BC = 64):
+//       Q is staged once into XOR-swizzled shared memory as FP16, loaded into
+//       warp-private MMA A-fragments via `ldmatrix.x4`, and kept in registers
+//       across the entire KV loop (zero Q smem traffic per KV tile).
+//       K and V tiles `[BC, D]` reuse the same smem region concurrently.
+//       Dynamic smem: `max(BLOCK_M, 2 * BC) * D * sizeof(__half)`
+//       (16 KiB for D=64, 32 KiB for D=128).
+//   - For D == 256 (`KEEP_Q_IN_REGS = false`, BC = 32):
+//       Keeping both `o[32][4]` (128 regs) and `q_frag[16][4]` (64 regs) plus
+//       tiles/indices in registers risks spilling past the 255-reg ceiling, so Q
+//       remains in XOR-swizzled FP16 smem (`64 * 256 * 2B = 32 KiB`) and is
+//       loaded 16 columns at a time (`ldmatrix.x4`, 4 regs), while K and V
+//       sequentially share one `[32, 256]` FP16 smem buffer (`16 KiB`), fitting
+//       in the default 48 KiB dynamic smem budget with 0 register spills.
 //   - K and V tiles `[BC, D]` are staged into XOR-swizzled FP16 shared memory
 //     (`chunk ^ (row & 7)` on 16-byte chunks) for bank-conflict-free `ldmatrix`
-//     (normal for K^T, `.trans` for V) and 128-bit coalesced global loads.
+//     (normal for K^T, `.trans` for V) and coalesced global loads (including
+//     on-the-fly Q8 int8*scale dequantization into FP16 smem).
 //   - Q·K^T scores, base-2 online softmax, and P fragment packing all stay in
 //     registers: `mma.m16n8k16` accumulator layout matches two `m16n8k16` A
 //     halves directly, needing only 2 intra-row warp shuffles (XOR 1, 2) and
 //     zero shared memory roundtrips for S/P.
-//   - Dynamic shared memory: `max(BLOCK_M, 2 * BC) * D * sizeof(__half)`
-//     (<= 32 KiB for D=128, BC=64; <= 16 KiB for D=64, BC=64).
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
@@ -101,6 +111,118 @@ __device__ __forceinline__ uint4 load_kv_chunk8<__half>(
     return out;
 }
 
+static __device__ __forceinline__ uint4 load_q8_chunk8(
+    const uint8_t *row_codes,
+    const float *row_scales,
+    uint32_t chunk,
+    bool aligned8) {
+    uint32_t w0, w1;
+    if (aligned8) {
+        const uint2 raw = reinterpret_cast<const uint2 *>(row_codes)[chunk];
+        w0 = raw.x;
+        w1 = raw.y;
+    } else {
+        const uint8_t *p = row_codes + chunk * 8u;
+        w0 = (uint32_t)p[0]
+            | ((uint32_t)p[1] << 8)
+            | ((uint32_t)p[2] << 16)
+            | ((uint32_t)p[3] << 24);
+        w1 = (uint32_t)p[4]
+            | ((uint32_t)p[5] << 8)
+            | ((uint32_t)p[6] << 16)
+            | ((uint32_t)p[7] << 24);
+    }
+    // D is a multiple of 32 (64, 128, or 256), so each 8-element chunk lies
+    // completely inside a single 32-element Q8 block (`chunk >> 2`).
+    const float s = row_scales[chunk >> 2];
+    const float v0 = (float)(int8_t)(w0 & 0xffu) * s;
+    const float v1 = (float)(int8_t)((w0 >> 8) & 0xffu) * s;
+    const float v2 = (float)(int8_t)((w0 >> 16) & 0xffu) * s;
+    const float v3 = (float)(int8_t)((w0 >> 24) & 0xffu) * s;
+    const float v4 = (float)(int8_t)(w1 & 0xffu) * s;
+    const float v5 = (float)(int8_t)((w1 >> 8) & 0xffu) * s;
+    const float v6 = (float)(int8_t)((w1 >> 16) & 0xffu) * s;
+    const float v7 = (float)(int8_t)((w1 >> 24) & 0xffu) * s;
+    return make_uint4(
+        pack_h2_clamped(v0, v1),
+        pack_h2_clamped(v2, v3),
+        pack_h2_clamped(v4, v5),
+        pack_h2_clamped(v6, v7));
+}
+
+template <typename KV, int D>
+struct KvTcDenseLoader {
+    static constexpr bool UNROLL_FULL = (sizeof(KV) == 2);
+
+    const KV *k_base;
+    const KV *v_base;
+    bool k_aligned16;
+    bool v_aligned16;
+
+    __device__ __forceinline__ KvTcDenseLoader(
+        const KV *k,
+        const KV *v,
+        uint32_t kv,
+        size_t cap_sz) {
+        k_base = k + (size_t)kv * cap_sz * (size_t)D;
+        v_base = v + (size_t)kv * cap_sz * (size_t)D;
+        k_aligned16 = ((((uintptr_t)k_base) & 15u) == 0u);
+        v_aligned16 = ((((uintptr_t)v_base) & 15u) == 0u);
+    }
+
+    __device__ __forceinline__ uint4 load_k(uint32_t kv_pos, uint32_t chunk) const {
+        return load_kv_chunk8<KV>(k_base + (size_t)kv_pos * (size_t)D, chunk, k_aligned16);
+    }
+
+    __device__ __forceinline__ uint4 load_v(uint32_t kv_pos, uint32_t chunk) const {
+        return load_kv_chunk8<KV>(v_base + (size_t)kv_pos * (size_t)D, chunk, v_aligned16);
+    }
+};
+
+template <int D>
+struct KvTcQ8Loader {
+    static constexpr bool UNROLL_FULL = false;
+    static constexpr size_t NB = (size_t)(D / 32);
+
+    const uint8_t *k_base;
+    const float *ks_base;
+    const uint8_t *v_base;
+    const float *vs_base;
+    bool k_aligned8;
+    bool v_aligned8;
+
+    __device__ __forceinline__ KvTcQ8Loader(
+        const uint8_t *k_codes,
+        const float *k_scales,
+        const uint8_t *v_codes,
+        const float *v_scales,
+        uint32_t kv,
+        size_t cap_sz) {
+        k_base = k_codes + (size_t)kv * cap_sz * (size_t)D;
+        ks_base = k_scales + (size_t)kv * cap_sz * NB;
+        v_base = v_codes + (size_t)kv * cap_sz * (size_t)D;
+        vs_base = v_scales + (size_t)kv * cap_sz * NB;
+        k_aligned8 = ((((uintptr_t)k_base) & 7u) == 0u);
+        v_aligned8 = ((((uintptr_t)v_base) & 7u) == 0u);
+    }
+
+    __device__ __forceinline__ uint4 load_k(uint32_t kv_pos, uint32_t chunk) const {
+        return load_q8_chunk8(
+            k_base + (size_t)kv_pos * (size_t)D,
+            ks_base + (size_t)kv_pos * NB,
+            chunk,
+            k_aligned8);
+    }
+
+    __device__ __forceinline__ uint4 load_v(uint32_t kv_pos, uint32_t chunk) const {
+        return load_q8_chunk8(
+            v_base + (size_t)kv_pos * (size_t)D,
+            vs_base + (size_t)kv_pos * NB,
+            chunk,
+            v_aligned8);
+    }
+};
+
 static __device__ __forceinline__ void ldmatrix_x4(
     uint32_t &r0,
     uint32_t &r1,
@@ -143,28 +265,26 @@ static __device__ __forceinline__ void mma_m16n8k16_f32_f16(
           "r"(b0), "r"(b1));
 }
 
-template <typename KV, int D, int WARPS, int BC>
-static __device__ __forceinline__ void flash_attn_tc_prefill_impl(
+template <typename Loader, int D, int WARPS, int BC, bool KEEP_Q_IN_REGS>
+static __device__ __forceinline__ void flash_attn_tc_prefill_core(
     const float * __restrict__ q,
-    const KV * __restrict__ k,
-    const KV * __restrict__ v,
+    const Loader &loader,
     float * __restrict__ out,
     size_t n_head_sz,
     size_t n_kv_sz,
     size_t seq_len_sz,
     size_t offset_sz,
-    size_t cap_sz,
     float scale) {
-    static_assert(D == 64 || D == 128, "D must be 64 or 128");
+    static_assert(D == 64 || D == 128 || D == 256, "D must be 64, 128, or 256");
     static_assert(BC % 16 == 0, "BC must be a multiple of 16");
 
     extern __shared__ uint4 smem_u4[];
 
     constexpr int BLOCK_THREADS = WARPS * 32;
     constexpr int BLOCK_M = WARPS * 16;
-    constexpr int CHUNKS_PER_ROW = D / 8;         // 8 (D=64) or 16 (D=128)
+    constexpr int CHUNKS_PER_ROW = D / 8;         // 8 (D=64), 16 (D=128), 32 (D=256)
     constexpr int ROWS_PER_ITER = BLOCK_THREADS / CHUNKS_PER_ROW;
-    constexpr int K_TILES = D / 16;               // 4 (D=64) or 8 (D=128)
+    constexpr int K_TILES = D / 16;               // 4, 8, or 16
     constexpr int N_TILES = BC / 8;               // number of 16x8 S tiles
     constexpr int P_TILES = BC / 16;              // number of 16x16 P tiles
     constexpr int D_TILES = D / 8;                // number of 16x8 O tiles
@@ -207,52 +327,69 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_impl(
     const int32_t max_k0 = valid0 ? (int32_t)(offset + (idx0 / rep)) : -1;
     const int32_t max_k1 = valid1 ? (int32_t)(offset + (idx1 / rep)) : -1;
 
-    const KV *k_base = k + (size_t)kv * cap_sz * (size_t)D;
-    const KV *v_base = v + (size_t)kv * cap_sz * (size_t)D;
-
     const bool q_aligned16 = ((((uintptr_t)q) & 15u) == 0u);
-    const bool k_aligned16 = ((((uintptr_t)k_base) & 15u) == 0u);
-    const bool v_aligned16 = ((((uintptr_t)v_base) & 15u) == 0u);
 
     const int tid_row = tid / CHUNKS_PER_ROW;
     const int tid_chunk = tid & (CHUNKS_PER_ROW - 1);
 
     // Stage Q[block_idx_0..block_idx_0+BLOCK_M, 0..D] into XOR-swizzled FP16 smem.
     uint4 *s_q = smem_u4;
-    #pragma unroll
-    for (int r = tid_row; r < BLOCK_M; r += ROWS_PER_ITER) {
-        const uint32_t idx = block_idx_0 + (uint32_t)r;
-        const int swiz_chunk = tid_chunk ^ (r & 7);
-        uint4 *dst = s_q + r * CHUNKS_PER_ROW + swiz_chunk;
-        if (idx < total_qr) {
-            const uint32_t qp = idx / rep;
-            const uint32_t rr = idx % rep;
-            const uint32_t h = kv * rep + rr;
-            const float *q_row = q + ((size_t)h * seq_len_sz + (size_t)qp) * (size_t)D;
-            *dst = load_kv_chunk8<float>(q_row, (uint32_t)tid_chunk, q_aligned16);
-        } else {
-            *dst = make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (KEEP_Q_IN_REGS) {
+        #pragma unroll
+        for (int r = tid_row; r < BLOCK_M; r += ROWS_PER_ITER) {
+            const uint32_t idx = block_idx_0 + (uint32_t)r;
+            const int swiz_chunk = tid_chunk ^ (r & 7);
+            uint4 *dst = s_q + r * CHUNKS_PER_ROW + swiz_chunk;
+            if (idx < total_qr) {
+                const uint32_t qp = idx / rep;
+                const uint32_t rr = idx % rep;
+                const uint32_t h = kv * rep + rr;
+                const float *q_row = q + ((size_t)h * seq_len_sz + (size_t)qp) * (size_t)D;
+                *dst = load_kv_chunk8<float>(q_row, (uint32_t)tid_chunk, q_aligned16);
+            } else {
+                *dst = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    } else {
+        #pragma unroll 1
+        for (int r = tid_row; r < BLOCK_M; r += ROWS_PER_ITER) {
+            const uint32_t idx = block_idx_0 + (uint32_t)r;
+            const int swiz_chunk = tid_chunk ^ (r & 7);
+            uint4 *dst = s_q + r * CHUNKS_PER_ROW + swiz_chunk;
+            if (idx < total_qr) {
+                const uint32_t qp = idx / rep;
+                const uint32_t rr = idx % rep;
+                const uint32_t h = kv * rep + rr;
+                const float *q_row = q + ((size_t)h * seq_len_sz + (size_t)qp) * (size_t)D;
+                *dst = load_kv_chunk8<float>(q_row, (uint32_t)tid_chunk, q_aligned16);
+            } else {
+                *dst = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
     }
     __syncthreads();
 
-    // Load warp's [16, D] Q slice into registers via ldmatrix.x4.
-    uint32_t q_frag[K_TILES][4];
     const int q_ld_row = warp_id * 16 + (lane & 15);
     const int q_ld_half = lane >> 4;
-    #pragma unroll
-    for (int kt = 0; kt < K_TILES; ++kt) {
-        const int chunk = kt * 2 + q_ld_half;
-        const int swiz_chunk = chunk ^ (q_ld_row & 7);
-        ldmatrix_x4(
-            q_frag[kt][0], q_frag[kt][1], q_frag[kt][2], q_frag[kt][3],
-            s_q + q_ld_row * CHUNKS_PER_ROW + swiz_chunk);
-    }
-    __syncthreads();
 
-    // Reuse shared memory for K and V tiles ([BC, D] each, FP16, XOR-swizzled).
-    uint4 *s_k = smem_u4;
-    uint4 *s_v = smem_u4 + BC * CHUNKS_PER_ROW;
+    // When KEEP_Q_IN_REGS is true (D=64, D=128), load warp's [16, D] Q slice into
+    // registers once and reuse s_q's smem for K and V tiles. When false (D=256),
+    // keep s_q in smem and stream K then V through a shared [BC, D] smem tile.
+    uint32_t q_frag[KEEP_Q_IN_REGS ? K_TILES : 1][4];
+    if constexpr (KEEP_Q_IN_REGS) {
+        #pragma unroll
+        for (int kt = 0; kt < K_TILES; ++kt) {
+            const int chunk = kt * 2 + q_ld_half;
+            const int swiz_chunk = chunk ^ (q_ld_row & 7);
+            ldmatrix_x4(
+                q_frag[kt][0], q_frag[kt][1], q_frag[kt][2], q_frag[kt][3],
+                s_q + q_ld_row * CHUNKS_PER_ROW + swiz_chunk);
+        }
+        __syncthreads();
+    }
+
+    uint4 *s_k = KEEP_Q_IN_REGS ? smem_u4 : (smem_u4 + BLOCK_M * CHUNKS_PER_ROW);
+    uint4 *s_v = KEEP_Q_IN_REGS ? (smem_u4 + BC * CHUNKS_PER_ROW) : s_k;
 
     float m0 = -INFINITY;
     float m1 = -INFINITY;
@@ -278,50 +415,69 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_impl(
         const uint32_t rem = block_max_k + 1u - kv_start;
         const int tile_len = rem < (uint32_t)BC ? (int)rem : BC;
 
-        // Cooperatively load K and V [kv_start..kv_start+tile_len, 0..D] as FP16.
-        // Unroll F16 (1x uint4 per row) for maximum memory-level parallelism; keep
-        // F32 rolled so ptxas does not hoist 8 rows of float4 loads simultaneously
-        // and keeps F32 D=128 at <= 168 registers (3 blocks/SM) with 0 spills.
-        if (tile_len == BC) {
-            if constexpr (sizeof(KV) == 2) {
-                #pragma unroll
-                for (int row = tid_row; row < BC; row += ROWS_PER_ITER) {
-                    const uint32_t kv_pos = kv_start + (uint32_t)row;
-                    const int swiz_chunk = tid_chunk ^ (row & 7);
-                    s_k[row * CHUNKS_PER_ROW + swiz_chunk] = load_kv_chunk8<KV>(
-                        k_base + (size_t)kv_pos * (size_t)D, (uint32_t)tid_chunk, k_aligned16);
-                    s_v[row * CHUNKS_PER_ROW + swiz_chunk] = load_kv_chunk8<KV>(
-                        v_base + (size_t)kv_pos * (size_t)D, (uint32_t)tid_chunk, v_aligned16);
+        if constexpr (KEEP_Q_IN_REGS) {
+            // Cooperatively load K and V [kv_start..kv_start+tile_len, 0..D] as FP16.
+            // Unroll F16 (1x uint4 per row) for maximum memory-level parallelism; keep
+            // F32/Q8 rolled so ptxas does not hoist loads across rows and keeps D=128
+            // at <= 168 registers (3 blocks/SM) with 0 spills.
+            if (tile_len == BC) {
+                if constexpr (Loader::UNROLL_FULL) {
+                    #pragma unroll
+                    for (int row = tid_row; row < BC; row += ROWS_PER_ITER) {
+                        const uint32_t kv_pos = kv_start + (uint32_t)row;
+                        const int swiz_chunk = tid_chunk ^ (row & 7);
+                        s_k[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)tid_chunk);
+                        s_v[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)tid_chunk);
+                    }
+                } else {
+                    #pragma unroll 1
+                    for (int row = tid_row; row < BC; row += ROWS_PER_ITER) {
+                        const uint32_t kv_pos = kv_start + (uint32_t)row;
+                        const int swiz_chunk = tid_chunk ^ (row & 7);
+                        s_k[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)tid_chunk);
+                        s_v[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)tid_chunk);
+                    }
                 }
             } else {
                 #pragma unroll 1
                 for (int row = tid_row; row < BC; row += ROWS_PER_ITER) {
-                    const uint32_t kv_pos = kv_start + (uint32_t)row;
                     const int swiz_chunk = tid_chunk ^ (row & 7);
-                    s_k[row * CHUNKS_PER_ROW + swiz_chunk] = load_kv_chunk8<KV>(
-                        k_base + (size_t)kv_pos * (size_t)D, (uint32_t)tid_chunk, k_aligned16);
-                    s_v[row * CHUNKS_PER_ROW + swiz_chunk] = load_kv_chunk8<KV>(
-                        v_base + (size_t)kv_pos * (size_t)D, (uint32_t)tid_chunk, v_aligned16);
+                    if (row < tile_len) {
+                        const uint32_t kv_pos = kv_start + (uint32_t)row;
+                        s_k[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)tid_chunk);
+                        s_v[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)tid_chunk);
+                    } else {
+                        s_k[row * CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
+                        s_v[row * CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
+                    }
                 }
             }
         } else {
-            #pragma unroll 1
-            for (int row = tid_row; row < BC; row += ROWS_PER_ITER) {
-                const int swiz_chunk = tid_chunk ^ (row & 7);
-                if (row < tile_len) {
+            // Stage K tile only into shared s_k/s_v buffer.
+            if (tile_len == BC) {
+                #pragma unroll 1
+                for (int row = tid_row; row < BC; row += ROWS_PER_ITER) {
                     const uint32_t kv_pos = kv_start + (uint32_t)row;
-                    s_k[row * CHUNKS_PER_ROW + swiz_chunk] = load_kv_chunk8<KV>(
-                        k_base + (size_t)kv_pos * (size_t)D, (uint32_t)tid_chunk, k_aligned16);
-                    s_v[row * CHUNKS_PER_ROW + swiz_chunk] = load_kv_chunk8<KV>(
-                        v_base + (size_t)kv_pos * (size_t)D, (uint32_t)tid_chunk, v_aligned16);
-                } else {
-                    s_k[row * CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
-                    s_v[row * CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
+                    const int swiz_chunk = tid_chunk ^ (row & 7);
+                    s_k[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)tid_chunk);
+                }
+            } else {
+                #pragma unroll 1
+                for (int row = tid_row; row < BC; row += ROWS_PER_ITER) {
+                    const int swiz_chunk = tid_chunk ^ (row & 7);
+                    if (row < tile_len) {
+                        const uint32_t kv_pos = kv_start + (uint32_t)row;
+                        s_k[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)tid_chunk);
+                    } else {
+                        s_k[row * CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
+                    }
                 }
             }
         }
 
         __syncthreads();
+
+        uint32_t p_frag[P_TILES][4];
 
         if (warp_active && kv_start <= warp_max_k) {
             // 1) S = Q · K^T  ([16, D] x [BC, D]^T -> [16, BC] in F32 registers)
@@ -334,19 +490,43 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_impl(
                 s[nt][3] = 0.f;
             }
 
-            #pragma unroll
-            for (int kt = 0; kt < K_TILES; ++kt) {
+            if constexpr (KEEP_Q_IN_REGS) {
                 #pragma unroll
-                for (int np = 0; np < P_TILES; ++np) {
-                    const int k_row = np * 16 + k_ld_row_off;
-                    const int k_chunk = kt * 2 + k_ld_chunk_off;
-                    const int swiz_chunk = k_chunk ^ (k_row & 7);
-                    uint32_t b0, b1, b2, b3;
+                for (int kt = 0; kt < K_TILES; ++kt) {
+                    #pragma unroll
+                    for (int np = 0; np < P_TILES; ++np) {
+                        const int k_row = np * 16 + k_ld_row_off;
+                        const int k_chunk = kt * 2 + k_ld_chunk_off;
+                        const int swiz_chunk = k_chunk ^ (k_row & 7);
+                        uint32_t b0, b1, b2, b3;
+                        ldmatrix_x4(
+                            b0, b1, b2, b3,
+                            s_k + k_row * CHUNKS_PER_ROW + swiz_chunk);
+                        mma_m16n8k16_f32_f16(s[np * 2 + 0], q_frag[kt], b0, b1);
+                        mma_m16n8k16_f32_f16(s[np * 2 + 1], q_frag[kt], b2, b3);
+                    }
+                }
+            } else {
+                #pragma unroll 1
+                for (int kt = 0; kt < K_TILES; ++kt) {
+                    const int q_chunk = kt * 2 + q_ld_half;
+                    const int q_swiz = q_chunk ^ (q_ld_row & 7);
+                    uint32_t qf[4];
                     ldmatrix_x4(
-                        b0, b1, b2, b3,
-                        s_k + k_row * CHUNKS_PER_ROW + swiz_chunk);
-                    mma_m16n8k16_f32_f16(s[np * 2 + 0], q_frag[kt], b0, b1);
-                    mma_m16n8k16_f32_f16(s[np * 2 + 1], q_frag[kt], b2, b3);
+                        qf[0], qf[1], qf[2], qf[3],
+                        s_q + q_ld_row * CHUNKS_PER_ROW + q_swiz);
+                    #pragma unroll
+                    for (int np = 0; np < P_TILES; ++np) {
+                        const int k_row = np * 16 + k_ld_row_off;
+                        const int k_chunk = kt * 2 + k_ld_chunk_off;
+                        const int swiz_chunk = k_chunk ^ (k_row & 7);
+                        uint32_t b0, b1, b2, b3;
+                        ldmatrix_x4(
+                            b0, b1, b2, b3,
+                            s_k + k_row * CHUNKS_PER_ROW + swiz_chunk);
+                        mma_m16n8k16_f32_f16(s[np * 2 + 0], qf, b0, b1);
+                        mma_m16n8k16_f32_f16(s[np * 2 + 1], qf, b2, b3);
+                    }
                 }
             }
 
@@ -414,7 +594,6 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_impl(
 
             float tile_l0 = 0.f;
             float tile_l1 = 0.f;
-            uint32_t p_frag[P_TILES][4];
 
             if (need_mask) {
                 #pragma unroll
@@ -466,7 +645,34 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_impl(
             l1 = fmaf(l1, alpha1, tile_l1);
             m0 = new_m0;
             m1 = new_m1;
+        }
 
+        if constexpr (!KEEP_Q_IN_REGS) {
+            // Wait for all warps to finish reading s_k before staging s_v in place.
+            __syncthreads();
+            if (tile_len == BC) {
+                #pragma unroll 1
+                for (int row = tid_row; row < BC; row += ROWS_PER_ITER) {
+                    const uint32_t kv_pos = kv_start + (uint32_t)row;
+                    const int swiz_chunk = tid_chunk ^ (row & 7);
+                    s_v[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)tid_chunk);
+                }
+            } else {
+                #pragma unroll 1
+                for (int row = tid_row; row < BC; row += ROWS_PER_ITER) {
+                    const int swiz_chunk = tid_chunk ^ (row & 7);
+                    if (row < tile_len) {
+                        const uint32_t kv_pos = kv_start + (uint32_t)row;
+                        s_v[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)tid_chunk);
+                    } else {
+                        s_v[row * CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (warp_active && kv_start <= warp_max_k) {
             // 3) O += P · V  ([16, BC] x [BC, D] -> [16, D] in F32 registers)
             #pragma unroll
             for (int pt = 0; pt < P_TILES; ++pt) {
@@ -515,6 +721,43 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_impl(
     }
 }
 
+template <typename KV, int D, int WARPS, int BC, bool KEEP_Q_IN_REGS>
+static __device__ __forceinline__ void flash_attn_tc_prefill_dense(
+    const float * __restrict__ q,
+    const KV * __restrict__ k,
+    const KV * __restrict__ v,
+    float * __restrict__ out,
+    size_t n_head_sz,
+    size_t n_kv_sz,
+    size_t seq_len_sz,
+    size_t offset_sz,
+    size_t cap_sz,
+    float scale) {
+    KvTcDenseLoader<KV, D> loader(k, v, (uint32_t)blockIdx.y, cap_sz);
+    flash_attn_tc_prefill_core<KvTcDenseLoader<KV, D>, D, WARPS, BC, KEEP_Q_IN_REGS>(
+        q, loader, out, n_head_sz, n_kv_sz, seq_len_sz, offset_sz, scale);
+}
+
+template <int D, int WARPS, int BC, bool KEEP_Q_IN_REGS>
+static __device__ __forceinline__ void flash_attn_tc_prefill_q8(
+    const float * __restrict__ q,
+    const uint8_t * __restrict__ k_codes,
+    const float * __restrict__ k_scales,
+    const uint8_t * __restrict__ v_codes,
+    const float * __restrict__ v_scales,
+    float * __restrict__ out,
+    size_t n_head_sz,
+    size_t n_kv_sz,
+    size_t seq_len_sz,
+    size_t offset_sz,
+    size_t cap_sz,
+    float scale) {
+    KvTcQ8Loader<D> loader(
+        k_codes, k_scales, v_codes, v_scales, (uint32_t)blockIdx.y, cap_sz);
+    flash_attn_tc_prefill_core<KvTcQ8Loader<D>, D, WARPS, BC, KEEP_Q_IN_REGS>(
+        q, loader, out, n_head_sz, n_kv_sz, seq_len_sz, offset_sz, scale);
+}
+
 extern "C" __global__ __launch_bounds__(128, 4) void flash_attn_tc_prefill_f32_d64(
     const float * __restrict__ q,
     const float * __restrict__ k,
@@ -526,7 +769,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void flash_attn_tc_prefill_f32_d
     size_t offset,
     size_t cap,
     float scale) {
-    flash_attn_tc_prefill_impl<float, 64, 4, 64>(
+    flash_attn_tc_prefill_dense<float, 64, 4, 64, true>(
         q, k, v, out, n_head, n_kv, seq_len, offset, cap, scale);
 }
 
@@ -541,7 +784,22 @@ extern "C" __global__ __launch_bounds__(128, 3) void flash_attn_tc_prefill_f32_d
     size_t offset,
     size_t cap,
     float scale) {
-    flash_attn_tc_prefill_impl<float, 128, 4, 64>(
+    flash_attn_tc_prefill_dense<float, 128, 4, 64, true>(
+        q, k, v, out, n_head, n_kv, seq_len, offset, cap, scale);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void flash_attn_tc_prefill_f32_d256(
+    const float * __restrict__ q,
+    const float * __restrict__ k,
+    const float * __restrict__ v,
+    float * __restrict__ out,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_len,
+    size_t offset,
+    size_t cap,
+    float scale) {
+    flash_attn_tc_prefill_dense<float, 256, 4, 32, false>(
         q, k, v, out, n_head, n_kv, seq_len, offset, cap, scale);
 }
 
@@ -556,7 +814,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void flash_attn_tc_prefill_f16_d
     size_t offset,
     size_t cap,
     float scale) {
-    flash_attn_tc_prefill_impl<__half, 64, 4, 64>(
+    flash_attn_tc_prefill_dense<__half, 64, 4, 64, true>(
         q, k, v, out, n_head, n_kv, seq_len, offset, cap, scale);
 }
 
@@ -571,8 +829,77 @@ extern "C" __global__ __launch_bounds__(128, 3) void flash_attn_tc_prefill_f16_d
     size_t offset,
     size_t cap,
     float scale) {
-    flash_attn_tc_prefill_impl<__half, 128, 4, 64>(
+    flash_attn_tc_prefill_dense<__half, 128, 4, 64, true>(
         q, k, v, out, n_head, n_kv, seq_len, offset, cap, scale);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void flash_attn_tc_prefill_f16_d256(
+    const float * __restrict__ q,
+    const __half * __restrict__ k,
+    const __half * __restrict__ v,
+    float * __restrict__ out,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_len,
+    size_t offset,
+    size_t cap,
+    float scale) {
+    flash_attn_tc_prefill_dense<__half, 256, 4, 32, false>(
+        q, k, v, out, n_head, n_kv, seq_len, offset, cap, scale);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void flash_attn_tc_prefill_q8_d64(
+    const float * __restrict__ q,
+    const uint8_t * __restrict__ k_codes,
+    const float * __restrict__ k_scales,
+    const uint8_t * __restrict__ v_codes,
+    const float * __restrict__ v_scales,
+    float * __restrict__ out,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_len,
+    size_t offset,
+    size_t cap,
+    float scale) {
+    flash_attn_tc_prefill_q8<64, 4, 64, true>(
+        q, k_codes, k_scales, v_codes, v_scales, out,
+        n_head, n_kv, seq_len, offset, cap, scale);
+}
+
+extern "C" __global__ __launch_bounds__(128, 3) void flash_attn_tc_prefill_q8_d128(
+    const float * __restrict__ q,
+    const uint8_t * __restrict__ k_codes,
+    const float * __restrict__ k_scales,
+    const uint8_t * __restrict__ v_codes,
+    const float * __restrict__ v_scales,
+    float * __restrict__ out,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_len,
+    size_t offset,
+    size_t cap,
+    float scale) {
+    flash_attn_tc_prefill_q8<128, 4, 64, true>(
+        q, k_codes, k_scales, v_codes, v_scales, out,
+        n_head, n_kv, seq_len, offset, cap, scale);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void flash_attn_tc_prefill_q8_d256(
+    const float * __restrict__ q,
+    const uint8_t * __restrict__ k_codes,
+    const float * __restrict__ k_scales,
+    const uint8_t * __restrict__ v_codes,
+    const float * __restrict__ v_scales,
+    float * __restrict__ out,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_len,
+    size_t offset,
+    size_t cap,
+    float scale) {
+    flash_attn_tc_prefill_q8<256, 4, 32, false>(
+        q, k_codes, k_scales, v_codes, v_scales, out,
+        n_head, n_kv, seq_len, offset, cap, scale);
 }
 
 #endif // __CUDA_ARCH__ >= 800
