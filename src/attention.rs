@@ -2104,6 +2104,22 @@ impl SeqKvCache {
         if total_blocks == 0 || d == 0 {
             return Ok(());
         }
+        let (b, n_kv, cap, cd) = dst_codes.dims4()?;
+        if b * n_kv != heads
+            || cap != dst_cap
+            || cd != d
+            || !dst_row.checked_add(src_seq).is_some_and(|end| end <= dst_cap)
+            || dst_scales.dims() != [b, n_kv, dst_cap, nb]
+        {
+            bail!(
+                "Q8 KV bulk append shape mismatch: codes={:?}, scales={:?}, heads={heads}, dst_cap={dst_cap}, dst_row={dst_row}, src_seq={src_seq}, d={d}, nb={nb}",
+                dst_codes.dims(),
+                dst_scales.dims()
+            );
+        }
+        if !src.is_contiguous() || !dst_codes.is_contiguous() || !dst_scales.is_contiguous() {
+            bail!("Q8 KV bulk append requires contiguous src, codes, and scales");
+        }
         let dev = src.device().as_cuda_device()?;
         let (ss, sl) = src.storage_and_layout();
         let (mut dcs, dcl) = dst_codes.storage_mut_and_layout();
@@ -2162,6 +2178,37 @@ impl SeqKvCache {
             .v_scale
             .as_ref()
             .ok_or_else(|| candle_core::Error::Msg("Q8 KV cache missing v_scale".into()))?;
+        let host_row = match pos_arg {
+            GqaPosArg::Host(r) => {
+                if r >= cap {
+                    bail!("Q8 KV append row {r} out of bounds for capacity {cap}");
+                }
+                r
+            }
+            GqaPosArg::Device(_) => 0,
+        };
+        if self.k.dims() != [1, n_kv, cap, dk]
+            || self.v.dims() != [1, n_kv, cap, dv]
+            || k_scale.dims() != [1, n_kv, cap, k_nb]
+            || v_scale.dims() != [1, n_kv, cap, v_nb]
+        {
+            bail!(
+                "Q8 KV append shape mismatch: k={:?}, v={:?}, k_scale={:?}, v_scale={:?} (expected cap={cap}, n_kv={n_kv})",
+                self.k.dims(),
+                self.v.dims(),
+                k_scale.dims(),
+                v_scale.dims()
+            );
+        }
+        if !k_new.is_contiguous()
+            || !v_new.is_contiguous()
+            || !self.k.is_contiguous()
+            || !self.v.is_contiguous()
+            || !k_scale.is_contiguous()
+            || !v_scale.is_contiguous()
+        {
+            bail!("Q8 KV append requires contiguous inputs, codes, and scales");
+        }
         let dev = k_new.device().as_cuda_device()?;
         let (ks, kl) = k_new.storage_and_layout();
         let (vs, vl) = v_new.storage_and_layout();
@@ -2197,10 +2244,6 @@ impl SeqKvCache {
             grid_dim: (grid_x, 1, 1),
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
-        };
-        let host_row = match pos_arg {
-            GqaPosArg::Host(r) => r,
-            GqaPosArg::Device(_) => 0,
         };
         let mut args = func.builder();
         args.arg(&ksv)
@@ -2410,22 +2453,44 @@ impl SeqKvCache {
     /// growth), carrying the cached rows over.
     fn grow(&mut self, needed: usize) -> Result<()> {
         let (b, n_kv, old_cap, dk) = self.k.dims4()?;
-        let (_, _, _, dv) = self.v.dims4()?;
+        let (vb, vn_kv, old_v_cap, dv) = self.v.dims4()?;
+        if vb != b || vn_kv != n_kv || old_v_cap != old_cap {
+            bail!(
+                "KV cache capacity mismatch in grow: k={:?}, v={:?}",
+                self.k.dims(),
+                self.v.dims()
+            );
+        }
         let cap = needed.max(old_cap * 2);
         let dev = self.k.device().clone();
         let (dt_k, dt_v) = (self.k.dtype(), self.v.dtype());
+        let grow_scale = |sc: &Option<Tensor>, label: &str| -> Result<Option<Tensor>> {
+            let Some(old) = sc else {
+                return Ok(None);
+            };
+            let (sb, sn_kv, old_sc_cap, nb) = old.dims4()?;
+            if sb != b || sn_kv != n_kv || old_sc_cap != old_cap {
+                bail!(
+                    "KV cache {label} shape mismatch in grow: {label}={:?}, expected=({b}, {n_kv}, {old_cap}, {nb})",
+                    old.dims()
+                );
+            }
+            let grown = Tensor::zeros((b, n_kv, cap, nb), DType::F32, &dev)?;
+            copy_rows(old, old_cap, &grown, cap, 0, self.len)?;
+            Ok(Some(grown))
+        };
+        // Allocate and populate all replacement buffers before mutating `self`
+        // so a failed allocation leaves existing capacities consistent.
         let k = Tensor::zeros((b, n_kv, cap, dk), dt_k, &dev)?;
         let v = Tensor::zeros((b, n_kv, cap, dv), dt_v, &dev)?;
         copy_rows(&self.k, old_cap, &k, cap, 0, self.len)?;
         copy_rows(&self.v, old_cap, &v, cap, 0, self.len)?;
+        let k_scale = grow_scale(&self.k_scale, "k_scale")?;
+        let v_scale = grow_scale(&self.v_scale, "v_scale")?;
         self.k = k;
         self.v = v;
-        for sc in [&mut self.k_scale, &mut self.v_scale].into_iter().flatten() {
-            let (_, _, _, nb) = sc.dims4()?;
-            let grown = Tensor::zeros((b, n_kv, cap, nb), DType::F32, &dev)?;
-            copy_rows(sc, old_cap, &grown, cap, 0, self.len)?;
-            *sc = grown;
-        }
+        self.k_scale = k_scale;
+        self.v_scale = v_scale;
         Ok(())
     }
 }
@@ -4319,6 +4384,72 @@ mod tests {
         assert_eq!(forked.as_ref().unwrap().k().dtype(), DType::U8);
         assert_eq!(forked.as_ref().unwrap().k_scale().unwrap().dtype(), DType::F32);
         assert_eq!(kv_bytes(&forked), kv_bytes(&forked_cpu));
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_q8_kv_grow_rejects_mismatched_scale_without_mutating_cache() -> Result<()> {
+        let cpu = Device::Cpu;
+        let (b, n_kv, cap, d) = (1usize, 2usize, 8usize, 32usize);
+        let nb = q8_blocks(d);
+        let mut cache = SeqKvCache {
+            k: Tensor::zeros((b, n_kv, cap, d), DType::U8, &cpu)?,
+            v: Tensor::zeros((b, n_kv, cap, d), DType::U8, &cpu)?,
+            k_scale: Some(Tensor::zeros((b, n_kv, cap, nb), DType::F32, &cpu)?),
+            v_scale: Some(Tensor::zeros((b, n_kv, cap / 2, nb), DType::F32, &cpu)?),
+            ty: KvCacheType::Q8,
+            len: 2,
+            #[cfg(feature = "cuda")]
+            split_scratch: None,
+            #[cfg(feature = "vulkan")]
+            vulkan_split_scratch: None,
+        };
+        let err = cache.grow(cap * 2).unwrap_err();
+        assert!(err.to_string().contains("v_scale"), "unexpected err: {err}");
+        // All four buffers must keep their original capacities after failure.
+        assert_eq!(cache.k.dims(), &[b, n_kv, cap, d]);
+        assert_eq!(cache.v.dims(), &[b, n_kv, cap, d]);
+        assert_eq!(cache.k_scale.as_ref().unwrap().dims(), &[b, n_kv, cap, nb]);
+        assert_eq!(cache.v_scale.as_ref().unwrap().dims(), &[b, n_kv, cap / 2, nb]);
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_q8_kv_rejects_mismatched_scale_capacity() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let (n_kv, code_cap, scale_cap, d) = (2usize, 16usize, 8usize, 64usize);
+        let nb = q8_blocks(d);
+        let mut cache = SeqKvCache {
+            k: Tensor::zeros((1, n_kv, code_cap, d), DType::U8, &dev)?,
+            v: Tensor::zeros((1, n_kv, code_cap, d), DType::U8, &dev)?,
+            k_scale: Some(Tensor::zeros((1, n_kv, scale_cap, nb), DType::F32, &dev)?),
+            v_scale: Some(Tensor::zeros((1, n_kv, scale_cap, nb), DType::F32, &dev)?),
+            ty: KvCacheType::Q8,
+            len: 8,
+            split_scratch: None,
+            #[cfg(feature = "vulkan")]
+            vulkan_split_scratch: None,
+        };
+        let k1 = Tensor::zeros((1, n_kv, 1, d), DType::F32, &dev)?;
+        let v1 = Tensor::zeros((1, n_kv, 1, d), DType::F32, &dev)?;
+        let k2 = Tensor::zeros((1, n_kv, 2, d), DType::F32, &dev)?;
+        let v2 = Tensor::zeros((1, n_kv, 2, d), DType::F32, &dev)?;
+        // Single-row append must reject mismatched scale cap before launching.
+        assert!(cache.append(&k1, &v1).is_err());
+        // Bulk multi-row append must reject mismatched scale cap before launching.
+        assert!(cache.append(&k2, &v2).is_err());
+        // Device-pos single-row append must reject mismatched scale cap before launching.
+        let pos_dev = dev.as_cuda_device()?.clone_htod(&[8u32])?;
+        assert!(cache.append_single_row_cuda_pos(&k1, &v1, &pos_dev).is_err());
+        // grow() must fail without mutating any of the four buffers.
+        assert!(cache.grow(code_cap * 2).is_err());
+        assert_eq!(cache.k.dims(), &[1, n_kv, code_cap, d]);
+        assert_eq!(cache.v.dims(), &[1, n_kv, code_cap, d]);
+        assert_eq!(cache.k_scale.as_ref().unwrap().dims(), &[1, n_kv, scale_cap, nb]);
+        assert_eq!(cache.v_scale.as_ref().unwrap().dims(), &[1, n_kv, scale_cap, nb]);
         Ok(())
     }
 
