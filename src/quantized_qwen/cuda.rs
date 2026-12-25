@@ -71,6 +71,84 @@ pub(super) fn swiglu(gate: &Tensor, up: &Tensor) -> Result<Option<Tensor>> {
     )))
 }
 
+/// Fused `out_sum = x + h`, `out_norm = rms_norm(out_sum, norm.weight(), norm.eps())`
+/// in a single CUDA launch (`mlp_ops.cu::residual_add_rms_norm_f32`).
+/// Returns `Ok(None)` when ineligible so callers fall back cleanly.
+pub(super) fn residual_add_rms_norm(
+    x: &Tensor,
+    h: &Tensor,
+    norm: &candle_transformers::quantized_nn::RmsNorm,
+) -> Result<Option<(Tensor, Tensor)>> {
+    let w = norm.weight();
+    if !x.device().is_cuda()
+        || !h.device().same_device(x.device())
+        || !w.device().same_device(x.device())
+        || x.dtype() != DType::F32
+        || h.dtype() != DType::F32
+        || w.dtype() != DType::F32
+        || !x.is_contiguous()
+        || !h.is_contiguous()
+        || !w.is_contiguous()
+        || x.dims() != h.dims()
+    {
+        return Ok(None);
+    }
+    let Some(&ncols) = x.dims().last() else {
+        return Ok(None);
+    };
+    let n = x.elem_count();
+    if n == 0 || ncols == 0 || w.dims() != [ncols] {
+        return Ok(None);
+    }
+    let rows = n / ncols;
+    let Ok(grid_x) = u32::try_from(rows) else {
+        return Ok(None);
+    };
+    let dev = x.device().as_cuda_device()?;
+    let func = dev.get_or_load_func("residual_add_rms_norm_f32", &kernels::MLP_OPS)?;
+    let (xs, xl) = x.storage_and_layout();
+    let (hs, hl) = h.storage_and_layout();
+    let (ws, wl) = w.storage_and_layout();
+    let xv = view(&xs, &xl)?;
+    let hv = view(&hs, &hl)?;
+    let wv = view(&ws, &wl)?;
+    // SAFETY: kernel writes every element in 0..n of both outputs before return.
+    let mut out_sum = unsafe { dev.alloc::<f32>(n)? };
+    let mut out_norm = unsafe { dev.alloc::<f32>(n)? };
+    let eps = norm.eps() as f32;
+    let cfg = LaunchConfig {
+        grid_dim: (grid_x, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut args = func.builder();
+    args.arg(&xv)
+        .arg(&hv)
+        .arg(&wv)
+        .arg(&mut out_sum)
+        .arg(&mut out_norm)
+        .arg(&rows)
+        .arg(&ncols)
+        .arg(&eps);
+    // SAFETY: shapes, dtypes, and capacities validated above.
+    unsafe { args.launch(cfg) }.w()?;
+    let shape = x.shape().clone();
+    Ok(Some((
+        Tensor::from_storage(
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(out_sum, dev.clone())),
+            shape.clone(),
+            BackpropOp::none(),
+            false,
+        ),
+        Tensor::from_storage(
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(out_norm, dev.clone())),
+            shape,
+            BackpropOp::none(),
+            false,
+        ),
+    )))
+}
+
 pub(super) fn delta_rule(
     c: &SsmConfig,
     inputs: &DeltaInputs,

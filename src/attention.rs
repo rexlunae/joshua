@@ -1284,6 +1284,363 @@ enum GqaPosArg<'a> {
     Device(&'a candle_core::cuda_backend::cudarc::driver::CudaSlice<u32>),
 }
 
+/// Fused single-token CUDA `qk_norm + rope + kv_append` (`b == 1, seq == 1`,
+/// `hd <= 256`, even `hd` / `n_rot <= hd`, F32 or F16 KV cache).
+///
+/// Writes the normalized+rotated Q tensor `[1, n_head, 1, hd]` and appends
+/// the normalized+rotated K and raw V directly into `kv` at `pos_arg` in one
+/// launch (replacing up to 5 launches: `q_norm`, `k_norm`, `rope_q`, `rope_k`,
+/// `kv_append`). Does NOT modify `kv.len`; caller reserves before and advances
+/// after.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn launch_qk_norm_rope_kv_append_cuda(
+    kv: &mut SeqKvCache,
+    q_in: &Tensor,
+    k_in: &Tensor,
+    v_in: &Tensor,
+    q_norm: Option<(&Tensor, f32)>,
+    k_norm: Option<(&Tensor, f32)>,
+    rope: &Rope,
+    pos_arg: GqaPosArg<'_>,
+    n_head: usize,
+    n_kv: usize,
+    hd: usize,
+    q_head_stride: usize,
+) -> Result<Option<Tensor>> {
+    use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+    use candle_core::cuda_backend::{kernels, WrapErr};
+    use candle_core::op::BackpropOp;
+    use candle_core::CudaStorage;
+
+    if hd == 0
+        || hd > 256
+        || !hd.is_multiple_of(2)
+        || n_head == 0
+        || n_kv == 0
+        || q_head_stride < hd
+        || !q_in.device().is_cuda()
+        || !k_in.device().same_device(q_in.device())
+        || !v_in.device().same_device(q_in.device())
+        || q_in.dtype() != DType::F32
+        || k_in.dtype() != DType::F32
+        || v_in.dtype() != DType::F32
+        || !q_in.is_contiguous()
+        || !k_in.is_contiguous()
+        || !v_in.is_contiguous()
+        || q_in.elem_count() < n_head.saturating_sub(1) * q_head_stride + hd
+        || k_in.elem_count() != n_kv * hd
+        || v_in.elem_count() != n_kv * hd
+        || !rope.cos.is_contiguous()
+        || !rope.sin.is_contiguous()
+        || rope.cos.dtype() != DType::F32
+        || rope.sin.dtype() != DType::F32
+        || !rope.cos.device().same_device(q_in.device())
+        || !rope.sin.device().same_device(q_in.device())
+        || kv.k.dtype() != kv.v.dtype()
+        || !matches!(kv.k.dtype(), DType::F32 | DType::F16)
+        || !kv.k.is_contiguous()
+        || !kv.v.is_contiguous()
+        || !kv.k.device().same_device(q_in.device())
+    {
+        return Ok(None);
+    }
+    if let Some((w, _)) = q_norm {
+        if !w.is_contiguous()
+            || w.dtype() != DType::F32
+            || w.elem_count() != hd
+            || !w.device().same_device(q_in.device())
+        {
+            return Ok(None);
+        }
+    }
+    if let Some((w, _)) = k_norm {
+        if !w.is_contiguous()
+            || w.dtype() != DType::F32
+            || w.elem_count() != hd
+            || !w.device().same_device(q_in.device())
+        {
+            return Ok(None);
+        }
+    }
+    let n_rot = rope.n_rot()?;
+    if n_rot > hd || !n_rot.is_multiple_of(2) {
+        return Ok(None);
+    }
+    let cap = kv.k.dim(2)?;
+    let (host_pos, is_pos_dev) = match pos_arg {
+        GqaPosArg::Host(p) => {
+            if p >= cap || p >= rope.max_seq()? {
+                return Ok(None);
+            }
+            (p, false)
+        }
+        GqaPosArg::Device(_) => (0usize, true),
+    };
+
+    let dev = q_in.device().as_cuda_device()?;
+    let kname = match (kv.k.dtype(), is_pos_dev) {
+        (DType::F32, false) => "qk_norm_rope_kv_append_f32",
+        (DType::F32, true) => "qk_norm_rope_kv_append_pos_f32",
+        (DType::F16, false) => "qk_norm_rope_kv_append_f16",
+        (DType::F16, true) => "qk_norm_rope_kv_append_pos_f16",
+        _ => unreachable!(),
+    };
+    let func = dev.get_or_load_func(kname, &kernels::MLP_OPS)?;
+    // SAFETY: kernel writes every element in 0..n_head * hd before return.
+    let mut q_out = unsafe { dev.alloc::<f32>(n_head * hd)? };
+
+    let (qs, ql) = q_in.storage_and_layout();
+    let (ks, kl) = k_in.storage_and_layout();
+    let (vs, vl) = v_in.storage_and_layout();
+    let (cs, cl) = rope.cos.storage_and_layout();
+    let (ss, sl) = rope.sin.storage_and_layout();
+    let (mut kds, kdl) = kv.k.storage_mut_and_layout();
+    let (mut vds, vdl) = kv.v.storage_mut_and_layout();
+    let qn_guard = q_norm.map(|(w, _)| w.storage_and_layout());
+    let kn_guard = k_norm.map(|(w, _)| w.storage_and_layout());
+    let q_eps = q_norm.map_or(0.0f32, |(_, e)| e);
+    let k_eps = k_norm.map_or(0.0f32, |(_, e)| e);
+    let interleaved: i32 = i32::from(rope.style == RopeStyle::Interleaved);
+
+    let (
+        Storage::Cuda(qs),
+        Storage::Cuda(ks),
+        Storage::Cuda(vs),
+        Storage::Cuda(cs),
+        Storage::Cuda(ss),
+        Storage::Cuda(kds),
+        Storage::Cuda(vds),
+    ) = (&*qs, &*ks, &*vs, &*cs, &*ss, &mut *kds, &mut *vds)
+    else {
+        return Ok(None);
+    };
+    let qv = qs.as_cuda_slice::<f32>()?.slice(ql.start_offset()..);
+    let kv_in = ks.as_cuda_slice::<f32>()?.slice(kl.start_offset()..);
+    let vv_in = vs.as_cuda_slice::<f32>()?.slice(vl.start_offset()..);
+    let cv = cs.as_cuda_slice::<f32>()?.slice(cl.start_offset()..);
+    let sv = ss.as_cuda_slice::<f32>()?.slice(sl.start_offset()..);
+    let qn_view = match &qn_guard {
+        Some((s, l)) => match &**s {
+            Storage::Cuda(cs) => Some(cs.as_cuda_slice::<f32>()?.slice(l.start_offset()..)),
+            _ => return Ok(None),
+        },
+        None => None,
+    };
+    let kn_view = match &kn_guard {
+        Some((s, l)) => match &**s {
+            Storage::Cuda(cs) => Some(cs.as_cuda_slice::<f32>()?.slice(l.start_offset()..)),
+            _ => return Ok(None),
+        },
+        None => None,
+    };
+    let null_ptr: u64 = 0;
+    let cfg = LaunchConfig {
+        grid_dim: ((n_head + n_kv) as u32, 1, 1),
+        block_dim: (128, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut args = func.builder();
+    args.arg(&qv).arg(&kv_in).arg(&vv_in);
+    match &qn_view {
+        Some(v) => {
+            args.arg(v);
+        }
+        None => {
+            args.arg(&null_ptr);
+        }
+    }
+    match &kn_view {
+        Some(v) => {
+            args.arg(v);
+        }
+        None => {
+            args.arg(&null_ptr);
+        }
+    }
+    args.arg(&cv).arg(&sv);
+    match pos_arg {
+        GqaPosArg::Host(_) => {
+            args.arg(&host_pos);
+        }
+        GqaPosArg::Device(pos_dev) => {
+            args.arg(pos_dev);
+        }
+    }
+    args.arg(&mut q_out);
+    match kv.k.dtype() {
+        DType::F32 => {
+            let mut kdv = kds.as_cuda_slice_mut::<f32>()?.slice_mut(kdl.start_offset()..);
+            let mut vdv = vds.as_cuda_slice_mut::<f32>()?.slice_mut(vdl.start_offset()..);
+            args.arg(&mut kdv)
+                .arg(&mut vdv)
+                .arg(&n_head)
+                .arg(&n_kv)
+                .arg(&cap)
+                .arg(&hd)
+                .arg(&q_head_stride)
+                .arg(&n_rot)
+                .arg(&interleaved)
+                .arg(&q_eps)
+                .arg(&k_eps);
+            // SAFETY: shapes, alignments, dtypes, and capacities validated above.
+            unsafe { args.launch(cfg) }.w()?;
+        }
+        DType::F16 => {
+            let mut kdv = kds
+                .as_cuda_slice_mut::<half::f16>()?
+                .slice_mut(kdl.start_offset()..);
+            let mut vdv = vds
+                .as_cuda_slice_mut::<half::f16>()?
+                .slice_mut(vdl.start_offset()..);
+            args.arg(&mut kdv)
+                .arg(&mut vdv)
+                .arg(&n_head)
+                .arg(&n_kv)
+                .arg(&cap)
+                .arg(&hd)
+                .arg(&q_head_stride)
+                .arg(&n_rot)
+                .arg(&interleaved)
+                .arg(&q_eps)
+                .arg(&k_eps);
+            // SAFETY: shapes, alignments, dtypes, and capacities validated above.
+            unsafe { args.launch(cfg) }.w()?;
+        }
+        _ => unreachable!(),
+    }
+
+    Ok(Some(Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(q_out, dev.clone())),
+        candle_core::Shape::from((1, n_head, 1, hd)),
+        BackpropOp::none(),
+        false,
+    )))
+}
+
+/// Device-position-indirect fused `qk_norm + rope + kv_append` for CUDA Graph
+/// capture/replay. Does not modify `kv.len`; caller reserves before and
+/// advances after.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qk_norm_rope_kv_append_cuda_pos(
+    kv: &mut SeqKvCache,
+    q_in: &Tensor,
+    k_in: &Tensor,
+    v_in: &Tensor,
+    q_norm: Option<(&Tensor, f32)>,
+    k_norm: Option<(&Tensor, f32)>,
+    rope: &Rope,
+    pos_dev: &candle_core::cuda_backend::cudarc::driver::CudaSlice<u32>,
+    n_head: usize,
+    n_kv: usize,
+    hd: usize,
+    q_head_stride: usize,
+) -> Result<Option<Tensor>> {
+    launch_qk_norm_rope_kv_append_cuda(
+        kv,
+        q_in,
+        k_in,
+        v_in,
+        q_norm,
+        k_norm,
+        rope,
+        GqaPosArg::Device(pos_dev),
+        n_head,
+        n_kv,
+        hd,
+        q_head_stride,
+    )
+}
+
+/// Eager single-token CUDA decode fast path fusing `qk_norm + rope + kv_append`
+/// into 1 launch, followed by `gqa_decode_split`. Returns `Ok(None)` without
+/// mutating `kv_cache` when ineligible so callers fall back cleanly.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cached_attention_cuda_decode_qk_fused(
+    kv_cache: &mut KvCache,
+    ty: KvCacheType,
+    q_in: &Tensor,
+    k_in: &Tensor,
+    v_in: &Tensor,
+    q_norm: Option<(&Tensor, f32)>,
+    k_norm: Option<(&Tensor, f32)>,
+    rope: &Rope,
+    offset: usize,
+    n_head: usize,
+    n_kv: usize,
+    hd: usize,
+    q_head_stride: usize,
+    softmax_scale: f64,
+) -> Result<Option<Tensor>> {
+    if !q_in.device().is_cuda()
+        || ty == KvCacheType::Q8
+        || hd == 0
+        || hd > 256
+        || !hd.is_multiple_of(2)
+        || q_in.dtype() != DType::F32
+        || k_in.dtype() != DType::F32
+        || v_in.dtype() != DType::F32
+        || !q_in.is_contiguous()
+        || !k_in.is_contiguous()
+        || !v_in.is_contiguous()
+        || offset >= rope.max_seq()?
+    {
+        return Ok(None);
+    }
+    if let Some(c) = kv_cache.as_ref() {
+        if c.len != offset
+            || !matches!(c.k.dtype(), DType::F32 | DType::F16)
+            || c.k.dtype() != c.v.dtype()
+            || !c.k.is_contiguous()
+            || !c.v.is_contiguous()
+            || !c.k.device().same_device(q_in.device())
+        {
+            return Ok(None);
+        }
+    }
+    if kv_cache.is_none() {
+        let k_shape = k_in.reshape((1, n_kv, 1, hd))?;
+        let v_shape = v_in.reshape((1, n_kv, 1, hd))?;
+        *kv_cache = Some(SeqKvCache::new_typed(&k_shape, &v_shape, ty)?);
+    }
+    let cache = kv_cache.as_mut().expect("cache just built");
+    cache.reserve(1)?;
+    let Some(q_roped) = launch_qk_norm_rope_kv_append_cuda(
+        cache,
+        q_in,
+        k_in,
+        v_in,
+        q_norm,
+        k_norm,
+        rope,
+        GqaPosArg::Host(offset),
+        n_head,
+        n_kv,
+        hd,
+        q_head_stride,
+    )?
+    else {
+        return Ok(None);
+    };
+    cache.advance(1);
+    let seq_total = cache.len;
+    let out = cached_attention_cuda_decode(
+        &q_roped,
+        &cache.k,
+        &cache.v,
+        &mut cache.split_scratch,
+        n_head,
+        n_kv,
+        seq_total,
+        hd,
+        hd,
+        softmax_scale as f32,
+    )?;
+    Ok(Some(out))
+}
+
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cached_attention_cuda_decode_pos(

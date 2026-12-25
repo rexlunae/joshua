@@ -105,6 +105,17 @@ pub trait LayerStack: Send + Sync + 'static {
     /// Final norm + output head: `[1, n, residual]` → `[1, n, vocab]` (f32).
     fn head(&self, xs: &Tensor) -> Result<Tensor>;
 
+    /// Result of a fused single-token greedy decode step (e.g. CUDA Graph with
+    /// in-graph `argmax_f32`).
+    fn fused_decode_greedy(
+        &self,
+        _states: &mut [Self::State],
+        _xs: &Tensor,
+        _offset: usize,
+    ) -> Result<Option<FusedDecodeOut>> {
+        Ok(None)
+    }
+
     /// A single-token decode step through a fused device kernel (see
     /// [`crate::megakernel`]): every layer plus the head over the embedded
     /// token `xs` (`[1, 1, residual]`) at `offset`, updating `states`.
@@ -557,6 +568,17 @@ impl<W: LayerStack> SessionSnapshot<W> {
     }
 }
 
+/// Output of a fused greedy single-token decode step (see
+/// [`LayerStack::fused_decode_greedy`] and [`Session::forward_greedy`]).
+pub enum FusedDecodeOut {
+    /// Greedy token index returned directly via a 4-byte D2H copy.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    Token(u32),
+    /// Full `[1, vocab]` logits (used when no in-graph argmax ran or on
+    /// non-finite sentinel fallback).
+    Logits(Tensor),
+}
+
 /// A conversation over shared weights `W`: the weights behind one `Arc` plus
 /// this session's per-layer state and routing record.
 pub struct Session<W: LayerStack> {
@@ -701,6 +723,65 @@ impl<W: LayerStack> Session<W> {
     /// logits, `[1, vocab]`.
     pub fn forward(&mut self, input: &Tensor, offset: usize) -> Result<Tensor> {
         self.forward_impl(input, offset, false, false)
+    }
+
+    /// Unconstrained single-token greedy decode step. Takes
+    /// [`LayerStack::fused_decode_greedy`] when eligible (e.g. CUDA Graph with
+    /// in-graph `argmax_f32`), otherwise falls back to [`Self::forward`].
+    pub fn forward_greedy(&mut self, input: &Tensor, offset: usize) -> Result<FusedDecodeOut> {
+        let (_b, seq_len) = input.dims2()?;
+        if seq_len == 1 && self.mtp.is_none() && self.lora.is_none() {
+            let w = Arc::clone(&self.weights);
+            if w.wants_tokens() {
+                let ids: Vec<u32> = input.flatten_all()?.to_vec1()?;
+                self.record_tokens(offset, &ids)?;
+            }
+            self.prefix.invalidate_after(offset);
+            let xs = self.embed(input, 1)?;
+            self.verify = None;
+            if let Some(out) = w.fused_decode_greedy(&mut self.state, &xs, offset)? {
+                return Ok(out);
+            }
+            // Fall through using the already-computed embedding without re-embedding.
+            let layer_input = LayerInput {
+                mask: None,
+                offset,
+                tokens: if w.wants_tokens() {
+                    &self.tokens[..offset + 1]
+                } else {
+                    &[]
+                },
+                verify: false,
+                lora: None,
+            };
+            let mut xs = xs;
+            let step = self.hot_experts.begin_step(true);
+            if self.hot_experts.refresh_due(true) {
+                let hot = self.hot_experts.refresh();
+                w.residency().replace_hot_set(&hot);
+                for (l, e) in hot {
+                    w.residency().acquire(l, e);
+                }
+            }
+            if self.predict_experts {
+                for (l, ids) in self.last_routed.iter().enumerate() {
+                    for &e in ids {
+                        w.residency().prefetch_hint(l as u32, e);
+                    }
+                }
+            }
+            for l in 0..self.state.len() {
+                let (out, routed) = w.layer(l, &mut self.state, &xs, &layer_input)?;
+                self.hot_experts.record(l, &routed, step);
+                if self.predict_experts {
+                    record_last_routed(&mut self.last_routed[l], &routed, 1);
+                }
+                xs = out;
+            }
+            return w.head(&xs.squeeze(1)?).map(FusedDecodeOut::Logits);
+        }
+        self.forward_impl(input, offset, false, false)
+            .map(FusedDecodeOut::Logits)
     }
 
     /// [`Self::forward`], returning the logits of **every** input position,

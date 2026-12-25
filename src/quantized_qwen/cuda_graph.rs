@@ -29,11 +29,16 @@ use candle_core::{CudaDevice, CudaStorage, DType, Module, Result, Shape, Storage
 use candle_nn::ops::sigmoid;
 
 use super::{
-    per_head_norm, FeedForward, HeadNorm, LayerState, Mixer, Residual, Weight, Weights,
+    cuda, per_head_norm, FeedForward, HeadNorm, LayerState, Mixer, Residual, Weight, Weights,
 };
-use crate::attention::cached_attention_cuda_decode_pos;
+use crate::attention::{
+    cached_attention_cuda_decode_pos, qk_norm_rope_kv_append_cuda_pos, truncate_kv,
+};
+use crate::cuda_argmax::{
+    argmax_is_single_block, launch_argmax_f32_into_scratch, ArgmaxScratch, ARGMAX_INVALID_IDX,
+};
 use crate::kv_compress::KvCacheType;
-use crate::native_session::LayerStack;
+use crate::native_session::{FusedDecodeOut, LayerStack};
 
 const MAX_SPLITS: usize = 32;
 
@@ -65,6 +70,7 @@ struct KvKey {
 struct GraphKey {
     kv: Vec<KvKey>,
     n_splits: usize,
+    greedy: bool,
 }
 
 struct Captured {
@@ -83,6 +89,7 @@ struct GraphState {
     pos_dev: CudaSlice<u32>,
     input_tensor: Tensor,
     logits_buf: CudaSlice<f32>,
+    argmax: Option<ArgmaxScratch>,
     split_ml: CudaSlice<f32>,
     split_v: CudaSlice<f32>,
     hidden: usize,
@@ -168,12 +175,20 @@ impl CudaDecodeGraph {
             false,
         );
         let logits_buf = dev.alloc_zeros::<f32>(vocab).ok()?;
+        let argmax = if vocab < ARGMAX_INVALID_IDX as usize {
+            ArgmaxScratch::new(dev).ok()
+        } else {
+            None
+        };
         let split_ml = dev.alloc_zeros::<f32>((max_n_head * MAX_SPLITS * 2).max(2)).ok()?;
         let split_v = dev.alloc_zeros::<f32>((max_n_head * MAX_SPLITS * max_dv).max(1)).ok()?;
         // Pre-load kernels before stream capture (`cuModuleLoadData` is forbidden
         // while a stream is capturing).
         let mlp_ops = &candle_core::cuda_backend::kernels::MLP_OPS;
         for name in [
+            "residual_add_rms_norm_f32",
+            "qk_norm_rope_kv_append_pos_f32",
+            "qk_norm_rope_kv_append_pos_f16",
             "rope_single_pos_f32",
             "kv_append_pos_f32",
             "kv_append_pos_f16",
@@ -193,6 +208,12 @@ impl CudaDecodeGraph {
         {
             return None;
         }
+        let argmax_ptx = &candle_core::cuda_backend::kernels::ARGMAX;
+        for name in ["argmax_f32_stage1", "argmax_f32_stage2"] {
+            if dev.get_or_load_func(name, argmax_ptx).is_err() {
+                return None;
+            }
+        }
         tracing::info!(
             "CUDA Graph decode enabled ({} layers, hidden={hidden}, vocab={vocab}, max_pos={max_pos})",
             weights.layers.len()
@@ -207,6 +228,7 @@ impl CudaDecodeGraph {
                 pos_dev,
                 input_tensor,
                 logits_buf,
+                argmax,
                 split_ml,
                 split_v,
                 hidden,
@@ -230,6 +252,44 @@ impl CudaDecodeGraph {
         xs: &Tensor,
         offset: usize,
     ) -> Result<Option<Tensor>> {
+        match self.decode_inner(weights, states, xs, offset, false)? {
+            Some(FusedDecodeOut::Logits(t)) => Ok(Some(t)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Capture/replay a greedy decode step with in-graph `argmax_f32`, copying
+    /// only 4 bytes D2H on finite logits. On non-finite sentinel (`u32::MAX`),
+    /// rewinds KV cache length to `offset` and replays the non-greedy path so
+    /// CPU `check_finite_logits` runs verbatim.
+    pub(super) fn decode_greedy(
+        &self,
+        weights: &Weights,
+        states: &mut [LayerState],
+        xs: &Tensor,
+        offset: usize,
+    ) -> Result<Option<FusedDecodeOut>> {
+        match self.decode_inner(weights, states, xs, offset, true)? {
+            Some(FusedDecodeOut::Token(ARGMAX_INVALID_IDX)) => {
+                for s in states.iter_mut() {
+                    truncate_kv(&mut s.kv, offset);
+                }
+                Ok(self
+                    .decode(weights, states, xs, offset)?
+                    .map(FusedDecodeOut::Logits))
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn decode_inner(
+        &self,
+        weights: &Weights,
+        states: &mut [LayerState],
+        xs: &Tensor,
+        offset: usize,
+        greedy: bool,
+    ) -> Result<Option<FusedDecodeOut>> {
         if crate::activation_trace::enabled() || offset == 0 || !xs.device().is_cuda() {
             return Ok(None);
         }
@@ -241,6 +301,9 @@ impl CudaDecodeGraph {
             .lock()
             .map_err(|_| candle_core::Error::Msg("CUDA graph mutex poisoned".into()))?;
         if st.disabled || offset >= st.max_pos || xs.dims() != [1, 1, st.hidden] {
+            return Ok(None);
+        }
+        if greedy && st.argmax.is_none() {
             return Ok(None);
         }
         for s in states.iter() {
@@ -308,7 +371,11 @@ impl CudaDecodeGraph {
         } else {
             256usize.div_ceil(st.max_n_head).clamp(2, MAX_SPLITS)
         };
-        let key = GraphKey { kv: kv_sig, n_splits };
+        let key = GraphKey {
+            kv: kv_sig,
+            n_splits,
+            greedy,
+        };
 
         // Update device-side position and copy input into the fixed-address buffer.
         main_stream.memcpy_htod(&[offset as u32], &mut st.pos_dev).w()?;
@@ -331,7 +398,7 @@ impl CudaDecodeGraph {
             let cap_blas = st.capture_blas.clone();
             let _stream_guard = dev.push_capture_stream(cap_stream.clone(), cap_blas);
             let _htod_guard = dev.enable_cuda_graph_htod_cache();
-            self.run_forward(dev, weights, states, &mut st, n_splits)?;
+            self.run_forward(dev, weights, states, &mut st, n_splits, greedy)?;
             cap_stream.synchronize().w()?;
             st.warmed_threads.insert(tid);
         } else {
@@ -342,9 +409,9 @@ impl CudaDecodeGraph {
                 st.captured = None;
             }
 
-            let mut captured = self.capture(dev, weights, states, &mut st, n_splits);
+            let mut captured = self.capture(dev, weights, states, &mut st, n_splits, greedy);
             if matches!(&captured, Err(e) if is_transient_capture_invalidation(e)) {
-                captured = self.capture(dev, weights, states, &mut st, n_splits);
+                captured = self.capture(dev, weights, states, &mut st, n_splits, greedy);
             }
             match captured {
                 Ok(Some(graph)) => {
@@ -366,6 +433,17 @@ impl CudaDecodeGraph {
             }
         }
 
+        if greedy {
+            let mut out = [0u32; 1];
+            let single_block = argmax_is_single_block(st.vocab);
+            let src = st.argmax.as_ref().expect("checked above").result_slice(single_block);
+            main_stream.memcpy_dtoh(&src, &mut out).w()?;
+            for s in states.iter_mut() {
+                s.kv.as_mut().expect("checked above").advance(1);
+            }
+            return Ok(Some(FusedDecodeOut::Token(out[0])));
+        }
+
         // Copy logits out into a fresh owned `[1, vocab]` CUDA tensor.
         let mut out_buf = unsafe { dev.alloc::<f32>(st.vocab)? };
         {
@@ -376,12 +454,12 @@ impl CudaDecodeGraph {
         for s in states.iter_mut() {
             s.kv.as_mut().expect("checked above").advance(1);
         }
-        Ok(Some(Tensor::from_storage(
+        Ok(Some(FusedDecodeOut::Logits(Tensor::from_storage(
             Storage::Cuda(CudaStorage::wrap_cuda_slice(out_buf, dev.clone())),
             Shape::from((1, st.vocab)),
             BackpropOp::none(),
             false,
-        )))
+        ))))
     }
 
     fn capture(
@@ -391,6 +469,7 @@ impl CudaDecodeGraph {
         states: &mut [LayerState],
         st: &mut GraphState,
         n_splits: usize,
+        greedy: bool,
     ) -> Result<Option<CudaGraph>> {
         let cap_stream = st.capture_stream.clone();
         let cap_blas = st.capture_blas.clone();
@@ -406,7 +485,7 @@ impl CudaDecodeGraph {
             return Ok(None);
         }
 
-        let body = self.run_forward(dev, weights, states, st, n_splits);
+        let body = self.run_forward(dev, weights, states, st, n_splits, greedy);
 
         let flags = CUgraphInstantiate_flags_enum::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH;
         let ended = cap_stream.end_capture(flags);
@@ -430,9 +509,12 @@ impl CudaDecodeGraph {
         states: &mut [LayerState],
         st: &mut GraphState,
         n_splits: usize,
+        greedy: bool,
     ) -> Result<()> {
         let mut xs = st.input_tensor.clone();
-        for (layer, state) in weights.layers.iter().zip(states.iter_mut()) {
+        let mut next_normed: Option<Tensor> = None;
+        let n_layers = weights.layers.len();
+        for (idx, (layer, state)) in weights.layers.iter().zip(states.iter_mut()).enumerate() {
             let Residual::PreNorm { attn_norm, ffn_norm } = &layer.residual else {
                 candle_core::bail!("CUDA Graph requires pre-norm residual");
             };
@@ -443,31 +525,62 @@ impl CudaDecodeGraph {
                 candle_core::bail!("CUDA Graph requires dense FFN");
             };
 
-            let normed = attn_norm.forward(&xs)?;
+            let normed = match next_normed.take() {
+                Some(n) => n,
+                None => attn_norm.forward(&xs)?,
+            };
             let (b, seq_len, _) = normed.dims3()?;
             let (q, k, v) = a.qkv.forward(&normed, None)?;
             let hd = a.head_dim;
-            let (q, gate) = if a.gated {
-                let q = q.reshape((b, seq_len, a.n_head, 2 * hd))?;
-                let gate = q.narrow(3, hd, hd)?.reshape((b, seq_len, a.n_head * hd))?;
-                (q.narrow(3, 0, hd)?, Some(gate))
+            let (gate, q_head_stride) = if a.gated {
+                let g = q
+                    .reshape((b, seq_len, a.n_head, 2 * hd))?
+                    .narrow(3, hd, hd)?
+                    .reshape((b, seq_len, a.n_head * hd))?;
+                (Some(g), 2 * hd)
             } else {
-                (q.reshape((b, seq_len, a.n_head, hd))?, None)
+                (None, hd)
             };
-            let heads = |x: Tensor| -> Result<Tensor> { x.transpose(1, 2)?.contiguous() };
-            let mut q = heads(q)?;
-            let mut k = heads(k.reshape((b, seq_len, a.n_kv_head, hd))?)?;
-            let v = heads(v.reshape((b, seq_len, a.n_kv_head, hd))?)?;
-            if let Some(n) = &a.q_norm {
-                q = per_head_norm(n, &q)?;
-            }
-            if let Some(n) = &a.k_norm {
-                k = per_head_norm(n, &k)?;
-            }
-            let q = a.rope.apply_leading_cuda_pos(&q, &st.pos_dev)?;
-            let k = a.rope.apply_leading_cuda_pos(&k, &st.pos_dev)?;
             let kv = state.kv.as_mut().expect("checked above");
-            kv.append_single_row_cuda_pos(&k, &v, &st.pos_dev)?;
+            let q_norm = a.q_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
+            let k_norm = a.k_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
+            let q = match qk_norm_rope_kv_append_cuda_pos(
+                kv,
+                &q,
+                &k,
+                &v,
+                q_norm,
+                k_norm,
+                &a.rope,
+                &st.pos_dev,
+                a.n_head,
+                a.n_kv_head,
+                hd,
+                q_head_stride,
+            )? {
+                Some(q_roped) => q_roped,
+                None => {
+                    let q = if a.gated {
+                        q.reshape((b, seq_len, a.n_head, 2 * hd))?.narrow(3, 0, hd)?
+                    } else {
+                        q.reshape((b, seq_len, a.n_head, hd))?
+                    };
+                    let heads = |x: Tensor| -> Result<Tensor> { x.transpose(1, 2)?.contiguous() };
+                    let mut q = heads(q)?;
+                    let mut k = heads(k.reshape((b, seq_len, a.n_kv_head, hd))?)?;
+                    let v = heads(v.reshape((b, seq_len, a.n_kv_head, hd))?)?;
+                    if let Some(n) = &a.q_norm {
+                        q = per_head_norm(n, &q)?;
+                    }
+                    if let Some(n) = &a.k_norm {
+                        k = per_head_norm(n, &k)?;
+                    }
+                    let q = a.rope.apply_leading_cuda_pos(&q, &st.pos_dev)?;
+                    let k = a.rope.apply_leading_cuda_pos(&k, &st.pos_dev)?;
+                    kv.append_single_row_cuda_pos(&k, &v, &st.pos_dev)?;
+                    q
+                }
+            };
             let kv_scales = match (kv.k_scale(), kv.v_scale()) {
                 (Some(ks), Some(vs)) if kv.cache_type() == KvCacheType::Q8 => Some((ks, vs)),
                 _ => None,
@@ -491,13 +604,48 @@ impl CudaDecodeGraph {
                 ctx_out = (ctx_out * sigmoid(&gate)?)?;
             }
             let h = a.o.forward_lora(&ctx_out, None)?;
-            xs = (xs + h)?;
-            let ffn_in = ffn_norm.forward(&xs)?;
+            let (xs_mid, ffn_in) = match cuda::residual_add_rms_norm(&xs, &h, ffn_norm)? {
+                Some(pair) => pair,
+                None => {
+                    let s = (xs + h)?;
+                    let n = ffn_norm.forward(&s)?;
+                    (s, n)
+                }
+            };
             let ffn_out = mlp.forward_lora(&ffn_in, [None, None, None])?;
-            xs = (xs + ffn_out)?;
+            let next_norm_mod = if idx + 1 < n_layers {
+                match &weights.layers[idx + 1].residual {
+                    Residual::PreNorm { attn_norm, .. } => attn_norm,
+                    _ => candle_core::bail!("CUDA Graph requires pre-norm residual"),
+                }
+            } else {
+                match &weights.norm {
+                    HeadNorm::Rms(n) => n,
+                    _ => candle_core::bail!("CUDA Graph requires RMS head norm"),
+                }
+            };
+            let (xs_next, normed_next) =
+                match cuda::residual_add_rms_norm(&xs_mid, &ffn_out, next_norm_mod)? {
+                    Some(pair) => pair,
+                    None => {
+                        let s = (xs_mid + ffn_out)?;
+                        let n = next_norm_mod.forward(&s)?;
+                        (s, n)
+                    }
+                };
+            xs = xs_next;
+            next_normed = Some(normed_next);
         }
-        let logits = weights.head(&xs.squeeze(1)?)?;
-        copy_tensor_to_slice(dev, &logits, &mut st.logits_buf, st.vocab)?;
+        let head_normed = next_normed.expect("non-empty layers").squeeze(1)?;
+        let logits = weights.output.forward(&head_normed)?.to_dtype(DType::F32)?;
+        if greedy {
+            let scratch = st.argmax.as_mut().expect("checked greedy argmax scratch");
+            if launch_argmax_f32_into_scratch(dev, &logits, scratch, true)?.is_none() {
+                candle_core::bail!("CUDA Graph greedy argmax ineligible for logits shape/dtype");
+            }
+        } else {
+            copy_tensor_to_slice(dev, &logits, &mut st.logits_buf, st.vocab)?;
+        }
         Ok(())
     }
 }

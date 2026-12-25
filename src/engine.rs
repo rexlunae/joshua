@@ -1261,9 +1261,20 @@ impl GenSession {
                 let input = Tensor::new(tokens, &input_dev)
                     .and_then(|t| t.unsqueeze(0))
                     .map_err(|e| JoshuaError::Inference(e.to_string()))?;
-                let logits = model
-                    .forward(&input, pos)
-                    .map_err(|e| JoshuaError::Inference(e.to_string()))?;
+                let logits = match model
+                    .forward_greedy(&input, pos)
+                    .map_err(|e| JoshuaError::Inference(e.to_string()))?
+                {
+                    #[cfg(feature = "cuda")]
+                    crate::native_session::FusedDecodeOut::Token(tok) => {
+                        return Ok(DecodeStepOut::Argmax(tok));
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    crate::native_session::FusedDecodeOut::Token(_) => {
+                        unreachable!("non-CUDA builds never return FusedDecodeOut::Token")
+                    }
+                    crate::native_session::FusedDecodeOut::Logits(logits) => logits,
+                };
                 if let Some(tok) = crate::gpu_argmax::gpu_argmax_last_row_with_scratch(
                     &logits, scratch,
                 )
