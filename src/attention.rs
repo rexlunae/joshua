@@ -1018,7 +1018,7 @@ fn select_gqa_decode_tile(b: usize, n_head: usize, n_kv: usize, seq_total: usize
     // overhead. At longer contexts or batched decode (`b >= 2`), group query
     // heads sharing one KV head into the same CTA so each K/V row is read once
     // instead of `rep` times.
-    if b == 1 && seq_total <= 256 {
+    if b == 1 && seq_total <= 512 {
         return 1;
     }
     if rep >= 5 { 8 } else { 4 }
