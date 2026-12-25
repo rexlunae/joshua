@@ -377,7 +377,9 @@ impl GateUpCache {
                 projections.push(Vec::new());
                 continue;
             };
-            if !m.parallel_decode || m.n_expert_used > MAX_CACHED_ROUTES
+            if !m.expert_device.is_cpu()
+                || m.n_expert_used == 0
+                || m.n_expert_used > MAX_CACHED_ROUTES
                 || m.layer as usize != projections.len()
             {
                 return None;

@@ -2263,7 +2263,7 @@ impl Moe {
     }
 
     /// The shared CUDA gate/up cache when [`Self::dispatch`] runs this batch
-    /// through it: a single decode row on the parallel host-decode path, or
+    /// through it: any single decode row while `gate_up_cache` is attached, or
     /// a speculative verification block with full slots.
     #[cfg(feature = "cuda")]
     fn gate_up_dispatch(&self, n_tokens: usize, verify: bool) -> Option<&Arc<cuda::GateUpCache>> {
@@ -2271,7 +2271,7 @@ impl Moe {
             return None;
         }
         let cache = self.gate_up_cache.as_ref()?;
-        let decode = n_tokens == 1 && self.parallel_decode;
+        let decode = n_tokens == 1;
         let verify = verify && (2..=crate::speculative::MAX_MTP_DRAFT + 1).contains(&n_tokens) && cache.full;
         (decode || verify).then_some(cache)
     }
@@ -2311,6 +2311,12 @@ impl Moe {
             }
         }
         if n_tokens == 1 {
+            #[cfg(feature = "cuda")]
+            if !crate::activation_trace::enabled() {
+                if let Some(cache) = &self.gate_up_cache {
+                    return cache.decode_row(self, x2, topk_idx, weights);
+                }
+            }
             if self.parallel_decode && !crate::activation_trace::enabled() {
                 let (out, ids, _) = self.host_decode_row(x2, topk_idx, weights, None)?;
                 return Ok((out, ids));
@@ -5062,6 +5068,68 @@ mod tests {
             cuda::GateUpCache::new(&layers, &dev, budget, false).is_some(),
             "eligible Q4_K gate/up slots must remain usable when only down is raw"
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_q8_0_attaches_and_dispatches_without_parallel_decode() -> Result<()> {
+        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
+            return Ok(());
+        }
+        let dev = Device::new_cuda(0)?;
+        let (rows, hidden) = (256usize, 256usize);
+        let q8 = |shape: (usize, usize)| -> Result<Weight> {
+            let t = Tensor::randn(0f32, 0.05, shape, &Device::Cpu)?;
+            Ok(Weight::Candle(QMatMul::from_qtensor(QTensor::quantize(&t, GgmlDType::Q8_0)?)?))
+        };
+        let mut moe = tiny_moe(&Device::Cpu, true)?;
+        moe.parallel_decode = false;
+        moe.n_expert_used = 2;
+        for expert in &mut moe.experts {
+            expert.gate = Some(q8((rows, hidden))?);
+            expert.up = q8((rows, hidden))?;
+            expert.down = q8((hidden, rows))?;
+            expert.prefetch = None;
+        }
+        let x_cpu = Tensor::randn(0f32, 0.5, (1, hidden), &Device::Cpu)?;
+        let x_gpu = x_cpu.to_device(&dev)?;
+        let topk_cpu = Tensor::from_vec(vec![0u32, 1], (1, 2), &Device::Cpu)?;
+        let topk_gpu = topk_cpu.to_device(&dev)?;
+        let w_cpu = Tensor::from_vec(vec![0.6f32, 0.4], (1, 2), &Device::Cpu)?;
+        let w_gpu = w_cpu.to_device(&dev)?;
+
+        let (want, want_ids) = moe.dispatch(&x_cpu, &topk_cpu, &w_cpu, 1, false)?;
+        let norm = || rms_from_f32(&[1.0; 8], 8, &Device::Cpu);
+        let mut layers = [Layer {
+            mixer: Mixer::Attention(tiny_attention(&Device::Cpu, false, false)?),
+            residual: Residual::PreNorm { attn_norm: norm()?, ffn_norm: norm()? },
+            ffn: FeedForward::Moe(moe),
+        }];
+        let _res = cuda::attach(
+            &mut layers,
+            &dev,
+            64u64 << 20,
+            crate::residency::CpuResidency::new(Vec::new()),
+        );
+        let FeedForward::Moe(ref attached) = layers[0].ffn else {
+            unreachable!();
+        };
+        let cache = attached
+            .gate_up_cache
+            .as_ref()
+            .expect("Q8_0 MoE with parallel_decode=false must attach GateUpCache");
+        assert!(cache.full, "Q8_0 experts should attach full CUDA slots");
+        cache.acquire(attached.layer, 0);
+        cache.acquire(attached.layer, 1);
+
+        let (got, got_ids) = attached.dispatch(&x_gpu, &topk_gpu, &w_gpu, 1, false)?;
+        assert_eq!(got_ids, want_ids);
+        let diff = (got.to_device(&Device::Cpu)? - want)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(diff < 1e-2, "Q8_0 CUDA GateUpCache dispatch vs CPU diff={diff}");
         Ok(())
     }
 
