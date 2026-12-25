@@ -1507,3 +1507,41 @@ fn dsv4_grouped_output_diag_select_matches_index_gather() {
         check(&dev, defaults);
     }
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn deepseek4_cuda_matches_cpu_prefill_and_decode() {
+    let Ok(cuda) = Device::new_cuda(0) else {
+        eprintln!("skipping: no CUDA device");
+        return;
+    };
+    let dir = common::model_dir("deepseek4-cuda-parity");
+    let model = dir.join("model.gguf");
+    common::write_tiny_deepseek4_gguf_opts(
+        &model,
+        common::TinyDeepseek4Opts {
+            compress: true,
+            kquant_weights: true,
+            candle_only: true,
+            ..Default::default()
+        },
+    );
+    let prompt = [1u32, 4, 2, 7];
+    let decode = [5u32, 9, 3];
+
+    let mut cpu = common::try_load_model_on(&model, &Device::Cpu, false).unwrap();
+    let cpu_prefill = common::logits_dev(&mut cpu, &prompt, 0, &Device::Cpu).unwrap();
+    let mut cpu_steps = Vec::with_capacity(decode.len());
+    for (i, &tok) in decode.iter().enumerate() {
+        cpu_steps.push(common::logits_dev(&mut cpu, &[tok], prompt.len() + i, &Device::Cpu).unwrap());
+    }
+
+    let mut gpu = common::try_load_model_on(&model, &cuda, false).unwrap();
+    let gpu_prefill = common::logits_dev(&mut gpu, &prompt, 0, &cuda).unwrap();
+    common::assert_close(&cpu_prefill, &gpu_prefill, 1e-2, "ds4 prefill");
+    for (i, &tok) in decode.iter().enumerate() {
+        let got = common::logits_dev(&mut gpu, &[tok], prompt.len() + i, &cuda).unwrap();
+        common::assert_close(&cpu_steps[i], &got, 1e-2, &format!("ds4 decode {i}"));
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

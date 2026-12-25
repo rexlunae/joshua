@@ -404,12 +404,22 @@ struct Mlp {
 /// `down(act(gate(x), up(x)))` — the one gated-FFN body shared by dense
 /// layers, shared experts and both forms of a routed expert.
 fn glu(gate: &QMatMul, up: &QMatMul, down: &QMatMul, xs: &Tensor, act: Act) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    let (mut gate, mut up) = match crate::cuda_fusions::shared_mmvq_qmatmuls(xs, [gate, up])? {
+        Some([g, u]) => (g, u),
+        None => (gate.forward(xs)?, up.forward(xs)?),
+    };
+    #[cfg(not(feature = "cuda"))]
     let (mut gate, mut up) = (gate.forward(xs)?, up.forward(xs)?);
     let h = match act {
         Act::SwiGlu { limit } => {
             if limit > 0.0 {
                 gate = gate.clamp(f64::NEG_INFINITY, limit)?;
                 up = up.clamp(-limit, limit)?;
+            }
+            #[cfg(feature = "cuda")]
+            if let Some(h) = crate::cuda_fusions::swiglu(&gate, &up)? {
+                return down.forward(&h);
             }
             (candle_nn::ops::silu(&gate)? * up)?
         }
@@ -437,6 +447,7 @@ enum QProj {
 }
 
 impl QProj {
+    #[cfg(not(feature = "cuda"))]
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
             Self::Plain(l) => l.forward(xs),
@@ -523,18 +534,60 @@ impl GqaAttention {
         offset: usize,
     ) -> Result<Tensor> {
         let (b, seq_len, _) = xs.dims3()?;
-        // Project and split into heads: [b, n, seq, d].
-        let heads = |w: &QMatMul, n: usize, d: usize| -> Result<Tensor> {
-            w.forward(xs)?.reshape((b, seq_len, n, d))?.transpose(1, 2)
-        };
-        let q = heads(&self.q, self.n_head, self.head_dim)?;
-        let k = heads(&self.k, self.n_kv_head, self.head_dim)?;
-        let v = heads(&self.v, self.n_kv_head, self.v_head_dim)?;
-        let (q, k) = self.rotary.apply_pair(&q, &k, offset)?;
+        #[cfg(feature = "cuda")]
+        let (q_proj, k_proj, v_proj) =
+            match crate::cuda_fusions::shared_mmvq_qmatmuls(xs, [&self.q, &self.k, &self.v])? {
+                Some([q, k, v]) => (q, k, v),
+                None => (self.q.forward(xs)?, self.k.forward(xs)?, self.v.forward(xs)?),
+            };
+        #[cfg(not(feature = "cuda"))]
+        let (q_proj, k_proj, v_proj) =
+            (self.q.forward(xs)?, self.k.forward(xs)?, self.v.forward(xs)?);
         let attn_mask = match mask {
             Some(_) => crate::attention::AttentionMask::Causal,
             None => crate::attention::AttentionMask::None,
         };
+        #[cfg(feature = "cuda")]
+        if b == 1
+            && seq_len == 1
+            && self.v_head_dim == self.head_dim
+            && xs.device().is_cuda()
+            && matches!(
+                attn_mask,
+                crate::attention::AttentionMask::None | crate::attention::AttentionMask::Causal
+            )
+            && !crate::activation_trace::enabled()
+        {
+            if let Some(ctx) = crate::attention::cached_attention_cuda_decode_qk_fused(
+                kv_cache,
+                self.kv_type,
+                &q_proj,
+                &k_proj,
+                &v_proj,
+                None,
+                None,
+                &self.rotary,
+                offset,
+                self.n_head,
+                self.n_kv_head,
+                self.head_dim,
+                self.head_dim,
+                self.softmax_scale,
+            )? {
+                return self.o_proj.forward(&ctx);
+            }
+        }
+        // Project and split into heads: [b, n, seq, d].
+        let q = q_proj
+            .reshape((b, seq_len, self.n_head, self.head_dim))?
+            .transpose(1, 2)?;
+        let k = k_proj
+            .reshape((b, seq_len, self.n_kv_head, self.head_dim))?
+            .transpose(1, 2)?;
+        let v = v_proj
+            .reshape((b, seq_len, self.n_kv_head, self.v_head_dim))?
+            .transpose(1, 2)?;
+        let (q, k) = self.rotary.apply_pair(&q, &k, offset)?;
         let ctx = crate::attention::cached_attention_with_mask(kv_cache, self.kv_type, &q, k, v, attn_mask, self.softmax_scale)?;
         self.o_proj.forward(&ctx)
     }
@@ -595,7 +648,43 @@ impl MlaAttention {
             Some(_) => crate::attention::AttentionMask::Causal,
             None => crate::attention::AttentionMask::None,
         };
-        self.forward_q(kv_cache, xs, self.q.forward(xs)?, attn_mask, offset)
+        let (q, kv_pre, gate_pre) = match (&self.q, &self.gate) {
+            #[cfg(feature = "cuda")]
+            (QProj::Plain(ql), Some(g)) => {
+                match crate::cuda_fusions::shared_mmvq_qmatmuls(xs, [ql, &self.kv_a_mqa, g])? {
+                    Some([q, c, gp]) => (q, Some(c), Some(gp)),
+                    None => (ql.forward(xs)?, None, None),
+                }
+            }
+            #[cfg(feature = "cuda")]
+            (QProj::Plain(ql), None) => {
+                match crate::cuda_fusions::shared_mmvq_qmatmuls(xs, [ql, &self.kv_a_mqa])? {
+                    Some([q, c]) => (q, Some(c), None),
+                    None => (ql.forward(xs)?, None, None),
+                }
+            }
+            #[cfg(feature = "cuda")]
+            (QProj::Lora { a, norm, b }, Some(g)) => {
+                let (qa, c, gp) =
+                    match crate::cuda_fusions::shared_mmvq_qmatmuls(xs, [a, &self.kv_a_mqa, g])? {
+                        Some([qa, c, gp]) => (qa, Some(c), Some(gp)),
+                        None => (a.forward(xs)?, None, None),
+                    };
+                (b.forward(&norm.forward(&qa)?)?, c, gp)
+            }
+            #[cfg(feature = "cuda")]
+            (QProj::Lora { a, norm, b }, None) => {
+                let (qa, c) =
+                    match crate::cuda_fusions::shared_mmvq_qmatmuls(xs, [a, &self.kv_a_mqa])? {
+                        Some([qa, c]) => (qa, Some(c)),
+                        None => (a.forward(xs)?, None),
+                    };
+                (b.forward(&norm.forward(&qa)?)?, c, None)
+            }
+            #[cfg(not(feature = "cuda"))]
+            _ => (self.q.forward(xs)?, None, None),
+        };
+        self.forward_inner(kv_cache, xs, q, kv_pre, gate_pre, attn_mask, offset)
     }
 
     /// [`Self::forward`] with the Q projection `q` (`[b, seq, n_head ·
@@ -608,6 +697,20 @@ impl MlaAttention {
         mask: crate::attention::AttentionMask<'_>,
         offset: usize,
     ) -> Result<Tensor> {
+        self.forward_inner(kv_cache, xs, q, None, None, mask, offset)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_inner(
+        &self,
+        kv_cache: &mut KvCache,
+        xs: &Tensor,
+        q: Tensor,
+        kv_pre: Option<Tensor>,
+        gate_pre: Option<Tensor>,
+        mask: crate::attention::AttentionMask<'_>,
+        offset: usize,
+    ) -> Result<Tensor> {
         let (b, seq_len, _) = xs.dims3()?;
 
         // Q → [b, n_head, seq, q_head_dim], split into nope/rope slices.
@@ -617,7 +720,10 @@ impl MlaAttention {
 
         // Compressed KV: [b, seq, kv_lora_rank + qk_rope]; the trailing slice is
         // a single-head RoPE key shared (MQA-style) across all query heads.
-        let compressed = self.kv_a_mqa.forward(xs)?;
+        let compressed = match kv_pre {
+            Some(c) => c,
+            None => self.kv_a_mqa.forward(xs)?,
+        };
         let kv_cmpr = compressed
             .narrow(D::Minus1, 0, self.kv_lora_rank)?
             .contiguous()?;
@@ -664,7 +770,13 @@ impl MlaAttention {
 
         let ctx = crate::attention::cached_attention_with_mask(kv_cache, self.kv_type, &q, k_new, v, mask, self.softmax_scale)?;
         let ctx = match &self.gate {
-            Some(g) => (ctx * candle_nn::ops::sigmoid(&g.forward(xs)?)?)?,
+            Some(g) => {
+                let gate = match gate_pre {
+                    Some(gp) => gp,
+                    None => g.forward(xs)?,
+                };
+                (ctx * candle_nn::ops::sigmoid(&gate)?)?
+            }
             None => ctx,
         };
         self.o_proj.forward(&ctx)
@@ -1140,8 +1252,19 @@ impl crate::native_session::LayerStack for Weights {
         }
         let (Some([hc_attn, hc_ffn]), Some((hc, iters, eps))) = (&layer.hyper, self.hc) else {
             let h = self.attend(l, states, &layer.attn_norm.forward(xs)?, input)?;
-            let xs = (xs + h)?;
-            let (h, routed) = layer.ffn.forward_routed(&layer.ffn_norm.forward(&xs)?)?;
+            #[cfg(feature = "cuda")]
+            let fused = crate::cuda_fusions::residual_add_rms_norm(xs, &h, &layer.ffn_norm)?;
+            #[cfg(not(feature = "cuda"))]
+            let fused: Option<(Tensor, Tensor)> = None;
+            let (xs, ffn_in) = match fused {
+                Some((sum, norm)) => (sum, norm),
+                None => {
+                    let sum = (xs + h)?;
+                    let norm = layer.ffn_norm.forward(&sum)?;
+                    (sum, norm)
+                }
+            };
+            let (h, routed) = layer.ffn.forward_routed(&ffn_in)?;
             return Ok(((xs + h)?, routed));
         };
         // Each sublayer reads the streams collapsed by its mixer and writes

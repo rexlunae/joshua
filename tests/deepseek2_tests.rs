@@ -320,3 +320,52 @@ fn deepseek2_snapshot_restore_matches_fresh() {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn deepseek_and_deepseek2_cuda_match_cpu_prefill_and_decode() {
+    use joshua::kv_compress::{with_kv_cache_type, KvCacheType};
+
+    let Ok(cuda) = Device::new_cuda(0) else {
+        eprintln!("skipping: no CUDA device");
+        return;
+    };
+    let prompt = [1u32, 4, 2, 7];
+    let decode = [5u32, 9, 3];
+
+    for (name, write, types) in [
+        (
+            "deepseek-gqa-cuda",
+            common::write_tiny_deepseek_gguf as fn(&std::path::Path),
+            &[(KvCacheType::F32, 5e-3f32), (KvCacheType::F16, 1e-2), (KvCacheType::Q8, 5e-2)][..],
+        ),
+        (
+            "deepseek2-mla-cuda",
+            common::write_tiny_deepseek2_gguf as fn(&std::path::Path),
+            &[(KvCacheType::F32, 5e-3f32), (KvCacheType::F16, 1e-2)][..],
+        ),
+    ] {
+        let dir = common::model_dir(name);
+        let model = dir.join("model.gguf");
+        write(&model);
+
+        let mut cpu = common::try_load_model_on(&model, &Device::Cpu, false).unwrap();
+        let cpu_prefill = common::logits_dev(&mut cpu, &prompt, 0, &Device::Cpu).unwrap();
+        let mut cpu_steps = Vec::with_capacity(decode.len());
+        for (i, &tok) in decode.iter().enumerate() {
+            cpu_steps.push(common::logits_dev(&mut cpu, &[tok], prompt.len() + i, &Device::Cpu).unwrap());
+        }
+
+        for &(ty, tol) in types {
+            let mut gpu =
+                with_kv_cache_type(ty, || common::try_load_model_on(&model, &cuda, false)).unwrap();
+            let gpu_prefill = common::logits_dev(&mut gpu, &prompt, 0, &cuda).unwrap();
+            common::assert_close(&cpu_prefill, &gpu_prefill, tol, &format!("{name} {ty} prefill"));
+            for (i, &tok) in decode.iter().enumerate() {
+                let got = common::logits_dev(&mut gpu, &[tok], prompt.len() + i, &cuda).unwrap();
+                common::assert_close(&cpu_steps[i], &got, tol, &format!("{name} {ty} decode {i}"));
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

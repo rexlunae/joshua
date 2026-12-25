@@ -45,6 +45,14 @@ pub fn load_model(path: &Path, mmap: bool) -> joshua::model::QuantizedModel {
 }
 
 pub fn try_load_model(path: &Path, mmap: bool) -> candle_core::Result<joshua::model::QuantizedModel> {
+    try_load_model_on(path, &Device::Cpu, mmap)
+}
+
+pub fn try_load_model_on(
+    path: &Path,
+    device: &Device,
+    mmap: bool,
+) -> candle_core::Result<joshua::model::QuantizedModel> {
     let bytes = std::fs::read(path).unwrap();
     let content = joshua::gguf_ext::read_header(&mut std::io::Cursor::new(&bytes[..]))
         .unwrap()
@@ -55,7 +63,7 @@ pub fn try_load_model(path: &Path, mmap: bool) -> candle_core::Result<joshua::mo
         std::sync::Arc::new(unsafe { memmap2::Mmap::map(&File::open(path).unwrap()) }.unwrap())
     });
     let mut cursor = std::io::Cursor::new(&bytes[..]);
-    joshua::model::QuantizedModel::from_gguf_mmap(content, &mut cursor, &Device::Cpu, mmap, None, 0)
+    joshua::model::QuantizedModel::from_gguf_mmap(content, &mut cursor, device, mmap, None, 0)
 }
 
 /// Last-position logits for `tokens` fed at `offset` (CPU).
