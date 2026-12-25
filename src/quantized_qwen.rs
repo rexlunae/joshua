@@ -2892,7 +2892,9 @@ impl Moe {
         }
         let cache = self.gate_up_cache.as_ref()?;
         let decode = n_tokens == 1;
-        let verify = verify && (2..=crate::speculative::MAX_MTP_DRAFT + 1).contains(&n_tokens) && cache.full;
+        let verify = verify
+            && (2..=crate::speculative::MAX_VERIFY_TOKENS).contains(&n_tokens)
+            && cache.full;
         (decode || verify).then_some(cache)
     }
 
@@ -3796,6 +3798,15 @@ impl crate::native_session::LayerStack for Weights {
         out
     }
 
+    fn head_greedy(&self, xs: &Tensor) -> Result<Option<crate::native_session::FusedDecodeOut>> {
+        #[cfg(feature = "cuda")]
+        if let Some(hg) = &self.hybrid_cuda_graph {
+            return hg.head_greedy(self, xs);
+        }
+        let _ = xs;
+        Ok(None)
+    }
+
     fn fused_decode_greedy(
         &self,
         states: &mut [LayerState],
@@ -3805,6 +3816,10 @@ impl crate::native_session::LayerStack for Weights {
         #[cfg(feature = "cuda")]
         if let Some(cg) = &self.cuda_graph {
             return cg.decode_greedy(self, states, xs, offset);
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(hg) = &self.hybrid_cuda_graph {
+            return hg.decode_greedy(self, states, xs, offset);
         }
         let _ = (states, xs, offset);
         Ok(None)
@@ -8158,6 +8173,427 @@ mod tests {
             !weights.supports_batch_decode(),
             "MoE layers with overflow_cache must stay on serial decode"
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_batched_verify_matches_cpu_all_hit_mixed_duplicates_and_prompt_lookup_window()
+    -> Result<()> {
+        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
+            return Ok(());
+        }
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let (rows, hidden) = (256usize, 256usize);
+        let weight = |dtype, shape: (usize, usize)| -> Result<Weight> {
+            let t = Tensor::randn(0f32, 0.05, shape, &Device::Cpu)?;
+            Ok(Weight::Candle(QMatMul::from_qtensor(QTensor::quantize(&t, dtype)?)?))
+        };
+        let mut moe = tiny_moe(&Device::Cpu, true)?;
+        moe.parallel_decode = true;
+        moe.n_expert_used = 4;
+        for expert in &mut moe.experts {
+            expert.gate = Some(weight(GgmlDType::Q4K, (rows, hidden))?);
+            expert.up = weight(GgmlDType::Q4K, (rows, hidden))?;
+            expert.down = weight(GgmlDType::Q6K, (hidden, rows))?;
+        }
+        let norm = || rms_from_f32(&[1.0; 8], 8, &Device::Cpu);
+        let mut layers = [Layer {
+            mixer: Mixer::Attention(tiny_attention(&Device::Cpu, false, false)?),
+            residual: Residual::PreNorm {
+                attn_norm: norm()?,
+                ffn_norm: norm()?,
+            },
+            ffn: FeedForward::Moe(moe),
+        }];
+        let slot_bytes = ((rows * hidden + 512) / 256
+            * (2 * GgmlDType::Q4K.type_size() + GgmlDType::Q6K.type_size())) as u64;
+        // Budget for all 4 experts.
+        let cache = Arc::new(cuda::GateUpCache::new(&layers, &dev, slot_bytes * 4, true).unwrap());
+        let FeedForward::Moe(m) = &mut layers[0].ffn else {
+            unreachable!()
+        };
+        m.gate_up_cache = Some(cache.clone());
+
+        // Prompt-lookup default window: DEFAULT_MAX_DRAFT + 1 = 9 tokens (must hit GateUpCache::verify!).
+        let n_tokens = crate::speculative::DEFAULT_MAX_DRAFT + 1;
+        assert!(m.gate_up_dispatch(n_tokens, true).is_some());
+        assert!(m.gate_up_dispatch(crate::speculative::MAX_MTP_DRAFT + 1, true).is_some());
+
+        let x = Tensor::randn(0f32, 1f32, (n_tokens, hidden), &Device::Cpu)?.to_device(&dev)?;
+        // Shared experts across tokens + duplicate routes within rows + unordered ids.
+        let mut id_data = Vec::with_capacity(n_tokens * 4);
+        let mut w_data = Vec::with_capacity(n_tokens * 4);
+        for t in 0..n_tokens {
+            let a = (t % 4) as u32;
+            let b = ((t + 1) % 4) as u32;
+            id_data.extend_from_slice(&[b, a, b, (t % 2) as u32]);
+            w_data.extend_from_slice(&[0.4f32, 0.25, 0.2, 0.15]);
+        }
+        let ids = Tensor::from_vec(id_data, (n_tokens, 4), &dev)?;
+        let w = Tensor::from_vec(w_data, (n_tokens, 4), &dev)?;
+
+        // Ground truth: CPU prefill (verify=false bypasses GateUpCache).
+        let (expected, exp_routes) = m.dispatch(&x, &ids, &w, n_tokens, false)?;
+
+        let check_close = |got: &Tensor, want: &Tensor, label: &str| -> Result<()> {
+            let g = got.to_vec2::<f32>()?;
+            let e = want.to_vec2::<f32>()?;
+            assert_eq!(g.len(), e.len());
+            for (r, (gr, er)) in g.iter().zip(&e).enumerate() {
+                let ref_norm = er.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+                let err_norm = gr
+                    .iter()
+                    .zip(er)
+                    .map(|(a, b)| (a - b) * (a - b))
+                    .sum::<f32>()
+                    .sqrt();
+                let rel_err = err_norm / ref_norm;
+                assert!(rel_err < 3e-2, "{label} row {r}: rel_err={rel_err} >= 3e-2");
+            }
+            Ok(())
+        };
+
+        // 1. Mixed hits {0, 2} + CPU misses {1, 3} across 9 tokens.
+        cache.acquire(0, 0);
+        cache.acquire(0, 2);
+        let (mixed_out, mixed_routes) = m.dispatch(&x, &ids, &w, n_tokens, true)?;
+        assert_eq!(mixed_routes, exp_routes);
+        check_close(&mixed_out, &expected, "mixed-9tok")?;
+        let st_mixed = cache.report().stats;
+        assert!(st_mixed.hits > 0 && st_mixed.misses > 0, "{st_mixed:?}");
+        assert_eq!(st_mixed.hits + st_mixed.misses, (n_tokens * 4) as u64);
+
+        // 2. All hits {0, 1, 2, 3} across 9 tokens (stays 100% on GPU, coalesced chunks up to 4).
+        cache.acquire(0, 1);
+        cache.acquire(0, 3);
+        let hits_before = cache.report().stats.hits;
+        let misses_before = cache.report().stats.misses;
+        let (all_hit_out, all_hit_routes) = m.dispatch(&x, &ids, &w, n_tokens, true)?;
+        assert_eq!(all_hit_routes, exp_routes);
+        assert!(all_hit_out.device().is_cuda());
+        check_close(&all_hit_out, &expected, "all-hit-9tok")?;
+        let st_after = cache.report().stats;
+        assert_eq!(st_after.hits - hits_before, (n_tokens * 4) as u64);
+        assert_eq!(st_after.misses, misses_before);
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn hybrid_cuda_graph_gpu_slot_table_and_greedy_head_matches_eager() -> Result<()> {
+        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
+            return Ok(());
+        }
+        let Ok(dev) = Device::new_cuda_with_stream(0) else {
+            return Ok(());
+        };
+        unsafe { dev.as_cuda_device()?.disable_event_tracking() };
+        let (h, inter, vocab, n_expert, top_k) = (256usize, 256usize, 64usize, 4usize, 2usize);
+        let mk_t = |rows: usize, cols: usize, seed: f32| -> Result<Tensor> {
+            let v: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as f32) * 0.137 + seed).sin() * 0.08)
+                .collect();
+            Tensor::from_vec(v, (rows, cols), &Device::Cpu)?.to_device(&dev)
+        };
+        let mk_w = |rows: usize, cols: usize, seed: f32| -> Result<Weight> {
+            Ok(Weight::Candle(QMatMul::Tensor(mk_t(rows, cols, seed)?)))
+        };
+        let mk_q_cpu = |rows: usize, cols: usize, dt: GgmlDType, seed: f32| -> Result<Weight> {
+            let v: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as f32) * 0.173 + seed).sin() * 0.05)
+                .collect();
+            let t = Tensor::from_vec(v, (rows, cols), &Device::Cpu)?;
+            Ok(Weight::Candle(QMatMul::from_qtensor(QTensor::quantize(&t, dt)?)?))
+        };
+        let mk_expert_cpu = |seed: f32| -> Result<Mlp> {
+            Ok(Mlp {
+                gate: Some(mk_q_cpu(inter, h, GgmlDType::Q4K, 1.0 + seed)?),
+                up: mk_q_cpu(inter, h, GgmlDType::Q4K, 2.0 + seed)?,
+                down: mk_q_cpu(h, inter, GgmlDType::Q6K, 3.0 + seed)?,
+                prefetch: None,
+            })
+        };
+
+        // Layer 0: DeltaNet + Dense MLP (PreNorm -> exercises fused residual_add_rms_norm).
+        let ssm = SsmConfig {
+            d_conv: 4,
+            head_k_dim: 16,
+            head_v_dim: 16,
+            n_k_heads: 2,
+            n_v_heads: 4,
+            share: KeyHeadShare::Grouped,
+        };
+        let delta = GatedDeltaNet {
+            input: DeltaInput::Split {
+                qkv: mk_w(ssm.conv_dim(), h, 10.0)?,
+                z: mk_w(ssm.value_dim(), h, 11.0)?,
+            },
+            ba: BetaAlpha::Split {
+                beta: mk_w(ssm.n_v_heads, h, 12.0)?,
+                alpha: mk_w(ssm.n_v_heads, h, 13.0)?,
+            },
+            conv_w: mk_t(ssm.conv_dim(), ssm.d_conv, 14.0)?,
+            dt_bias: Tensor::from_vec(vec![0.1f32, -0.2, 0.05, 0.3], ssm.n_v_heads, &Device::Cpu)?
+                .to_device(&dev)?,
+            a: Tensor::from_vec(vec![-0.4f32, -0.7, -0.2, -0.5], ssm.n_v_heads, &Device::Cpu)?
+                .to_device(&dev)?,
+            norm: rms_from_f32(&[1.0; 16], ssm.head_v_dim, &dev)?,
+            out: mk_w(h, ssm.value_dim(), 15.0)?,
+            ssm,
+            sigmoid_gate: false,
+            eps: 1e-5,
+        };
+        let layer0 = Layer {
+            residual: Residual::PreNorm {
+                attn_norm: rms_from_f32(&vec![1.0; h], h, &dev)?,
+                ffn_norm: rms_from_f32(&vec![1.0; h], h, &dev)?,
+            },
+            mixer: Mixer::DeltaNet(delta),
+            ffn: FeedForward::Dense(Mlp {
+                gate: Some(mk_w(inter, h, 20.0)?),
+                up: mk_w(inter, h, 21.0)?,
+                down: mk_w(h, inter, 22.0)?,
+                prefetch: None,
+            }),
+        };
+
+        // Layer 1: Attention with QK-norm + RoPE (exercises fused qk_norm_rope_kv_append_cuda_pos)
+        // + MoE backed by GateUpCache (exercises GPU-side slot lookup + miss fallback + eviction).
+        let (nh, nkv, hd) = (4usize, 2usize, 64usize);
+        let q_w = mk_w(nh * hd, h, 30.0)?;
+        let k_w = mk_w(nkv * hd, h, 31.0)?;
+        let v_w = mk_w(nkv * hd, h, 32.0)?;
+        let o_w = mk_w(h, nh * hd, 33.0)?;
+        let attn = Attention {
+            qkv: Qkv::Split {
+                q: Linear { w: q_w, b: None },
+                k: Linear { w: k_w, b: None },
+                v: Linear { w: v_w, b: None },
+            },
+            o: Linear { w: o_w, b: None },
+            q_norm: Some(rms_from_f32(&vec![1.0; hd], hd, &dev)?),
+            k_norm: Some(rms_from_f32(&vec![1.0; hd], hd, &dev)?),
+            qsa: None,
+            rope: Arc::new(crate::attention::Rope::new(
+                hd,
+                10_000.0,
+                128,
+                crate::attention::RopeStyle::Neox,
+                &dev,
+            )?),
+            n_head: nh,
+            n_kv_head: nkv,
+            head_dim: hd,
+            gated: false,
+            scale: (hd as f64).powf(-0.5),
+            kv_type: crate::kv_compress::KvCacheType::F16,
+        };
+        let layer1 = Layer {
+            residual: Residual::PreNorm {
+                attn_norm: rms_from_f32(&vec![1.0; h], h, &dev)?,
+                ffn_norm: rms_from_f32(&vec![1.0; h], h, &dev)?,
+            },
+            mixer: Mixer::Attention(attn),
+            ffn: FeedForward::Moe(Moe {
+                gate_t: mk_t(h, n_expert, 40.0)?,
+                gate_bias: None,
+                gating: Gating::Softmax,
+                experts: (0..n_expert)
+                    .map(|e| mk_expert_cpu(50.0 + e as f32 * 5.0))
+                    .collect::<Result<_>>()?,
+                parallel_decode: true,
+                gate_up_cache: None,
+                shared: None,
+                n_expert_used: top_k,
+                weights_norm: true,
+                weights_scale: 1.0,
+                layer: 1,
+                arch: "qwen35moe",
+                expert_device: Device::Cpu,
+                device_cache: None,
+                overflow_cache: None,
+                cache_aware: Default::default(),
+            }),
+        };
+
+        let mut layers = vec![layer0, layer1];
+        let slot_bytes = ((inter * h + 512) / 256
+            * (2 * GgmlDType::Q4K.type_size() + GgmlDType::Q6K.type_size())) as u64;
+        // Budget for 2 slots initially -> forces both miss fallback AND eviction!
+        let partial_cache =
+            Arc::new(cuda::GateUpCache::new(&layers, &dev, slot_bytes * 2, true).unwrap());
+        if let FeedForward::Moe(m) = &mut layers[1].ffn {
+            m.gate_up_cache = Some(partial_cache.clone());
+        }
+
+        let mut weights = Weights {
+            arch: "qwen35moe",
+            tok_embeddings: TokenEmbedding::Dense(mk_t(vocab, h, 70.0)?),
+            layers,
+            norm: HeadNorm::Rms(rms_from_f32(&vec![1.0; h], h, &dev)?),
+            output: Linear {
+                w: mk_w(vocab, h, 71.0)?,
+                b: None,
+            },
+            streams: 1,
+            device: dev.clone(),
+            residency: Arc::new(crate::residency::CpuResidency::new(Vec::new())),
+            n_expert,
+            mtp: None,
+            engram_residency: crate::placement::EngramResidency::ResolveFromMmap,
+            mega: None,
+            cuda_graph: None,
+            hybrid_cuda_graph: None,
+        };
+        weights.hybrid_cuda_graph = cuda_graph::HybridCudaGraph::try_new(&weights);
+        assert!(weights.hybrid_cuda_graph.is_some());
+
+        use crate::native_session::{FusedDecodeOut, LayerInput, LayerStack};
+        let prefill_x: Vec<f32> = (0..4 * h)
+            .map(|i| ((i as f32) * 0.19).cos() * 0.25)
+            .collect();
+        let xs_pre = Tensor::from_vec(prefill_x, (1, 4, h), &Device::Cpu)?.to_device(&dev)?;
+        let mask = crate::moe::causal_mask(4, 0, &dev)?;
+        let mut st_g: Vec<LayerState> = (0..2).map(|_| LayerState::default()).collect();
+        let mut st_e: Vec<LayerState> = (0..2).map(|_| LayerState::default()).collect();
+        let li_pre = LayerInput {
+            mask: Some(&mask),
+            offset: 0,
+            tokens: &[],
+            verify: false,
+            lora: None,
+        };
+        let (mut xg_p, mut xe_p) = (xs_pre.clone(), xs_pre.clone());
+        for l in 0..2 {
+            xg_p = weights.layer(l, &mut st_g, &xg_p, &li_pre)?.0;
+            xe_p = weights.layers[l].forward(&mut st_e[l], &xe_p, &li_pre, None)?.0;
+        }
+
+        // Phase 1: Partial cache (2/4 resident) + mid-decode eviction -> tests
+        // GPU slot-table all-hit path, miss fallback, eviction safety, and `head_greedy`.
+        partial_cache.acquire(1, 0);
+        partial_cache.acquire(1, 1);
+        for step in 0..10usize {
+            if step == 5 {
+                // Force eviction of an earlier slot while graph is already captured.
+                partial_cache.acquire(1, 2);
+                partial_cache.acquire(1, 3);
+            }
+            let offset = 4 + step;
+            let row: Vec<f32> = (0..h)
+                .map(|i| ((step * h + i) as f32 * 0.23).sin() * 0.35)
+                .collect();
+            let xs = Tensor::from_vec(row, (1, 1, h), &Device::Cpu)?.to_device(&dev)?;
+            let li = LayerInput {
+                mask: None,
+                offset,
+                tokens: &[],
+                verify: false,
+                lora: None,
+            };
+            let (mut xg, mut xe) = (xs.clone(), xs.clone());
+            for l in 0..2 {
+                let (og, rg) = weights.layer(l, &mut st_g, &xg, &li)?;
+                let (oe, re) = weights.layers[l].forward(&mut st_e[l], &xe, &li, None)?;
+                assert_eq!(rg, re, "partial step {step} layer {l}: routes diverged");
+                xg = og;
+                xe = oe;
+            }
+            let want_logits = weights.head(&xe)?.squeeze(1)?;
+            let got_logits = weights.head(&xg)?.squeeze(1)?;
+            let diff: f32 = (&got_logits - &want_logits)?
+                .abs()?
+                .flatten_all()?
+                .max(0)?
+                .to_scalar()?;
+            assert!(diff < 2e-2, "partial step {step}: logits diff={diff}");
+
+            // Verify captured `head_greedy` matches eager `argmax` token-for-token.
+            let got_tok = match weights.head_greedy(&xg)? {
+                Some(FusedDecodeOut::Token(t)) => t,
+                other => panic!("step {step}: expected Token from head_greedy, got {:?}", other.is_some()),
+            };
+            let want_vec = got_logits.flatten_all()?.to_vec1::<f32>()?;
+            assert_eq!(got_tok, crate::engine::argmax(&want_vec), "step {step} head_greedy");
+        }
+        // NaN input to `head_greedy` must return Ok(None) (clean CPU check_finite_logits fallback).
+        let nan_xs = Tensor::from_vec(vec![f32::NAN; h], (1, 1, h), &Device::Cpu)?.to_device(&dev)?;
+        assert!(weights.head_greedy(&nan_xs)?.is_none(), "NaN must trigger head_greedy fallback");
+
+        // Phase 2: Full cache (4/4 permanently resident) -> tests zero-per-layer-sync
+        // `fused_decode_greedy` (all layers + in-graph head argmax) and NaN fallback.
+        let full_cache =
+            Arc::new(cuda::GateUpCache::new(&weights.layers, &dev, slot_bytes * 4, true).unwrap());
+        for e in 0..n_expert as u32 {
+            full_cache.acquire(1, e);
+        }
+        assert!(full_cache.all_experts_permanently_resident());
+        if let FeedForward::Moe(m) = &mut weights.layers[1].ffn {
+            m.gate_up_cache = Some(full_cache);
+        }
+        weights.hybrid_cuda_graph = cuda_graph::HybridCudaGraph::try_new(&weights);
+        assert!(weights.hybrid_cuda_graph.is_some());
+
+        let mut st_fg = st_e.clone();
+        let mut st_fe = st_e;
+        let cp_before_nan = Weights::checkpoint_state(&st_fg[0]).expect("delta checkpoint");
+        let saved_conv = cp_before_nan
+            .delta
+            .as_ref()
+            .unwrap()
+            .conv
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        for step in 0..8usize {
+            let offset = 14 + step;
+            let row: Vec<f32> = (0..h)
+                .map(|i| ((step * h + i) as f32 * 0.41).cos() * 0.35)
+                .collect();
+            let xs = Tensor::from_vec(row, (1, 1, h), &Device::Cpu)?.to_device(&dev)?;
+            let got_tok = match weights.fused_decode_greedy(&mut st_fg, &xs, offset)? {
+                Some(FusedDecodeOut::Token(t)) => t,
+                _ => panic!("full step {step}: expected Token from hybrid fused_decode_greedy"),
+            };
+            let li = LayerInput {
+                mask: None,
+                offset,
+                tokens: &[],
+                verify: false,
+                lora: None,
+            };
+            let mut xe = xs;
+            for l in 0..2 {
+                xe = weights.layers[l].forward(&mut st_fe[l], &xe, &li, None)?.0;
+            }
+            let want_logits = weights.head(&xe)?.squeeze(1)?.flatten_all()?.to_vec1::<f32>()?;
+            assert_eq!(
+                got_tok,
+                crate::engine::argmax(&want_logits),
+                "full step {step}: hybrid fused_decode_greedy argmax mismatch"
+            );
+        }
+        // CoW checkpoint taken before `fused_decode_greedy` must remain untouched.
+        let after_conv = cp_before_nan
+            .delta
+            .as_ref()
+            .unwrap()
+            .conv
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert_eq!(after_conv, saved_conv, "DeltaNet checkpoint mutated by fused_decode_greedy!");
+
+        // NaN input to `fused_decode_greedy` returns Logits directly (no panic / no rewind needed).
+        match weights.fused_decode_greedy(&mut st_fg, &nan_xs, 22)? {
+            Some(FusedDecodeOut::Logits(l)) => {
+                let v = l.flatten_all()?.to_vec1::<f32>()?;
+                assert!(v.iter().any(|x| !x.is_finite()));
+            }
+            _ => panic!("expected Logits fallback on NaN in hybrid fused_decode_greedy"),
+        }
+        assert!(weights.hybrid_cuda_graph.as_ref().unwrap().replays() > 15);
         Ok(())
     }
 }

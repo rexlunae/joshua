@@ -40,7 +40,7 @@ use crate::cuda_argmax::{
     argmax_is_single_block, launch_argmax_f32_into_scratch, ArgmaxScratch, ARGMAX_INVALID_IDX,
 };
 use crate::kv_compress::KvCacheType;
-use crate::native_session::{FusedDecodeOut, LayerInput};
+use crate::native_session::{FusedDecodeOut, LayerInput, LayerStack};
 
 const MAX_SPLITS: usize = 32;
 
@@ -130,6 +130,10 @@ impl Drop for GraphState {
         let _ = self.capture_stream.synchronize();
         self.captured = None;
         candle_core::quantized::fast_mmvq::release_stream_workspace(
+            &self.dev,
+            &self.capture_stream,
+        );
+        candle_core::quantized::fast_mmq::release_stream_workspace(
             &self.dev,
             &self.capture_stream,
         );
@@ -547,81 +551,16 @@ impl CudaDecodeGraph {
                 Some(n) => n,
                 None => attn_norm.forward(&xs)?,
             };
-            let (b, seq_len, _) = normed.dims3()?;
-            let (q, k, v) = a.qkv.forward(&normed, None)?;
-            let hd = a.head_dim;
-            let (gate, q_head_stride) = if a.gated {
-                let g = q
-                    .reshape((b, seq_len, a.n_head, 2 * hd))?
-                    .narrow(3, hd, hd)?
-                    .reshape((b, seq_len, a.n_head * hd))?;
-                (Some(g), 2 * hd)
-            } else {
-                (None, hd)
-            };
             let kv = state.kv.as_mut().expect("checked above");
-            let q_norm = a.q_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
-            let k_norm = a.k_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
-            let q = match qk_norm_rope_kv_append_cuda_pos(
+            let h = run_attn_pos(
+                a,
                 kv,
-                &q,
-                &k,
-                &v,
-                q_norm,
-                k_norm,
-                &a.rope,
-                &st.pos_dev,
-                a.n_head,
-                a.n_kv_head,
-                hd,
-                q_head_stride,
-            )? {
-                Some(q_roped) => q_roped,
-                None => {
-                    let q = if a.gated {
-                        q.reshape((b, seq_len, a.n_head, 2 * hd))?.narrow(3, 0, hd)?
-                    } else {
-                        q.reshape((b, seq_len, a.n_head, hd))?
-                    };
-                    let heads = |x: Tensor| -> Result<Tensor> { x.transpose(1, 2)?.contiguous() };
-                    let mut q = heads(q)?;
-                    let mut k = heads(k.reshape((b, seq_len, a.n_kv_head, hd))?)?;
-                    let v = heads(v.reshape((b, seq_len, a.n_kv_head, hd))?)?;
-                    if let Some(n) = &a.q_norm {
-                        q = per_head_norm(n, &q)?;
-                    }
-                    if let Some(n) = &a.k_norm {
-                        k = per_head_norm(n, &k)?;
-                    }
-                    let q = a.rope.apply_leading_cuda_pos(&q, &st.pos_dev)?;
-                    let k = a.rope.apply_leading_cuda_pos(&k, &st.pos_dev)?;
-                    kv.append_single_row_cuda_pos(&k, &v, &st.pos_dev)?;
-                    q
-                }
-            };
-            let kv_scales = match (kv.k_scale(), kv.v_scale()) {
-                (Some(ks), Some(vs)) if kv.cache_type() == KvCacheType::Q8 => Some((ks, vs)),
-                _ => None,
-            };
-            let mut ctx_out = cached_attention_cuda_decode_pos(
-                &q,
-                kv.k(),
-                kv.v(),
-                kv_scales,
-                a.n_head,
-                a.n_kv_head,
+                &normed,
                 &st.pos_dev,
                 n_splits,
-                hd,
-                hd,
-                a.scale as f32,
                 &mut st.split_ml,
                 &mut st.split_v,
             )?;
-            if let Some(gate) = gate {
-                ctx_out = (ctx_out * sigmoid(&gate)?)?;
-            }
-            let h = a.o.forward_lora(&ctx_out, None)?;
             let (xs_mid, ffn_in) = match cuda::residual_add_rms_norm(&xs, &h, ffn_norm)? {
                 Some(pair) => pair,
                 None => {
@@ -681,26 +620,54 @@ fn run_attn_pos(
     let (b, seq_len, _) = normed.dims3()?;
     let (q, k, v) = a.qkv.forward(normed, None)?;
     let hd = a.head_dim;
-    let (q, gate) = if a.gated {
-        let q = q.reshape((b, seq_len, a.n_head, 2 * hd))?;
-        let gate = q.narrow(3, hd, hd)?.reshape((b, seq_len, a.n_head * hd))?;
-        (q.narrow(3, 0, hd)?, Some(gate))
+    let (gate, q_head_stride) = if a.gated {
+        let g = q
+            .reshape((b, seq_len, a.n_head, 2 * hd))?
+            .narrow(3, hd, hd)?
+            .reshape((b, seq_len, a.n_head * hd))?;
+        (Some(g), 2 * hd)
     } else {
-        (q.reshape((b, seq_len, a.n_head, hd))?, None)
+        (None, hd)
     };
-    let heads = |x: Tensor| -> Result<Tensor> { x.transpose(1, 2)?.contiguous() };
-    let mut q = heads(q)?;
-    let mut k = heads(k.reshape((b, seq_len, a.n_kv_head, hd))?)?;
-    let v = heads(v.reshape((b, seq_len, a.n_kv_head, hd))?)?;
-    if let Some(n) = &a.q_norm {
-        q = per_head_norm(n, &q)?;
-    }
-    if let Some(n) = &a.k_norm {
-        k = per_head_norm(n, &k)?;
-    }
-    let q = a.rope.apply_leading_cuda_pos(&q, pos_dev)?;
-    let k = a.rope.apply_leading_cuda_pos(&k, pos_dev)?;
-    kv.append_single_row_cuda_pos(&k, &v, pos_dev)?;
+    let q_norm = a.q_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
+    let k_norm = a.k_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
+    let q = match qk_norm_rope_kv_append_cuda_pos(
+        kv,
+        &q,
+        &k,
+        &v,
+        q_norm,
+        k_norm,
+        &a.rope,
+        pos_dev,
+        a.n_head,
+        a.n_kv_head,
+        hd,
+        q_head_stride,
+    )? {
+        Some(q_roped) => q_roped,
+        None => {
+            let q = if a.gated {
+                q.reshape((b, seq_len, a.n_head, 2 * hd))?.narrow(3, 0, hd)?
+            } else {
+                q.reshape((b, seq_len, a.n_head, hd))?
+            };
+            let heads = |x: Tensor| -> Result<Tensor> { x.transpose(1, 2)?.contiguous() };
+            let mut q = heads(q)?;
+            let mut k = heads(k.reshape((b, seq_len, a.n_kv_head, hd))?)?;
+            let v = heads(v.reshape((b, seq_len, a.n_kv_head, hd))?)?;
+            if let Some(n) = &a.q_norm {
+                q = per_head_norm(n, &q)?;
+            }
+            if let Some(n) = &a.k_norm {
+                k = per_head_norm(n, &k)?;
+            }
+            let q = a.rope.apply_leading_cuda_pos(&q, pos_dev)?;
+            let k = a.rope.apply_leading_cuda_pos(&k, pos_dev)?;
+            kv.append_single_row_cuda_pos(&k, &v, pos_dev)?;
+            q
+        }
+    };
     let kv_scales = match (kv.k_scale(), kv.v_scale()) {
         (Some(ks), Some(vs)) if kv.cache_type() == KvCacheType::Q8 => Some((ks, vs)),
         _ => None,
@@ -863,8 +830,10 @@ enum StateKey {
     Kv {
         k_ptr: u64,
         v_ptr: u64,
+        k_scale_ptr: u64,
+        v_scale_ptr: u64,
         cap: usize,
-        is_f16: bool,
+        ty: KvCacheType,
         n_splits: usize,
     },
     None,
@@ -875,6 +844,7 @@ struct LayerGraphKey {
     kind: SegmentKind,
     state: StateKey,
     include_route: bool,
+    gpu_moe_dispatch: bool,
 }
 
 struct LayerCaptured {
@@ -885,7 +855,7 @@ struct LayerCaptured {
 struct LayerGraphSlot {
     // Keep `captured` first so its `CudaGraph` drops before shared buffers.
     captured: Option<LayerCaptured>,
-    warmed: HashSet<(ThreadId, SegmentKind, bool)>,
+    warmed: HashSet<(ThreadId, SegmentKind, bool, bool)>,
     supported: bool,
     disabled: bool,
     max_pos: usize,
@@ -893,9 +863,13 @@ struct LayerGraphSlot {
 }
 
 struct HybridGraphState {
-    // Keep `slots` first so every `CudaGraph` drops before the capture stream
-    // and fixed device buffers referenced by its nodes.
+    // Keep `slots` and `head_graph` first so every `CudaGraph` drops before the
+    // capture stream and fixed device buffers referenced by its nodes.
     slots: Vec<LayerGraphSlot>,
+    head_graph: Option<CudaGraph>,
+    head_warmed: HashSet<ThreadId>,
+    head_supported: bool,
+    head_disabled: bool,
     dev: CudaDevice,
     main_stream: Arc<CudaStream>,
     capture_stream: Arc<CudaStream>,
@@ -908,7 +882,10 @@ struct HybridGraphState {
     out_u32: CudaSlice<u32>,
     split_ml: CudaSlice<f32>,
     split_v: CudaSlice<f32>,
+    moe_scratch: Option<cuda::GpuSlotScratch>,
+    argmax: Option<ArgmaxScratch>,
     hidden: usize,
+    vocab: usize,
     streams: usize,
     wide: usize,
 }
@@ -917,8 +894,13 @@ impl Drop for HybridGraphState {
     fn drop(&mut self) {
         let _ = self.main_stream.synchronize();
         let _ = self.capture_stream.synchronize();
+        self.head_graph = None;
         self.slots.clear();
         candle_core::quantized::fast_mmvq::release_stream_workspace(
+            &self.dev,
+            &self.capture_stream,
+        );
+        candle_core::quantized::fast_mmq::release_stream_workspace(
             &self.dev,
             &self.capture_stream,
         );
@@ -936,6 +918,7 @@ struct PackedLayout {
     has_shared: bool,
     hc: usize,
     include_route: bool,
+    gpu_moe_dispatch: bool,
     k: usize,
     n_expert: usize,
     is_moe: bool,
@@ -947,6 +930,11 @@ impl PackedLayout {
             return self.wide;
         }
         let mut n = self.wide + self.hidden;
+        if self.gpu_moe_dispatch {
+            // Prefix `[0..wide]` holds the in-graph all-hit layer output;
+            // `[wide..]` holds fallback tensors (`res_mid`, `x2`, ...).
+            n += self.wide;
+        }
         if self.has_shared {
             n += self.hidden;
         }
@@ -961,7 +949,11 @@ impl PackedLayout {
 
     fn u32_len(&self) -> usize {
         if self.is_moe && self.include_route {
-            self.k
+            if self.gpu_moe_dispatch {
+                1 + self.k
+            } else {
+                self.k
+            }
         } else {
             0
         }
@@ -970,12 +962,17 @@ impl PackedLayout {
 
 enum SegmentOutput {
     Dense(Tensor),
+    MoeHit {
+        out: Tensor,
+        ids: Vec<u32>,
+    },
     Moe {
         res_mid: Tensor,
         x2: Tensor,
         shared: Option<Tensor>,
         inject_ffn: Option<Tensor>,
         topk_and_weights: Option<(Tensor, Tensor)>,
+        miss_ids_and_weights: Option<(Vec<u32>, Tensor)>,
         scores: Option<Tensor>,
     },
 }
@@ -1008,6 +1005,8 @@ impl HybridCudaGraph {
         let mut max_k = 0usize;
         let mut max_n_expert = 0usize;
         let mut any_supported = false;
+        let mut moe_slot_dims: Option<(usize, usize)> = None;
+        let mut indirect_kernels: HashSet<&'static str> = HashSet::new();
         let mut slots = Vec::with_capacity(weights.layers.len());
         for layer in &weights.layers {
             let supported = layer_graph_supported(layer);
@@ -1026,6 +1025,15 @@ impl HybridCudaGraph {
                 if let FeedForward::Moe(m) = &layer.ffn {
                     max_k = max_k.max(m.n_expert_used);
                     max_n_expert = max_n_expert.max(m.experts.len());
+                    if let Some(cache) = &m.gate_up_cache {
+                        if cache.supports_gpu_slot_lookup(m.layer) {
+                            if let Some((gu_k, down_k)) = cache.layer_indirect_kernels(m.layer) {
+                                indirect_kernels.insert(gu_k);
+                                indirect_kernels.insert(down_k);
+                                moe_slot_dims = Some(cache.dims());
+                            }
+                        }
+                    }
                 }
             }
             slots.push(LayerGraphSlot {
@@ -1040,6 +1048,27 @@ impl HybridCudaGraph {
         if !any_supported {
             return None;
         }
+
+        let (vocab, head_supported) = match linear_dims(&weights.output.w) {
+            Some((v, h))
+                if h == hidden
+                    && v > 0
+                    && v < ARGMAX_INVALID_IDX as usize
+                    && weight_is_cuda(&weights.output.w)
+                    && weights
+                        .output
+                        .b
+                        .as_ref()
+                        .is_none_or(|b| b.device().is_cuda())
+                    && match &weights.norm {
+                        HeadNorm::Rms(n) => n.weight().device().is_cuda(),
+                        HeadNorm::Hyper(hm) => hm.is_cuda_resident(),
+                    } =>
+            {
+                (v, true)
+            }
+            _ => (0, false),
+        };
 
         let capture_stream = dev.cuda_stream().context().new_stream().ok()?;
         let capture_blas = CudaDevice::new_cublas_for_stream(capture_stream.clone()).ok()?;
@@ -1071,9 +1100,11 @@ impl HybridCudaGraph {
             BackpropOp::none(),
             false,
         );
-        let out_f32_len = wide + 2 * hidden + streams + max_n_expert.max(max_k).max(1);
+        // Reserve room for optional in-graph all-hit output prefix `[0..wide]`
+        // followed by fallback MoE tensors `[wide..]`.
+        let out_f32_len = 2 * wide + 2 * hidden + streams + max_n_expert.max(max_k).max(1);
         let out_f32 = dev.alloc_zeros::<f32>(out_f32_len).ok()?;
-        let out_u32 = dev.alloc_zeros::<u32>(max_k.max(1)).ok()?;
+        let out_u32 = dev.alloc_zeros::<u32>((1 + max_k).max(1)).ok()?;
         let split_ml = dev
             .alloc_zeros::<f32>((max_n_head * MAX_SPLITS * 2).max(2))
             .ok()?;
@@ -1083,13 +1114,18 @@ impl HybridCudaGraph {
 
         // Pre-load all custom CUDA modules/kernels before any stream capture.
         let preload = [
+            (&candle_core::cuda_backend::kernels::MLP_OPS, "residual_add_rms_norm_f32"),
+            (&candle_core::cuda_backend::kernels::MLP_OPS, "qk_norm_rope_kv_append_pos_f32"),
+            (&candle_core::cuda_backend::kernels::MLP_OPS, "qk_norm_rope_kv_append_pos_f16"),
             (&candle_core::cuda_backend::kernels::MLP_OPS, "silu_mul_f32"),
             (&candle_core::cuda_backend::kernels::MLP_OPS, "mul_sigmoid_f32"),
             (&candle_core::cuda_backend::kernels::MLP_OPS, "rope_single_pos_f32"),
             (&candle_core::cuda_backend::kernels::MLP_OPS, "kv_append_pos_f32"),
             (&candle_core::cuda_backend::kernels::MLP_OPS, "kv_append_pos_f16"),
+            (&candle_core::cuda_backend::kernels::MLP_OPS, "kv_append_pos_q8"),
             (&candle_core::cuda_backend::kernels::MLP_OPS, "gqa_decode_split_pos_f32"),
             (&candle_core::cuda_backend::kernels::MLP_OPS, "gqa_decode_split_pos_f16"),
+            (&candle_core::cuda_backend::kernels::MLP_OPS, "gqa_decode_split_pos_q8"),
             (&candle_core::cuda_backend::kernels::MLP_OPS, "gqa_decode_reduce_f32"),
             (&candle_core::cuda_backend::kernels::SWIGLU, "swiglu_f32"),
             (&candle_core::cuda_backend::kernels::QWEN4HC, "qwen4hc_rms_w"),
@@ -1111,14 +1147,55 @@ impl HybridCudaGraph {
             }
         }
 
+        let argmax = if head_supported {
+            let argmax_ptx = &candle_core::cuda_backend::kernels::ARGMAX;
+            let loaded = dev.get_or_load_func("argmax_f32_stage1", argmax_ptx).is_ok()
+                && dev.get_or_load_func("argmax_f32_stage2", argmax_ptx).is_ok();
+            if loaded {
+                ArgmaxScratch::new(dev).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let head_supported = head_supported && argmax.is_some();
+
+        let moe_scratch = if let Some((rows, h)) = moe_slot_dims {
+            let qptx = &candle_core::cuda_backend::kernels::QUANTIZED;
+            let base_ok = [
+                "quantize_q8_1",
+                "routed_table_lookup",
+                "routed_silu_mul_q8_1_pred",
+                "routed_weighted_sum_f32_pred",
+            ]
+            .iter()
+            .all(|name| dev.get_or_load_func(name, qptx).is_ok());
+            let ind_ok = indirect_kernels
+                .iter()
+                .all(|name| dev.get_or_load_func(name, qptx).is_ok());
+            if base_ok && ind_ok {
+                cuda::GpuSlotScratch::new(dev, rows, h, max_k).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let supported_layers = slots.iter().filter(|s| s.supported).count();
         tracing::info!(
-            "Hybrid segment CUDA Graph decode enabled ({supported_layers}/{} layers, hidden={hidden}, streams={streams})",
-            weights.layers.len()
+            "Hybrid segment CUDA Graph decode enabled ({supported_layers}/{} layers, hidden={hidden}, streams={streams}, head_argmax={head_supported}, gpu_moe_table={})",
+            weights.layers.len(),
+            moe_scratch.is_some()
         );
         Some(Self {
             state: Mutex::new(HybridGraphState {
                 slots,
+                head_graph: None,
+                head_warmed: HashSet::new(),
+                head_supported,
+                head_disabled: false,
                 dev: dev.clone(),
                 main_stream: dev.cuda_stream(),
                 capture_stream,
@@ -1131,7 +1208,10 @@ impl HybridCudaGraph {
                 out_u32,
                 split_ml,
                 split_v,
+                moe_scratch,
+                argmax,
                 hidden,
+                vocab,
                 streams,
                 wide,
             }),
@@ -1142,6 +1222,180 @@ impl HybridCudaGraph {
     #[cfg(test)]
     pub(super) fn replays(&self) -> usize {
         self.replays.load(Ordering::Relaxed)
+    }
+
+    /// Captured final-head (`HeadNorm` + `output` + `argmax_f32`) for greedy
+    /// single-token decode, transferring only 4 bytes D2H. Returns `Ok(None)`
+    /// on ineligibility or non-finite sentinel (`u32::MAX`) so the caller falls
+    /// back cleanly to eager `weights.head(&xs)`.
+    pub(super) fn head_greedy(
+        &self,
+        weights: &Weights,
+        xs: &Tensor,
+    ) -> Result<Option<FusedDecodeOut>> {
+        if crate::activation_trace::enabled() || !xs.device().is_cuda() || xs.dtype() != DType::F32
+        {
+            return Ok(None);
+        }
+        let dev = weights.device.as_cuda_device()?;
+        let main_stream = dev.cuda_stream();
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| candle_core::Error::Msg("hybrid CUDA graph mutex poisoned".into()))?;
+        if !st.head_supported || st.head_disabled || st.argmax.is_none() {
+            return Ok(None);
+        }
+        if xs.elem_count() != st.wide {
+            return Ok(None);
+        }
+        copy_tensor_to_tensor(dev, xs, &st.res_in, st.wide)?;
+
+        let tid = std::thread::current().id();
+        if let Some(graph) = &st.head_graph {
+            launch_on_stream(graph, &main_stream).w()?;
+            self.replays.fetch_add(1, Ordering::Relaxed);
+        } else if !st.head_warmed.contains(&tid) {
+            let ev = main_stream.record_event(None).w()?;
+            st.capture_stream.wait(&ev).w()?;
+            let cap_stream = st.capture_stream.clone();
+            let cap_blas = st.capture_blas.clone();
+            let _stream_guard = dev.push_capture_stream(cap_stream.clone(), cap_blas);
+            let _htod_guard = dev.enable_cuda_graph_htod_cache();
+            run_head_greedy(dev, weights, &mut st)?;
+            cap_stream.synchronize().w()?;
+            st.head_warmed.insert(tid);
+        } else {
+            let mut captured = capture_head_greedy(dev, weights, &mut st);
+            if matches!(&captured, Err(e) if is_transient_capture_invalidation(e)) {
+                captured = capture_head_greedy(dev, weights, &mut st);
+            }
+            match captured {
+                Ok(Some(graph)) => {
+                    if let Err(e) = upload_on_stream(&graph, &main_stream)
+                        .and_then(|()| launch_on_stream(&graph, &main_stream))
+                    {
+                        tracing::warn!("Hybrid head CUDA Graph upload/launch failed, disabling: {e}");
+                        st.head_disabled = true;
+                        return Ok(None);
+                    }
+                    st.head_graph = Some(graph);
+                }
+                Ok(None) => {
+                    st.head_disabled = true;
+                    return Ok(None);
+                }
+                Err(e) => {
+                    tracing::warn!("Hybrid head CUDA Graph capture failed, falling back: {e}");
+                    st.head_disabled = true;
+                    return Ok(None);
+                }
+            }
+        }
+
+        let mut out = [0u32; 1];
+        let single_block = argmax_is_single_block(st.vocab);
+        let src = st
+            .argmax
+            .as_ref()
+            .expect("checked above")
+            .result_slice(single_block);
+        main_stream.memcpy_dtoh(&src, &mut out).w()?;
+        if out[0] == ARGMAX_INVALID_IDX {
+            return Ok(None);
+        }
+        Ok(Some(FusedDecodeOut::Token(out[0])))
+    }
+
+    /// Zero-per-layer-sync full-stack greedy decode for hybrid models whose
+    /// layers are all graph-supported, PLE-free, and either Dense or backed by
+    /// a permanently all-resident GPU slot table. Only a single 4-byte argmax
+    /// token is copied D2H at the very end; on non-finite logits, returns
+    /// `FusedDecodeOut::Logits` directly from the final hidden state with no
+    /// state rewind needed.
+    pub(super) fn decode_greedy(
+        &self,
+        weights: &Weights,
+        states: &mut [LayerState],
+        xs: &Tensor,
+        offset: usize,
+    ) -> Result<Option<FusedDecodeOut>> {
+        if offset == 0
+            || crate::activation_trace::enabled()
+            || crate::moe::cached_draft()
+            || !xs.device().is_cuda()
+            || xs.dtype() != DType::F32
+            || states.len() != weights.layers.len()
+        {
+            return Ok(None);
+        }
+        let wide = {
+            let st = self
+                .state
+                .lock()
+                .map_err(|_| candle_core::Error::Msg("hybrid CUDA graph mutex poisoned".into()))?;
+            if !st.head_supported || st.head_disabled {
+                return Ok(None);
+            }
+            for (slot, (layer, state)) in st
+                .slots
+                .iter()
+                .zip(weights.layers.iter().zip(states.iter()))
+            {
+                if !slot.supported || slot.disabled {
+                    return Ok(None);
+                }
+                if matches!(layer.residual, Residual::Hyper { ple: Some(_), .. }) {
+                    return Ok(None);
+                }
+                match &layer.ffn {
+                    FeedForward::Dense(_) => {}
+                    FeedForward::Moe(m) => {
+                        if m.cache_aware.get().is_some()
+                            || st.moe_scratch.is_none()
+                            || !m.gate_up_cache.as_ref().is_some_and(|c| {
+                                c.supports_gpu_slot_lookup(m.layer)
+                                    && c.all_experts_permanently_resident()
+                            })
+                        {
+                            return Ok(None);
+                        }
+                    }
+                }
+                if !mixer_state_ready(layer, state, offset, slot.max_pos) {
+                    return Ok(None);
+                }
+            }
+            st.wide
+        };
+        if xs.dims() != [1, 1, wide] {
+            return Ok(None);
+        }
+
+        let input = LayerInput {
+            mask: None,
+            offset,
+            tokens: &[],
+            verify: false,
+            lora: None,
+        };
+        let mut cur = xs.clone();
+        for l in 0..weights.layers.len() {
+            let next = match self.decode_layer_inner(weights, l, &mut states[l], &cur, &input, true)? {
+                Some((out, _)) => out,
+                None => weights.layers[l].forward(&mut states[l], &cur, &input, None)?.0,
+            };
+            cur = next;
+        }
+        match self.head_greedy(weights, &cur)? {
+            Some(tok) => Ok(Some(tok)),
+            None => {
+                // Non-finite sentinel or head fallback: compute logits directly
+                // from `cur` without rewinding recurrent/KV state.
+                let logits = weights.head(&cur)?.squeeze(1)?;
+                Ok(Some(FusedDecodeOut::Logits(logits)))
+            }
+        }
     }
 
     /// Execute one decode layer (`seq_len == 1, b == 1`, no verify/LoRA/draft)
@@ -1155,6 +1409,18 @@ impl HybridCudaGraph {
         xs: &Tensor,
         input: &LayerInput<'_>,
     ) -> Result<Option<(Tensor, Vec<u32>)>> {
+        self.decode_layer_inner(weights, layer_idx, state, xs, input, false)
+    }
+
+    fn decode_layer_inner(
+        &self,
+        weights: &Weights,
+        layer_idx: usize,
+        state: &mut LayerState,
+        xs: &Tensor,
+        input: &LayerInput<'_>,
+        skip_route_readback: bool,
+    ) -> Result<Option<(Tensor, Vec<u32>)>> {
         if input.offset == 0
             || input.verify
             || input.lora.is_some()
@@ -1167,7 +1433,7 @@ impl HybridCudaGraph {
         }
         let layer = &weights.layers[layer_idx];
         let offset = input.offset;
-        let (hidden, streams, wide, supported, max_pos) = {
+        let (hidden, streams, wide, supported, max_pos, has_moe_scratch) = {
             let st = self
                 .state
                 .lock()
@@ -1176,42 +1442,22 @@ impl HybridCudaGraph {
             if !slot.supported || slot.disabled {
                 return Ok(None);
             }
-            (st.hidden, st.streams, st.wide, slot.supported, slot.max_pos)
+            (
+                st.hidden,
+                st.streams,
+                st.wide,
+                slot.supported,
+                slot.max_pos,
+                st.moe_scratch.is_some(),
+            )
         };
         if !supported || xs.dims() != [1, 1, wide] {
             return Ok(None);
         }
 
         // Validate mixer state preconditions BEFORE mutating PLE or QSA state.
-        match &layer.mixer {
-            Mixer::DeltaNet(_) => {
-                let Some(delta) = state.delta.as_ref() else {
-                    return Ok(None);
-                };
-                if !hc_cuda_ready(&delta.conv)
-                    || !matches!(&delta.ssm, DeltaMatrix::Cuda(s) if hc_cuda_ready(s))
-                {
-                    return Ok(None);
-                }
-            }
-            Mixer::Attention(_) => {
-                if offset >= max_pos {
-                    return Ok(None);
-                }
-                match &state.kv {
-                    Some(c)
-                        if c.len() == offset
-                            && c.k().dim(0).ok() == Some(1)
-                            && c.v().dim(0).ok() == Some(1)
-                            && c.k().dim(2).ok() == c.v().dim(2).ok()
-                            && ((c.k().dtype() == DType::F32 && c.v().dtype() == DType::F32)
-                                || (c.k().dtype() == DType::F16 && c.v().dtype() == DType::F16))
-                            && c.k().is_contiguous()
-                            && c.v().is_contiguous()
-                            && c.k().device().is_cuda() => {}
-                    _ => return Ok(None),
-                }
-            }
+        if !mixer_state_ready(layer, state, offset, max_pos) {
+            return Ok(None);
         }
 
         // Step 1: Optional PLE runs eagerly before the layer's captured segment
@@ -1231,6 +1477,16 @@ impl HybridCudaGraph {
             FeedForward::Moe(m) => m.cache_aware.get().is_none(),
             FeedForward::Dense(_) => false,
         };
+        let gpu_moe_dispatch = match &layer.ffn {
+            FeedForward::Moe(m) => {
+                include_route
+                    && has_moe_scratch
+                    && m.gate_up_cache
+                        .as_ref()
+                        .is_some_and(|c| c.supports_gpu_slot_lookup(m.layer))
+            }
+            FeedForward::Dense(_) => false,
+        };
         let layout = match &layer.ffn {
             FeedForward::Dense(_) => PackedLayout {
                 wide,
@@ -1238,6 +1494,7 @@ impl HybridCudaGraph {
                 has_shared: false,
                 hc: 0,
                 include_route: false,
+                gpu_moe_dispatch: false,
                 k: 0,
                 n_expert: 0,
                 is_moe: false,
@@ -1252,6 +1509,7 @@ impl HybridCudaGraph {
                     0
                 },
                 include_route,
+                gpu_moe_dispatch,
                 k: m.n_expert_used,
                 n_expert: m.experts.len(),
                 is_moe: true,
@@ -1276,6 +1534,8 @@ impl HybridCudaGraph {
                     None,
                     offset,
                     include_route,
+                    gpu_moe_dispatch,
+                    skip_route_readback,
                     &layout,
                 )? {
                     Some(out) => out,
@@ -1295,6 +1555,8 @@ impl HybridCudaGraph {
                     None,
                     offset,
                     include_route,
+                    gpu_moe_dispatch,
+                    skip_route_readback,
                     &layout,
                 )? {
                     Some(out) => out,
@@ -1322,7 +1584,8 @@ impl HybridCudaGraph {
                     // Sparse QSA regime (`offset + 1 > top_k + r - 1`): run
                     // variable-width sparse attention eagerly, then capture
                     // the static post-mixer segment (combine + ffn_mix + shared + router).
-                    let h_out = run_attn_eager_with_mask(a, state, &h_in_t, Some(&sparse_mask), offset)?;
+                    let h_out =
+                        run_attn_eager_with_mask(a, state, &h_in_t, Some(&sparse_mask), offset)?;
                     match self.run_or_capture_segment(
                         dev,
                         layer_idx,
@@ -1334,6 +1597,8 @@ impl HybridCudaGraph {
                         inject_attn.as_ref(),
                         offset,
                         include_route,
+                        gpu_moe_dispatch,
+                        skip_route_readback,
                         &layout,
                     )? {
                         Some(out) => out,
@@ -1362,6 +1627,8 @@ impl HybridCudaGraph {
                         inject_attn.as_ref(),
                         offset,
                         include_route,
+                        gpu_moe_dispatch,
+                        skip_route_readback,
                         &layout,
                     )? {
                         Some(out) => out,
@@ -1384,25 +1651,42 @@ impl HybridCudaGraph {
         // Step 3: Complete dynamic MoE dispatch + final combine outside the graph mutex.
         match seg_out {
             SegmentOutput::Dense(out) => Ok(Some((out, Vec::new()))),
+            SegmentOutput::MoeHit { out, ids } => {
+                if let FeedForward::Moe(m) = &layer.ffn {
+                    if let Some(cache) = &m.gate_up_cache {
+                        cache.record_gpu_hits(m.layer, &ids);
+                    }
+                }
+                Ok(Some((out, ids)))
+            }
             SegmentOutput::Moe {
                 res_mid,
                 x2,
                 shared,
                 inject_ffn,
                 topk_and_weights,
+                miss_ids_and_weights,
                 scores,
             } => {
                 let FeedForward::Moe(m) = &layer.ffn else {
                     unreachable!("Moe segment output only produced for Moe layers");
                 };
-                let (topk_idx, route_weights) = match topk_and_weights {
-                    Some(pair) => pair,
-                    None => {
-                        let scores = scores.expect("scores present when route excluded");
-                        finish_moe_route(m, &scores)?
-                    }
+                let (mut ffn_out, ids) = if let Some((ids, route_weights)) = miss_ids_and_weights {
+                    let cache = m
+                        .gate_up_cache
+                        .as_ref()
+                        .expect("miss fallback requires GateUpCache");
+                    cache.decode_row_with_ids(m, &x2, ids, &route_weights)?
+                } else {
+                    let (topk_idx, route_weights) = match topk_and_weights {
+                        Some(pair) => pair,
+                        None => {
+                            let scores = scores.expect("scores present when route excluded");
+                            finish_moe_route(m, &scores)?
+                        }
+                    };
+                    m.dispatch(&x2, &topk_idx, &route_weights, 1, false)?
                 };
-                let (mut ffn_out, ids) = m.dispatch(&x2, &topk_idx, &route_weights, 1, false)?;
                 if let Some(shared_out) = shared {
                     ffn_out = (ffn_out + shared_out)?;
                 }
@@ -1451,9 +1735,21 @@ impl HybridCudaGraph {
         inject_extra: Option<&Tensor>,
         offset: usize,
         include_route: bool,
+        gpu_moe_dispatch: bool,
+        skip_route_readback: bool,
         layout: &PackedLayout,
     ) -> Result<Option<SegmentOutput>> {
         let main_stream = dev.cuda_stream();
+        // Flush any pending GPU slot table updates on `main_stream` BEFORE
+        // launching or warming a graph that reads the slot table.
+        if gpu_moe_dispatch {
+            if let FeedForward::Moe(m) = &layer.ffn {
+                if let Some(cache) = &m.gate_up_cache {
+                    cache.sync_slot_table(&main_stream)?;
+                }
+            }
+        }
+
         let mut st = self
             .state
             .lock()
@@ -1480,6 +1776,15 @@ impl HybridCudaGraph {
                 let cap = kv.k().dim(2)?;
                 let k_ptr = kv_ptr(kv.k(), &main_stream)?;
                 let v_ptr = kv_ptr(kv.v(), &main_stream)?;
+                let ty = kv.cache_type();
+                let (k_scale_ptr, v_scale_ptr) = if ty == KvCacheType::Q8 {
+                    (
+                        kv_ptr(kv.k_scale().expect("checked above"), &main_stream)?,
+                        kv_ptr(kv.v_scale().expect("checked above"), &main_stream)?,
+                    )
+                } else {
+                    (0, 0)
+                };
                 let n_head = st.slots[layer_idx].n_head.max(1);
                 let n_splits = if offset + 1 <= 128 {
                     1
@@ -1490,8 +1795,10 @@ impl HybridCudaGraph {
                     StateKey::Kv {
                         k_ptr,
                         v_ptr,
+                        k_scale_ptr,
+                        v_scale_ptr,
                         cap,
-                        is_f16: kv.k().dtype() == DType::F16,
+                        ty,
                         n_splits,
                     },
                     n_splits,
@@ -1504,6 +1811,7 @@ impl HybridCudaGraph {
             kind,
             state: state_key,
             include_route,
+            gpu_moe_dispatch,
         };
 
         // Copy inputs into fixed-address device buffers on `main_stream`.
@@ -1519,7 +1827,7 @@ impl HybridCudaGraph {
         }
 
         let tid = std::thread::current().id();
-        let warm_key = (tid, kind, include_route);
+        let warm_key = (tid, kind, include_route, gpu_moe_dispatch);
         if st.slots[layer_idx]
             .captured
             .as_ref()
@@ -1529,6 +1837,17 @@ impl HybridCudaGraph {
             launch_on_stream(graph, &main_stream).w()?;
             self.replays.fetch_add(1, Ordering::Relaxed);
         } else if !st.slots[layer_idx].warmed.contains(&warm_key) {
+            let _warmup_pin = if gpu_moe_dispatch {
+                if let FeedForward::Moe(m) = &layer.ffn {
+                    m.gate_up_cache
+                        .as_ref()
+                        .and_then(|c| c.pin_slot_table_warmup())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let ev = main_stream.record_event(None).w()?;
             st.capture_stream.wait(&ev).w()?;
             let cap_stream = st.capture_stream.clone();
@@ -1543,9 +1862,11 @@ impl HybridCudaGraph {
                 kind,
                 n_splits,
                 include_route,
+                gpu_moe_dispatch,
                 layout,
             )?;
             cap_stream.synchronize().w()?;
+            drop(_warmup_pin);
             st.slots[layer_idx].warmed.insert(warm_key);
         } else {
             if st.slots[layer_idx].captured.is_some() {
@@ -1560,6 +1881,7 @@ impl HybridCudaGraph {
                 kind,
                 n_splits,
                 include_route,
+                gpu_moe_dispatch,
                 layout,
             );
             if matches!(&captured, Err(e) if is_transient_capture_invalidation(e)) {
@@ -1571,6 +1893,7 @@ impl HybridCudaGraph {
                     kind,
                     n_splits,
                     include_route,
+                    gpu_moe_dispatch,
                     layout,
                 );
             }
@@ -1603,6 +1926,108 @@ impl HybridCudaGraph {
 
         if advances_kv {
             state.kv.as_mut().expect("checked above").advance(1);
+        }
+
+        // Fast path for GPU-side slot-table MoE dispatch:
+        // - When `skip_route_readback` (all experts permanently resident),
+        //   perform ZERO DtoH sync and copy only the final `[0..wide]` output!
+        // - Otherwise read `[miss_flag, topk_idx[0..k]]` in one tiny DtoH;
+        //   on hit (`miss_flag == 0`), copy only `[0..wide]` and skip fallback.
+        if layout.is_moe && layout.gpu_moe_dispatch {
+            if skip_route_readback {
+                let mut owned_out = unsafe { dev.alloc::<f32>(layout.wide)? };
+                {
+                    let src = st.out_f32.slice(0..layout.wide);
+                    let mut dst = owned_out.slice_mut(0..layout.wide);
+                    dev.memcpy_dtod(&src, &mut dst)?;
+                }
+                drop(st);
+                let out = Tensor::from_storage(
+                    Storage::Cuda(CudaStorage::wrap_cuda_slice(owned_out, dev.clone())),
+                    Shape::from((1, 1, layout.wide)),
+                    BackpropOp::none(),
+                    false,
+                );
+                return Ok(Some(SegmentOutput::Dense(out)));
+            }
+            let u32_len = layout.u32_len();
+            let mut host_u32 = vec![0u32; u32_len];
+            main_stream
+                .memcpy_dtoh(&st.out_u32.slice(0..u32_len), &mut host_u32)
+                .w()?;
+            let miss = host_u32[0];
+            let ids = host_u32[1..1 + layout.k].to_vec();
+            if miss == 0 {
+                let mut owned_out = unsafe { dev.alloc::<f32>(layout.wide)? };
+                {
+                    let src = st.out_f32.slice(0..layout.wide);
+                    let mut dst = owned_out.slice_mut(0..layout.wide);
+                    dev.memcpy_dtod(&src, &mut dst)?;
+                }
+                drop(st);
+                let out = Tensor::from_storage(
+                    Storage::Cuda(CudaStorage::wrap_cuda_slice(owned_out, dev.clone())),
+                    Shape::from((1, 1, layout.wide)),
+                    BackpropOp::none(),
+                    false,
+                );
+                return Ok(Some(SegmentOutput::MoeHit { out, ids }));
+            }
+            // Miss fallback: copy `[wide..f32_len]` fallback tensors out and
+            // run `decode_row_with_ids` outside the graph mutex.
+            let tail_len = layout.f32_len() - layout.wide;
+            let mut owned_f32 = unsafe { dev.alloc::<f32>(tail_len)? };
+            {
+                let src = st.out_f32.slice(layout.wide..layout.f32_len());
+                let mut dst = owned_f32.slice_mut(0..tail_len);
+                dev.memcpy_dtod(&src, &mut dst)?;
+            }
+            drop(st);
+            let f32_tensor = Tensor::from_storage(
+                Storage::Cuda(CudaStorage::wrap_cuda_slice(owned_f32, dev.clone())),
+                Shape::from((tail_len,)),
+                BackpropOp::none(),
+                false,
+            );
+            let mut off = 0usize;
+            let res_mid = f32_tensor
+                .narrow(0, off, layout.wide)?
+                .reshape((1, 1, layout.wide))?;
+            off += layout.wide;
+            let x2 = f32_tensor
+                .narrow(0, off, layout.hidden)?
+                .reshape((1, layout.hidden))?;
+            off += layout.hidden;
+            let shared = if layout.has_shared {
+                let t = f32_tensor
+                    .narrow(0, off, layout.hidden)?
+                    .reshape((1, layout.hidden))?;
+                off += layout.hidden;
+                Some(t)
+            } else {
+                None
+            };
+            let inject_ffn = if layout.hc > 0 {
+                let t = f32_tensor
+                    .narrow(0, off, layout.hc)?
+                    .reshape((1, 1, layout.hc))?;
+                off += layout.hc;
+                Some(t)
+            } else {
+                None
+            };
+            let route_weights = f32_tensor
+                .narrow(0, off, layout.k)?
+                .reshape((1, layout.k))?;
+            return Ok(Some(SegmentOutput::Moe {
+                res_mid,
+                x2,
+                shared,
+                inject_ffn,
+                topk_and_weights: None,
+                miss_ids_and_weights: Some((ids, route_weights)),
+                scores: None,
+            }));
         }
 
         // Copy packed outputs out with at most 1 F32 DtoD + 1 U32 DtoD so the
@@ -1678,8 +2103,105 @@ impl HybridCudaGraph {
             shared,
             inject_ffn,
             topk_and_weights,
+            miss_ids_and_weights: None,
             scores,
         }))
+    }
+}
+
+fn mixer_state_ready(layer: &Layer, state: &LayerState, offset: usize, max_pos: usize) -> bool {
+    match &layer.mixer {
+        Mixer::DeltaNet(_) => {
+            let Some(delta) = state.delta.as_ref() else {
+                return false;
+            };
+            hc_cuda_ready(&delta.conv)
+                && matches!(&delta.ssm, DeltaMatrix::Cuda(s) if hc_cuda_ready(s))
+        }
+        Mixer::Attention(_) => {
+            if offset >= max_pos {
+                return false;
+            }
+            matches!(
+                &state.kv,
+                Some(c)
+                    if c.len() == offset
+                        && c.k().dim(0).ok() == Some(1)
+                        && c.v().dim(0).ok() == Some(1)
+                        && c.k().dim(2).ok() == c.v().dim(2).ok()
+                        && c.k().is_contiguous()
+                        && c.v().is_contiguous()
+                        && c.k().device().is_cuda()
+                        && match c.cache_type() {
+                            KvCacheType::F32 => {
+                                c.k().dtype() == DType::F32 && c.v().dtype() == DType::F32
+                            }
+                            KvCacheType::F16 => {
+                                c.k().dtype() == DType::F16 && c.v().dtype() == DType::F16
+                            }
+                            KvCacheType::Q8 => {
+                                c.k().dtype() == DType::U8
+                                    && c.v().dtype() == DType::U8
+                                    && c.k_scale().is_some_and(|t| {
+                                        t.dtype() == DType::F32
+                                            && t.is_contiguous()
+                                            && t.device().is_cuda()
+                                    })
+                                    && c.v_scale().is_some_and(|t| {
+                                        t.dtype() == DType::F32
+                                            && t.is_contiguous()
+                                            && t.device().is_cuda()
+                                    })
+                            }
+                        }
+            )
+        }
+    }
+}
+
+fn run_head_greedy(dev: &CudaDevice, weights: &Weights, st: &mut HybridGraphState) -> Result<()> {
+    let normed = match &weights.norm {
+        HeadNorm::Rms(n) => n.forward(&st.res_in)?,
+        HeadNorm::Hyper(h) => h.mix(&st.res_in)?.0,
+    };
+    let normed2 = normed.reshape((1, st.hidden))?;
+    let logits = weights.output.forward(&normed2)?.to_dtype(DType::F32)?;
+    let scratch = st.argmax.as_mut().expect("checked greedy argmax scratch");
+    if launch_argmax_f32_into_scratch(dev, &logits, scratch, true)?.is_none() {
+        candle_core::bail!("Hybrid CUDA Graph greedy argmax ineligible for logits shape/dtype");
+    }
+    Ok(())
+}
+
+fn capture_head_greedy(
+    dev: &CudaDevice,
+    weights: &Weights,
+    st: &mut HybridGraphState,
+) -> Result<Option<CudaGraph>> {
+    let cap_stream = st.capture_stream.clone();
+    let cap_blas = st.capture_blas.clone();
+    let _cap_gate = dev.acquire_capture_gate();
+    let _stream_guard = dev.push_capture_stream(cap_stream.clone(), cap_blas);
+    let _htod_guard = dev.enable_cuda_graph_htod_cache();
+
+    if let Err(e) =
+        cap_stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+    {
+        tracing::warn!("Hybrid head CUDA Graph begin_capture failed: {e}");
+        return Ok(None);
+    }
+
+    let body = run_head_greedy(dev, weights, st);
+    let flags = CUgraphInstantiate_flags_enum::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH;
+    let ended = cap_stream.end_capture(flags);
+    if body.is_err() || !matches!(ended, Ok(Some(_))) {
+        let _ = cap_stream.context().check_err();
+    }
+    match (body, ended) {
+        (Ok(()), Ok(Some(graph))) => Ok(Some(graph)),
+        (Err(e), _) => Err(e),
+        (Ok(()), Ok(None)) => Ok(None),
+        (Ok(()), Err(e)) => Err(candle_core::Error::wrap(e)),
     }
 }
 
@@ -1692,6 +2214,7 @@ fn capture_layer_segment(
     kind: SegmentKind,
     n_splits: usize,
     include_route: bool,
+    gpu_moe_dispatch: bool,
     layout: &PackedLayout,
 ) -> Result<Option<CudaGraph>> {
     let cap_stream = st.capture_stream.clone();
@@ -1715,6 +2238,7 @@ fn capture_layer_segment(
         kind,
         n_splits,
         include_route,
+        gpu_moe_dispatch,
         layout,
     );
 
@@ -1740,6 +2264,7 @@ fn run_layer_segment(
     kind: SegmentKind,
     n_splits: usize,
     include_route: bool,
+    gpu_moe_dispatch: bool,
     layout: &PackedLayout,
 ) -> Result<()> {
     let (h_out, inject_attn) = match kind {
@@ -1806,7 +2331,7 @@ fn run_layer_segment(
         }
     };
 
-    // Post-mixer residual combine + FFN norm/mix.
+    // Post-mixer residual combine + FFN norm/mix (using fused residual_add_rms_norm for PreNorm).
     let (res_mid, h_ffn, inject_ffn) = match &layer.residual {
         Residual::Hyper { attn, ffn, .. } => {
             let res_mid = attn.combine(&st.res_in, &h_out, &inject_attn.expect("Hyper inject"))?;
@@ -1814,8 +2339,14 @@ fn run_layer_segment(
             (res_mid, h_ffn, Some(inj.expect("layer mixers inject")))
         }
         Residual::PreNorm { ffn_norm, .. } => {
-            let res_mid = (&st.res_in + &h_out)?;
-            let h_ffn = ffn_norm.forward(&res_mid)?;
+            let (res_mid, h_ffn) = match cuda::residual_add_rms_norm(&st.res_in, &h_out, ffn_norm)? {
+                Some(pair) => pair,
+                None => {
+                    let s = (&st.res_in + &h_out)?;
+                    let n = ffn_norm.forward(&s)?;
+                    (s, n)
+                }
+            };
             (res_mid, h_ffn, None)
         }
         Residual::Sandwich { .. } => unreachable!(),
@@ -1840,31 +2371,112 @@ fn run_layer_segment(
                 None => None,
             };
             let scores = m.gating.scores(&crate::moe::router_logits(&x2, &m.gate_t)?)?;
-            let mut off = 0usize;
-            copy_tensor_to_slice_at(dev, &res_mid, &mut st.out_f32, off, layout.wide)?;
-            off += layout.wide;
-            copy_tensor_to_slice_at(dev, &x2, &mut st.out_f32, off, layout.hidden)?;
-            off += layout.hidden;
-            if let Some(s_out) = &shared_out {
-                copy_tensor_to_slice_at(dev, s_out, &mut st.out_f32, off, layout.hidden)?;
-                off += layout.hidden;
-            }
-            if let Some(inj) = &inject_ffn {
-                copy_tensor_to_slice_at(dev, inj, &mut st.out_f32, off, layout.hc)?;
-                off += layout.hc;
-            }
-            if include_route {
+            if gpu_moe_dispatch {
                 let selection = match &m.gate_bias {
                     Some(b) => scores.broadcast_add(&b.reshape((1, ()))?)?,
                     None => scores.clone(),
                 };
-                let topk_idx = crate::moe::topk_indices(&selection, m.n_expert_used)?;
-                let weights =
-                    crate::moe::routing_weights(&scores, &topk_idx, m.weights_norm, m.weights_scale)?;
+                let topk_idx = crate::moe::topk_indices(&selection, m.n_expert_used)?.contiguous()?;
+                let weights = crate::moe::routing_weights(
+                    &scores,
+                    &topk_idx,
+                    m.weights_norm,
+                    m.weights_scale,
+                )?
+                .contiguous()?;
+                let x2_c = x2.contiguous()?;
+                let cache = m
+                    .gate_up_cache
+                    .as_ref()
+                    .expect("gpu_moe_dispatch requires GateUpCache");
+                let moe_scratch = st
+                    .moe_scratch
+                    .as_mut()
+                    .expect("gpu_moe_dispatch requires moe_scratch");
+                {
+                    let (xs, xl) = x2_c.storage_and_layout();
+                    let xv = cuda::view(&xs, xl)?;
+                    let (ts, tl) = topk_idx.storage_and_layout();
+                    let tv = cuda::view_u32(&ts, tl)?;
+                    let (ws, wl) = weights.storage_and_layout();
+                    let wv = cuda::view(&ws, wl)?;
+                    cache.launch_gpu_slot_dispatch(
+                        dev,
+                        m.layer,
+                        m.n_expert_used,
+                        &xv,
+                        &tv,
+                        &wv,
+                        moe_scratch,
+                    )?;
+                }
+                let mut ffn_out = moe_scratch.out_tensor.clone();
+                if let Some(s_out) = &shared_out {
+                    ffn_out = (ffn_out + s_out)?;
+                }
+                let ffn_out = ffn_out.reshape((1, 1, layout.hidden))?;
+                let out = match &layer.residual {
+                    Residual::Hyper { ffn, .. } => {
+                        ffn.combine(&res_mid, &ffn_out, inject_ffn.as_ref().expect("Hyper inject"))?
+                    }
+                    Residual::PreNorm { .. } => (&res_mid + &ffn_out)?,
+                    Residual::Sandwich { .. } => unreachable!(),
+                };
+                // Pack: `[0..wide]` = all-hit layer output; `[wide..]` = fallback tensors.
+                let mut off = 0usize;
+                copy_tensor_to_slice_at(dev, &out, &mut st.out_f32, off, layout.wide)?;
+                off += layout.wide;
+                copy_tensor_to_slice_at(dev, &res_mid, &mut st.out_f32, off, layout.wide)?;
+                off += layout.wide;
+                copy_tensor_to_slice_at(dev, &x2_c, &mut st.out_f32, off, layout.hidden)?;
+                off += layout.hidden;
+                if let Some(s_out) = &shared_out {
+                    copy_tensor_to_slice_at(dev, s_out, &mut st.out_f32, off, layout.hidden)?;
+                    off += layout.hidden;
+                }
+                if let Some(inj) = &inject_ffn {
+                    copy_tensor_to_slice_at(dev, inj, &mut st.out_f32, off, layout.hc)?;
+                    off += layout.hc;
+                }
                 copy_tensor_to_slice_at(dev, &weights, &mut st.out_f32, off, layout.k)?;
-                copy_u32_tensor_to_slice(dev, &topk_idx, &mut st.out_u32, layout.k)?;
+                // Pack `out_u32`: `[0] = miss_flag`, `[1..1+k] = topk_idx`.
+                {
+                    let src = moe_scratch.miss_flag.slice(0..1);
+                    let mut dst = st.out_u32.slice_mut(0..1);
+                    dev.memcpy_dtod(&src, &mut dst)?;
+                }
+                copy_u32_tensor_to_slice_at(dev, &topk_idx, &mut st.out_u32, 1, layout.k)?;
             } else {
-                copy_tensor_to_slice_at(dev, &scores, &mut st.out_f32, off, layout.n_expert)?;
+                let mut off = 0usize;
+                copy_tensor_to_slice_at(dev, &res_mid, &mut st.out_f32, off, layout.wide)?;
+                off += layout.wide;
+                copy_tensor_to_slice_at(dev, &x2, &mut st.out_f32, off, layout.hidden)?;
+                off += layout.hidden;
+                if let Some(s_out) = &shared_out {
+                    copy_tensor_to_slice_at(dev, s_out, &mut st.out_f32, off, layout.hidden)?;
+                    off += layout.hidden;
+                }
+                if let Some(inj) = &inject_ffn {
+                    copy_tensor_to_slice_at(dev, inj, &mut st.out_f32, off, layout.hc)?;
+                    off += layout.hc;
+                }
+                if include_route {
+                    let selection = match &m.gate_bias {
+                        Some(b) => scores.broadcast_add(&b.reshape((1, ()))?)?,
+                        None => scores.clone(),
+                    };
+                    let topk_idx = crate::moe::topk_indices(&selection, m.n_expert_used)?;
+                    let weights = crate::moe::routing_weights(
+                        &scores,
+                        &topk_idx,
+                        m.weights_norm,
+                        m.weights_scale,
+                    )?;
+                    copy_tensor_to_slice_at(dev, &weights, &mut st.out_f32, off, layout.k)?;
+                    copy_u32_tensor_to_slice_at(dev, &topk_idx, &mut st.out_u32, 0, layout.k)?;
+                } else {
+                    copy_tensor_to_slice_at(dev, &scores, &mut st.out_f32, off, layout.n_expert)?;
+                }
             }
         }
     }
@@ -2010,10 +2622,11 @@ fn copy_tensor_to_slice_at(
     dev.memcpy_dtod(&sv, &mut dv)
 }
 
-fn copy_u32_tensor_to_slice(
+fn copy_u32_tensor_to_slice_at(
     dev: &CudaDevice,
     src: &Tensor,
     dst: &mut CudaSlice<u32>,
+    dst_offset: usize,
     n: usize,
 ) -> Result<()> {
     let src = src.contiguous()?;
@@ -2025,6 +2638,6 @@ fn copy_u32_tensor_to_slice(
         candle_core::bail!("expected CUDA u32 slice");
     };
     let sv = s.slice(sl.start_offset()..sl.start_offset() + n);
-    let mut dv = dst.slice_mut(0..n);
+    let mut dv = dst.slice_mut(dst_offset..dst_offset + n);
     dev.memcpy_dtod(&sv, &mut dv)
 }

@@ -105,6 +105,14 @@ pub trait LayerStack: Send + Sync + 'static {
     /// Final norm + output head: `[1, n, residual]` → `[1, n, vocab]` (f32).
     fn head(&self, xs: &Tensor) -> Result<Tensor>;
 
+    /// Optional captured final-head + in-graph `argmax` for single-token greedy
+    /// decode (e.g. `HybridCudaGraph` head graph). Returns `Ok(None)` when
+    /// ineligible or on non-finite sentinel so [`Session`] falls back cleanly
+    /// to [`Self::head`].
+    fn head_greedy(&self, _xs: &Tensor) -> Result<Option<FusedDecodeOut>> {
+        Ok(None)
+    }
+
     /// Result of a fused single-token greedy decode step (e.g. CUDA Graph with
     /// in-graph `argmax_f32`).
     fn fused_decode_greedy(
@@ -1049,6 +1057,11 @@ impl<W: LayerStack> Session<W> {
         if all_logits {
             w.head(&xs).map(FusedDecodeOut::Logits)
         } else {
+            if greedy && seq_len == 1 {
+                if let Some(out) = w.head_greedy(&xs)? {
+                    return Ok(out);
+                }
+            }
             w.head(&xs.narrow(1, seq_len - 1, 1)?)?
                 .squeeze(1)
                 .map(FusedDecodeOut::Logits)

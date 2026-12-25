@@ -475,6 +475,25 @@ pub struct DeviceResidencyStats {
     pub refused: u64,
 }
 
+/// Notification emitted outside the [`DeviceResidency`] lock whenever a slot
+/// is published into or removed (evicted / released) from the pool.
+/// `generation` is the monotonic upload id of that slot instance, allowing
+/// listeners to discard stale out-of-order notifications across threads.
+pub enum SlotChange<T> {
+    Published {
+        layer: u32,
+        expert: u32,
+        generation: u64,
+        payload: Arc<T>,
+    },
+    Removed {
+        layer: u32,
+        expert: u32,
+        generation: u64,
+        payload: Arc<T>,
+    },
+}
+
 /// A bounded **device-resident** expert cache: a byte-budgeted LRU pool of
 /// `(layer, expert)` slots on the expert device, with the routing-frequency
 /// hot set protected from eviction.
@@ -524,6 +543,9 @@ pub struct DeviceResidency<T: DeviceExpertSlot> {
     /// Optional callback run outside the pool lock after a slot is published
     /// (used to invalidate a promoted expert's stale Tier-2 copy).
     on_publish: std::sync::OnceLock<Arc<dyn Fn(u32, u32) + Send + Sync>>,
+    /// Optional callback run outside the pool lock on slot publish or removal
+    /// (used to keep a GPU-side `(layer, expert) -> ptr` lookup table in sync).
+    on_slot_change: std::sync::OnceLock<Arc<dyn Fn(SlotChange<T>) + Send + Sync>>,
     state: std::sync::Mutex<PoolState<T>>,
     /// Payloads evicted or released but not yet freed (see
     /// [`DeviceResidency::reclaim`]).
@@ -581,6 +603,7 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
             upload,
             admit: None,
             on_publish: std::sync::OnceLock::new(),
+            on_slot_change: std::sync::OnceLock::new(),
             state: std::sync::Mutex::new(PoolState {
                 slots: Default::default(),
                 in_flight: Default::default(),
@@ -617,6 +640,13 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
     /// successfully published into this pool. Only the first call takes effect.
     pub fn set_on_publish(&self, cb: Arc<dyn Fn(u32, u32) + Send + Sync>) {
         let _ = self.on_publish.set(cb);
+    }
+
+    /// Register a callback invoked (outside the pool lock) on every slot
+    /// publish and removal (eviction or explicit release). Only the first call
+    /// takes effect.
+    pub fn set_on_slot_change(&self, cb: Arc<dyn Fn(SlotChange<T>) + Send + Sync>) {
+        let _ = self.on_slot_change.set(cb);
     }
 
     /// The Tier-1 publish callback for a Tier-2 overflow pool: when Tier-1
@@ -670,9 +700,14 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
     }
 
     /// Evict LRU non-hot slots (one pass, oldest first) until `need` bytes
-    /// fit within the budget.  Returns the evicted payloads for the caller
-    /// to drop *after* the lock is released, and whether it fits.
-    fn make_room(&self, st: &mut PoolState<T>, need: u64) -> (Vec<Arc<T>>, bool) {
+    /// fit within the budget.  Returns the evicted `(key, generation, payload)`
+    /// tuples for the caller to notify/drop *after* the lock is released, and
+    /// whether it fits.
+    fn make_room(
+        &self,
+        st: &mut PoolState<T>,
+        need: u64,
+    ) -> (Vec<((u32, u32), u64, Arc<T>)>, bool) {
         let mut evicted = Vec::new();
         if st.used_bytes.saturating_add(need) <= self.capacity_bytes {
             return (evicted, true);
@@ -691,13 +726,35 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
             }
             if let Some(s) = st.slots.remove(&key) {
                 st.used_bytes = st.used_bytes.saturating_sub(bytes);
-                evicted.push(s.payload);
+                evicted.push((key, s.generation, s.payload));
             }
         }
         let fits = st.used_bytes.saturating_add(need) <= self.capacity_bytes;
         self.evictions
             .fetch_add(evicted.len() as u64, std::sync::atomic::Ordering::Relaxed);
         (evicted, fits)
+    }
+
+    fn finish_evicted(&self, evicted: Vec<((u32, u32), u64, Arc<T>)>) {
+        if evicted.is_empty() {
+            return;
+        }
+        if let Some(cb) = self.on_slot_change.get() {
+            let mut payloads = Vec::with_capacity(evicted.len());
+            for ((layer, expert), generation, payload) in evicted {
+                cb(SlotChange::Removed {
+                    layer,
+                    expert,
+                    generation,
+                    payload: Arc::clone(&payload),
+                });
+                payloads.push(payload);
+            }
+            self.retire_all(payloads);
+        } else {
+            let payloads: Vec<Arc<T>> = evicted.into_iter().map(|(_, _, p)| p).collect();
+            self.retire_all(payloads);
+        }
     }
 
     /// Upload `(layer, expert)` into a slot (or touch the existing slot) and
@@ -726,14 +783,14 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
                 self.refused
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(st);
-                self.retire_all(evicted);
+                self.finish_evicted(evicted);
                 return;
             }
             st.used_bytes += reserve;
             st.in_flight.insert(key, reserve);
             evicted
         };
-        self.retire_all(evicted);
+        self.finish_evicted(evicted);
 
         let payload = (self.upload)(layer, expert);
         let still_admitted = payload.is_some() && self.admits(layer, expert);
@@ -760,13 +817,17 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
                 self.refused
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(st);
-                self.retire_all(evicted);
+                self.finish_evicted(evicted);
                 // Never launched on: safe to free now.
                 drop(payload);
                 return;
             }
             st.used_bytes += bytes;
             let generation = self.tick();
+            let notify_payload = self
+                .on_slot_change
+                .get()
+                .map(|_| Arc::clone(&payload));
             st.slots.insert(
                 key,
                 Slot {
@@ -778,13 +839,22 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
             );
             self.uploads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            (true, evicted)
+            (Some((generation, notify_payload)), evicted)
         };
-        self.retire_all(evicted);
-        if inserted {
+        self.finish_evicted(evicted);
+        if let Some((generation, notify_payload)) = inserted {
             if !self.admits(layer, expert) {
+                drop(notify_payload);
                 self.release(layer, expert);
                 return;
+            }
+            if let (Some(cb), Some(payload)) = (self.on_slot_change.get(), notify_payload) {
+                cb(SlotChange::Published {
+                    layer,
+                    expert,
+                    generation,
+                    payload,
+                });
             }
             if let Some(cb) = self.on_publish.get() {
                 cb(layer, expert);
@@ -839,6 +909,24 @@ impl<T: DeviceExpertSlot> DeviceResidency<T> {
     /// Payloads parked for the next `reclaim` (tests).
     pub fn retired_len(&self) -> usize {
         self.retired.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    /// Record `experts.len()` hits serviced directly through a GPU-side slot
+    /// table, refreshing LRU recency in one lock acquisition without cloning
+    /// payload handles.
+    pub fn record_gpu_hits(&self, layer: u32, experts: &[u32]) {
+        if experts.is_empty() {
+            return;
+        }
+        let now = self.tick();
+        let mut st = self.lock();
+        for &e in experts {
+            if let Some(s) = st.slots.get_mut(&(layer, e)) {
+                s.last_used = now;
+            }
+        }
+        self.hits
+            .fetch_add(experts.len() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Return the device-resident form of `(layer, expert)` for dispatch, or
@@ -1001,8 +1089,16 @@ impl<T: DeviceExpertSlot> ExpertResidency for DeviceResidency<T> {
             }
             s
         };
-        // Retire or free outside the lock.
+        // Notify listeners and retire/free outside the lock.
         if let Some(s) = removed {
+            if let Some(cb) = self.on_slot_change.get() {
+                cb(SlotChange::Removed {
+                    layer,
+                    expert,
+                    generation: s.generation,
+                    payload: Arc::clone(&s.payload),
+                });
+            }
             self.retire(s.payload);
         }
     }
