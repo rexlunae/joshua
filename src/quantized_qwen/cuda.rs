@@ -536,10 +536,73 @@ impl GpuSlotScratch {
     }
 }
 
+/// Pure host-side generation & liveness tracker for [`DeviceSlotTable`].
+struct SlotTableTracker {
+    n_layers: usize,
+    max_experts: usize,
+    last_gen: Vec<u64>,
+    live: Vec<bool>,
+    live_count: usize,
+    pending_updates: Vec<(u32, u32, [u64; 3])>,
+}
+
+impl SlotTableTracker {
+    fn new(n_layers: usize, max_experts: usize) -> Option<Self> {
+        let entries = n_layers.checked_mul(max_experts)?;
+        if entries == 0 {
+            return None;
+        }
+        Some(Self {
+            n_layers,
+            max_experts,
+            last_gen: vec![0u64; entries],
+            live: vec![false; entries],
+            live_count: 0,
+            pending_updates: Vec::new(),
+        })
+    }
+
+    fn record_publish(&mut self, layer: u32, expert: u32, generation: u64, ptrs: [u64; 3]) -> bool {
+        let (l, e) = (layer as usize, expert as usize);
+        if l >= self.n_layers || e >= self.max_experts {
+            return false;
+        }
+        let idx = l * self.max_experts + e;
+        // Ignore stale publishes superseded by a concurrent remove/re-upload
+        // or slots missing a full down pointer.
+        if generation > self.last_gen[idx] && ptrs[2] != 0 {
+            self.last_gen[idx] = generation;
+            if !self.live[idx] {
+                self.live[idx] = true;
+                self.live_count += 1;
+            }
+            self.pending_updates.push((layer, expert, ptrs));
+            return true;
+        }
+        false
+    }
+
+    fn record_remove(&mut self, layer: u32, expert: u32, generation: u64) {
+        let (l, e) = (layer as usize, expert as usize);
+        if l < self.n_layers && e < self.max_experts {
+            let idx = l * self.max_experts + e;
+            // Removed beats Published of the same generation, but never
+            // clobbers a newer upload.
+            if generation >= self.last_gen[idx] {
+                self.last_gen[idx] = generation;
+                if self.live[idx] {
+                    self.live[idx] = false;
+                    self.live_count -= 1;
+                }
+                self.pending_updates.push((layer, expert, [0, 0, 0]));
+            }
+        }
+    }
+}
+
 struct SlotTableHost {
     dev_table: CudaSlice<u64>,
-    last_gen: Vec<u64>,
-    pending_updates: Vec<(u32, u32, [u64; 3])>,
+    tracker: SlotTableTracker,
     deferred_drop: Vec<Arc<GateUp>>,
     in_flight_drops: Vec<(CudaEvent, Vec<Arc<GateUp>>)>,
 }
@@ -552,7 +615,6 @@ struct SlotTableHost {
 /// entry is zeroed, preventing any GPU use-after-free under background eviction.
 struct DeviceSlotTable {
     dev: CudaDevice,
-    n_layers: usize,
     max_experts: usize,
     dirty: AtomicBool,
     host: Mutex<SlotTableHost>,
@@ -570,21 +632,16 @@ impl Drop for DeviceSlotTable {
 
 impl DeviceSlotTable {
     fn new(dev: &CudaDevice, n_layers: usize, max_experts: usize) -> Option<Self> {
-        let entries = n_layers.checked_mul(max_experts)?;
-        if entries == 0 {
-            return None;
-        }
-        let words = entries.checked_mul(3)?;
+        let tracker = SlotTableTracker::new(n_layers, max_experts)?;
+        let words = n_layers.checked_mul(max_experts)?.checked_mul(3)?;
         let dev_table = dev.alloc_zeros::<u64>(words).ok()?;
         Some(Self {
             dev: dev.clone(),
-            n_layers,
             max_experts,
             dirty: AtomicBool::new(false),
             host: Mutex::new(SlotTableHost {
                 dev_table,
-                last_gen: vec![0u64; entries],
-                pending_updates: Vec::new(),
+                tracker,
                 deferred_drop: Vec::new(),
                 in_flight_drops: Vec::new(),
             }),
@@ -600,15 +657,9 @@ impl DeviceSlotTable {
                 generation,
                 payload,
             } => {
-                let (l, e) = (layer as usize, expert as usize);
-                if l >= self.n_layers || e >= self.max_experts {
-                    return;
-                }
-                let idx = l * self.max_experts + e;
-                // Ignore stale publishes superseded by a concurrent remove/re-upload.
-                if generation > h.last_gen[idx] && payload.ptrs[2] != 0 {
-                    h.last_gen[idx] = generation;
-                    h.pending_updates.push((layer, expert, payload.ptrs));
+                if h.tracker
+                    .record_publish(layer, expert, generation, payload.ptrs)
+                {
                     self.dirty.store(true, Ordering::Release);
                 }
             }
@@ -618,16 +669,7 @@ impl DeviceSlotTable {
                 generation,
                 payload,
             } => {
-                let (l, e) = (layer as usize, expert as usize);
-                if l < self.n_layers && e < self.max_experts {
-                    let idx = l * self.max_experts + e;
-                    // Removed beats Published of the same generation, but never
-                    // clobbers a newer upload.
-                    if generation >= h.last_gen[idx] {
-                        h.last_gen[idx] = generation;
-                        h.pending_updates.push((layer, expert, [0, 0, 0]));
-                    }
-                }
+                h.tracker.record_remove(layer, expert, generation);
                 // Always keep removed payloads alive until synced on stream.
                 h.deferred_drop.push(payload);
                 self.dirty.store(true, Ordering::Release);
@@ -643,7 +685,7 @@ impl DeviceSlotTable {
             return Ok(());
         }
         let mut h = self.host.lock().unwrap_or_else(|p| p.into_inner());
-        let updates = std::mem::take(&mut h.pending_updates);
+        let updates = std::mem::take(&mut h.tracker.pending_updates);
         let dropped = std::mem::take(&mut h.deferred_drop);
         // Clear dirty while holding the mutex so any concurrent `on_change`
         // that runs after we unlock will set `dirty = true`.
@@ -661,19 +703,42 @@ impl DeviceSlotTable {
             }
         }
 
-        for (layer, expert, ptrs) in updates {
+        for (idx, &(layer, expert, ptrs)) in updates.iter().enumerate() {
             let base = (layer as usize * self.max_experts + expert as usize) * 3;
             let mut dst = h.dev_table.slice_mut(base..base + 3);
-            self.dev.memcpy_htod(&ptrs, &mut dst)?;
+            if let Err(err) = self.dev.memcpy_htod(&ptrs, &mut dst) {
+                // Restore unapplied updates and unfenced payloads so nothing is
+                // lost or prematurely freed on error.
+                h.tracker.pending_updates.extend_from_slice(&updates[idx..]);
+                h.deferred_drop.extend(dropped);
+                self.dirty.store(true, Ordering::Release);
+                drop(h);
+                drop(reclaimed);
+                return Err(err);
+            }
         }
 
         if !dropped.is_empty() {
-            let ev = stream.record_event(None).w()?;
+            let ev = match stream.record_event(None).w() {
+                Ok(ev) => ev,
+                Err(err) => {
+                    h.deferred_drop.extend(dropped);
+                    self.dirty.store(true, Ordering::Release);
+                    drop(h);
+                    drop(reclaimed);
+                    return Err(err);
+                }
+            };
             h.in_flight_drops.push((ev, dropped));
             // Bound VRAM held by retired evicted slots.
             while h.in_flight_drops.len() > MAX_IN_FLIGHT_SLOT_DROPS {
-                let (old_ev, payloads) = h.in_flight_drops.remove(0);
-                old_ev.synchronize().w()?;
+                if let Err(err) = h.in_flight_drops[0].0.synchronize().w() {
+                    self.dirty.store(true, Ordering::Release);
+                    drop(h);
+                    drop(reclaimed);
+                    return Err(err);
+                }
+                let (_, payloads) = h.in_flight_drops.remove(0);
                 reclaimed.extend(payloads);
             }
         }
@@ -687,9 +752,9 @@ impl DeviceSlotTable {
         Ok(())
     }
 
-    fn has_pending_removes(&self) -> bool {
+    fn all_live_and_clean(&self, total_experts: usize) -> bool {
         let h = self.host.lock().unwrap_or_else(|p| p.into_inner());
-        !h.deferred_drop.is_empty()
+        h.tracker.live_count == total_experts && h.deferred_drop.is_empty()
     }
 }
 
@@ -1117,19 +1182,19 @@ impl GateUpCache {
         ))
     }
 
-    /// Whether every expert across every MoE layer is resident in Tier-1 VRAM
-    /// AND the pool's capacity holds all of them without eviction.
+    /// Whether every expert across every MoE layer is resident in Tier-1 VRAM,
+    /// published into the GPU slot table (`live_count == total_experts`), AND
+    /// the pool's capacity holds all of them without eviction.
     pub(super) fn all_experts_permanently_resident(&self) -> bool {
         let pool = self.uploader.pool();
         self.full
-            && self.slot_table.is_some()
             && self.total_experts > 0
             && pool.capacity() >= self.total_experts
             && pool.resident() == self.total_experts
             && self
                 .slot_table
                 .as_ref()
-                .is_some_and(|t| !t.has_pending_removes())
+                .is_some_and(|t| t.all_live_and_clean(self.total_experts))
     }
 
     pub(super) fn sync_slot_table(&self, stream: &CudaStream) -> Result<()> {
@@ -2621,6 +2686,33 @@ mod tests {
         assert!(full_slots_default(Some(OsStr::new("1"))));
         assert!(full_slots_default(Some(OsStr::new(""))));
         assert!(!full_slots_default(Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn slot_table_tracker_generation_order_and_live_count() {
+        let mut tr = super::SlotTableTracker::new(2, 3).unwrap();
+        assert_eq!(tr.live_count, 0);
+        // Zero down pointer (gate/up-only) must not count as live.
+        assert!(!tr.record_publish(0, 1, 1, [10, 20, 0]));
+        assert_eq!(tr.live_count, 0);
+        // Publish valid slot -> live_count becomes 1.
+        assert!(tr.record_publish(0, 1, 2, [10, 20, 30]));
+        assert_eq!(tr.live_count, 1);
+        // Re-publishing with a newer generation updates ptrs without double-counting.
+        assert!(tr.record_publish(0, 1, 5, [11, 21, 31]));
+        assert_eq!(tr.live_count, 1);
+        // Stale remove (gen 2 < 5) must NOT clobber newer publish or decrement live_count.
+        tr.record_remove(0, 1, 2);
+        assert_eq!(tr.live_count, 1);
+        // Out-of-order remove arriving BEFORE publish of same gen 7 blocks the stale publish.
+        tr.record_remove(1, 2, 7);
+        assert_eq!(tr.live_count, 1);
+        assert!(!tr.record_publish(1, 2, 7, [40, 50, 60]));
+        assert_eq!(tr.live_count, 1);
+        // Remove matching current gen 5 decrements live_count and emits [0, 0, 0].
+        tr.record_remove(0, 1, 5);
+        assert_eq!(tr.live_count, 0);
+        assert_eq!(tr.pending_updates.last(), Some(&(0, 1, [0, 0, 0])));
     }
 
     #[test]
