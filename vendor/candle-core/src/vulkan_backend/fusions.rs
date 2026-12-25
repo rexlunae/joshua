@@ -564,9 +564,10 @@ pub fn run_qk_norm_rope_kv_append(
             "vulkan qk_norm_rope_kv_append: F16 dst offsets must be even (kd_off={kd_off}, vd_off={vd_off})"
         )));
     }
-    if d.limits().max_storage_buffers < 10 {
+    // 10 shader storage buffers + 1 parameter storage buffer in `create_layouts`.
+    if d.limits().max_storage_buffers < 11 {
         return Err(Error::Msg(format!(
-            "vulkan qk_norm_rope_kv_append: requires >= 10 storage buffers, device supports {}",
+            "vulkan qk_norm_rope_kv_append: requires >= 11 storage buffers, device supports {}",
             d.limits().max_storage_buffers
         )));
     }

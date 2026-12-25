@@ -675,35 +675,40 @@ pub fn cached_attention_with_mask(
                     cache.v_scale.as_ref().expect("checked"),
                 )
             });
-            if unmasked_decode {
-                let dev = q.device().as_vulkan_device()?;
-                let need_bufs = if has_q8_scales { 7 } else { 5 };
-                if dev.limits().subgroup_arithmetic
-                    && dev.limits().max_storage_buffers >= need_bufs
-                {
-                    return cached_attention_vulkan_decode(
-                        q,
-                        &cache.k,
-                        &cache.v,
-                        kv_scales,
-                        &mut cache.vulkan_split_scratch,
-                        n_head,
-                        n_kv,
-                        seq_total,
-                        dk,
-                        dv,
-                        softmax_scale as f32,
-                    );
-                }
-            } else if matches!(mask, AttentionMask::None | AttentionMask::Causal) {
-                let dev = q.device().as_vulkan_device()?;
-                let wg = if dv.div_ceil(32) <= 4 { 128 } else { 256 };
-                let need_bufs = if has_q8_scales { 6 } else { 4 };
-                if dev.limits().supports_workgroup([wg, 1, 1])
-                    && dev.limits().max_storage_buffers >= need_bufs
-                {
-                    let causal = matches!(mask, AttentionMask::Causal);
-                    return cached_attention_vulkan_prefill(
+    let need_bufs = if has_q8_scales {
+        if unmasked_decode { 8 } else { 7 }
+    } else if unmasked_decode {
+        6
+    } else {
+        5
+    };
+    if unmasked_decode {
+        let dev = q.device().as_vulkan_device()?;
+        if dev.limits().subgroup_arithmetic
+            && dev.limits().max_storage_buffers >= need_bufs
+        {
+            return cached_attention_vulkan_decode(
+                q,
+                &cache.k,
+                &cache.v,
+                kv_scales,
+                &mut cache.vulkan_split_scratch,
+                n_head,
+                n_kv,
+                seq_total,
+                dk,
+                dv,
+                softmax_scale as f32,
+            );
+        }
+    } else if matches!(mask, AttentionMask::None | AttentionMask::Causal) {
+        let dev = q.device().as_vulkan_device()?;
+        let wg = if dv.div_ceil(32) <= 4 { 128 } else { 256 };
+        if dev.limits().supports_workgroup([wg, 1, 1])
+            && dev.limits().max_storage_buffers >= need_bufs
+        {
+            let causal = matches!(mask, AttentionMask::Causal);
+            return cached_attention_vulkan_prefill(
                         q,
                         &cache.k,
                         &cache.v,
@@ -2557,8 +2562,9 @@ pub(crate) fn cached_attention_vulkan_decode_qk_fused(
         return Ok(None);
     }
     let dev = q_in.device().as_vulkan_device()?;
+    // 10 shader storage buffers + 1 parameter storage buffer in `create_layouts`.
     if !dev.limits().subgroup_arithmetic
-        || dev.limits().max_storage_buffers < 10
+        || dev.limits().max_storage_buffers < 11
         || ((q_norm.is_some() || k_norm.is_some()) && f64_rms_enabled_on(dev))
     {
         return Ok(None);

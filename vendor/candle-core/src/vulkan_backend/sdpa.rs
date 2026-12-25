@@ -1953,7 +1953,8 @@ pub fn run_sdpa_decode(
     }
 
     let n_splits = sdpa_decode_splits(n_head, seq_total);
-    let need_bufs = if n_splits > 1 { 5 } else { 4 };
+    // Shader storage buffers + 1 parameter storage buffer in `create_layouts`.
+    let need_bufs = if n_splits > 1 { 6 } else { 5 };
     if lim.max_storage_buffers < need_bufs {
         return Err(Error::Msg(format!(
             "vulkan sdpa_decode: requires >= {need_bufs} storage buffers, device supports {}",
@@ -2100,7 +2101,8 @@ pub fn run_sdpa_decode_q8(
     }
 
     let n_splits = sdpa_decode_splits(n_head, seq_total);
-    let need_bufs = if n_splits > 1 { 7 } else { 6 };
+    // Shader storage buffers + 1 parameter storage buffer in `create_layouts`.
+    let need_bufs = if n_splits > 1 { 8 } else { 7 };
     if lim.max_storage_buffers < need_bufs {
         return Err(Error::Msg(format!(
             "vulkan sdpa_decode_q8: requires >= {need_bufs} storage buffers, device supports {}",
@@ -2365,9 +2367,10 @@ pub fn run_sdpa_prefill_q8(
 
     let out = d.alloc(DType::F32, out_elems)?;
     let lim = d.limits();
-    if lim.max_storage_buffers < 6 {
+    // 6 shader storage buffers + 1 parameter storage buffer in `create_layouts`.
+    if lim.max_storage_buffers < 7 {
         return Err(Error::Msg(format!(
-            "vulkan sdpa_prefill_q8: requires >= 6 storage buffers, device supports {}",
+            "vulkan sdpa_prefill_q8: requires >= 7 storage buffers, device supports {}",
             lim.max_storage_buffers
         )));
     }
