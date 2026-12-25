@@ -5474,8 +5474,13 @@ mod tests {
             residual: Residual::PreNorm { attn_norm: norm()?, ffn_norm: norm()? },
             ffn: FeedForward::Moe(moe),
         }];
-        let slot = ((rows * hidden + 512) / 256 *
-            (2 * GgmlDType::Q4K.type_size() + if full { dtype.type_size() } else { 0 })) as u64;
+        let slot = (2 * (rows * hidden + 512) / GgmlDType::Q4K.block_size()
+            * GgmlDType::Q4K.type_size()
+            + if full {
+                (rows * hidden + 512) / dtype.block_size() * dtype.type_size()
+            } else {
+                0
+            }) as u64;
         assert!(cuda::GateUpCache::new(&layers, &dev, slot - 1, full).is_none());
         let cache = Arc::new(cuda::GateUpCache::new(&layers, &dev, slot, full).unwrap());
         let FeedForward::Moe(m) = &mut layers[0].ffn else { unreachable!() };
