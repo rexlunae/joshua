@@ -1294,25 +1294,18 @@ enum GqaPosArg<'a> {
 /// after.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
-fn launch_qk_norm_rope_kv_append_cuda(
-    kv: &mut SeqKvCache,
+fn qk_norm_rope_inputs_eligible(
     q_in: &Tensor,
     k_in: &Tensor,
     v_in: &Tensor,
     q_norm: Option<(&Tensor, f32)>,
     k_norm: Option<(&Tensor, f32)>,
     rope: &Rope,
-    pos_arg: GqaPosArg<'_>,
     n_head: usize,
     n_kv: usize,
     hd: usize,
     q_head_stride: usize,
-) -> Result<Option<Tensor>> {
-    use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
-    use candle_core::cuda_backend::{kernels, WrapErr};
-    use candle_core::op::BackpropOp;
-    use candle_core::CudaStorage;
-
+) -> Result<bool> {
     if hd == 0
         || hd > 256
         || !hd.is_multiple_of(2)
@@ -1337,7 +1330,56 @@ fn launch_qk_norm_rope_kv_append_cuda(
         || rope.sin.dtype() != DType::F32
         || !rope.cos.device().same_device(q_in.device())
         || !rope.sin.device().same_device(q_in.device())
-        || kv.k.dtype() != kv.v.dtype()
+    {
+        return Ok(false);
+    }
+    for norm in [q_norm, k_norm].into_iter().flatten() {
+        let (w, _) = norm;
+        if !w.is_contiguous()
+            || w.dtype() != DType::F32
+            || w.elem_count() != hd
+            || !w.device().same_device(q_in.device())
+        {
+            return Ok(false);
+        }
+    }
+    let n_rot = rope.n_rot()?;
+    Ok(n_rot <= hd && n_rot.is_multiple_of(2))
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn launch_qk_norm_rope_kv_append_cuda(
+    kv: &mut SeqKvCache,
+    q_in: &Tensor,
+    k_in: &Tensor,
+    v_in: &Tensor,
+    q_norm: Option<(&Tensor, f32)>,
+    k_norm: Option<(&Tensor, f32)>,
+    rope: &Rope,
+    pos_arg: GqaPosArg<'_>,
+    n_head: usize,
+    n_kv: usize,
+    hd: usize,
+    q_head_stride: usize,
+) -> Result<Option<Tensor>> {
+    use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+    use candle_core::cuda_backend::{kernels, WrapErr};
+    use candle_core::op::BackpropOp;
+    use candle_core::CudaStorage;
+
+    if !qk_norm_rope_inputs_eligible(
+        q_in,
+        k_in,
+        v_in,
+        q_norm,
+        k_norm,
+        rope,
+        n_head,
+        n_kv,
+        hd,
+        q_head_stride,
+    )? || kv.k.dtype() != kv.v.dtype()
         || !matches!(kv.k.dtype(), DType::F32 | DType::F16)
         || !kv.k.is_contiguous()
         || !kv.v.is_contiguous()
@@ -1345,29 +1387,11 @@ fn launch_qk_norm_rope_kv_append_cuda(
     {
         return Ok(None);
     }
-    if let Some((w, _)) = q_norm {
-        if !w.is_contiguous()
-            || w.dtype() != DType::F32
-            || w.elem_count() != hd
-            || !w.device().same_device(q_in.device())
-        {
-            return Ok(None);
-        }
-    }
-    if let Some((w, _)) = k_norm {
-        if !w.is_contiguous()
-            || w.dtype() != DType::F32
-            || w.elem_count() != hd
-            || !w.device().same_device(q_in.device())
-        {
-            return Ok(None);
-        }
-    }
     let n_rot = rope.n_rot()?;
-    if n_rot > hd || !n_rot.is_multiple_of(2) {
+    let cap = kv.k.dim(2)?;
+    if kv.k.dims() != [1, n_kv, cap, hd] || kv.v.dims() != [1, n_kv, cap, hd] {
         return Ok(None);
     }
-    let cap = kv.k.dim(2)?;
     let (host_pos, is_pos_dev) = match pos_arg {
         GqaPosArg::Host(p) => {
             if p >= cap || p >= rope.max_seq()? {
@@ -1574,31 +1598,38 @@ pub(crate) fn cached_attention_cuda_decode_qk_fused(
     q_head_stride: usize,
     softmax_scale: f64,
 ) -> Result<Option<Tensor>> {
-    if !q_in.device().is_cuda()
-        || ty == KvCacheType::Q8
-        || hd == 0
-        || hd > 256
-        || !hd.is_multiple_of(2)
-        || q_in.dtype() != DType::F32
-        || k_in.dtype() != DType::F32
-        || v_in.dtype() != DType::F32
-        || !q_in.is_contiguous()
-        || !k_in.is_contiguous()
-        || !v_in.is_contiguous()
+    if ty == KvCacheType::Q8
         || offset >= rope.max_seq()?
+        || !qk_norm_rope_inputs_eligible(
+            q_in,
+            k_in,
+            v_in,
+            q_norm,
+            k_norm,
+            rope,
+            n_head,
+            n_kv,
+            hd,
+            q_head_stride,
+        )?
     {
         return Ok(None);
     }
-    if let Some(c) = kv_cache.as_ref() {
-        if c.len != offset
-            || !matches!(c.k.dtype(), DType::F32 | DType::F16)
-            || c.k.dtype() != c.v.dtype()
-            || !c.k.is_contiguous()
-            || !c.v.is_contiguous()
-            || !c.k.device().same_device(q_in.device())
+    match kv_cache.as_ref() {
+        None if offset != 0 => return Ok(None),
+        Some(c)
+            if c.len != offset
+                || !matches!(c.k.dtype(), DType::F32 | DType::F16)
+                || c.k.dtype() != c.v.dtype()
+                || !c.k.is_contiguous()
+                || !c.v.is_contiguous()
+                || !c.k.device().same_device(q_in.device())
+                || c.k.dims() != [1, n_kv, c.k.dim(2)?, hd]
+                || c.v.dims() != [1, n_kv, c.k.dim(2)?, hd] =>
         {
             return Ok(None);
         }
+        _ => {}
     }
     if kv_cache.is_none() {
         let k_shape = k_in.reshape((1, n_kv, 1, hd))?;

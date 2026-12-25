@@ -506,6 +506,8 @@ mod tests {
 
     #[test]
     fn prequantized_q8_1_matches_try_fwd_bitwise() -> Result<()> {
+        use crate::quantized::k_quants::GgmlType;
+
         let Ok(dev_enum) = Device::new_cuda(0) else {
             return Ok(());
         };
@@ -513,12 +515,20 @@ mod tests {
         let k = 256usize;
         let n1 = 16usize;
         let n2 = 32usize;
-        let b1_blocks: Vec<BlockQ4K> = (0..(n1 * k / 256))
+        let w1_f32: Vec<f32> = (0..n1 * k)
+            .map(|i| ((i as f32) * 0.071 + 0.3).sin() * 0.4)
+            .collect();
+        let w2_f32: Vec<f32> = (0..n2 * k)
+            .map(|i| ((i as f32) * 0.053 - 0.2).cos() * 0.35)
+            .collect();
+        let mut b1_blocks: Vec<BlockQ4K> = (0..(n1 * k / 256))
             .map(|_| unsafe { std::mem::zeroed() })
             .collect();
-        let b2_blocks: Vec<BlockQ6K> = (0..(n2 * k / 256))
+        let mut b2_blocks: Vec<BlockQ6K> = (0..(n2 * k / 256))
             .map(|_| unsafe { std::mem::zeroed() })
             .collect();
+        BlockQ4K::from_float(&w1_f32, &mut b1_blocks);
+        BlockQ6K::from_float(&w2_f32, &mut b2_blocks);
         let QStorage::Cuda(w1) = super::super::cuda::load_quantized(dev, &b1_blocks)? else {
             unreachable!()
         };
@@ -570,6 +580,10 @@ mod tests {
                 .to_device(&Device::Cpu)?
                 .flatten_all()?
                 .to_vec1::<f32>()?;
+                assert!(
+                    ref1_t.iter().any(|v| v.abs() > 1e-3),
+                    "expected non-zero w1 output for {dtype:?} batch={batch}"
+                );
                 assert_eq!(ref1_t, got1_t, "w1 mismatch for {dtype:?} batch={batch}");
                 let ref2_t = Tensor::from_storage(
                     crate::Storage::Cuda(ref2),
@@ -591,6 +605,10 @@ mod tests {
                 .to_device(&Device::Cpu)?
                 .flatten_all()?
                 .to_vec1::<f32>()?;
+                assert!(
+                    ref2_t.iter().any(|v| v.abs() > 1e-3),
+                    "expected non-zero w2 output for {dtype:?} batch={batch}"
+                );
                 assert_eq!(ref2_t, got2_t, "w2 mismatch for {dtype:?} batch={batch}");
             }
         }

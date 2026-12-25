@@ -743,13 +743,10 @@ fn try_shared_mmvq<const N: usize>(
     // Release the MMVQ workspace mutex before wrapping or running LoRA/bias ops.
     drop(preq);
     drop(s);
-    let mut i = 0;
     let res = outs.map(|entry| {
         let (st, sh) = entry.expect("populated above");
-        i += 1;
         Tensor::from_storage(Storage::Cuda(st), sh, BackpropOp::none(), false)
     });
-    let _ = i;
     Ok(Some(res))
 }
 
