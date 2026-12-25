@@ -2760,6 +2760,18 @@ impl Engine {
         // it with dense when there is no routed pool to place separately.
         if expert_bytes == 0 {
             expert_device = dense_device.clone();
+        } else if expert_device_follows_cpu_dense(
+            dense_device.is_cpu(),
+            expert_device.is_cpu(),
+            expert_bytes,
+            cache_capable,
+        ) {
+            tracing::info!(
+                "dense weights placed on CPU; moving routed experts from {:?} to CPU \
+                 because this architecture requires routed experts on the model device or CPU",
+                expert_device,
+            );
+            expert_device = Device::Cpu;
         }
         // A dense set placed on the device cannot be shrunk by any expert
         // placement, so a budget it does not fit is refused here, with the
@@ -2922,6 +2934,14 @@ impl Engine {
         }
         if expert_on_device_from_cache {
             expert_device = device.clone();
+        }
+        if expert_device_follows_cpu_dense(
+            dense_device.is_cpu(),
+            expert_device.is_cpu(),
+            expert_bytes,
+            cache_capable,
+        ) {
+            expert_device = Device::Cpu;
         }
         let overflow_cache = match options.overflow_expert_cache_backend {
             Some(sel) => {
@@ -10302,7 +10322,33 @@ mod tests {
         assert_eq!(response, "hello END");
     }
 
+    #[test]
+    fn moe_expert_device_follows_cpu_dense_unless_cache_capable() {
+        // Non-cache-capable MoE (e.g. qwen4exp, qwen3moe, deepseek2) with dense on CPU
+        // and routed experts on an accelerator (e.g. Vulkan) must align experts to CPU.
+        assert!(expert_device_follows_cpu_dense(true, false, 1024, false));
+        // Cache-capable MoE (DeepSeek4 VRAM expert cache) keeps experts on the accelerator.
+        assert!(!expert_device_follows_cpu_dense(true, false, 1024, true));
+        // Dense on accelerator, or experts already on CPU, needs no realignment.
+        assert!(!expert_device_follows_cpu_dense(false, false, 1024, false));
+        assert!(!expert_device_follows_cpu_dense(true, true, 1024, false));
+        // Dense-only models always align to CPU when dense is on CPU.
+        assert!(expert_device_follows_cpu_dense(true, false, 0, true));
+    }
+}
 
-
+/// Whether routed experts must follow `dense_device` to CPU when the dense set
+/// runs on CPU. Only cache-capable architectures (`DeepSeek4` / `DeepSeek41`
+/// with a GPU expert cache) support running dense weights on CPU while keeping
+/// routed experts on an accelerator; every other MoE loader (`qwen4exp`,
+/// `qwen*moe`, `deepseek2`, etc.) requires routed experts on the model device
+/// or CPU.
+fn expert_device_follows_cpu_dense(
+    dense_on_cpu: bool,
+    expert_on_cpu: bool,
+    expert_bytes: u64,
+    cache_capable: bool,
+) -> bool {
+    dense_on_cpu && !expert_on_cpu && (expert_bytes == 0 || !cache_capable)
 }
 
