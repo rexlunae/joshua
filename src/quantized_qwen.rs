@@ -1263,6 +1263,171 @@ impl Attention {
         let d = crate::lora::slot(lora, Proj::AttnOutput);
         self.o.forward_lora(&ctx, d)
     }
+
+    /// Batched single-token decode over `b` independent sessions (`xs`: `[b, 1, hidden]`)
+    /// at ragged per-sequence positions `offsets`, updating each slot's KV cache
+    /// in place. Runs `qkv` and `o` as batched `fast_mmvq` (`b <= 8`) so weights
+    /// are read once across all `b` sequences.
+    fn forward_batch(
+        &self,
+        states: &mut [&mut LayerState],
+        xs: &Tensor,
+        offsets: &[usize],
+        lora: Option<&LayerLora>,
+    ) -> Result<Tensor> {
+        let _p = prof::Phase::start(prof::Slot::Att);
+        let (b, seq_len, _) = xs.dims3()?;
+        if seq_len != 1 || b != states.len() || b != offsets.len() {
+            candle_core::bail!(
+                "Qwen batched attention expects [b, 1, d] matching states/offsets (b={b}, seq_len={seq_len}, states={}, offsets={})",
+                states.len(),
+                offsets.len()
+            );
+        }
+        if self.qsa.is_some() {
+            candle_core::bail!("Qwen QSA sparse attention does not support batched decode");
+        }
+        // Validate every slot before mutating any slot's KV cache.
+        for (state, &offset) in states.iter().zip(offsets) {
+            let cached = state.kv.as_ref().map_or(0, |cache| cache.len());
+            if cached < offset {
+                candle_core::bail!(
+                    "Qwen attention cache has {cached} positions, before input offset {offset}"
+                );
+            }
+        }
+        for (state, &offset) in states.iter_mut().zip(offsets) {
+            let cached = state.kv.as_ref().map_or(0, |cache| cache.len());
+            if cached > offset {
+                tracing::warn!(
+                    cached_positions = cached,
+                    input_offset = offset,
+                    "truncating stale Qwen attention cache before batched decode"
+                );
+                crate::attention::truncate_kv(&mut state.kv, offset);
+            }
+        }
+
+        let hd = self.head_dim;
+        let (q, k, v) = self.qkv.forward(xs, lora)?;
+
+        let mut ctxs: Vec<Tensor> = Vec::with_capacity(b);
+        #[cfg(feature = "cuda")]
+        let fused_gate: Option<Tensor> = if xs.device().is_cuda()
+            && self.kv_type != crate::kv_compress::KvCacheType::Q8
+            && !crate::activation_trace::enabled()
+        {
+            let (gate, q_head_stride) = if self.gated {
+                let g = q
+                    .contiguous()?
+                    .reshape((b, 1, self.n_head, 2 * hd))?
+                    .narrow(3, hd, hd)?
+                    .reshape((b, 1, self.n_head * hd))?;
+                (Some(g), 2 * hd)
+            } else {
+                (None, hd)
+            };
+            let q_norm = self.q_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
+            let k_norm = self.k_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
+            for i in 0..b {
+                let q_i = q.narrow(0, i, 1)?;
+                let k_i = k.narrow(0, i, 1)?;
+                let v_i = v.narrow(0, i, 1)?;
+                match crate::attention::cached_attention_cuda_decode_qk_fused(
+                    &mut states[i].kv,
+                    self.kv_type,
+                    &q_i,
+                    &k_i,
+                    &v_i,
+                    q_norm,
+                    k_norm,
+                    &self.rope,
+                    offsets[i],
+                    self.n_head,
+                    self.n_kv_head,
+                    hd,
+                    q_head_stride,
+                    self.scale,
+                )? {
+                    Some(ctx_i) => ctxs.push(ctx_i),
+                    None => break,
+                }
+            }
+            if ctxs.len() == b {
+                let mut ctx = Tensor::cat(&ctxs, 0)?;
+                if let Some(gate) = gate {
+                    ctx = (ctx * sigmoid(&gate)?)?;
+                }
+                let d = crate::lora::slot(lora, Proj::AttnOutput);
+                return self.o.forward_lora(&ctx, d);
+            }
+            gate
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cuda"))]
+        let fused_gate: Option<Tensor> = None;
+
+        // Generic batched norm + ragged RoPE + per-slot cached attention for
+        // non-CUDA backends, Q8 KV, or any slots not served by the fused path.
+        let start = ctxs.len();
+        let rem = b - start;
+        let q_rem = if start == 0 { q.clone() } else { q.narrow(0, start, rem)? };
+        let k_rem = if start == 0 { k.clone() } else { k.narrow(0, start, rem)? };
+        let v_rem = if start == 0 { v.clone() } else { v.narrow(0, start, rem)? };
+
+        let (q_h, gate) = if self.gated {
+            let q_full = q_rem.contiguous()?.reshape((rem, 1, self.n_head, 2 * hd))?;
+            let g = match fused_gate {
+                Some(g) => Some(g),
+                None => Some(
+                    q.contiguous()?
+                        .reshape((b, 1, self.n_head, 2 * hd))?
+                        .narrow(3, hd, hd)?
+                        .reshape((b, 1, self.n_head * hd))?,
+                ),
+            };
+            (q_full.narrow(3, 0, hd)?.transpose(1, 2)?.contiguous()?, g)
+        } else {
+            // For seq_len == 1, [rem, 1, n_head, hd] and [rem, n_head, 1, hd]
+            // share the exact same contiguous memory layout.
+            (q_rem.contiguous()?.reshape((rem, self.n_head, 1, hd))?, None)
+        };
+        let mut q_h = q_h;
+        let mut k_h = k_rem.contiguous()?.reshape((rem, self.n_kv_head, 1, hd))?;
+        let v_h = v_rem.contiguous()?.reshape((rem, self.n_kv_head, 1, hd))?;
+        if let Some(n) = &self.q_norm {
+            q_h = per_head_norm(n, &q_h)?;
+        }
+        if let Some(n) = &self.k_norm {
+            k_h = per_head_norm(n, &k_h)?;
+        }
+        let (q_h, k_h) = self
+            .rope
+            .apply_leading_pair_ragged(&q_h, &k_h, &offsets[start..])?;
+        for j in 0..rem {
+            let i = start + j;
+            let q_i = q_h.narrow(0, j, 1)?;
+            let k_i = k_h.narrow(0, j, 1)?;
+            let v_i = v_h.narrow(0, j, 1)?;
+            let ctx_i = crate::attention::cached_attention_with_mask(
+                &mut states[i].kv,
+                self.kv_type,
+                &q_i,
+                k_i,
+                v_i,
+                crate::attention::AttentionMask::None,
+                self.scale,
+            )?;
+            ctxs.push(ctx_i);
+        }
+        let mut ctx = Tensor::cat(&ctxs, 0)?;
+        if let Some(gate) = gate {
+            ctx = (ctx * sigmoid(&gate)?)?;
+        }
+        let d = crate::lora::slot(lora, Proj::AttnOutput);
+        self.o.forward_lora(&ctx, d)
+    }
 }
 
 // ─── Gated DeltaNet (Qwen3-Next / Qwen3.5 linear attention) ─────────────────
@@ -3238,6 +3403,53 @@ impl Layer {
         }
     }
 
+    fn forward_batch(
+        &self,
+        states: &mut [&mut LayerState],
+        xs: &Tensor,
+        offsets: &[usize],
+        lora: Option<&LayerLora>,
+    ) -> Result<(Tensor, Vec<u32>)> {
+        let Mixer::Attention(a) = &self.mixer else {
+            candle_core::bail!("batched decode is not supported for recurrent DeltaNet layers");
+        };
+        match &self.residual {
+            Residual::PreNorm { attn_norm, ffn_norm } => {
+                let norm = attn_norm.forward(xs)?;
+                let h = a.forward_batch(states, &norm, offsets, lora)?;
+                #[cfg(feature = "cuda")]
+                let fused_res_norm = if crate::activation_trace::enabled() {
+                    None
+                } else {
+                    cuda::residual_add_rms_norm(xs, &h, ffn_norm)?
+                };
+                #[cfg(not(feature = "cuda"))]
+                let fused_res_norm: Option<(Tensor, Tensor)> = None;
+                let (xs, norm) = match fused_res_norm {
+                    Some(pair) => pair,
+                    None => {
+                        let xs = (xs + h)?;
+                        let norm = ffn_norm.forward(&xs)?;
+                        (xs, norm)
+                    }
+                };
+                // Pass `verify = true` so MoE dispatch treats this multi-row
+                // batch as a decode step rather than a prompt prefill pass.
+                let (h, routed) = self.ffn.forward(&norm, lora, true)?;
+                Ok(((xs + h)?, routed))
+            }
+            Residual::Sandwich { attn_norm, attn_post_norm, ffn_norm, ffn_post_norm } => {
+                let h = a.forward_batch(states, &attn_norm.forward(xs)?, offsets, lora)?;
+                let xs = (xs + attn_post_norm.forward(&h)?)?;
+                let (h, routed) = self.ffn.forward(&ffn_norm.forward(&xs)?, lora, true)?;
+                Ok(((xs + ffn_post_norm.forward(&h)?)?, routed))
+            }
+            Residual::Hyper { .. } => {
+                candle_core::bail!("batched decode is not supported for hyper-connection layers")
+            }
+        }
+    }
+
 }
 
 /// One layer's per-session state: the KV cache (and QSA indexer state) of an
@@ -3609,6 +3821,30 @@ impl crate::native_session::LayerStack for Weights {
             return cg.decode(self, states, xs, offset);
         }
         Ok(None)
+    }
+
+    fn supports_batch_decode(&self) -> bool {
+        self.streams == 1
+            && !self.wants_tokens()
+            && self.layers.iter().all(|l| {
+                matches!(
+                    l.residual,
+                    Residual::PreNorm { .. } | Residual::Sandwich { .. }
+                ) && matches!(&l.mixer, Mixer::Attention(a) if a.qsa.is_none())
+                    && !matches!(&l.ffn, FeedForward::Moe(m) if m.overflow_cache.is_some())
+            })
+    }
+
+    fn layer_batch(
+        &self,
+        l: usize,
+        states: &mut [&mut LayerState],
+        xs: &Tensor,
+        offsets: &[usize],
+        lora: Option<&crate::lora::ActiveSet>,
+    ) -> Result<(Tensor, Vec<u32>)> {
+        let lora = lora.and_then(|set| set.layer(l));
+        self.layers[l].forward_batch(states, xs, offsets, lora)
     }
 
     fn has_mtp(&self) -> bool {
@@ -7863,6 +8099,65 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn supports_batch_decode_rejects_moe_overflow_cache() -> Result<()> {
+        use crate::native_session::LayerStack;
+        use crate::residency::DeviceResidency;
+
+        let dev = Device::Cpu;
+        let h = 8usize;
+        let vocab = 16usize;
+        let moe = tiny_moe(&dev, false)?;
+        let experts = moe.experts.clone();
+        let n_expert = moe.experts.len();
+        let upload = Arc::new(move |l: u32, e: u32| {
+            (l == 0)
+                .then(|| experts.get(e as usize))
+                .flatten()
+                .map(|m| Arc::new(DeviceExpert { mlp: m.clone(), bytes: 1024 }))
+        });
+        let ov_pool = Arc::new(DeviceResidency::<DeviceExpert>::new(2048, 1024, upload));
+        let layer = Layer {
+            residual: Residual::PreNorm {
+                attn_norm: rms_from_f32(&[1.0; 8], h, &dev)?,
+                ffn_norm: rms_from_f32(&[1.0; 8], h, &dev)?,
+            },
+            mixer: Mixer::Attention(tiny_attention(&dev, false, false)?),
+            ffn: FeedForward::Moe(moe),
+        };
+        let mut weights = Weights {
+            arch: "qwen3moe",
+            tok_embeddings: TokenEmbedding::Dense(Tensor::zeros((vocab, h), DType::F32, &dev)?),
+            layers: vec![layer],
+            norm: HeadNorm::Rms(rms_from_f32(&[1.0; 8], h, &dev)?),
+            output: Linear {
+                w: Weight::Candle(QMatMul::Tensor(Tensor::zeros((vocab, h), DType::F32, &dev)?)),
+                b: None,
+            },
+            streams: 1,
+            device: dev.clone(),
+            residency: Arc::new(crate::residency::CpuResidency::new(Vec::new())),
+            n_expert,
+            mtp: None,
+            engram_residency: crate::placement::EngramResidency::ResolveFromMmap,
+            mega: None,
+            #[cfg(feature = "cuda")]
+            cuda_graph: None,
+            #[cfg(feature = "cuda")]
+            hybrid_cuda_graph: None,
+        };
+        assert!(weights.supports_batch_decode());
+
+        if let FeedForward::Moe(m) = &mut weights.layers[0].ffn {
+            m.overflow_cache = Some(DeviceCache::simple(ov_pool, dev));
+        }
+        assert!(
+            !weights.supports_batch_decode(),
+            "MoE layers with overflow_cache must stay on serial decode"
+        );
         Ok(())
     }
 }

@@ -1692,6 +1692,49 @@ impl QuantizedModel {
             )),
         }
     }
+
+    /// Compatibility key for grouping this session with concurrent peers in
+    /// iteration-level continuous-batching decode (`None` when incompatible,
+    /// e.g. hybrid/DeltaNet, MTP enabled, or architectures without a batched
+    /// decode path).
+    pub fn batch_decode_key(&self) -> Option<crate::batch_decode::BatchKey> {
+        match self {
+            Self::Qwen(m) if m.supports_batch_decode() => Some(crate::batch_decode::BatchKey {
+                weights_ptr: m.weights_ptr(),
+                adapter_key: m.adapter_key(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Whether this model session can participate in batched single-token
+    /// decode ([`Self::forward_batch_decode`]).
+    pub fn supports_batch_decode(&self) -> bool {
+        self.batch_decode_key().is_some()
+    }
+
+    /// Execute one batched single-token decode step across `models` (each at
+    /// its own ragged position `offsets[i]`), returning `[b, vocab]` f32
+    /// logits on the model's compute device.
+    pub fn forward_batch_decode(
+        models: &mut [&mut Self],
+        tokens: &[u32],
+        offsets: &[usize],
+    ) -> Result<Tensor> {
+        if models.is_empty() {
+            candle_core::bail!("forward_batch_decode requires at least one model session");
+        }
+        let mut qwen_sessions = Vec::with_capacity(models.len());
+        for m in models.iter_mut() {
+            match m {
+                Self::Qwen(s) => qwen_sessions.push(s),
+                _ => candle_core::bail!(
+                    "batched decode is not implemented for this architecture"
+                ),
+            }
+        }
+        crate::native_session::Session::forward_batch(&mut qwen_sessions, tokens, offsets)
+    }
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────

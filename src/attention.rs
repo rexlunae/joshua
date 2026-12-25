@@ -181,6 +181,69 @@ impl Rope {
         Tensor::cat(&[&rot, &pass], D::Minus1)
     }
 
+    fn apply_leading_with_cs(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+        let d = x.dim(D::Minus1)?;
+        let n_rot = self.n_rot()?;
+        if n_rot >= d {
+            return self.rotate(x, cos, sin);
+        }
+        let rot = self.rotate(&x.narrow(D::Minus1, 0, n_rot)?, cos, sin)?;
+        let pass = x.narrow(D::Minus1, n_rot, d - n_rot)?.contiguous()?;
+        Tensor::cat(&[&rot, &pass], D::Minus1)
+    }
+
+    /// Rotate single-token `q` (`[b, n_head, 1, d]`) and `k` (`[b, n_kv, 1, d]`)
+    /// at ragged per-sequence positions `offsets` (`offsets.len() == b`).
+    ///
+    /// When every sequence shares the same offset, avoids gathering `cos`/`sin`
+    /// and delegates directly to [`Self::apply_leading`]. Otherwise gathers
+    /// `[b, 1, n_rot/2]` once and rotates both `q` and `k` through candle's
+    /// 3D batched rotary kernel.
+    pub fn apply_leading_pair_ragged(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        offsets: &[usize],
+    ) -> Result<(Tensor, Tensor)> {
+        let b = offsets.len();
+        if b == 0 {
+            bail!("apply_leading_pair_ragged requires non-empty offsets");
+        }
+        let (qb, _, qseq, _) = q.dims4()?;
+        let (kb, _, kseq, _) = k.dims4()?;
+        if qb != b || kb != b || qseq != 1 || kseq != 1 {
+            bail!(
+                "apply_leading_pair_ragged expects [b, heads, 1, d] matching offsets.len()={b}, got q={:?}, k={:?}",
+                q.dims(),
+                k.dims()
+            );
+        }
+        if b == 1 || offsets.iter().all(|&o| o == offsets[0]) {
+            return Ok((
+                self.apply_leading(q, offsets[0])?,
+                self.apply_leading(k, offsets[0])?,
+            ));
+        }
+        let max_seq = self.sin.dim(0)?;
+        let mut pos_u32 = Vec::with_capacity(b);
+        for &o in offsets {
+            if o >= max_seq {
+                bail!("RoPE position {o} out of bounds for table length {max_seq}");
+            }
+            pos_u32.push(
+                u32::try_from(o)
+                    .map_err(|_| candle_core::Error::Msg(format!("RoPE offset overflow: {o}")))?,
+            );
+        }
+        let idx = Tensor::from_vec(pos_u32, b, self.cos.device())?;
+        let cos = self.cos.index_select(&idx, 0)?.unsqueeze(1)?;
+        let sin = self.sin.index_select(&idx, 0)?.unsqueeze(1)?;
+        Ok((
+            self.apply_leading_with_cs(q, &cos, &sin)?,
+            self.apply_leading_with_cs(k, &cos, &sin)?,
+        ))
+    }
+
     /// Device-position-indirect single-token RoPE (`[1, n_head, 1, hd]`) for
     /// CUDA Graph capture/replay, reading `pos = *pos_dev` on the GPU.
     #[cfg(feature = "cuda")]
