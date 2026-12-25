@@ -903,3 +903,355 @@ extern "C" __global__ void gqa_decode_reduce_f32(
         out_row[d] = (l_all > 0.0f) ? (val / l_all) : 0.0f;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Fused residual add + RMSNorm (dense pre-norm decode and prefill)
+// ---------------------------------------------------------------------------
+//
+// Computes, for each row in `0..rows`:
+//   out_sum[col]  = x[col] + h[col]
+//   out_norm[col] = rsqrtf(mean(out_sum^2) + eps) * out_sum[col] * alpha[col]
+//
+// Replaces two separate launches (`add` + `rmsnorm`) and one DRAM round-trip
+// of the residual tensor.  One block (256 threads, 8 warps) processes one row.
+extern "C" __global__ void residual_add_rms_norm_f32(
+    const float * __restrict__ x,
+    const float * __restrict__ h,
+    const float * __restrict__ alpha,
+    float * __restrict__ out_sum,
+    float * __restrict__ out_norm,
+    size_t rows,
+    size_t ncols,
+    float eps) {
+    const size_t row = blockIdx.x;
+    if (row >= rows) return;
+
+    constexpr int BLOCK = 256;
+    constexpr int NUM_WARPS = BLOCK / 32;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const float *xr = x + row * ncols;
+    const float *hr = h + row * ncols;
+    float *sr = out_sum + row * ncols;
+    float *nr = out_norm + row * ncols;
+
+    const bool vec4 = ((ncols & 3u) == 0u)
+        && ((((uintptr_t)xr | (uintptr_t)hr | (uintptr_t)alpha
+              | (uintptr_t)sr | (uintptr_t)nr) & 15u) == 0u);
+
+    float tmp = 0.0f;
+    if (vec4) {
+        const size_t ncols4 = ncols >> 2;
+        const float4 *x4 = (const float4 *)xr;
+        const float4 *h4 = (const float4 *)hr;
+        float4 *s4 = (float4 *)sr;
+        for (size_t c4 = (size_t)tid; c4 < ncols4; c4 += BLOCK) {
+            const float4 xv = x4[c4];
+            const float4 hv = h4[c4];
+            const float4 sv = make_float4(xv.x + hv.x, xv.y + hv.y, xv.z + hv.z, xv.w + hv.w);
+            s4[c4] = sv;
+            tmp = fmaf(sv.x, sv.x, tmp);
+            tmp = fmaf(sv.y, sv.y, tmp);
+            tmp = fmaf(sv.z, sv.z, tmp);
+            tmp = fmaf(sv.w, sv.w, tmp);
+        }
+    } else {
+        for (size_t col = (size_t)tid; col < ncols; col += BLOCK) {
+            const float s = xr[col] + hr[col];
+            sr[col] = s;
+            tmp = fmaf(s, s, tmp);
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        tmp += __shfl_xor_sync(0xffffffffu, tmp, off);
+    }
+    __shared__ float s_sum[NUM_WARPS];
+    if (lane == 0) {
+        s_sum[warp] = tmp;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float wsum = (lane < NUM_WARPS) ? s_sum[lane] : 0.0f;
+        #pragma unroll
+        for (int off = NUM_WARPS / 2; off > 0; off >>= 1) {
+            wsum += __shfl_xor_sync(0xffffffffu, wsum, off);
+        }
+        if (lane == 0) {
+            s_sum[0] = rsqrtf(wsum / (float)ncols + eps);
+        }
+    }
+    __syncthreads();
+    const float scale = s_sum[0];
+
+    if (vec4) {
+        const size_t ncols4 = ncols >> 2;
+        const float4 *s4 = (const float4 *)sr;
+        const float4 *a4 = (const float4 *)alpha;
+        float4 *n4 = (float4 *)nr;
+        for (size_t c4 = (size_t)tid; c4 < ncols4; c4 += BLOCK) {
+            const float4 sv = s4[c4];
+            const float4 av = a4[c4];
+            n4[c4] = make_float4(
+                scale * sv.x * av.x,
+                scale * sv.y * av.y,
+                scale * sv.z * av.z,
+                scale * sv.w * av.w);
+        }
+    } else {
+        for (size_t col = (size_t)tid; col < ncols; col += BLOCK) {
+            nr[col] = scale * sr[col] * alpha[col];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fused per-head QK RMSNorm + single-token RoPE + KV cache append
+// ---------------------------------------------------------------------------
+//
+// Processes all `n_q` query heads and `n_kv` key/value heads in one launch
+// (`grid = n_q + n_kv`, `block = 128`), collapsing up to 5 kernel launches
+// per attention layer (`q_norm`, `k_norm`, `rope_q`, `rope_k`, `kv_append`)
+// into 1.  Requires `hd <= 256` and even `hd` / `n_rot <= hd`.
+template <typename T, bool POS_DEV>
+static __device__ __forceinline__ void qk_norm_rope_kv_append_impl(
+    const float * __restrict__ q_in,
+    const float * __restrict__ k_in,
+    const float * __restrict__ v_in,
+    const float * __restrict__ q_norm_w,
+    const float * __restrict__ k_norm_w,
+    const float * __restrict__ cos_table,
+    const float * __restrict__ sin_table,
+    size_t pos_host,
+    const unsigned int * __restrict__ pos_ptr,
+    float * __restrict__ q_out,
+    T * __restrict__ k_dst,
+    T * __restrict__ v_dst,
+    size_t n_q,
+    size_t n_kv,
+    size_t cap,
+    size_t hd,
+    size_t q_head_stride,
+    size_t n_rot,
+    int interleaved,
+    float q_eps,
+    float k_eps) {
+    const size_t bid = blockIdx.x;
+    if (bid >= n_q + n_kv) return;
+
+    constexpr int BLOCK = 128;
+    constexpr int NUM_WARPS = BLOCK / 32;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ float sh_x[256];
+    __shared__ float sh_sum[NUM_WARPS];
+
+    const bool is_q = bid < n_q;
+    const size_t h = is_q ? bid : (bid - n_q);
+    const float *src = is_q ? (q_in + h * q_head_stride) : (k_in + h * hd);
+    const float *nw = is_q ? q_norm_w : k_norm_w;
+    const float eps = is_q ? q_eps : k_eps;
+
+    if (nw != nullptr) {
+        float tmp = 0.0f;
+        for (size_t d = (size_t)tid; d < hd; d += BLOCK) {
+            const float v = src[d];
+            sh_x[d] = v;
+            tmp = fmaf(v, v, tmp);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            tmp += __shfl_xor_sync(0xffffffffu, tmp, off);
+        }
+        if (lane == 0) {
+            sh_sum[warp] = tmp;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float wsum = (lane < NUM_WARPS) ? sh_sum[lane] : 0.0f;
+            #pragma unroll
+            for (int off = NUM_WARPS / 2; off > 0; off >>= 1) {
+                wsum += __shfl_xor_sync(0xffffffffu, wsum, off);
+            }
+            if (lane == 0) {
+                sh_sum[0] = rsqrtf(wsum / (float)hd + eps);
+            }
+        }
+        __syncthreads();
+        const float scale = sh_sum[0];
+        for (size_t d = (size_t)tid; d < hd; d += BLOCK) {
+            sh_x[d] = scale * sh_x[d] * nw[d];
+        }
+    } else {
+        for (size_t d = (size_t)tid; d < hd; d += BLOCK) {
+            sh_x[d] = src[d];
+        }
+    }
+    __syncthreads();
+
+    const size_t pos = POS_DEV ? (size_t)(*pos_ptr) : pos_host;
+    const size_t half = n_rot >> 1;
+    const float *c = cos_table + pos * half;
+    const float *s = sin_table + pos * half;
+
+    if (is_q) {
+        float *dst = q_out + h * hd;
+        for (size_t d = (size_t)tid; d < hd; d += BLOCK) {
+            float out;
+            if (d >= n_rot) {
+                out = sh_x[d];
+            } else if (interleaved) {
+                const size_t j = d >> 1;
+                const float cv = c[j];
+                const float sv = s[j];
+                const float x0 = sh_x[j * 2];
+                const float x1 = sh_x[j * 2 + 1];
+                out = ((d & 1u) == 0u) ? (x0 * cv - x1 * sv) : (x0 * sv + x1 * cv);
+            } else if (d < half) {
+                out = sh_x[d] * c[d] - sh_x[d + half] * s[d];
+            } else {
+                const size_t j = d - half;
+                out = sh_x[j] * s[j] + sh_x[d] * c[j];
+            }
+            dst[d] = out;
+        }
+    } else {
+        const size_t kv_off = (h * cap + pos) * hd;
+        const float *v_src = v_in + h * hd;
+        T *kd = k_dst + kv_off;
+        T *vd = v_dst + kv_off;
+        for (size_t d = (size_t)tid; d < hd; d += BLOCK) {
+            float out;
+            if (d >= n_rot) {
+                out = sh_x[d];
+            } else if (interleaved) {
+                const size_t j = d >> 1;
+                const float cv = c[j];
+                const float sv = s[j];
+                const float x0 = sh_x[j * 2];
+                const float x1 = sh_x[j * 2 + 1];
+                out = ((d & 1u) == 0u) ? (x0 * cv - x1 * sv) : (x0 * sv + x1 * cv);
+            } else if (d < half) {
+                out = sh_x[d] * c[d] - sh_x[d + half] * s[d];
+            } else {
+                const size_t j = d - half;
+                out = sh_x[j] * s[j] + sh_x[d] * c[j];
+            }
+            kd[d] = f32_to_kv<T>(out);
+            vd[d] = f32_to_kv<T>(v_src[d]);
+        }
+    }
+}
+
+extern "C" __global__ void qk_norm_rope_kv_append_f32(
+    const float * __restrict__ q_in,
+    const float * __restrict__ k_in,
+    const float * __restrict__ v_in,
+    const float * __restrict__ q_norm_w,
+    const float * __restrict__ k_norm_w,
+    const float * __restrict__ cos_table,
+    const float * __restrict__ sin_table,
+    size_t pos,
+    float * __restrict__ q_out,
+    float * __restrict__ k_dst,
+    float * __restrict__ v_dst,
+    size_t n_q,
+    size_t n_kv,
+    size_t cap,
+    size_t hd,
+    size_t q_head_stride,
+    size_t n_rot,
+    int interleaved,
+    float q_eps,
+    float k_eps) {
+    qk_norm_rope_kv_append_impl<float, false>(
+        q_in, k_in, v_in, q_norm_w, k_norm_w, cos_table, sin_table,
+        pos, nullptr, q_out, k_dst, v_dst,
+        n_q, n_kv, cap, hd, q_head_stride, n_rot, interleaved, q_eps, k_eps);
+}
+
+extern "C" __global__ void qk_norm_rope_kv_append_pos_f32(
+    const float * __restrict__ q_in,
+    const float * __restrict__ k_in,
+    const float * __restrict__ v_in,
+    const float * __restrict__ q_norm_w,
+    const float * __restrict__ k_norm_w,
+    const float * __restrict__ cos_table,
+    const float * __restrict__ sin_table,
+    const unsigned int * __restrict__ pos_ptr,
+    float * __restrict__ q_out,
+    float * __restrict__ k_dst,
+    float * __restrict__ v_dst,
+    size_t n_q,
+    size_t n_kv,
+    size_t cap,
+    size_t hd,
+    size_t q_head_stride,
+    size_t n_rot,
+    int interleaved,
+    float q_eps,
+    float k_eps) {
+    qk_norm_rope_kv_append_impl<float, true>(
+        q_in, k_in, v_in, q_norm_w, k_norm_w, cos_table, sin_table,
+        0, pos_ptr, q_out, k_dst, v_dst,
+        n_q, n_kv, cap, hd, q_head_stride, n_rot, interleaved, q_eps, k_eps);
+}
+
+extern "C" __global__ void qk_norm_rope_kv_append_f16(
+    const float * __restrict__ q_in,
+    const float * __restrict__ k_in,
+    const float * __restrict__ v_in,
+    const float * __restrict__ q_norm_w,
+    const float * __restrict__ k_norm_w,
+    const float * __restrict__ cos_table,
+    const float * __restrict__ sin_table,
+    size_t pos,
+    float * __restrict__ q_out,
+    __half * __restrict__ k_dst,
+    __half * __restrict__ v_dst,
+    size_t n_q,
+    size_t n_kv,
+    size_t cap,
+    size_t hd,
+    size_t q_head_stride,
+    size_t n_rot,
+    int interleaved,
+    float q_eps,
+    float k_eps) {
+    qk_norm_rope_kv_append_impl<__half, false>(
+        q_in, k_in, v_in, q_norm_w, k_norm_w, cos_table, sin_table,
+        pos, nullptr, q_out, k_dst, v_dst,
+        n_q, n_kv, cap, hd, q_head_stride, n_rot, interleaved, q_eps, k_eps);
+}
+
+extern "C" __global__ void qk_norm_rope_kv_append_pos_f16(
+    const float * __restrict__ q_in,
+    const float * __restrict__ k_in,
+    const float * __restrict__ v_in,
+    const float * __restrict__ q_norm_w,
+    const float * __restrict__ k_norm_w,
+    const float * __restrict__ cos_table,
+    const float * __restrict__ sin_table,
+    const unsigned int * __restrict__ pos_ptr,
+    float * __restrict__ q_out,
+    __half * __restrict__ k_dst,
+    __half * __restrict__ v_dst,
+    size_t n_q,
+    size_t n_kv,
+    size_t cap,
+    size_t hd,
+    size_t q_head_stride,
+    size_t n_rot,
+    int interleaved,
+    float q_eps,
+    float k_eps) {
+    qk_norm_rope_kv_append_impl<__half, true>(
+        q_in, k_in, v_in, q_norm_w, k_norm_w, cos_table, sin_table,
+        0, pos_ptr, q_out, k_dst, v_dst,
+        n_q, n_kv, cap, hd, q_head_stride, n_rot, interleaved, q_eps, k_eps);
+}

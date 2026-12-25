@@ -683,6 +683,73 @@ enum Qkv {
     Split { q: Linear, k: Linear, v: Linear },
 }
 
+/// Run `N` sibling quantized projections (`Q/K/V` or `gate/up`) on a shared
+/// normed activation while quantizing `xs` to `Q8_1` exactly once on CUDA.
+/// Returns `Ok(None)` when ineligible so callers fall back to per-weight `forward`.
+#[cfg(feature = "cuda")]
+fn try_shared_mmvq<const N: usize>(
+    xs: &Tensor,
+    weights: [&Weight; N],
+) -> Result<Option<[Tensor; N]>> {
+    use candle_core::op::BackpropOp;
+    use candle_core::quantized::{fast_mmvq, QStorage};
+    use candle_core::{CudaStorage, Storage};
+
+    if !xs.device().is_cuda() || !xs.is_contiguous() {
+        return Ok(None);
+    }
+    let k = match xs.dims().last() {
+        Some(&k) if k > 0 => k,
+        _ => return Ok(None),
+    };
+    let mut qtensors = [const { None::<&candle_core::quantized::QTensor> }; N];
+    for (i, w) in weights.iter().enumerate() {
+        let Weight::Candle(QMatMul::QTensor(q)) = w else {
+            return Ok(None);
+        };
+        let QStorage::Cuda(qs) = q.storage() else {
+            return Ok(None);
+        };
+        if !fast_mmvq::supports_qstorage(qs) {
+            return Ok(None);
+        }
+        let Ok((_, ncols)) = q.shape().dims2() else {
+            return Ok(None);
+        };
+        if ncols != k || !q.device().same_device(xs.device()) {
+            return Ok(None);
+        }
+        qtensors[i] = Some(q.as_ref());
+    }
+    let dev = xs.device().as_cuda_device()?;
+    let (s, l) = xs.storage_and_layout();
+    let Storage::Cuda(xs_cuda) = &*s else {
+        return Ok(None);
+    };
+    let Some(preq) = fast_mmvq::quantize_input_q8_1(dev, xs_cuda, l)? else {
+        return Ok(None);
+    };
+    let mut outs: [Option<(CudaStorage, candle_core::Shape)>; N] = [const { None }; N];
+    for (i, q) in qtensors.iter().enumerate() {
+        let q = q.expect("checked above");
+        let QStorage::Cuda(qs) = q.storage() else {
+            unreachable!()
+        };
+        let Some(res) = preq.fwd(qs, q.shape())? else {
+            return Ok(None);
+        };
+        outs[i] = Some(res);
+    }
+    // Release the MMVQ workspace mutex before wrapping or running LoRA/bias ops.
+    drop(preq);
+    drop(s);
+    let res = outs.map(|entry| {
+        let (st, sh) = entry.expect("populated above");
+        Tensor::from_storage(Storage::Cuda(st), sh, BackpropOp::none(), false)
+    });
+    Ok(Some(res))
+}
+
 impl Qkv {
     fn load<R: Read + Seek>(
         rd: &mut Reader<R>,
@@ -732,11 +799,31 @@ impl Qkv {
                     y.narrow(D::Minus1, q_dim + k_dim, *v_dim)?,
                 ))
             }
-            Self::Split { q, k, v } => Ok((
-                q.forward_lora(xs, d(Proj::AttnQ))?,
-                k.forward_lora(xs, d(Proj::AttnK))?,
-                v.forward_lora(xs, d(Proj::AttnV))?,
-            )),
+            Self::Split { q, k, v } => {
+                #[cfg(feature = "cuda")]
+                if let Some([qy, ky, vy]) = try_shared_mmvq(xs, [&q.w, &k.w, &v.w])? {
+                    let finish = |lin: &Linear, y: Tensor, p: Proj| -> Result<Tensor> {
+                        let y = match d(p) {
+                            Some(delta) => delta.apply(xs, y)?,
+                            None => y,
+                        };
+                        match &lin.b {
+                            Some(b) => y.broadcast_add(b),
+                            None => Ok(y),
+                        }
+                    };
+                    return Ok((
+                        finish(q, qy, Proj::AttnQ)?,
+                        finish(k, ky, Proj::AttnK)?,
+                        finish(v, vy, Proj::AttnV)?,
+                    ));
+                }
+                Ok((
+                    q.forward_lora(xs, d(Proj::AttnQ))?,
+                    k.forward_lora(xs, d(Proj::AttnK))?,
+                    v.forward_lora(xs, d(Proj::AttnV))?,
+                ))
+            }
         }
     }
 }
@@ -847,6 +934,51 @@ impl Attention {
         crate::activation_trace::record("qwen-q-proj", &q)?;
         crate::activation_trace::record("qwen-k-proj", &k)?;
         crate::activation_trace::record("qwen-v-proj", &v)?;
+
+        #[cfg(feature = "cuda")]
+        if b == 1
+            && seq_len == 1
+            && xs.device().is_cuda()
+            && matches!(
+                attn_mask,
+                crate::attention::AttentionMask::None | crate::attention::AttentionMask::Causal
+            )
+            && !crate::activation_trace::enabled()
+        {
+            let (gate, q_head_stride) = if self.gated {
+                let g = q
+                    .reshape((b, seq_len, self.n_head, 2 * hd))?
+                    .narrow(3, hd, hd)?
+                    .reshape((b, seq_len, self.n_head * hd))?;
+                (Some(g), 2 * hd)
+            } else {
+                (None, hd)
+            };
+            let q_norm = self.q_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
+            let k_norm = self.k_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
+            if let Some(mut ctx) = crate::attention::cached_attention_cuda_decode_qk_fused(
+                kv_cache,
+                self.kv_type,
+                &q,
+                &k,
+                &v,
+                q_norm,
+                k_norm,
+                &self.rope,
+                offset,
+                self.n_head,
+                self.n_kv_head,
+                hd,
+                q_head_stride,
+                self.scale,
+            )? {
+                if let Some(gate) = gate {
+                    ctx = (ctx * sigmoid(&gate)?)?;
+                }
+                let d = crate::lora::slot(lora, Proj::AttnOutput);
+                return self.o.forward_lora(&ctx, d);
+            }
+        }
 
         let (q, gate) = if self.gated {
             let q = q.reshape((b, seq_len, self.n_head, 2 * hd))?;
@@ -1531,10 +1663,32 @@ impl Mlp {
     fn forward_lora(&self, xs: &Tensor, lora: [Option<&SlotDelta>; 3]) -> Result<Tensor> {
         let [d_gate, d_up, d_down] = lora;
         let (w1, w3) = match &self.gate {
-            Some(gate) => (
-                gate.forward_lora(xs, d_gate)?,
-                self.up.forward_lora(xs, d_up)?,
-            ),
+            Some(gate) => {
+                #[cfg(feature = "cuda")]
+                if let Some([g, u]) = try_shared_mmvq(xs, [gate, &self.up])? {
+                    let g = match d_gate {
+                        Some(d) => d.apply(xs, g)?,
+                        None => g,
+                    };
+                    let u = match d_up {
+                        Some(d) => d.apply(xs, u)?,
+                        None => u,
+                    };
+                    (g, u)
+                } else {
+                    (
+                        gate.forward_lora(xs, d_gate)?,
+                        self.up.forward_lora(xs, d_up)?,
+                    )
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    (
+                        gate.forward_lora(xs, d_gate)?,
+                        self.up.forward_lora(xs, d_up)?,
+                    )
+                }
+            }
             // llama.cpp `LLM_FFN_SWIGLU`: silu of the first half times the
             // second.
             None => {
@@ -2704,10 +2858,24 @@ impl Layer {
                     self.mixer_forward(state, &norm, mask, offset, lora)?
                 };
                 crate::activation_trace::record("qwen-attn-out", &h)?;
-                let xs = (xs + h)?;
+                #[cfg(feature = "cuda")]
+                let fused_res_norm = if crate::activation_trace::enabled() {
+                    None
+                } else {
+                    cuda::residual_add_rms_norm(xs, &h, ffn_norm)?
+                };
+                #[cfg(not(feature = "cuda"))]
+                let fused_res_norm: Option<(Tensor, Tensor)> = None;
+                let (xs, norm) = match fused_res_norm {
+                    Some(pair) => pair,
+                    None => {
+                        let xs = (xs + h)?;
+                        let norm = ffn_norm.forward(&xs)?;
+                        (xs, norm)
+                    }
+                };
                 crate::activation_trace::record("qwen-attn-residual", &xs)?;
                 let (h, routed) = {
-                    let norm = ffn_norm.forward(&xs)?;
                     crate::activation_trace::record("qwen-ffn-norm", &norm)?;
                     self.ffn.forward(&norm, lora, input.verify)?
                 };
@@ -3075,6 +3243,20 @@ impl crate::native_session::LayerStack for Weights {
         drop(_p);
         prof::report();
         out
+    }
+
+    fn fused_decode_greedy(
+        &self,
+        states: &mut [LayerState],
+        xs: &Tensor,
+        offset: usize,
+    ) -> Result<Option<crate::native_session::FusedDecodeOut>> {
+        #[cfg(feature = "cuda")]
+        if let Some(cg) = &self.cuda_graph {
+            return cg.decode_greedy(self, states, xs, offset);
+        }
+        let _ = (states, xs, offset);
+        Ok(None)
     }
 
     fn fused_decode(&self, states: &mut [LayerState], xs: &Tensor, offset: usize) -> Result<Option<Tensor>> {
@@ -5292,8 +5474,13 @@ mod tests {
             residual: Residual::PreNorm { attn_norm: norm()?, ffn_norm: norm()? },
             ffn: FeedForward::Moe(moe),
         }];
-        let slot = ((rows * hidden + 512) / 256 *
-            (2 * GgmlDType::Q4K.type_size() + if full { dtype.type_size() } else { 0 })) as u64;
+        let slot = (2 * (rows * hidden + 512) / GgmlDType::Q4K.block_size()
+            * GgmlDType::Q4K.type_size()
+            + if full {
+                (rows * hidden + 512) / dtype.block_size() * dtype.type_size()
+            } else {
+                0
+            }) as u64;
         assert!(cuda::GateUpCache::new(&layers, &dev, slot - 1, full).is_none());
         let cache = Arc::new(cuda::GateUpCache::new(&layers, &dev, slot, full).unwrap());
         let FeedForward::Moe(m) = &mut layers[0].ffn else { unreachable!() };
@@ -6609,6 +6796,270 @@ mod tests {
         t_prefill.join().expect("prefill thread panicked")?;
         let replays = weights.cuda_graph.as_ref().unwrap().replays();
         assert!(replays > 10, "expected >10 graph replays, got {replays}");
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_residual_add_rms_norm_matches_separate() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        for (rows, cols) in [(1usize, 8usize), (1, 128), (1, 1024), (3, 10), (4, 256)] {
+            let x_v: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as f32) * 0.193).sin() * 0.7)
+                .collect();
+            let h_v: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as f32) * 0.271 + 0.5).cos() * 0.5)
+                .collect();
+            let w_v: Vec<f32> = (0..cols)
+                .map(|i| 0.5 + ((i as f32) * 0.11).sin() * 0.3)
+                .collect();
+            let x = Tensor::from_vec(x_v, (1, rows, cols), &Device::Cpu)?.to_device(&dev)?;
+            let h = Tensor::from_vec(h_v, (1, rows, cols), &Device::Cpu)?.to_device(&dev)?;
+            let norm = rms_from_f32(&w_v, cols, &dev)?;
+
+            let ref_sum = (&x + &h)?;
+            let ref_norm = norm.forward(&ref_sum)?;
+            let (got_sum, got_norm) =
+                cuda::residual_add_rms_norm(&x, &h, &norm)?.expect("expected fused kernel");
+            let d_sum: f32 = (got_sum - ref_sum)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
+            let d_norm: f32 = (got_norm - ref_norm)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
+            assert!(
+                d_sum < 1e-6 && d_norm < 1e-5,
+                "rows={rows} cols={cols}: d_sum={d_sum}, d_norm={d_norm}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_qk_norm_rope_kv_append_matches_separate() -> Result<()> {
+        use crate::attention::{cached_attention_cuda_decode_qk_fused, qk_norm_rope_kv_append_cuda_pos, KvCache, KvCacheType};
+        let Ok(dev) = Device::new_cuda_with_stream(0) else {
+            return Ok(());
+        };
+        unsafe { dev.as_cuda_device()?.disable_event_tracking() };
+        let cuda_dev = dev.as_cuda_device()?;
+        let (n_q, n_kv, hd, max_seq) = (8usize, 2usize, 64usize, 16usize);
+        for (style, n_rot, use_norms, gated, ty) in [
+            (RopeStyle::Neox, 64, true, false, KvCacheType::F32),
+            (RopeStyle::Neox, 64, true, true, KvCacheType::F16),
+            (RopeStyle::Neox, 32, true, false, KvCacheType::F32),
+            (RopeStyle::Interleaved, 64, false, false, KvCacheType::F16),
+        ] {
+            let inv: Vec<f32> = (0..n_rot / 2)
+                .map(|i| 1.0f32 / 10000.0f32.powf((2 * i) as f32 / n_rot as f32))
+                .collect();
+            let rope = Rope::from_inv_freq(inv, max_seq, 1.0, style, &dev)?;
+            let q_norm_w: Vec<f32> = (0..hd).map(|i| 0.8 + (i as f32) * 0.005).collect();
+            let k_norm_w: Vec<f32> = (0..hd).map(|i| 1.1 - (i as f32) * 0.003).collect();
+            let q_norm = use_norms.then(|| rms_from_f32(&q_norm_w, hd, &dev)).transpose()?;
+            let k_norm = use_norms.then(|| rms_from_f32(&k_norm_w, hd, &dev)).transpose()?;
+            let q_head_stride = if gated { 2 * hd } else { hd };
+            let q_cols = n_q * q_head_stride;
+
+            let q_v: Vec<f32> = (0..q_cols).map(|i| ((i as f32) * 0.13).sin() * 0.5).collect();
+            let k_v: Vec<f32> = (0..n_kv * hd).map(|i| ((i as f32) * 0.17).cos() * 0.5).collect();
+            let v_v: Vec<f32> = (0..n_kv * hd).map(|i| ((i as f32) * 0.23).sin() * 0.4).collect();
+            let q_in = Tensor::from_vec(q_v, (1, 1, q_cols), &Device::Cpu)?.to_device(&dev)?;
+            let k_in = Tensor::from_vec(k_v, (1, 1, n_kv * hd), &Device::Cpu)?.to_device(&dev)?;
+            let v_in = Tensor::from_vec(v_v, (1, 1, n_kv * hd), &Device::Cpu)?.to_device(&dev)?;
+            let pos = 5usize;
+            let pos_dev = cuda_dev.clone_htod(&[pos as u32])?;
+
+            // Reference path.
+            let q_slice = if gated {
+                q_in.reshape((1, 1, n_q, 2 * hd))?.narrow(3, 0, hd)?
+            } else {
+                q_in.reshape((1, 1, n_q, hd))?
+            };
+            let mut q_ref = q_slice.transpose(1, 2)?.contiguous()?;
+            let mut k_ref = k_in.reshape((1, 1, n_kv, hd))?.transpose(1, 2)?.contiguous()?;
+            let v_ref = v_in.reshape((1, 1, n_kv, hd))?.transpose(1, 2)?.contiguous()?;
+            if let Some(n) = &q_norm {
+                q_ref = per_head_norm(n, &q_ref)?;
+            }
+            if let Some(n) = &k_norm {
+                k_ref = per_head_norm(n, &k_ref)?;
+            }
+            let q_ref = rope.apply_leading(&q_ref, pos)?;
+            let k_ref = rope.apply_leading(&k_ref, pos)?;
+
+            // Device-pos fused path.
+            let mut kv_dev = crate::attention::SeqKvCache::new_typed(&k_ref, &v_ref, ty)?;
+            kv_dev.reserve(pos + 1)?;
+            let qn_arg = q_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
+            let kn_arg = k_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
+            let q_got = qk_norm_rope_kv_append_cuda_pos(
+                &mut kv_dev,
+                &q_in,
+                &k_in,
+                &v_in,
+                qn_arg,
+                kn_arg,
+                &rope,
+                &pos_dev,
+                n_q,
+                n_kv,
+                hd,
+                q_head_stride,
+            )?
+            .expect("expected fused device-pos kernel");
+            let q_diff: f32 = (q_got - &q_ref)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
+            let k_stored = kv_dev.k().narrow(2, pos, 1)?.to_dtype(DType::F32)?;
+            let v_stored = kv_dev.v().narrow(2, pos, 1)?.to_dtype(DType::F32)?;
+            let k_diff: f32 = (k_stored - &k_ref)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
+            let v_diff: f32 = (v_stored - &v_ref)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
+            let tol = if ty == KvCacheType::F16 { 1e-3 } else { 1e-5 };
+            assert!(
+                q_diff < 1e-5 && k_diff < tol && v_diff < tol,
+                "style={style:?} n_rot={n_rot} norms={use_norms} gated={gated} ty={ty:?}: q={q_diff} k={k_diff} v={v_diff}"
+            );
+
+            // Eager host-pos fused path (`offset = 0`, fresh cache).
+            let mut kv_host: KvCache = None;
+            let ctx_got = cached_attention_cuda_decode_qk_fused(
+                &mut kv_host,
+                ty,
+                &q_in,
+                &k_in,
+                &v_in,
+                qn_arg,
+                kn_arg,
+                &rope,
+                0,
+                n_q,
+                n_kv,
+                hd,
+                q_head_stride,
+                1.0 / (hd as f64).sqrt(),
+            )?
+            .expect("expected eager fused attention");
+            assert_eq!(kv_host.as_ref().unwrap().len(), 1);
+            assert_eq!(ctx_got.dims(), [1, 1, n_q * hd]);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_graph_decode_greedy_matches_eager_and_falls_back_on_nan() -> Result<()> {
+        use crate::native_session::{FusedDecodeOut, LayerInput, LayerStack};
+        let Ok(dev) = Device::new_cuda_with_stream(0) else {
+            return Ok(());
+        };
+        unsafe { dev.as_cuda_device()?.disable_event_tracking() };
+        let (h, inter, vocab) = (8usize, 16usize, 12usize);
+        let mk_lin = |rows: usize, cols: usize, seed: f32| -> Result<Linear> {
+            let v: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as f32) * 0.173 + seed).sin() * 0.15)
+                .collect();
+            let t = Tensor::from_vec(v, (rows, cols), &Device::Cpu)?.to_device(&dev)?;
+            Ok(Linear {
+                w: Weight::Candle(QMatMul::Tensor(t)),
+                b: None,
+            })
+        };
+        let mk_layer = |idx: usize| -> Result<Layer> {
+            let s = idx as f32 * 1.7;
+            let attn = tiny_attention(&dev, idx == 0, idx == 1)?;
+            let norm = || rms_from_f32(&[1.0; 8], h, &dev);
+            let mlp = Mlp {
+                gate: Some(mk_lin(inter, h, 1.0 + s)?.w),
+                up: mk_lin(inter, h, 2.0 + s)?.w,
+                down: mk_lin(h, inter, 3.0 + s)?.w,
+                prefetch: None,
+            };
+            Ok(Layer {
+                mixer: Mixer::Attention(attn),
+                residual: Residual::PreNorm {
+                    attn_norm: norm()?,
+                    ffn_norm: norm()?,
+                },
+                ffn: FeedForward::Dense(mlp),
+            })
+        };
+        let tok_w = Tensor::randn(0f32, 0.2f32, (vocab, h), &Device::Cpu)?.to_device(&dev)?;
+        let out_lin = mk_lin(vocab, h, 5.0)?;
+        let mut weights = Weights {
+            arch: "qwen3",
+            tok_embeddings: TokenEmbedding::Dense(tok_w),
+            layers: vec![mk_layer(0)?, mk_layer(1)?],
+            norm: HeadNorm::Rms(rms_from_f32(&[1.0; 8], h, &dev)?),
+            output: out_lin,
+            streams: 1,
+            device: dev.clone(),
+            residency: Arc::new(crate::residency::CpuResidency::new(Vec::new())),
+            n_expert: 0,
+            mtp: None,
+            engram_residency: crate::placement::EngramResidency::ResolveFromMmap,
+            mega: None,
+            cuda_graph: None,
+        };
+        weights.cuda_graph = cuda_graph::CudaDecodeGraph::try_new(&weights);
+        assert!(weights.cuda_graph.is_some());
+
+        let prefill_x: Vec<f32> = (0..4 * h).map(|i| ((i as f32) * 0.23).cos() * 0.3).collect();
+        let xs_pre = Tensor::from_vec(prefill_x, (1, 4, h), &Device::Cpu)?.to_device(&dev)?;
+        let mask = crate::moe::causal_mask(4, 0, &dev)?;
+        let mut st_graph: Vec<LayerState> = (0..2).map(|_| LayerState::default()).collect();
+        let mut st_eager: Vec<LayerState> = (0..2).map(|_| LayerState::default()).collect();
+        let input_pre = LayerInput {
+            mask: Some(&mask),
+            offset: 0,
+            tokens: &[],
+            verify: false,
+            lora: None,
+        };
+        for l in 0..2 {
+            let _ = weights.layer(l, &mut st_graph, &xs_pre, &input_pre)?;
+            let _ = weights.layer(l, &mut st_eager, &xs_pre, &input_pre)?;
+        }
+
+        for step in 0..16usize {
+            let offset = 4 + step;
+            let row: Vec<f32> = (0..h)
+                .map(|i| ((step * h + i) as f32 * 0.31).sin() * 0.4)
+                .collect();
+            let xs = Tensor::from_vec(row, (1, 1, h), &Device::Cpu)?.to_device(&dev)?;
+            let got = match weights
+                .fused_decode_greedy(&mut st_graph, &xs, offset)?
+                .expect("expected greedy graph result")
+            {
+                FusedDecodeOut::Token(tok) => tok,
+                FusedDecodeOut::Logits(_) => panic!("unexpected Logits fallback on finite step {step}"),
+            };
+            let mut xe = xs.clone();
+            let li = LayerInput {
+                mask: None,
+                offset,
+                tokens: &[],
+                verify: false,
+                lora: None,
+            };
+            for l in 0..2 {
+                xe = weights.layer(l, &mut st_eager, &xe, &li)?.0;
+            }
+            let want_vec = weights.head(&xe.squeeze(1)?)?.squeeze(0)?.to_vec1::<f32>()?;
+            let want = crate::engine::argmax(&want_vec);
+            assert_eq!(got, want, "greedy mismatch at step {step}");
+        }
+        assert!(weights.cuda_graph.as_ref().unwrap().replays() > 10);
+
+        // Non-finite sentinel fallback: NaN input must return Logits (never Token(u32::MAX)).
+        let nan_xs = Tensor::full(f32::NAN, (1, 1, h), &Device::Cpu)?.to_device(&dev)?;
+        match weights
+            .fused_decode_greedy(&mut st_graph, &nan_xs, 20)?
+            .expect("expected greedy graph result")
+        {
+            FusedDecodeOut::Token(tok) => panic!("expected Logits fallback on NaN, got Token({tok})"),
+            FusedDecodeOut::Logits(logits) => {
+                let v = logits.squeeze(0)?.to_vec1::<f32>()?;
+                assert!(v.iter().any(|x| !x.is_finite()), "expected non-finite logits");
+            }
+        }
         Ok(())
     }
 }

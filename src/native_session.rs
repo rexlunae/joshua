@@ -105,6 +105,17 @@ pub trait LayerStack: Send + Sync + 'static {
     /// Final norm + output head: `[1, n, residual]` → `[1, n, vocab]` (f32).
     fn head(&self, xs: &Tensor) -> Result<Tensor>;
 
+    /// Result of a fused single-token greedy decode step (e.g. CUDA Graph with
+    /// in-graph `argmax_f32`).
+    fn fused_decode_greedy(
+        &self,
+        _states: &mut [Self::State],
+        _xs: &Tensor,
+        _offset: usize,
+    ) -> Result<Option<FusedDecodeOut>> {
+        Ok(None)
+    }
+
     /// A single-token decode step through a fused device kernel (see
     /// [`crate::megakernel`]): every layer plus the head over the embedded
     /// token `xs` (`[1, 1, residual]`) at `offset`, updating `states`.
@@ -557,6 +568,17 @@ impl<W: LayerStack> SessionSnapshot<W> {
     }
 }
 
+/// Output of a fused greedy single-token decode step (see
+/// [`LayerStack::fused_decode_greedy`] and [`Session::forward_greedy`]).
+pub enum FusedDecodeOut {
+    /// Greedy token index returned directly via a 4-byte D2H copy.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    Token(u32),
+    /// Full `[1, vocab]` logits (used when no in-graph argmax ran or on
+    /// non-finite sentinel fallback).
+    Logits(Tensor),
+}
+
 /// A conversation over shared weights `W`: the weights behind one `Arc` plus
 /// this session's per-layer state and routing record.
 pub struct Session<W: LayerStack> {
@@ -700,14 +722,29 @@ impl<W: LayerStack> Session<W> {
     /// position of the first input token.  Returns the last position's
     /// logits, `[1, vocab]`.
     pub fn forward(&mut self, input: &Tensor, offset: usize) -> Result<Tensor> {
-        self.forward_impl(input, offset, false, false)
+        match self.forward_impl(input, offset, false, false, false)? {
+            FusedDecodeOut::Logits(t) => Ok(t),
+            FusedDecodeOut::Token(_) => unreachable!("non-greedy forward never returns Token"),
+        }
+    }
+
+    /// Unconstrained single-token greedy decode step. Takes
+    /// [`LayerStack::fused_decode_greedy`] when eligible (e.g. CUDA Graph with
+    /// in-graph `argmax_f32`), then falls through to
+    /// [`LayerStack::fused_decode`] (e.g. SYCL megakernel) and finally the
+    /// layer-by-layer path.
+    pub fn forward_greedy(&mut self, input: &Tensor, offset: usize) -> Result<FusedDecodeOut> {
+        self.forward_impl(input, offset, false, false, true)
     }
 
     /// [`Self::forward`], returning the logits of **every** input position,
     /// `[1, seq_len, vocab]` — the speculative-decoding verification pass,
     /// which scores a whole draft in one step (see [`crate::speculative`]).
     pub fn forward_all_logits(&mut self, input: &Tensor, offset: usize) -> Result<Tensor> {
-        self.forward_impl(input, offset, true, false)
+        match self.forward_impl(input, offset, true, false, false)? {
+            FusedDecodeOut::Logits(t) => Ok(t),
+            FusedDecodeOut::Token(_) => unreachable!("verify forward never returns Token"),
+        }
     }
 
     /// `draft`: a cached-experts draft pass (see [`Self::cached_draft`]),
@@ -719,7 +756,8 @@ impl<W: LayerStack> Session<W> {
         offset: usize,
         all_logits: bool,
         draft: bool,
-    ) -> Result<Tensor> {
+        greedy: bool,
+    ) -> Result<FusedDecodeOut> {
         let (_b, seq_len) = input.dims2()?;
         // A verification pass is a (multi-token) decode step, not a prefill:
         // it advances the hot-expert cadence like a single-token step.
@@ -796,8 +834,13 @@ impl<W: LayerStack> Session<W> {
         // The fused kernel knows nothing of LoRA deltas: an adapter set takes
         // the layer-by-layer path.
         if seq_len == 1 && !all_logits && !draft && self.mtp.is_none() && self.lora.is_none() {
+            if greedy {
+                if let Some(out) = w.fused_decode_greedy(&mut self.state, &xs, offset)? {
+                    return Ok(out);
+                }
+            }
             if let Some(logits) = w.fused_decode(&mut self.state, &xs, offset)? {
-                return Ok(logits);
+                return Ok(FusedDecodeOut::Logits(logits));
             }
         }
         for l in 0..self.state.len() {
@@ -849,16 +892,20 @@ impl<W: LayerStack> Session<W> {
                 let normed = w.head_norm(&xs)?;
                 mtp_advance(&*w, m, &emb, &normed, offset, mask.as_ref(), all_logits)?;
                 return if all_logits {
-                    w.head_logits(&normed)
+                    w.head_logits(&normed).map(FusedDecodeOut::Logits)
                 } else {
-                    w.head_logits(&normed.narrow(1, seq_len - 1, 1)?)?.squeeze(1)
+                    w.head_logits(&normed.narrow(1, seq_len - 1, 1)?)?
+                        .squeeze(1)
+                        .map(FusedDecodeOut::Logits)
                 };
             }
         }
         if all_logits {
-            w.head(&xs)
+            w.head(&xs).map(FusedDecodeOut::Logits)
         } else {
-            w.head(&xs.narrow(1, seq_len - 1, 1)?)?.squeeze(1)
+            w.head(&xs.narrow(1, seq_len - 1, 1)?)?
+                .squeeze(1)
+                .map(FusedDecodeOut::Logits)
         }
     }
 
@@ -996,7 +1043,10 @@ impl<W: LayerStack> Session<W> {
             (|| -> Result<()> {
                 for d in 0..n {
                     let input = Tensor::new(&[tok], &device)?.unsqueeze(0)?;
-                    let logits = self.forward_impl(&input, pos + d, false, true)?;
+                    let logits = match self.forward_impl(&input, pos + d, false, true, false)? {
+                        FusedDecodeOut::Logits(t) => t,
+                        FusedDecodeOut::Token(_) => unreachable!("draft forward never returns Token"),
+                    };
                     tok = logits.flatten_all()?.argmax(0)?.to_scalar::<u32>()?;
                     picks.push(tok);
                 }

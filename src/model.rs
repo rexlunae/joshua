@@ -1583,6 +1583,22 @@ impl QuantizedModel {
         session!(self, m => m.input_device(), _ => fallback.clone())
     }
 
+    /// Single-token unconstrained greedy decode step. Backends with an in-graph
+    /// `argmax_f32` fast path return [`crate::native_session::FusedDecodeOut::Token`]
+    /// directly without allocating or copying logits; otherwise returns
+    /// [`crate::native_session::FusedDecodeOut::Logits`].
+    pub fn forward_greedy(
+        &mut self,
+        input: &Tensor,
+        index_pos: usize,
+    ) -> Result<crate::native_session::FusedDecodeOut> {
+        session!(
+            self,
+            m => m.forward_greedy(input, index_pos),
+            _ => self.forward(input, index_pos).map(crate::native_session::FusedDecodeOut::Logits)
+        )
+    }
+
     /// Unified forward pass.
     ///
     /// `input` has shape `[1, seq_len]` for the initial prefill, or `[1, 1]`
