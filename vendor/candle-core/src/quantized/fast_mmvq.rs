@@ -110,6 +110,16 @@ pub fn release_stream_workspace(dev: &CudaDevice, stream: &cudarc::driver::CudaS
     }
 }
 
+/// Drops all cached Q8_1 scratch workspaces for `dev_id`. Called automatically
+/// when the last `CudaDevice` clone drops.
+pub(crate) fn release_device_workspaces(dev_id: DeviceId) {
+    if let Some(map) = WORKSPACE.get() {
+        if let Ok(mut guard) = map.lock() {
+            guard.retain(|&(id, _), _| id != dev_id);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Launcher dispatch by weight dtype and output dtype.
 // ---------------------------------------------------------------------------
@@ -175,6 +185,118 @@ fn plain_launcher_f32(dtype: GgmlDType) -> Option<PlainLauncher> {
         GgmlDType::Q4K => ffi::launch_mmvq_gguf_q4_k_f32_plain,
         GgmlDType::Q5K => ffi::launch_mmvq_gguf_q5_k_f32_plain,
         GgmlDType::Q6K => ffi::launch_mmvq_gguf_q6_k_f32_plain,
+        _ => return None,
+    };
+    Some(f)
+}
+
+type Fused2Launcher = unsafe extern "C" fn(
+    vx0: *const std::ffi::c_void,
+    vx1: *const std::ffi::c_void,
+    vy: *const std::ffi::c_void,
+    dst0: *mut std::ffi::c_void,
+    dst1: *mut std::ffi::c_void,
+    ncols_x: i32,
+    nrows_0: i32,
+    nrows_1: i32,
+    stride_col_y: i32,
+    stride_col_dst0: i32,
+    stride_col_dst1: i32,
+    b_size: i32,
+    stream: *mut std::ffi::c_void,
+);
+
+type Fused3Launcher = unsafe extern "C" fn(
+    vx0: *const std::ffi::c_void,
+    vx1: *const std::ffi::c_void,
+    vx2: *const std::ffi::c_void,
+    vy: *const std::ffi::c_void,
+    dst0: *mut std::ffi::c_void,
+    dst1: *mut std::ffi::c_void,
+    dst2: *mut std::ffi::c_void,
+    ncols_x: i32,
+    nrows_0: i32,
+    nrows_1: i32,
+    nrows_2: i32,
+    stride_col_y: i32,
+    stride_col_dst0: i32,
+    stride_col_dst1: i32,
+    stride_col_dst2: i32,
+    b_size: i32,
+    stream: *mut std::ffi::c_void,
+);
+
+fn fused2_launcher(w_dtype: GgmlDType, input_dtype: DType) -> Option<Fused2Launcher> {
+    use candle_kernels::ffi;
+    let f: Fused2Launcher = match (input_dtype, w_dtype) {
+        (DType::BF16, GgmlDType::Q4_0) => ffi::launch_mmvq_gguf_q4_0_bf16_fused2,
+        (DType::BF16, GgmlDType::Q4_1) => ffi::launch_mmvq_gguf_q4_1_bf16_fused2,
+        (DType::BF16, GgmlDType::Q5_0) => ffi::launch_mmvq_gguf_q5_0_bf16_fused2,
+        (DType::BF16, GgmlDType::Q5_1) => ffi::launch_mmvq_gguf_q5_1_bf16_fused2,
+        (DType::BF16, GgmlDType::Q8_0) => ffi::launch_mmvq_gguf_q8_0_bf16_fused2,
+        (DType::BF16, GgmlDType::Q2K) => ffi::launch_mmvq_gguf_q2_k_bf16_fused2,
+        (DType::BF16, GgmlDType::Q3K) => ffi::launch_mmvq_gguf_q3_k_bf16_fused2,
+        (DType::BF16, GgmlDType::Q4K) => ffi::launch_mmvq_gguf_q4_k_bf16_fused2,
+        (DType::BF16, GgmlDType::Q5K) => ffi::launch_mmvq_gguf_q5_k_bf16_fused2,
+        (DType::BF16, GgmlDType::Q6K) => ffi::launch_mmvq_gguf_q6_k_bf16_fused2,
+        (DType::F16, GgmlDType::Q4_0) => ffi::launch_mmvq_gguf_q4_0_f16_fused2,
+        (DType::F16, GgmlDType::Q4_1) => ffi::launch_mmvq_gguf_q4_1_f16_fused2,
+        (DType::F16, GgmlDType::Q5_0) => ffi::launch_mmvq_gguf_q5_0_f16_fused2,
+        (DType::F16, GgmlDType::Q5_1) => ffi::launch_mmvq_gguf_q5_1_f16_fused2,
+        (DType::F16, GgmlDType::Q8_0) => ffi::launch_mmvq_gguf_q8_0_f16_fused2,
+        (DType::F16, GgmlDType::Q2K) => ffi::launch_mmvq_gguf_q2_k_f16_fused2,
+        (DType::F16, GgmlDType::Q3K) => ffi::launch_mmvq_gguf_q3_k_f16_fused2,
+        (DType::F16, GgmlDType::Q4K) => ffi::launch_mmvq_gguf_q4_k_f16_fused2,
+        (DType::F16, GgmlDType::Q5K) => ffi::launch_mmvq_gguf_q5_k_f16_fused2,
+        (DType::F16, GgmlDType::Q6K) => ffi::launch_mmvq_gguf_q6_k_f16_fused2,
+        (DType::F32, GgmlDType::Q4_0) => ffi::launch_mmvq_gguf_q4_0_f32_fused2,
+        (DType::F32, GgmlDType::Q4_1) => ffi::launch_mmvq_gguf_q4_1_f32_fused2,
+        (DType::F32, GgmlDType::Q5_0) => ffi::launch_mmvq_gguf_q5_0_f32_fused2,
+        (DType::F32, GgmlDType::Q5_1) => ffi::launch_mmvq_gguf_q5_1_f32_fused2,
+        (DType::F32, GgmlDType::Q8_0) => ffi::launch_mmvq_gguf_q8_0_f32_fused2,
+        (DType::F32, GgmlDType::Q2K) => ffi::launch_mmvq_gguf_q2_k_f32_fused2,
+        (DType::F32, GgmlDType::Q3K) => ffi::launch_mmvq_gguf_q3_k_f32_fused2,
+        (DType::F32, GgmlDType::Q4K) => ffi::launch_mmvq_gguf_q4_k_f32_fused2,
+        (DType::F32, GgmlDType::Q5K) => ffi::launch_mmvq_gguf_q5_k_f32_fused2,
+        (DType::F32, GgmlDType::Q6K) => ffi::launch_mmvq_gguf_q6_k_f32_fused2,
+        _ => return None,
+    };
+    Some(f)
+}
+
+fn fused3_launcher(w_dtype: GgmlDType, input_dtype: DType) -> Option<Fused3Launcher> {
+    use candle_kernels::ffi;
+    let f: Fused3Launcher = match (input_dtype, w_dtype) {
+        (DType::BF16, GgmlDType::Q4_0) => ffi::launch_mmvq_gguf_q4_0_bf16_fused3,
+        (DType::BF16, GgmlDType::Q4_1) => ffi::launch_mmvq_gguf_q4_1_bf16_fused3,
+        (DType::BF16, GgmlDType::Q5_0) => ffi::launch_mmvq_gguf_q5_0_bf16_fused3,
+        (DType::BF16, GgmlDType::Q5_1) => ffi::launch_mmvq_gguf_q5_1_bf16_fused3,
+        (DType::BF16, GgmlDType::Q8_0) => ffi::launch_mmvq_gguf_q8_0_bf16_fused3,
+        (DType::BF16, GgmlDType::Q2K) => ffi::launch_mmvq_gguf_q2_k_bf16_fused3,
+        (DType::BF16, GgmlDType::Q3K) => ffi::launch_mmvq_gguf_q3_k_bf16_fused3,
+        (DType::BF16, GgmlDType::Q4K) => ffi::launch_mmvq_gguf_q4_k_bf16_fused3,
+        (DType::BF16, GgmlDType::Q5K) => ffi::launch_mmvq_gguf_q5_k_bf16_fused3,
+        (DType::BF16, GgmlDType::Q6K) => ffi::launch_mmvq_gguf_q6_k_bf16_fused3,
+        (DType::F16, GgmlDType::Q4_0) => ffi::launch_mmvq_gguf_q4_0_f16_fused3,
+        (DType::F16, GgmlDType::Q4_1) => ffi::launch_mmvq_gguf_q4_1_f16_fused3,
+        (DType::F16, GgmlDType::Q5_0) => ffi::launch_mmvq_gguf_q5_0_f16_fused3,
+        (DType::F16, GgmlDType::Q5_1) => ffi::launch_mmvq_gguf_q5_1_f16_fused3,
+        (DType::F16, GgmlDType::Q8_0) => ffi::launch_mmvq_gguf_q8_0_f16_fused3,
+        (DType::F16, GgmlDType::Q2K) => ffi::launch_mmvq_gguf_q2_k_f16_fused3,
+        (DType::F16, GgmlDType::Q3K) => ffi::launch_mmvq_gguf_q3_k_f16_fused3,
+        (DType::F16, GgmlDType::Q4K) => ffi::launch_mmvq_gguf_q4_k_f16_fused3,
+        (DType::F16, GgmlDType::Q5K) => ffi::launch_mmvq_gguf_q5_k_f16_fused3,
+        (DType::F16, GgmlDType::Q6K) => ffi::launch_mmvq_gguf_q6_k_f16_fused3,
+        (DType::F32, GgmlDType::Q4_0) => ffi::launch_mmvq_gguf_q4_0_f32_fused3,
+        (DType::F32, GgmlDType::Q4_1) => ffi::launch_mmvq_gguf_q4_1_f32_fused3,
+        (DType::F32, GgmlDType::Q5_0) => ffi::launch_mmvq_gguf_q5_0_f32_fused3,
+        (DType::F32, GgmlDType::Q5_1) => ffi::launch_mmvq_gguf_q5_1_f32_fused3,
+        (DType::F32, GgmlDType::Q8_0) => ffi::launch_mmvq_gguf_q8_0_f32_fused3,
+        (DType::F32, GgmlDType::Q2K) => ffi::launch_mmvq_gguf_q2_k_f32_fused3,
+        (DType::F32, GgmlDType::Q3K) => ffi::launch_mmvq_gguf_q3_k_f32_fused3,
+        (DType::F32, GgmlDType::Q4K) => ffi::launch_mmvq_gguf_q4_k_f32_fused3,
+        (DType::F32, GgmlDType::Q5K) => ffi::launch_mmvq_gguf_q5_k_f32_fused3,
+        (DType::F32, GgmlDType::Q6K) => ffi::launch_mmvq_gguf_q6_k_f32_fused3,
         _ => return None,
     };
     Some(f)
@@ -460,6 +582,208 @@ impl PreQuantizedQ8_1<'_> {
             self.stream_ptr,
         )
     }
+
+    #[inline]
+    fn out_shape(&self, nrows: usize) -> Shape {
+        if self.out_rank == 3 {
+            Shape::from((self.out_dims[0], self.out_dims[1], nrows))
+        } else {
+            Shape::from((self.out_dims[0], nrows))
+        }
+    }
+
+    /// Multiply two sibling quantized weights of the same [`GgmlDType`] against
+    /// the already-quantized `Q8_1` activation in a single fused kernel launch.
+    /// Returns `Ok(None)` when dtypes differ, are unsupported, or shapes/devices
+    /// do not match so callers can fall back to [`Self::fwd`].
+    pub fn fwd_fused2(
+        &self,
+        q0: &QCudaStorage,
+        s0: &Shape,
+        q1: &QCudaStorage,
+        s1: &Shape,
+    ) -> Result<Option<[(CudaStorage, Shape); 2]>> {
+        let w_dtype = q0.dtype();
+        if q1.dtype() != w_dtype || !supports_qstorage(q0) || !supports_qstorage(q1) {
+            return Ok(None);
+        }
+        if self.dev.id() != q0.device().id() || self.dev.id() != q1.device().id() {
+            return Ok(None);
+        }
+        let current_stream = self.dev.cuda_stream().cu_stream() as *mut std::ffi::c_void;
+        if current_stream != self.stream_ptr {
+            crate::bail!(
+                "PreQuantizedQ8_1::fwd_fused2 called on a different CUDA stream than quantize"
+            );
+        }
+        let (nrows0, ncols0) = s0.dims2()?;
+        let (nrows1, ncols1) = s1.dims2()?;
+        if ncols0 != self.k || ncols1 != self.k || nrows0 == 0 || nrows1 == 0 {
+            return Ok(None);
+        }
+        let Some(launcher) = fused2_launcher(w_dtype, self.input_dtype) else {
+            return Ok(None);
+        };
+        let vx0 = q0.device_ptr()? as *const std::ffi::c_void;
+        let vx1 = q1.device_ptr()? as *const std::ffi::c_void;
+        let vy = self.scratch_ptr as *const std::ffi::c_void;
+        let stride_col_y = (self.k_padded / Q8_1_BLOCK_SIZE) as i32;
+
+        macro_rules! launch_typed {
+            ($t:ty) => {{
+                let out0 = unsafe { self.dev.alloc::<$t>(nrows0 * self.b_size)? };
+                let out1 = unsafe { self.dev.alloc::<$t>(nrows1 * self.b_size)? };
+                let dst0 = out0.device_ptr(&self.stream).0 as *mut std::ffi::c_void;
+                let dst1 = out1.device_ptr(&self.stream).0 as *mut std::ffi::c_void;
+                unsafe {
+                    launcher(
+                        vx0,
+                        vx1,
+                        vy,
+                        dst0,
+                        dst1,
+                        self.k as i32,
+                        nrows0 as i32,
+                        nrows1 as i32,
+                        stride_col_y,
+                        nrows0 as i32,
+                        nrows1 as i32,
+                        self.b_size as i32,
+                        self.stream_ptr,
+                    );
+                }
+                [
+                    (
+                        CudaStorage::wrap_cuda_slice(out0, self.dev.clone()),
+                        self.out_shape(nrows0),
+                    ),
+                    (
+                        CudaStorage::wrap_cuda_slice(out1, self.dev.clone()),
+                        self.out_shape(nrows1),
+                    ),
+                ]
+            }};
+        }
+
+        let res = match self.input_dtype {
+            DType::BF16 => launch_typed!(half::bf16),
+            DType::F16 => launch_typed!(half::f16),
+            DType::F32 => launch_typed!(f32),
+            _ => return Ok(None),
+        };
+        Ok(Some(res))
+    }
+
+    /// Multiply three sibling quantized weights of the same [`GgmlDType`]
+    /// against the already-quantized `Q8_1` activation in a single fused kernel
+    /// launch. Returns `Ok(None)` when dtypes differ, are unsupported, or
+    /// shapes/devices do not match so callers can fall back to `fwd_fused2` / `fwd`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fwd_fused3(
+        &self,
+        q0: &QCudaStorage,
+        s0: &Shape,
+        q1: &QCudaStorage,
+        s1: &Shape,
+        q2: &QCudaStorage,
+        s2: &Shape,
+    ) -> Result<Option<[(CudaStorage, Shape); 3]>> {
+        let w_dtype = q0.dtype();
+        if q1.dtype() != w_dtype
+            || q2.dtype() != w_dtype
+            || !supports_qstorage(q0)
+            || !supports_qstorage(q1)
+            || !supports_qstorage(q2)
+        {
+            return Ok(None);
+        }
+        if self.dev.id() != q0.device().id()
+            || self.dev.id() != q1.device().id()
+            || self.dev.id() != q2.device().id()
+        {
+            return Ok(None);
+        }
+        let current_stream = self.dev.cuda_stream().cu_stream() as *mut std::ffi::c_void;
+        if current_stream != self.stream_ptr {
+            crate::bail!(
+                "PreQuantizedQ8_1::fwd_fused3 called on a different CUDA stream than quantize"
+            );
+        }
+        let (nrows0, ncols0) = s0.dims2()?;
+        let (nrows1, ncols1) = s1.dims2()?;
+        let (nrows2, ncols2) = s2.dims2()?;
+        if ncols0 != self.k
+            || ncols1 != self.k
+            || ncols2 != self.k
+            || nrows0 == 0
+            || nrows1 == 0
+            || nrows2 == 0
+        {
+            return Ok(None);
+        }
+        let Some(launcher) = fused3_launcher(w_dtype, self.input_dtype) else {
+            return Ok(None);
+        };
+        let vx0 = q0.device_ptr()? as *const std::ffi::c_void;
+        let vx1 = q1.device_ptr()? as *const std::ffi::c_void;
+        let vx2 = q2.device_ptr()? as *const std::ffi::c_void;
+        let vy = self.scratch_ptr as *const std::ffi::c_void;
+        let stride_col_y = (self.k_padded / Q8_1_BLOCK_SIZE) as i32;
+
+        macro_rules! launch_typed {
+            ($t:ty) => {{
+                let out0 = unsafe { self.dev.alloc::<$t>(nrows0 * self.b_size)? };
+                let out1 = unsafe { self.dev.alloc::<$t>(nrows1 * self.b_size)? };
+                let out2 = unsafe { self.dev.alloc::<$t>(nrows2 * self.b_size)? };
+                let dst0 = out0.device_ptr(&self.stream).0 as *mut std::ffi::c_void;
+                let dst1 = out1.device_ptr(&self.stream).0 as *mut std::ffi::c_void;
+                let dst2 = out2.device_ptr(&self.stream).0 as *mut std::ffi::c_void;
+                unsafe {
+                    launcher(
+                        vx0,
+                        vx1,
+                        vx2,
+                        vy,
+                        dst0,
+                        dst1,
+                        dst2,
+                        self.k as i32,
+                        nrows0 as i32,
+                        nrows1 as i32,
+                        nrows2 as i32,
+                        stride_col_y,
+                        nrows0 as i32,
+                        nrows1 as i32,
+                        nrows2 as i32,
+                        self.b_size as i32,
+                        self.stream_ptr,
+                    );
+                }
+                [
+                    (
+                        CudaStorage::wrap_cuda_slice(out0, self.dev.clone()),
+                        self.out_shape(nrows0),
+                    ),
+                    (
+                        CudaStorage::wrap_cuda_slice(out1, self.dev.clone()),
+                        self.out_shape(nrows1),
+                    ),
+                    (
+                        CudaStorage::wrap_cuda_slice(out2, self.dev.clone()),
+                        self.out_shape(nrows2),
+                    ),
+                ]
+            }};
+        }
+
+        let res = match self.input_dtype {
+            DType::BF16 => launch_typed!(half::bf16),
+            DType::F16 => launch_typed!(half::f16),
+            DType::F32 => launch_typed!(f32),
+            _ => return Ok(None),
+        };
+        Ok(Some(res))
+    }
 }
 
 /// Try the fast MMVQ path. Returns `Ok(None)` when the fast path is not applicable:
@@ -634,6 +958,133 @@ mod tests {
                     "expected non-zero w2 output for {dtype:?} batch={batch}"
                 );
                 assert_eq!(ref2_t, got2_t, "w2 mismatch for {dtype:?} batch={batch}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fused2_and_fused3_match_try_fwd_bitwise() -> Result<()> {
+        use crate::quantized::k_quants::GgmlType;
+
+        let Ok(dev_enum) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let dev = dev_enum.as_cuda_device()?;
+        let k = 256usize;
+        let mk_q4k = |nrows: usize, seed: f32| -> Result<QCudaStorage> {
+            let wf: Vec<f32> = (0..nrows * k)
+                .map(|i| ((i as f32) * 0.061 + seed).sin() * 0.4)
+                .collect();
+            let mut blks: Vec<BlockQ4K> = (0..(nrows * k / 256))
+                .map(|_| unsafe { std::mem::zeroed() })
+                .collect();
+            BlockQ4K::from_float(&wf, &mut blks);
+            let QStorage::Cuda(q) = super::super::cuda::load_quantized(dev, &blks)? else {
+                unreachable!()
+            };
+            Ok(q)
+        };
+        let mk_q6k = |nrows: usize, seed: f32| -> Result<QCudaStorage> {
+            let wf: Vec<f32> = (0..nrows * k)
+                .map(|i| ((i as f32) * 0.047 + seed).cos() * 0.35)
+                .collect();
+            let mut blks: Vec<BlockQ6K> = (0..(nrows * k / 256))
+                .map(|_| unsafe { std::mem::zeroed() })
+                .collect();
+            BlockQ6K::from_float(&wf, &mut blks);
+            let QStorage::Cuda(q) = super::super::cuda::load_quantized(dev, &blks)? else {
+                unreachable!()
+            };
+            Ok(q)
+        };
+        let to_host = |st: CudaStorage, sh: Shape| -> Result<Vec<f32>> {
+            Tensor::from_storage(
+                crate::Storage::Cuda(st),
+                sh,
+                crate::op::BackpropOp::none(),
+                false,
+            )
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()
+        };
+
+        // Test both equal-row (Gate+Up), GQA unequal-row, and odd-row shapes.
+        let cases = [
+            (32usize, 32usize, 32usize),
+            (64, 16, 16),
+            (33, 17, 15),
+        ];
+        let q4_sets = cases
+            .iter()
+            .map(|&(n0, n1, n2)| {
+                Ok((
+                    (mk_q4k(n0, 0.1)?, Shape::from((n0, k))),
+                    (mk_q4k(n1, 1.3)?, Shape::from((n1, k))),
+                    (mk_q4k(n2, 2.7)?, Shape::from((n2, k))),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let q6_pair = (
+            (mk_q6k(32, 0.4)?, Shape::from((32, k))),
+            (mk_q6k(16, 1.9)?, Shape::from((16, k))),
+        );
+
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            for batch in [1usize, 2, 4, 5, 8] {
+                let x_host: Vec<f32> = (0..batch * k)
+                    .map(|i| ((i as f32) * 0.113).sin() * 0.8)
+                    .collect();
+                let x = Tensor::from_vec(x_host, (1, batch, k), &Device::Cpu)?
+                    .to_dtype(dtype)?
+                    .to_device(&dev_enum)?;
+                let (xs, xl) = x.storage_and_layout();
+                let crate::Storage::Cuda(xc) = &*xs else {
+                    unreachable!()
+                };
+
+                for ((w0, s0), (w1, s1), (w2, s2)) in &q4_sets {
+                    let (r0, rs0) = try_fwd(w0, s0, xc, xl)?.expect("ref0");
+                    let (r1, rs1) = try_fwd(w1, s1, xc, xl)?.expect("ref1");
+                    let (r2, rs2) = try_fwd(w2, s2, xc, xl)?.expect("ref2");
+                    let r0v = to_host(r0, rs0.clone())?;
+                    let r1v = to_host(r1, rs1.clone())?;
+                    let r2v = to_host(r2, rs2.clone())?;
+
+                    let preq = quantize_input_q8_1(dev, xc, xl)?.expect("preq");
+                    // Mismatched dtype must fall back cleanly with None.
+                    assert!(preq.fwd_fused2(w0, s0, &q6_pair.0 .0, &q6_pair.0 .1)?.is_none());
+                    assert!(preq.fwd_fused3(w0, s0, w1, s1, &q6_pair.0 .0, &q6_pair.0 .1)?.is_none());
+
+                    let [(g0, gs0), (g1, gs1)] = preq.fwd_fused2(w0, s0, w1, s1)?.expect("fused2");
+                    let [(h0, hs0), (h1, hs1), (h2, hs2)] =
+                        preq.fwd_fused3(w0, s0, w1, s1, w2, s2)?.expect("fused3");
+                    drop(preq);
+
+                    assert_eq!(gs0, rs0);
+                    assert_eq!(gs1, rs1);
+                    assert_eq!(hs0, rs0);
+                    assert_eq!(hs1, rs1);
+                    assert_eq!(hs2, rs2);
+                    assert_eq!(r0v, to_host(g0, gs0)?, "fused2[0] {dtype:?} b={batch}");
+                    assert_eq!(r1v, to_host(g1, gs1)?, "fused2[1] {dtype:?} b={batch}");
+                    assert_eq!(r0v, to_host(h0, hs0)?, "fused3[0] {dtype:?} b={batch}");
+                    assert_eq!(r1v, to_host(h1, hs1)?, "fused3[1] {dtype:?} b={batch}");
+                    assert_eq!(r2v, to_host(h2, hs2)?, "fused3[2] {dtype:?} b={batch}");
+                }
+
+                // Also verify Q6K fused2.
+                let (r0, rs0) = try_fwd(&q6_pair.0 .0, &q6_pair.0 .1, xc, xl)?.expect("q6 ref0");
+                let (r1, rs1) = try_fwd(&q6_pair.1 .0, &q6_pair.1 .1, xc, xl)?.expect("q6 ref1");
+                let preq = quantize_input_q8_1(dev, xc, xl)?.expect("preq q6");
+                let [(g0, gs0), (g1, gs1)] = preq
+                    .fwd_fused2(&q6_pair.0 .0, &q6_pair.0 .1, &q6_pair.1 .0, &q6_pair.1 .1)?
+                    .expect("q6 fused2");
+                drop(preq);
+                assert_eq!(to_host(r0, rs0)?, to_host(g0, gs0)?, "q6 fused2[0] {dtype:?} b={batch}");
+                assert_eq!(to_host(r1, rs1)?, to_host(g1, gs1)?, "q6 fused2[1] {dtype:?} b={batch}");
             }
         }
         Ok(())

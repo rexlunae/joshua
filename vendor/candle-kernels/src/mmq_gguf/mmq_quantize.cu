@@ -64,7 +64,7 @@ static __global__ void quantize_mmq_q8_1(
         }
     }
 
-    const float d_inv = 127.0f / amax;
+    const float d_inv = (amax == 0.0f) ? 0.0f : (127.0f / amax);
     char4 q;
     q.x = roundf(xi.x*d_inv);
     q.y = roundf(xi.y*d_inv);
@@ -86,7 +86,7 @@ static __global__ void quantize_mmq_q8_1(
             return;
         }
 
-        const float d = 1.0f / d_inv;
+        const float d = (amax == 0.0f) ? 0.0f : (1.0f / d_inv);
 
         y[ib].d2s6[iqs/64] = d;
 
@@ -97,7 +97,7 @@ static __global__ void quantize_mmq_q8_1(
         return;
     }
 
-    const float d = 1.0f / d_inv;
+    const float d = (amax == 0.0f) ? 0.0f : (1.0f / d_inv);
 
     if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
         y[ib].ds4[iqs/32] = make_half2(d, sum);
