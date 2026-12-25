@@ -781,6 +781,8 @@ impl AttentionBlock {
         #[cfg(feature = "cuda")]
         if b == 1
             && t == 1
+            && nkv > 0
+            && nh.is_multiple_of(nkv)
             && xs.device().is_cuda()
             && matches!(
                 attn_mask,
@@ -2189,6 +2191,45 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn attention_block_cuda_rejects_nondivisible_head_grouping() -> Result<()> {
+        let Ok(cuda) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let (n_embd, n_head, n_kv, hd) = (64usize, 6usize, 4usize, 16usize);
+        let lin = |out: usize, inp: usize| -> Result<Linear> {
+            let w = Tensor::zeros((out, inp), DType::F32, &cuda)?;
+            Ok(Linear {
+                w: Weight::Quant(QMatMul::Tensor(w)),
+                b: None,
+            })
+        };
+        let inv: Vec<f32> = (0..hd / 2)
+            .map(|i| 1.0f32 / 10000.0f32.powf((2 * i) as f32 / hd as f32))
+            .collect();
+        let rope = Rope::from_inv_freq(inv, 16, 1.0, RopeStyle::Neox, &cuda)?;
+        let attn = AttentionBlock {
+            q: lin(n_head * hd, n_embd)?,
+            k: lin(n_kv * hd, n_embd)?,
+            v: lin(n_kv * hd, n_embd)?,
+            o: lin(n_embd, n_head * hd)?,
+            rope: std::sync::Arc::new(rope),
+            n_head,
+            n_kv,
+            head_dim: hd,
+            scale: 1.0 / (hd as f64).sqrt(),
+            kv_type: crate::kv_compress::KvCacheType::F32,
+        };
+        let x = Tensor::zeros((1, 1, n_embd), DType::F32, &cuda)?;
+        let mut kv = None;
+        let err = attn
+            .forward(&mut kv, &x, None, 0)
+            .expect_err("non-divisible n_head=6, n_kv=4 must return an error, not overrun KV");
+        assert!(!err.to_string().is_empty());
         Ok(())
     }
 }

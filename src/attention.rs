@@ -1668,6 +1668,7 @@ fn qk_norm_rope_inputs_eligible_on(
         || !hd.is_multiple_of(2)
         || n_head == 0
         || n_kv == 0
+        || !n_head.is_multiple_of(n_kv)
         || q_head_stride < hd
         || !device_ok
         || !k_in.device().same_device(q_in.device())
