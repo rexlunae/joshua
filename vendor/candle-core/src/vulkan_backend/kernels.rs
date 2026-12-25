@@ -2375,6 +2375,7 @@ mod barrier_tests {
             wg: 64,
             gemm_tx: 8,
             max_storage_range: 1 << 28,
+            max_storage_buffers: 16,
             max_groups_x: 65535,
             max_workgroup_invocations: max_inv,
             max_workgroup_size: max_size,
@@ -2384,6 +2385,7 @@ mod barrier_tests {
             api_version: ash::vk::API_VERSION_1_2,
             subgroup_size: 32,
             subgroup_arithmetic: false,
+            subgroup_shuffle: false,
             shader_float16: true,
             storage_buffer_16bit: true,
             min_storage_offset_align: 16,
@@ -2508,9 +2510,13 @@ void main() {
 }
 
 pub use super::argmax::{run_argmax_f32, VulkanArgmaxScratch};
+pub use super::fusions::{
+    run_qk_norm_rope_kv_append, run_residual_add_rms_norm_f32, run_swiglu_f32,
+};
 pub use super::sdpa::{
-    run_cast_f32_to_f16_clamped, run_kv_append_f16, run_sdpa_decode, run_sdpa_prefill,
-    sdpa_enabled, VulkanSplitScratch,
+    run_cast_f32_to_f16_clamped, run_kv_append_f16, run_kv_append_q8, run_kv_dequant_q8_f32,
+    run_sdpa_decode, run_sdpa_decode_q8, run_sdpa_prefill, run_sdpa_prefill_q8, sdpa_enabled,
+    VulkanSplitScratch,
 };
 
 pub fn run_precise_unary(d:&VulkanDevice,x:Buf,out:Buf,n:usize,off:usize,op:u32)->Result<()> {

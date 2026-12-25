@@ -18,11 +18,13 @@
 
 pub mod argmax;
 pub mod coop_mat;
+pub mod fusions;
 pub mod glsl;
 pub mod kernels;
 pub mod sdpa;
 pub mod wgsl;
 pub use argmax::VulkanArgmaxScratch;
+pub use fusions::QK_FUSE_MAX_HEAD_DIM;
 pub use kernels::{barrier_count, fallback_count, native_enabled, native_exec_count, strict_barriers};
 pub use sdpa::{sdpa_enabled, VulkanSplitScratch};
 
@@ -62,6 +64,9 @@ pub struct Limits {
     pub gemm_tx: usize,
     /// `maxStorageBufferRange`: the largest buffer a kernel may bind.
     pub max_storage_range: u64,
+    /// Minimum of `maxPerStageDescriptorStorageBuffers` and
+    /// `maxDescriptorSetStorageBuffers`.
+    pub max_storage_buffers: u32,
     /// `maxComputeWorkGroupCount[0]`.
     pub max_groups_x: u32,
     /// `maxComputeWorkGroupInvocations`.
@@ -83,6 +88,8 @@ pub struct Limits {
     pub subgroup_size: u32,
     /// Whether `VK_SUBGROUP_FEATURE_ARITHMETIC_BIT` is supported in compute shaders.
     pub subgroup_arithmetic: bool,
+    /// Whether `VK_SUBGROUP_FEATURE_SHUFFLE_BIT` is supported in compute shaders.
+    pub subgroup_shuffle: bool,
     /// Whether `VkPhysicalDeviceVulkan12Features::shaderFloat16` is enabled.
     pub shader_float16: bool,
     /// Whether `VkPhysicalDeviceVulkan11Features::storageBuffer16BitAccess` is enabled.
@@ -488,6 +495,9 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
     let subgroup_arithmetic = has_vk11
         && subgroup_props.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
         && subgroup_props.supported_operations.contains(vk::SubgroupFeatureFlags::ARITHMETIC);
+    let subgroup_shuffle = has_vk11
+        && subgroup_props.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
+        && subgroup_props.supported_operations.contains(vk::SubgroupFeatureFlags::SHUFFLE);
     let host_memory_import_align = if has_ext_mem_host {
         let a = ext_mem_host_props.min_imported_host_pointer_alignment;
         (a >= 1 && a.is_power_of_two()).then_some(a)
@@ -647,6 +657,9 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
         wg,
         gemm_tx,
         max_storage_range: lim.max_storage_buffer_range as u64,
+        max_storage_buffers: lim
+            .max_per_stage_descriptor_storage_buffers
+            .min(lim.max_descriptor_set_storage_buffers),
         max_groups_x: lim.max_compute_work_group_count[0].max(1),
         max_workgroup_invocations: lim.max_compute_work_group_invocations,
         max_workgroup_size: lim.max_compute_work_group_size,
@@ -656,6 +669,7 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
         api_version,
         subgroup_size,
         subgroup_arithmetic,
+        subgroup_shuffle,
         shader_float16,
         storage_buffer_16bit,
         min_storage_offset_align: lim.min_storage_buffer_offset_alignment.max(1),
@@ -858,6 +872,179 @@ impl VulkanDevice {
         n: usize,
     ) -> Result<VulkanStorage> {
         kernels::run_cast_f32_to_f16_clamped(self, src, src_off, n)
+    }
+
+    /// Append contiguous F32 rows into a Q8 KV buffer (`U8` codes + `F32` scales).
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_append_q8(
+        &self,
+        src: &VulkanStorage,
+        src_off: usize,
+        dst_codes: &VulkanStorage,
+        dst_off: usize,
+        dst_scales: &VulkanStorage,
+        sc_off: usize,
+        heads: usize,
+        src_seq: usize,
+        dst_cap: usize,
+        dst_row: usize,
+        dim: usize,
+        nb: usize,
+    ) -> Result<()> {
+        kernels::run_kv_append_q8(
+            self, src, src_off, dst_codes, dst_off, dst_scales, sc_off, heads, src_seq, dst_cap,
+            dst_row, dim, nb,
+        )
+    }
+
+    /// Dequantize Q8 KV storage (`U8` codes + `F32` scales) into contiguous F32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_dequant_q8_f32(
+        &self,
+        codes: &VulkanStorage,
+        c_off: usize,
+        scales: &VulkanStorage,
+        s_off: usize,
+        heads: usize,
+        cap: usize,
+        seq_total: usize,
+        dim: usize,
+        nb: usize,
+    ) -> Result<VulkanStorage> {
+        kernels::run_kv_dequant_q8_f32(
+            self, codes, c_off, scales, s_off, heads, cap, seq_total, dim, nb,
+        )
+    }
+
+    /// Fused single-token Vulkan SDPA decode (`b = 1, seq_len = 1`) for Q8 KV.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_decode_q8(
+        &self,
+        q: &VulkanStorage,
+        q_off: usize,
+        k_codes: &VulkanStorage,
+        k_off: usize,
+        k_scales: &VulkanStorage,
+        ks_off: usize,
+        v_codes: &VulkanStorage,
+        v_off: usize,
+        v_scales: &VulkanStorage,
+        vs_off: usize,
+        scratch: &mut Option<VulkanSplitScratch>,
+        n_head: usize,
+        n_kv: usize,
+        seq_total: usize,
+        cap: usize,
+        dk: usize,
+        dv: usize,
+        k_nb: usize,
+        v_nb: usize,
+        scale: f32,
+    ) -> Result<VulkanStorage> {
+        kernels::run_sdpa_decode_q8(
+            self, q, q_off, k_codes, k_off, k_scales, ks_off, v_codes, v_off, v_scales, vs_off,
+            scratch, n_head, n_kv, seq_total, cap, dk, dv, k_nb, v_nb, scale,
+        )
+    }
+
+    /// Fused Vulkan FlashAttention-2 prefill (`Br = 32, Bc = 32`) for Q8 KV.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_prefill_q8(
+        &self,
+        q: &VulkanStorage,
+        q_off: usize,
+        k_codes: &VulkanStorage,
+        k_off: usize,
+        k_scales: &VulkanStorage,
+        ks_off: usize,
+        v_codes: &VulkanStorage,
+        v_off: usize,
+        v_scales: &VulkanStorage,
+        vs_off: usize,
+        batch: usize,
+        n_head: usize,
+        n_kv: usize,
+        seq_len: usize,
+        past: usize,
+        cap: usize,
+        dk: usize,
+        dv: usize,
+        k_nb: usize,
+        v_nb: usize,
+        scale: f32,
+        causal: bool,
+    ) -> Result<VulkanStorage> {
+        kernels::run_sdpa_prefill_q8(
+            self, q, q_off, k_codes, k_off, k_scales, ks_off, v_codes, v_off, v_scales, vs_off,
+            batch, n_head, n_kv, seq_len, past, cap, dk, dv, k_nb, v_nb, scale, causal,
+        )
+    }
+
+    /// Fused F32 dense SwiGLU: `out[i] = silu(gate[i]) * up[i]`.
+    pub fn swiglu_f32(
+        &self,
+        gate: &VulkanStorage,
+        gate_off: usize,
+        up: &VulkanStorage,
+        up_off: usize,
+        n: usize,
+    ) -> Result<VulkanStorage> {
+        kernels::run_swiglu_f32(self, gate, gate_off, up, up_off, n)
+    }
+
+    /// Fused F32 `out_sum = x + h; out_norm = rms_norm(out_sum, w, eps)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn residual_add_rms_norm_f32(
+        &self,
+        x: &VulkanStorage,
+        x_off: usize,
+        h: &VulkanStorage,
+        h_off: usize,
+        w: &VulkanStorage,
+        w_off: usize,
+        rows: usize,
+        ncols: usize,
+        eps: f32,
+    ) -> Result<(VulkanStorage, VulkanStorage)> {
+        kernels::run_residual_add_rms_norm_f32(
+            self, x, x_off, h, h_off, w, w_off, rows, ncols, eps,
+        )
+    }
+
+    /// Fused single-token decode `qk_norm + rope + kv_append` (F32 or F16 KV).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope_kv_append(
+        &self,
+        q_in: &VulkanStorage,
+        q_off: usize,
+        k_in: &VulkanStorage,
+        k_off: usize,
+        v_in: &VulkanStorage,
+        v_off: usize,
+        q_norm: Option<(&VulkanStorage, usize, f32)>,
+        k_norm: Option<(&VulkanStorage, usize, f32)>,
+        cos: &VulkanStorage,
+        cos_off: usize,
+        sin: &VulkanStorage,
+        sin_off: usize,
+        k_dst: &VulkanStorage,
+        kd_off: usize,
+        v_dst: &VulkanStorage,
+        vd_off: usize,
+        n_head: usize,
+        n_kv: usize,
+        cap: usize,
+        pos: usize,
+        hd: usize,
+        q_head_stride: usize,
+        n_rot: usize,
+        interleaved: bool,
+    ) -> Result<VulkanStorage> {
+        kernels::run_qk_norm_rope_kv_append(
+            self, q_in, q_off, k_in, k_off, v_in, v_off, q_norm, k_norm, cos, cos_off, sin,
+            sin_off, k_dst, kd_off, v_dst, vd_off, n_head, n_kv, cap, pos, hd, q_head_stride,
+            n_rot, interleaved,
+        )
     }
 
     /// On-device two-stage F32 `argmax` over `src[src_off..src_off + n]` (4-byte D2H).

@@ -75,6 +75,8 @@ use crate::moe::Gating;
 mod cuda;
 #[cfg(feature = "cuda")]
 mod cuda_graph;
+#[cfg(feature = "vulkan")]
+mod vulkan;
 #[cfg(feature = "cuda")]
 mod delta_cuda;
 #[cfg(feature = "cuda")]
@@ -1184,6 +1186,50 @@ impl Attention {
                 return self.o.forward_lora(&ctx, d);
             }
         }
+        #[cfg(feature = "vulkan")]
+        if b == 1
+            && seq_len == 1
+            && xs.device().is_vulkan()
+            && matches!(
+                attn_mask,
+                crate::attention::AttentionMask::None | crate::attention::AttentionMask::Causal
+            )
+            && !crate::activation_trace::enabled()
+        {
+            let (gate, q_head_stride) = if self.gated {
+                let g = q
+                    .reshape((b, seq_len, self.n_head, 2 * hd))?
+                    .narrow(3, hd, hd)?
+                    .reshape((b, seq_len, self.n_head * hd))?;
+                (Some(g), 2 * hd)
+            } else {
+                (None, hd)
+            };
+            let q_norm = self.q_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
+            let k_norm = self.k_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
+            if let Some(mut ctx) = crate::attention::cached_attention_vulkan_decode_qk_fused(
+                kv_cache,
+                self.kv_type,
+                &q,
+                &k,
+                &v,
+                q_norm,
+                k_norm,
+                &self.rope,
+                offset,
+                self.n_head,
+                self.n_kv_head,
+                hd,
+                q_head_stride,
+                self.scale,
+            )? {
+                if let Some(gate) = gate {
+                    ctx = (ctx * sigmoid(&gate)?)?;
+                }
+                let d = crate::lora::slot(lora, Proj::AttnOutput);
+                return self.o.forward_lora(&ctx, d);
+            }
+        }
 
         let (q, gate) = if self.gated {
             let q = q.reshape((b, seq_len, self.n_head, 2 * hd))?;
@@ -1982,6 +2028,12 @@ impl Mlp {
                         }
                     }
                 }
+            };
+            #[cfg(feature = "vulkan")]
+            let fused = match fused {
+                Some(t) => Some(t),
+                None if !crate::activation_trace::enabled() => vulkan::swiglu(&w1, &w3)?,
+                None => None,
             };
             match fused {
                 Some(act) => act,
@@ -3135,6 +3187,14 @@ impl Layer {
                             }
                         }
                     }
+                };
+                #[cfg(feature = "vulkan")]
+                let fused_res_norm = match fused_res_norm {
+                    Some(pair) => Some(pair),
+                    None if !crate::activation_trace::enabled() => {
+                        vulkan::residual_add_rms_norm(xs, &h, ffn_norm)?
+                    }
+                    None => None,
                 };
                 let (xs, norm) = match fused_res_norm {
                     Some(pair) => pair,
