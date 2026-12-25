@@ -84,6 +84,8 @@ struct GraphState {
     captured: Option<Captured>,
     disabled: bool,
     warmed_threads: HashSet<ThreadId>,
+    dev: CudaDevice,
+    main_stream: Arc<CudaStream>,
     capture_stream: Arc<CudaStream>,
     capture_blas: Arc<CudaBlas>,
     pos_dev: CudaSlice<u32>,
@@ -118,6 +120,18 @@ fn launch_on_stream(graph: &CudaGraph, stream: &CudaStream) -> std::result::Resu
 pub(super) struct CudaDecodeGraph {
     state: Mutex<GraphState>,
     replays: AtomicUsize,
+}
+
+impl Drop for GraphState {
+    fn drop(&mut self) {
+        let _ = self.main_stream.synchronize();
+        let _ = self.capture_stream.synchronize();
+        self.captured = None;
+        candle_core::quantized::fast_mmvq::release_stream_workspace(
+            &self.dev,
+            &self.capture_stream,
+        );
+    }
 }
 
 // `CudaGraph` is not internally synchronized, and every access goes through
@@ -223,6 +237,8 @@ impl CudaDecodeGraph {
                 captured: None,
                 disabled: false,
                 warmed_threads: HashSet::new(),
+                dev: dev.clone(),
+                main_stream: dev.cuda_stream(),
                 capture_stream,
                 capture_blas,
                 pos_dev,

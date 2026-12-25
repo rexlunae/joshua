@@ -97,6 +97,19 @@ fn workspace_ensure(
     Ok((ptr, guard))
 }
 
+/// Drops the cached Q8_1 scratch workspace (and any retired allocations)
+/// for `(dev.id(), stream)`. Callers must synchronize all streams that may
+/// still reference buffers from this workspace and destroy any CUDA Graphs
+/// captured against it first.
+pub fn release_stream_workspace(dev: &CudaDevice, stream: &cudarc::driver::CudaStream) {
+    if let Some(map) = WORKSPACE.get() {
+        let key = (dev.id(), stream.cu_stream() as usize);
+        if let Ok(mut guard) = map.lock() {
+            guard.remove(&key);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Launcher dispatch by weight dtype and output dtype.
 // ---------------------------------------------------------------------------
@@ -622,6 +635,48 @@ mod tests {
                 );
                 assert_eq!(ref2_t, got2_t, "w2 mismatch for {dtype:?} batch={batch}");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn release_stream_workspace_removes_only_target_stream() -> Result<()> {
+        let Ok(dev_enum) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let dev = dev_enum.as_cuda_device()?;
+        let main_stream = dev.cuda_stream();
+        let main_key = (dev.id(), main_stream.cu_stream() as usize);
+        drop(workspace_ensure(dev, 256)?);
+
+        let private_stream = main_stream
+            .context()
+            .new_stream()
+            .map_err(crate::Error::wrap)?;
+        let private_key = (dev.id(), private_stream.cu_stream() as usize);
+        let blas = CudaDevice::new_cublas_for_stream(private_stream.clone())
+            .map_err(crate::Error::wrap)?;
+        {
+            let _guard = dev.push_capture_stream(private_stream.clone(), blas);
+            drop(workspace_ensure(dev, 256)?);
+        }
+        private_stream.synchronize().map_err(crate::Error::wrap)?;
+
+        {
+            let guard = WORKSPACE.get().expect("workspace initialized").lock().unwrap();
+            assert!(guard.contains_key(&main_key), "main stream entry missing");
+            assert!(guard.contains_key(&private_key), "private stream entry missing");
+        }
+
+        release_stream_workspace(dev, &private_stream);
+
+        {
+            let guard = WORKSPACE.get().expect("workspace initialized").lock().unwrap();
+            assert!(guard.contains_key(&main_key), "main stream entry must remain");
+            assert!(
+                !guard.contains_key(&private_key),
+                "private stream entry must be removed"
+            );
         }
         Ok(())
     }
