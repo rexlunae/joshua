@@ -41,8 +41,6 @@
 //! and Strata's drafters use).  It changes only *when* drafts are tried, never
 //! which tokens are emitted.
 
-use std::collections::HashMap;
-
 use rand::Rng;
 
 use crate::error::{JoshuaError, Result};
@@ -57,6 +55,11 @@ pub const MAX_MTP_DRAFT: usize = 7;
 /// sequential pass of the whole model, and the drafts drift from the full
 /// model's picks with depth.
 pub const MAX_CACHED_DRAFT: usize = 8;
+/// Maximum verification block length (`1` current token + drafts) supported by
+/// batched CUDA MoE verification. Covers MTP (`MAX_MTP_DRAFT + 1 = 8`),
+/// cached-experts drafting (`MAX_CACHED_DRAFT + 1 = 9`), default prompt lookup
+/// (`DEFAULT_MAX_DRAFT + 1 = 9`), and custom prompt-lookup drafts up to 15.
+pub const MAX_VERIFY_TOKENS: usize = 16;
 /// Default longest n-gram the drafter tries to match.
 pub const DEFAULT_MAX_NGRAM: usize = 4;
 /// Default shortest n-gram the drafter accepts as a match.
@@ -139,21 +142,201 @@ impl SpeculativeStats {
 
 // ─── Drafter ────────────────────────────────────────────────────────────────
 
+/// Maximum total bytes across all n-gram hash tables in one [`NgramDrafter`].
+/// Keeps memory strictly bounded even on 128K+ token contexts while staying
+/// exact over typical working windows.
+const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
+const MIN_TABLE_SLOTS: usize = 256;
+
+#[derive(Clone, Copy, Default)]
+struct NgramSlot {
+    tag: u32,
+    /// 1-based exclusive end position in `tokens`; `0` means empty.
+    end: u32,
+}
+
+/// Flat open-addressed table keyed by exact n-gram slices in `tokens`.
+/// Resolves hash collisions by comparing the underlying token slice so a
+/// colliding n-gram never overwrites a distinct n-gram.
+#[derive(Clone)]
+struct FlatNgramTable {
+    slots: Vec<NgramSlot>,
+    len: usize,
+    max_slots: usize,
+}
+
+impl FlatNgramTable {
+    fn new(max_slots: usize) -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+            max_slots: max_slots.max(MIN_TABLE_SLOTS),
+        }
+    }
+
+    #[cfg(test)]
+    fn byte_len(&self) -> usize {
+        self.slots.capacity() * std::mem::size_of::<NgramSlot>()
+    }
+
+    fn clear(&mut self) {
+        self.slots.fill(NgramSlot::default());
+        self.len = 0;
+    }
+
+    fn ensure_cap(&mut self, desired_entries: usize) {
+        if !self.slots.is_empty() {
+            return;
+        }
+        let needed = desired_entries.saturating_mul(10) / 7 + 1;
+        let cap = needed
+            .next_power_of_two()
+            .clamp(MIN_TABLE_SLOTS, self.max_slots);
+        self.slots = vec![NgramSlot::default(); cap];
+    }
+
+    #[inline]
+    fn get(&self, tokens: &[u32], n: usize, h: u64, suffix: &[u32]) -> Option<usize> {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let tag = (h >> 32) as u32;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let s = self.slots[idx];
+            if s.end == 0 {
+                return None;
+            }
+            if s.tag == tag {
+                let end = s.end as usize;
+                if end >= n && end <= tokens.len() && &tokens[end - n..end] == suffix {
+                    return Some(end);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Insert or update `(suffix -> end)`. Returns `false` if inserting a new
+    /// entry would exceed `max_slots`'s 70% load bound (caller rotates).
+    #[inline]
+    fn insert_or_update(&mut self, tokens: &[u32], n: usize, h: u64, end: u32) -> bool {
+        if self.slots.is_empty() {
+            self.ensure_cap(MIN_TABLE_SLOTS / 2);
+        }
+        let suffix = &tokens[end as usize - n..end as usize];
+        let tag = (h >> 32) as u32;
+        loop {
+            let mask = self.slots.len() - 1;
+            let mut idx = (h as usize) & mask;
+            loop {
+                let s = self.slots[idx];
+                if s.end == 0 {
+                    // Check load factor before inserting a brand-new key.
+                    if (self.len + 1) * 10 > self.slots.len() * 7 {
+                        if self.slots.len() < self.max_slots {
+                            self.grow(tokens, n);
+                            break;
+                        }
+                        return false;
+                    }
+                    self.slots[idx] = NgramSlot { tag, end };
+                    self.len += 1;
+                    return true;
+                }
+                if s.tag == tag {
+                    let prev_end = s.end as usize;
+                    if prev_end >= n && &tokens[prev_end - n..prev_end] == suffix {
+                        self.slots[idx].end = end;
+                        return true;
+                    }
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+    }
+
+    fn grow(&mut self, tokens: &[u32], n: usize) {
+        let new_cap = (self.slots.len() * 2).min(self.max_slots);
+        let mask = new_cap - 1;
+        let mut next = vec![NgramSlot::default(); new_cap];
+        for s in &self.slots {
+            if s.end == 0 {
+                continue;
+            }
+            let end = s.end as usize;
+            let h = hash_ngram(&tokens[end - n..end]);
+            let mut idx = (h as usize) & mask;
+            while next[idx].end != 0 {
+                idx = (idx + 1) & mask;
+            }
+            next[idx] = *s;
+        }
+        self.slots = next;
+    }
+}
+
+/// Two-generation bounded O(1) n-gram index: `current` holds the newest keys
+/// and rotates into `previous` when its bounded slot table fills, so memory
+/// stays strictly capped while recent occurrences always win.
+#[derive(Clone)]
+struct BoundedNgramIndex {
+    current: FlatNgramTable,
+    previous: FlatNgramTable,
+}
+
+impl BoundedNgramIndex {
+    fn new(max_slots_per_gen: usize) -> Self {
+        Self {
+            current: FlatNgramTable::new(max_slots_per_gen),
+            previous: FlatNgramTable::new(max_slots_per_gen),
+        }
+    }
+
+    fn preallocate(&mut self, entries: usize) {
+        self.current.ensure_cap(entries);
+    }
+
+    #[cfg(test)]
+    fn byte_len(&self) -> usize {
+        self.current.byte_len() + self.previous.byte_len()
+    }
+
+    #[inline]
+    fn get(&self, tokens: &[u32], n: usize, h: u64, suffix: &[u32]) -> Option<usize> {
+        self.current
+            .get(tokens, n, h, suffix)
+            .or_else(|| self.previous.get(tokens, n, h, suffix))
+    }
+
+    #[inline]
+    fn insert(&mut self, tokens: &[u32], n: usize, h: u64, end: u32) {
+        if !self.current.insert_or_update(tokens, n, h, end) {
+            std::mem::swap(&mut self.previous, &mut self.current);
+            self.current.clear();
+            let ok = self.current.insert_or_update(tokens, n, h, end);
+            debug_assert!(ok, "freshly cleared table must accept insert");
+        }
+    }
+}
+
 /// Prompt-lookup drafter: proposes the continuation of the most recent
 /// earlier occurrence of the context's trailing n-gram.
 ///
-/// The context is the prompt followed by every emitted token.  An index from
-/// each n-gram (for every `n` in `min_ngram..=max_ngram`) to the position
-/// just past its latest occurrence is maintained incrementally, so drafting
-/// costs `O(max_ngram)` hash lookups per step instead of a scan of the
-/// context.  The n-gram ending at the very end of the context is indexed only
-/// once another token follows it, so a lookup never finds the suffix itself.
+/// The context is the prompt followed by every emitted token.  A bounded
+/// open-addressed index from each n-gram (for every `n` in
+/// `min_ngram..=max_ngram`) to the position just past its latest occurrence is
+/// maintained incrementally, so drafting costs `O(max_ngram)` flat table
+/// lookups per step with bounded memory instead of scanning the context.  The
+/// n-gram ending at the very end of the context is indexed only once another
+/// token follows it, so a lookup never finds the suffix itself.
 pub struct NgramDrafter {
     config: SpeculativeConfig,
     tokens: Vec<u32>,
-    /// One map per n-gram length (`index[n - min_ngram]`): n-gram hash →
-    /// end (exclusive) of its latest occurrence.
-    index: Vec<HashMap<u64, usize>>,
+    /// One bounded two-generation table per n-gram length (`index[n - min_ngram]`).
+    index: Vec<BoundedNgramIndex>,
     /// Number of end positions indexed so far (positions `1..=indexed`).
     indexed: usize,
 }
@@ -163,10 +346,14 @@ impl NgramDrafter {
     pub fn new(config: SpeculativeConfig, context: &[u32]) -> Self {
         let config = config.normalized();
         let n_maps = config.max_ngram - config.min_ngram + 1;
+        let max_slots_per_gen = floor_pow2(
+            MAX_INDEX_BYTES / (n_maps.saturating_mul(2 * std::mem::size_of::<NgramSlot>())).max(1),
+        )
+        .max(MIN_TABLE_SLOTS);
         Self {
             config,
             tokens: context.to_vec(),
-            index: vec![HashMap::new(); n_maps],
+            index: vec![BoundedNgramIndex::new(max_slots_per_gen); n_maps],
             indexed: 0,
         }
     }
@@ -203,12 +390,11 @@ impl NgramDrafter {
                 continue;
             }
             let suffix = &self.tokens[len - n..];
-            let Some(&end) = self.index[n - cfg.min_ngram].get(&hash_ngram(suffix)) else {
+            let h = hash_ngram(suffix);
+            let Some(end) = self.index[n - cfg.min_ngram].get(&self.tokens, n, h, suffix) else {
                 continue;
             };
-            // Guard against hash collisions: the stored occurrence must
-            // really be this n-gram.
-            if end < n || end >= len || self.tokens[end - n..end] != *suffix {
+            if end < n || end >= len {
                 continue;
             }
             // Continue from the match.  When the continuation runs into the
@@ -228,34 +414,56 @@ impl NgramDrafter {
     /// Index every n-gram ending before the last context position.
     fn index_pending(&mut self) {
         let len = self.tokens.len();
+        if self.indexed == 0 && len > 1 {
+            let pending = len - 1;
+            for table in &mut self.index {
+                table.preallocate(pending);
+            }
+        }
         // End positions `1..len` are safe to index; `len` itself (the
         // suffix being looked up) is not.
         while self.indexed + 1 < len {
             let end = self.indexed + 1;
-            for n in self.config.min_ngram..=self.config.max_ngram {
-                if n > end {
-                    break;
+            if let Ok(end_u32) = u32::try_from(end) {
+                for n in self.config.min_ngram..=self.config.max_ngram {
+                    if n > end {
+                        break;
+                    }
+                    let h = hash_ngram(&self.tokens[end - n..end]);
+                    // Later occurrences overwrite earlier ones: the most recent
+                    // match is the best predictor of what comes next.
+                    self.index[n - self.config.min_ngram].insert(&self.tokens, n, h, end_u32);
                 }
-                let h = hash_ngram(&self.tokens[end - n..end]);
-                // Later occurrences overwrite earlier ones: the most recent
-                // match is the best predictor of what comes next.
-                self.index[n - self.config.min_ngram].insert(h, end);
             }
             self.indexed = end;
         }
     }
+
+    #[cfg(test)]
+    fn index_bytes(&self) -> usize {
+        self.index.iter().map(BoundedNgramIndex::byte_len).sum()
+    }
 }
 
-/// FNV-1a over the token ids.
-fn hash_ngram(tokens: &[u32]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &t in tokens {
-        for b in t.to_le_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
+fn floor_pow2(x: usize) -> usize {
+    if x == 0 {
+        0
+    } else {
+        1usize << (usize::BITS - 1 - x.leading_zeros())
     }
-    h
+}
+
+/// Fast word-at-a-time hash over token ids with SplitMix64 avalanche.
+#[inline]
+fn hash_ngram(tokens: &[u32]) -> u64 {
+    let mut h: u64 = (tokens.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for &t in tokens {
+        h ^= (t as u64).wrapping_add(0x517C_C1B7_2722_0A95);
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 27;
+    }
+    h = (h ^ (h >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^ (h >> 31)
 }
 
 // ─── Verification ───────────────────────────────────────────────────────────
@@ -1229,5 +1437,111 @@ mod tests {
             .collect();
         assert_eq!(a, b.into_iter().rev().collect::<Vec<_>>());
         assert!(a.iter().all(|&t| (t as usize) < p.len()));
+    }
+
+    /// Reference O(N) linear-scan prompt-lookup oracle for exact parity checks.
+    fn linear_scan_draft(
+        tokens: &[u32],
+        min_ngram: usize,
+        max_ngram: usize,
+        max_tokens: usize,
+    ) -> Vec<u32> {
+        if max_tokens == 0 {
+            return Vec::new();
+        }
+        let len = tokens.len();
+        for n in (min_ngram..=max_ngram).rev() {
+            if n > len {
+                continue;
+            }
+            let suffix = &tokens[len - n..];
+            // Search backwards for the most recent earlier occurrence ending strictly before `len`.
+            for end in (n..len).rev() {
+                if &tokens[end - n..end] == suffix {
+                    let mut out = Vec::with_capacity(max_tokens);
+                    for j in 0..max_tokens {
+                        let i = end + j;
+                        let t = if i < len { tokens[i] } else { out[i - len] };
+                        out.push(t);
+                    }
+                    return out;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    #[test]
+    fn indexed_drafter_matches_linear_scan_oracle() {
+        let mut rng = StdRng::seed_from_u64(0x5EED_1234);
+        for (min_n, max_n, vocab) in [(1, 4, 8u32), (2, 4, 16), (2, 6, 6)] {
+            let prompt: Vec<u32> = (0..128).map(|_| rng.gen_range(0..vocab)).collect();
+            let mut drafter = NgramDrafter::new(cfg(max_n, min_n), &prompt);
+            let mut ctx = prompt;
+            let mut buf = Vec::new();
+            for step in 0..400 {
+                let max_toks = (step % 9) + 1;
+                drafter.draft_into(max_toks, &mut buf);
+                let want = linear_scan_draft(&ctx, min_n, max_n, max_toks);
+                assert_eq!(
+                    buf, want,
+                    "mismatch at step {step} (min={min_n}, max={max_n}, vocab={vocab})"
+                );
+                // Mix random tokens with copied spans to exercise both hits & misses.
+                let next = if step % 5 == 0 && ctx.len() > 20 {
+                    ctx[ctx.len() - 17]
+                } else {
+                    rng.gen_range(0..vocab)
+                };
+                drafter.push(next);
+                ctx.push(next);
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_drafter_bounded_memory_and_collision_safety() {
+        // 1. Small table forced to collide and rotate across generations.
+        let mut table = BoundedNgramIndex::new(MIN_TABLE_SLOTS);
+        let tokens: Vec<u32> = (0..2000u32).collect();
+        for end in 2..tokens.len() {
+            // Deliberately force identical hash values on groups of 4 n-grams
+            // to exercise linear probing + exact slice verification.
+            let h = ((end / 4) as u64).wrapping_mul(0x1_0000_0001);
+            table.insert(&tokens, 2, h, end as u32);
+        }
+        // Recent entries must be found exactly without being corrupted by collisions.
+        for end in (tokens.len() - 64)..tokens.len() {
+            let h = ((end / 4) as u64).wrapping_mul(0x1_0000_0001);
+            assert_eq!(
+                table.get(&tokens, 2, h, &tokens[end - 2..end]),
+                Some(end),
+                "recent key at end={end} must survive collisions"
+            );
+        }
+        assert!(
+            table.byte_len() <= MIN_TABLE_SLOTS * 2 * std::mem::size_of::<NgramSlot>(),
+            "bounded table exceeded max slot budget"
+        );
+
+        // 2. Large 100K-token context stays strictly within MAX_INDEX_BYTES and
+        //    still drafts recent continuations in O(1).
+        let mut big_ctx: Vec<u32> = (0..100_000u32).collect();
+        big_ctx.extend_from_slice(&[99_900, 99_901, 99_902, 99_903]);
+        let mut drafter = NgramDrafter::new(SpeculativeConfig::default(), &big_ctx);
+        let proposal = drafter.draft(DEFAULT_MAX_DRAFT);
+        assert_eq!(
+            proposal,
+            vec![99_904, 99_905, 99_906, 99_907, 99_908, 99_909, 99_910, 99_911]
+        );
+        assert!(
+            drafter.index_bytes() <= MAX_INDEX_BYTES,
+            "index_bytes {} exceeded MAX_INDEX_BYTES {MAX_INDEX_BYTES}",
+            drafter.index_bytes()
+        );
+        // Verify prompt-lookup default block fits batched CUDA verify window.
+        assert!(DEFAULT_MAX_DRAFT + 1 <= MAX_VERIFY_TOKENS);
+        assert!(MAX_MTP_DRAFT + 1 <= MAX_VERIFY_TOKENS);
+        assert!(MAX_CACHED_DRAFT + 1 <= MAX_VERIFY_TOKENS);
     }
 }

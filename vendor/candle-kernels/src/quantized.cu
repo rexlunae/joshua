@@ -1012,8 +1012,12 @@ extern "C" __global__ void routed_silu_mul_f32(
     }
 }
 
-extern "C" __global__ void routed_weighted_sum_f32(
-    const float *down, const float *weights, float *out, size_t hidden, size_t n_hits) {
+static __device__ __forceinline__ void routed_weighted_sum_f32_impl(
+    const float * __restrict__ down,
+    const float * __restrict__ weights,
+    float * __restrict__ out,
+    const size_t hidden,
+    const size_t n_hits) {
     for (size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x; c < hidden;
          c += (size_t)blockDim.x * gridDim.x) {
         float acc = 0.0f;
@@ -1022,6 +1026,83 @@ extern "C" __global__ void routed_weighted_sum_f32(
         }
         out[c] = acc;
     }
+}
+
+extern "C" __global__ void routed_weighted_sum_f32(
+    const float *down, const float *weights, float *out, size_t hidden, size_t n_hits) {
+    routed_weighted_sum_f32_impl(down, weights, out, hidden, n_hits);
+}
+
+extern "C" __global__ void routed_weighted_sum_f32_pred(
+    const float * __restrict__ down,
+    const float * __restrict__ weights,
+    const uint32_t * __restrict__ miss_flag,
+    float * __restrict__ out,
+    const size_t hidden,
+    const size_t n_hits) {
+    if (*miss_flag != 0) {
+        return;
+    }
+    routed_weighted_sum_f32_impl(down, weights, out, hidden, n_hits);
+}
+
+extern "C" __global__ void routed_batch_weighted_sum_f32(
+    const float * __restrict__ down,
+    const uint32_t * __restrict__ out_indices,
+    const float * __restrict__ weights,
+    float * __restrict__ out,
+    const size_t hidden,
+    const size_t n_tokens,
+    const size_t k) {
+    const size_t t = blockIdx.y;
+    const size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n_tokens || c >= hidden) {
+        return;
+    }
+    float acc = 0.0f;
+    const size_t base = t * k;
+    for (size_t j = 0; j < k; ++j) {
+        const size_t row = (size_t)out_indices[base + j];
+        acc = __fadd_rn(acc, __fmul_rn(down[row * hidden + c], weights[base + j]));
+    }
+    out[t * hidden + c] = acc;
+}
+
+// GPU-side slot lookup for all-hit MoE layers: resolves `(layer, expert_id)`
+// via the per-layer device pointer table `(gate, up, down)` into flat pointer
+// arrays and sets `*miss_flag = 1` if any expert is out of range or absent.
+extern "C" __global__ void routed_table_lookup(
+    const uint64_t * __restrict__ layer_table,
+    const uint32_t * __restrict__ topk_idx,
+    uint64_t * __restrict__ gu_ptrs,
+    uint64_t * __restrict__ down_ptrs,
+    uint32_t * __restrict__ miss_flag,
+    const uint32_t n_experts,
+    const uint32_t k) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) {
+        return;
+    }
+    uint32_t miss = 0;
+    for (uint32_t s = 0; s < k; ++s) {
+        const uint32_t eid = topk_idx[s];
+        if (eid >= n_experts) {
+            miss = 1;
+            gu_ptrs[2 * s] = 0;
+            gu_ptrs[2 * s + 1] = 0;
+            down_ptrs[s] = 0;
+            continue;
+        }
+        const uint64_t g = layer_table[(size_t)eid * 3 + 0];
+        const uint64_t u = layer_table[(size_t)eid * 3 + 1];
+        const uint64_t d = layer_table[(size_t)eid * 3 + 2];
+        if (g == 0 || u == 0 || d == 0) {
+            miss = 1;
+        }
+        gu_ptrs[2 * s] = g;
+        gu_ptrs[2 * s + 1] = u;
+        down_ptrs[s] = d;
+    }
+    *miss_flag = miss;
 }
 #endif
 
@@ -3025,10 +3106,20 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
 // 4-warp block), zero __syncthreads(), reusing each L1-cached Q8_1 block across
 // 4 weight rows in registers for ~2x lower CTA count and 2x higher throughput.
 constexpr int ROUTED_Q8_1_ROWS_PER_WARP = 4;
+constexpr int ROUTED_BATCH_MAX_TOKENS = 4;
+constexpr int ROUTED_BATCH_ROWS_PER_WARP = 2;
+
+struct routed_batch_task {
+    const void * weight;
+    uint32_t in_idx[ROUTED_BATCH_MAX_TOKENS];
+    uint32_t out_idx[ROUTED_BATCH_MAX_TOKENS];
+    uint32_t count;
+    uint32_t _pad;
+};
 
 template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda, int ROWS_PER_WARP>
-static __device__ void routed_q_q8_1(
-    routed_weights pairs,
+static __device__ __forceinline__ void routed_q_q8_1_ptr(
+    const void * __restrict__ wp,
     const void * __restrict__ vy,
     float * __restrict__ out,
     const size_t rows,
@@ -3046,7 +3137,7 @@ static __device__ void routed_q_q8_1(
         return;
     }
 
-    const auto * w0 = static_cast<const block_q_t *>(pairs.weights[blockIdx.y]) + row0 * blocks;
+    const auto * w0 = static_cast<const block_q_t *>(wp) + row0 * blocks;
     const int kqs = vdr * (lane_id % lanes_per_block);
     float acc[ROWS_PER_WARP];
     #pragma unroll
@@ -3083,9 +3174,180 @@ static __device__ void routed_q_q8_1(
     }
 }
 
+static __device__ __forceinline__ const void * select_routed_weight(
+    const routed_weights & pairs,
+    unsigned idx) {
+    switch (idx) {
+        case 0:  return pairs.weights[0];
+        case 1:  return pairs.weights[1];
+        case 2:  return pairs.weights[2];
+        case 3:  return pairs.weights[3];
+        case 4:  return pairs.weights[4];
+        case 5:  return pairs.weights[5];
+        case 6:  return pairs.weights[6];
+        case 7:  return pairs.weights[7];
+        case 8:  return pairs.weights[8];
+        case 9:  return pairs.weights[9];
+        case 10: return pairs.weights[10];
+        case 11: return pairs.weights[11];
+        case 12: return pairs.weights[12];
+        case 13: return pairs.weights[13];
+        case 14: return pairs.weights[14];
+        case 15: return pairs.weights[15];
+        default: return nullptr;
+    }
+}
+
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda, int ROWS_PER_WARP>
+static __device__ void routed_q_q8_1(
+    routed_weights pairs,
+    const void * __restrict__ vy,
+    float * __restrict__ out,
+    const size_t rows,
+    const size_t blocks,
+    const size_t x_stride_blocks) {
+    const void * wp = select_routed_weight(pairs, blockIdx.y);
+    if (wp == nullptr) {
+        return;
+    }
+    routed_q_q8_1_ptr<qk, qi, block_q_t, vdr, vec_dot_q_cuda, ROWS_PER_WARP>(
+        wp, vy, out, rows, blocks, x_stride_blocks);
+}
+
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda, int ROWS_PER_WARP>
+static __device__ void routed_q_q8_1_indirect(
+    const uint64_t * __restrict__ ptrs,
+    const uint32_t * __restrict__ miss_flag,
+    const void * __restrict__ vy,
+    float * __restrict__ out,
+    const size_t rows,
+    const size_t blocks,
+    const size_t x_stride_blocks) {
+    if (*miss_flag != 0) {
+        return;
+    }
+    const uint64_t raw = ptrs[blockIdx.y];
+    if (raw == 0) {
+        return;
+    }
+    routed_q_q8_1_ptr<qk, qi, block_q_t, vdr, vec_dot_q_cuda, ROWS_PER_WARP>(
+        reinterpret_cast<const void *>(raw), vy, out, rows, blocks, x_stride_blocks);
+}
+
+template <int B, int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda, int ROWS_PER_WARP>
+static __device__ __forceinline__ void routed_q_q8_1_batch_n(
+    const routed_batch_task & task,
+    const block_q8_1 * __restrict__ y_base,
+    float * __restrict__ out,
+    const size_t rows,
+    const size_t blocks,
+    const size_t x_stride_blocks,
+    const size_t row0,
+    const int lane_id) {
+    constexpr int lanes_per_block = qi / vdr;
+    constexpr int blocks_per_iter = WARP_SIZE / lanes_per_block;
+
+    const auto * w0 = static_cast<const block_q_t *>(task.weight) + row0 * blocks;
+    const int kqs = vdr * (lane_id % lanes_per_block);
+
+    const block_q8_1 * ys[B];
+    #pragma unroll
+    for (int j = 0; j < B; ++j) {
+        ys[j] = y_base + (size_t)task.in_idx[j] * x_stride_blocks;
+    }
+
+    float acc[B][ROWS_PER_WARP];
+    #pragma unroll
+    for (int j = 0; j < B; ++j) {
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            acc[j][r] = 0.0f;
+        }
+    }
+
+    if (row0 + ROWS_PER_WARP <= rows) {
+        for (size_t kbx = lane_id / lanes_per_block; kbx < blocks; kbx += blocks_per_iter) {
+            const size_t kby = kbx * (qk / QK8_1);
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                const block_q_t * wb = &w0[r * blocks + kbx];
+                #pragma unroll
+                for (int j = 0; j < B; ++j) {
+                    acc[j][r] += vec_dot_q_cuda(wb, &ys[j][kby], kqs);
+                }
+            }
+        }
+    } else {
+        for (size_t kbx = lane_id / lanes_per_block; kbx < blocks; kbx += blocks_per_iter) {
+            const size_t kby = kbx * (qk / QK8_1);
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                if (row0 + r < rows) {
+                    const block_q_t * wb = &w0[r * blocks + kbx];
+                    #pragma unroll
+                    for (int j = 0; j < B; ++j) {
+                        acc[j][r] += vec_dot_q_cuda(wb, &ys[j][kby], kqs);
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < B; ++j) {
+        const size_t out_base = (size_t)task.out_idx[j] * rows + row0;
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            acc[j][r] = warp_reduce_sum(acc[j][r]);
+            if (lane_id == 0 && row0 + r < rows) {
+                out[out_base + r] = acc[j][r];
+            }
+        }
+    }
+}
+
+template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda, int ROWS_PER_WARP>
+static __device__ void routed_q_q8_1_batch(
+    const routed_batch_task * __restrict__ tasks,
+    const void * __restrict__ vy,
+    float * __restrict__ out,
+    const size_t rows,
+    const size_t blocks,
+    const size_t x_stride_blocks) {
+    const int warp_id = threadIdx.x / WARP_SIZE;
+    const int lane_id = threadIdx.x % WARP_SIZE;
+    const int warps_per_block = blockDim.x / WARP_SIZE;
+    const size_t row0 = (size_t(blockIdx.x) * warps_per_block + warp_id) * ROWS_PER_WARP;
+    if (row0 >= rows) {
+        return;
+    }
+    const routed_batch_task task = tasks[blockIdx.y];
+    const block_q8_1 * y_base = static_cast<const block_q8_1 *>(vy);
+    switch (task.count) {
+        case 1:
+            routed_q_q8_1_batch_n<1, qk, qi, block_q_t, vdr, vec_dot_q_cuda, ROWS_PER_WARP>(
+                task, y_base, out, rows, blocks, x_stride_blocks, row0, lane_id);
+            break;
+        case 2:
+            routed_q_q8_1_batch_n<2, qk, qi, block_q_t, vdr, vec_dot_q_cuda, ROWS_PER_WARP>(
+                task, y_base, out, rows, blocks, x_stride_blocks, row0, lane_id);
+            break;
+        case 3:
+            routed_q_q8_1_batch_n<3, qk, qi, block_q_t, vdr, vec_dot_q_cuda, ROWS_PER_WARP>(
+                task, y_base, out, rows, blocks, x_stride_blocks, row0, lane_id);
+            break;
+        case 4:
+            routed_q_q8_1_batch_n<4, qk, qi, block_q_t, vdr, vec_dot_q_cuda, ROWS_PER_WARP>(
+                task, y_base, out, rows, blocks, x_stride_blocks, row0, lane_id);
+            break;
+        default:
+            break;
+    }
+}
+
 // Fused routed SwiGLU + Q8_1 activation quantization: 1 warp per 32-element
 // block, eliminating the intermediate `acts` global buffer and extra launch.
-extern "C" __global__ void routed_silu_mul_q8_1(
+static __device__ __forceinline__ void routed_silu_mul_q8_1_impl(
     const float * __restrict__ pairs,
     void * __restrict__ vy,
     const size_t rows,
@@ -3115,6 +3377,26 @@ extern "C" __global__ void routed_silu_mul_q8_1(
         reinterpret_cast<half&>(y[ib].ds.x) = d;
         reinterpret_cast<half&>(y[ib].ds.y) = sum;
     }
+}
+
+extern "C" __global__ void routed_silu_mul_q8_1(
+    const float * __restrict__ pairs,
+    void * __restrict__ vy,
+    const size_t rows,
+    const size_t n_hits) {
+    routed_silu_mul_q8_1_impl(pairs, vy, rows, n_hits);
+}
+
+extern "C" __global__ void routed_silu_mul_q8_1_pred(
+    const float * __restrict__ pairs,
+    const uint32_t * __restrict__ miss_flag,
+    void * __restrict__ vy,
+    const size_t rows,
+    const size_t n_hits) {
+    if (*miss_flag != 0) {
+        return;
+    }
+    routed_silu_mul_q8_1_impl(pairs, vy, rows, n_hits);
 }
 
 extern "C" __global__ void routed_q4k_q8_1(
@@ -3157,6 +3439,96 @@ extern "C" __global__ void routed_q8_0_q8_1(
     const size_t rows, const size_t blocks, const size_t x_stride_blocks) {
     routed_q_q8_1<QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1, ROUTED_Q8_1_ROWS_PER_WARP>(
         pairs, vy, out, rows, blocks, x_stride_blocks);
+}
+
+extern "C" __global__ void routed_q4k_q8_1_indirect(
+    const uint64_t * __restrict__ ptrs, const uint32_t * __restrict__ miss_flag,
+    const void * __restrict__ vy, float * __restrict__ out,
+    const size_t rows, const size_t blocks, const size_t x_stride_blocks) {
+    routed_q_q8_1_indirect<QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ, vec_dot_q4_K_q8_1, ROUTED_Q8_1_ROWS_PER_WARP>(
+        ptrs, miss_flag, vy, out, rows, blocks, x_stride_blocks);
+}
+
+extern "C" __global__ void routed_q5k_q8_1_indirect(
+    const uint64_t * __restrict__ ptrs, const uint32_t * __restrict__ miss_flag,
+    const void * __restrict__ vy, float * __restrict__ out,
+    const size_t rows, const size_t blocks, const size_t x_stride_blocks) {
+    routed_q_q8_1_indirect<QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ, vec_dot_q5_K_q8_1, ROUTED_Q8_1_ROWS_PER_WARP>(
+        ptrs, miss_flag, vy, out, rows, blocks, x_stride_blocks);
+}
+
+extern "C" __global__ void routed_q6k_q8_1_indirect(
+    const uint64_t * __restrict__ ptrs, const uint32_t * __restrict__ miss_flag,
+    const void * __restrict__ vy, float * __restrict__ out,
+    const size_t rows, const size_t blocks, const size_t x_stride_blocks) {
+    routed_q_q8_1_indirect<QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ, vec_dot_q6_K_q8_1, ROUTED_Q8_1_ROWS_PER_WARP>(
+        ptrs, miss_flag, vy, out, rows, blocks, x_stride_blocks);
+}
+
+extern "C" __global__ void routed_q2k_q8_1_indirect(
+    const uint64_t * __restrict__ ptrs, const uint32_t * __restrict__ miss_flag,
+    const void * __restrict__ vy, float * __restrict__ out,
+    const size_t rows, const size_t blocks, const size_t x_stride_blocks) {
+    routed_q_q8_1_indirect<QK_K, QI2_K, block_q2_K, VDR_Q2_K_Q8_1_MMVQ, vec_dot_q2_K_q8_1, ROUTED_Q8_1_ROWS_PER_WARP>(
+        ptrs, miss_flag, vy, out, rows, blocks, x_stride_blocks);
+}
+
+extern "C" __global__ void routed_q3k_q8_1_indirect(
+    const uint64_t * __restrict__ ptrs, const uint32_t * __restrict__ miss_flag,
+    const void * __restrict__ vy, float * __restrict__ out,
+    const size_t rows, const size_t blocks, const size_t x_stride_blocks) {
+    routed_q_q8_1_indirect<QK_K, QI3_K, block_q3_K, VDR_Q3_K_Q8_1_MMVQ, vec_dot_q3_K_q8_1, ROUTED_Q8_1_ROWS_PER_WARP>(
+        ptrs, miss_flag, vy, out, rows, blocks, x_stride_blocks);
+}
+
+extern "C" __global__ void routed_q8_0_q8_1_indirect(
+    const uint64_t * __restrict__ ptrs, const uint32_t * __restrict__ miss_flag,
+    const void * __restrict__ vy, float * __restrict__ out,
+    const size_t rows, const size_t blocks, const size_t x_stride_blocks) {
+    routed_q_q8_1_indirect<QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1, ROUTED_Q8_1_ROWS_PER_WARP>(
+        ptrs, miss_flag, vy, out, rows, blocks, x_stride_blocks);
+}
+
+extern "C" __global__ void routed_q4k_q8_1_batch(
+    const routed_batch_task * __restrict__ tasks, const void * __restrict__ vy, float * __restrict__ out,
+    const size_t rows, const size_t blocks, const size_t x_stride_blocks) {
+    routed_q_q8_1_batch<QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ, vec_dot_q4_K_q8_1, ROUTED_BATCH_ROWS_PER_WARP>(
+        tasks, vy, out, rows, blocks, x_stride_blocks);
+}
+
+extern "C" __global__ void routed_q5k_q8_1_batch(
+    const routed_batch_task * __restrict__ tasks, const void * __restrict__ vy, float * __restrict__ out,
+    const size_t rows, const size_t blocks, const size_t x_stride_blocks) {
+    routed_q_q8_1_batch<QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ, vec_dot_q5_K_q8_1, ROUTED_BATCH_ROWS_PER_WARP>(
+        tasks, vy, out, rows, blocks, x_stride_blocks);
+}
+
+extern "C" __global__ void routed_q6k_q8_1_batch(
+    const routed_batch_task * __restrict__ tasks, const void * __restrict__ vy, float * __restrict__ out,
+    const size_t rows, const size_t blocks, const size_t x_stride_blocks) {
+    routed_q_q8_1_batch<QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ, vec_dot_q6_K_q8_1, ROUTED_BATCH_ROWS_PER_WARP>(
+        tasks, vy, out, rows, blocks, x_stride_blocks);
+}
+
+extern "C" __global__ void routed_q2k_q8_1_batch(
+    const routed_batch_task * __restrict__ tasks, const void * __restrict__ vy, float * __restrict__ out,
+    const size_t rows, const size_t blocks, const size_t x_stride_blocks) {
+    routed_q_q8_1_batch<QK_K, QI2_K, block_q2_K, VDR_Q2_K_Q8_1_MMVQ, vec_dot_q2_K_q8_1, ROUTED_BATCH_ROWS_PER_WARP>(
+        tasks, vy, out, rows, blocks, x_stride_blocks);
+}
+
+extern "C" __global__ void routed_q3k_q8_1_batch(
+    const routed_batch_task * __restrict__ tasks, const void * __restrict__ vy, float * __restrict__ out,
+    const size_t rows, const size_t blocks, const size_t x_stride_blocks) {
+    routed_q_q8_1_batch<QK_K, QI3_K, block_q3_K, VDR_Q3_K_Q8_1_MMVQ, vec_dot_q3_K_q8_1, ROUTED_BATCH_ROWS_PER_WARP>(
+        tasks, vy, out, rows, blocks, x_stride_blocks);
+}
+
+extern "C" __global__ void routed_q8_0_q8_1_batch(
+    const routed_batch_task * __restrict__ tasks, const void * __restrict__ vy, float * __restrict__ out,
+    const size_t rows, const size_t blocks, const size_t x_stride_blocks) {
+    routed_q_q8_1_batch<QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1, ROUTED_BATCH_ROWS_PER_WARP>(
+        tasks, vy, out, rows, blocks, x_stride_blocks);
 }
 #endif
 

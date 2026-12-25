@@ -3,21 +3,24 @@ use super::{
 };
 use crate::residency::{
     CompositeResidency, CpuResidency, DeviceCacheReport, DeviceExpertSlot, DeviceResidency,
-    ExpertResidency, ExpertUploader,
+    ExpertResidency, ExpertUploader, SlotChange,
 };
 use crate::simd::{simd_level, SimdLevel};
 use candle_core::cuda_backend::cudarc::driver::{
-    CudaSlice, CudaView, CudaViewMut, DeviceRepr, LaunchConfig, PushKernelArg,
+    CudaEvent, CudaSlice, CudaStream, CudaView, CudaViewMut, DeviceRepr, LaunchConfig,
+    PushKernelArg,
 };
-use candle_core::cuda_backend::{kernels, WrapErr};
+use candle_core::cuda_backend::{kernels, CudaStorageSlice, WrapErr};
 use candle_core::op::BackpropOp;
 use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
 use candle_core::{CudaDevice, CudaStorage, DType, Device, Layout, Result, Storage, Tensor};
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-fn view<'a>(storage: &'a Storage, layout: &Layout) -> Result<CudaView<'a, f32>> {
+pub(super) fn view<'a>(storage: &'a Storage, layout: &Layout) -> Result<CudaView<'a, f32>> {
     let Storage::Cuda(s) = storage else {
         candle_core::bail!("expected CUDA f32 storage");
     };
@@ -345,12 +348,15 @@ pub(super) fn delta_rule_inplace(
     ))
 }
 
-// Full slots run SwiGLU (`routed_silu_mul_f32`) and all-hit reduction on-device;
+// Full slots run SwiGLU (`routed_silu_mul_q8_1`) and all-hit reduction on-device;
 // gate/up-only slots run SwiGLU on the host alongside the host down projection.
 struct GateUp {
     gate_up_dtype: GgmlDType,
     weights: [QStorage; 2],
     down: Option<(GgmlDType, QStorage)>,
+    /// Cached device addresses `[gate, up, down_or_0]`, valid for the lifetime
+    /// of this slot (captured after `load_quantized_transfer` synchronizes).
+    ptrs: [u64; 3],
     bytes: u64,
 }
 
@@ -358,6 +364,14 @@ const Q8_1_WORDS_PER_BLOCK: usize = 9; // sizeof(block_q8_1) == 36
 const ROUTED_Q8_1_ROWS_PER_WARP: usize = 4;
 const ROUTED_Q8_1_WARPS_PER_BLOCK: usize = 4;
 const ROUTED_Q8_1_ROWS_PER_BLOCK: usize = ROUTED_Q8_1_ROWS_PER_WARP * ROUTED_Q8_1_WARPS_PER_BLOCK;
+const ROUTED_BATCH_MAX_TOKENS: usize = 4;
+const ROUTED_BATCH_ROWS_PER_WARP: usize = 2;
+const ROUTED_BATCH_WARPS_PER_BLOCK: usize = 4;
+const ROUTED_BATCH_ROWS_PER_BLOCK: usize =
+    ROUTED_BATCH_ROWS_PER_WARP * ROUTED_BATCH_WARPS_PER_BLOCK;
+const MAX_VERIFY_TOKENS: usize = crate::speculative::MAX_VERIFY_TOKENS;
+const MAX_VERIFY_ROUTES: usize = MAX_VERIFY_TOKENS * MAX_CACHED_ROUTES;
+const MAX_IN_FLIGHT_SLOT_DROPS: usize = 4;
 
 fn routed_q8_1_kernel(dt: GgmlDType) -> Option<&'static str> {
     match dt {
@@ -369,6 +383,62 @@ fn routed_q8_1_kernel(dt: GgmlDType) -> Option<&'static str> {
         GgmlDType::Q8_0 => Some("routed_q8_0_q8_1"),
         _ => None,
     }
+}
+
+pub(super) fn routed_q8_1_indirect_kernel(dt: GgmlDType) -> Option<&'static str> {
+    match dt {
+        GgmlDType::Q4K => Some("routed_q4k_q8_1_indirect"),
+        GgmlDType::Q5K => Some("routed_q5k_q8_1_indirect"),
+        GgmlDType::Q6K => Some("routed_q6k_q8_1_indirect"),
+        GgmlDType::Q2K => Some("routed_q2k_q8_1_indirect"),
+        GgmlDType::Q3K => Some("routed_q3k_q8_1_indirect"),
+        GgmlDType::Q8_0 => Some("routed_q8_0_q8_1_indirect"),
+        _ => None,
+    }
+}
+
+fn routed_q8_1_batch_kernel(dt: GgmlDType) -> Option<&'static str> {
+    match dt {
+        GgmlDType::Q4K => Some("routed_q4k_q8_1_batch"),
+        GgmlDType::Q5K => Some("routed_q5k_q8_1_batch"),
+        GgmlDType::Q6K => Some("routed_q6k_q8_1_batch"),
+        GgmlDType::Q2K => Some("routed_q2k_q8_1_batch"),
+        GgmlDType::Q3K => Some("routed_q3k_q8_1_batch"),
+        GgmlDType::Q8_0 => Some("routed_q8_0_q8_1_batch"),
+        _ => None,
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RoutedBatchTask {
+    weight: u64,
+    in_idx: [u32; ROUTED_BATCH_MAX_TOKENS],
+    out_idx: [u32; ROUTED_BATCH_MAX_TOKENS],
+    count: u32,
+    _pad: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<RoutedBatchTask>() == 48);
+
+fn tasks_as_bytes(tasks: &[RoutedBatchTask]) -> &[u8] {
+    // SAFETY: `RoutedBatchTask` is `#[repr(C)]` with all-initialized fields (no padding bytes).
+    unsafe {
+        std::slice::from_raw_parts(
+            tasks.as_ptr() as *const u8,
+            std::mem::size_of_val(tasks),
+        )
+    }
+}
+
+pub(super) fn view_u32<'a>(storage: &'a Storage, layout: &Layout) -> Result<CudaView<'a, u32>> {
+    let Storage::Cuda(s) = storage else {
+        candle_core::bail!("expected CUDA u32 storage");
+    };
+    let CudaStorageSlice::U32(slice) = &s.slice else {
+        candle_core::bail!("expected CUDA u32 slice");
+    };
+    Ok(slice.slice(layout.start_offset()..))
 }
 
 fn matrix_padded_bytes(elements: usize, dt: GgmlDType) -> Option<u64> {
@@ -427,12 +497,209 @@ fn full_slots_default(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_none_or(|v| v != "0")
 }
 
+/// Reusable fixed-address device scratch for GPU-side slot lookup + indirect
+/// MoE dispatch. Shared by eager `GateUpCache::decode_row` and captured
+/// `HybridCudaGraph` layer segments.
+pub(super) struct GpuSlotScratch {
+    gu_ptrs: CudaSlice<u64>,
+    down_ptrs: CudaSlice<u64>,
+    pub(super) miss_flag: CudaSlice<u32>,
+    q8_x: CudaSlice<u32>,
+    pairs: CudaSlice<f32>,
+    q8_acts: CudaSlice<u32>,
+    down: CudaSlice<f32>,
+    pub(super) out_tensor: Tensor,
+}
+
+impl GpuSlotScratch {
+    pub(super) fn new(dev: &CudaDevice, rows: usize, hidden: usize, max_k: usize) -> Result<Self> {
+        let max_k = max_k.clamp(1, MAX_CACHED_ROUTES);
+        let q8_x_words = (hidden / 32) * Q8_1_WORDS_PER_BLOCK;
+        let q8_acts_words = (max_k * (rows / 32) * Q8_1_WORDS_PER_BLOCK).max(1);
+        let out_slice = dev.alloc_zeros::<f32>(hidden)?;
+        let out_tensor = Tensor::from_storage(
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(out_slice, dev.clone())),
+            candle_core::Shape::from((1, hidden)),
+            BackpropOp::none(),
+            false,
+        );
+        Ok(Self {
+            gu_ptrs: dev.alloc_zeros::<u64>(2 * max_k)?,
+            down_ptrs: dev.alloc_zeros::<u64>(max_k)?,
+            miss_flag: dev.alloc_zeros::<u32>(1)?,
+            q8_x: unsafe { dev.alloc::<u32>(q8_x_words)? },
+            pairs: unsafe { dev.alloc::<f32>(2 * max_k * rows)? },
+            q8_acts: unsafe { dev.alloc::<u32>(q8_acts_words)? },
+            down: unsafe { dev.alloc::<f32>(max_k * hidden)? },
+            out_tensor,
+        })
+    }
+}
+
+struct SlotTableHost {
+    dev_table: CudaSlice<u64>,
+    last_gen: Vec<u64>,
+    pending_updates: Vec<(u32, u32, [u64; 3])>,
+    deferred_drop: Vec<Arc<GateUp>>,
+    in_flight_drops: Vec<(CudaEvent, Vec<Arc<GateUp>>)>,
+}
+
+/// GPU-side `(layer, expert_id) -> [gate_ptr, up_ptr, down_ptr]` pointer table.
+///
+/// Updated asynchronously on the active compute stream before dispatch so
+/// captured CUDA graphs see live slot additions/evictions without re-capture.
+/// Removed slots are held behind a CUDA event recorded AFTER their device table
+/// entry is zeroed, preventing any GPU use-after-free under background eviction.
+struct DeviceSlotTable {
+    dev: CudaDevice,
+    n_layers: usize,
+    max_experts: usize,
+    dirty: AtomicBool,
+    host: Mutex<SlotTableHost>,
+}
+
+impl Drop for DeviceSlotTable {
+    fn drop(&mut self) {
+        let _ = self.dev.cuda_stream().synchronize();
+        if let Ok(mut h) = self.host.lock() {
+            h.deferred_drop.clear();
+            h.in_flight_drops.clear();
+        }
+    }
+}
+
+impl DeviceSlotTable {
+    fn new(dev: &CudaDevice, n_layers: usize, max_experts: usize) -> Option<Self> {
+        let entries = n_layers.checked_mul(max_experts)?;
+        if entries == 0 {
+            return None;
+        }
+        let words = entries.checked_mul(3)?;
+        let dev_table = dev.alloc_zeros::<u64>(words).ok()?;
+        Some(Self {
+            dev: dev.clone(),
+            n_layers,
+            max_experts,
+            dirty: AtomicBool::new(false),
+            host: Mutex::new(SlotTableHost {
+                dev_table,
+                last_gen: vec![0u64; entries],
+                pending_updates: Vec::new(),
+                deferred_drop: Vec::new(),
+                in_flight_drops: Vec::new(),
+            }),
+        })
+    }
+
+    fn on_change(&self, change: SlotChange<GateUp>) {
+        let mut h = self.host.lock().unwrap_or_else(|p| p.into_inner());
+        match change {
+            SlotChange::Published {
+                layer,
+                expert,
+                generation,
+                payload,
+            } => {
+                let (l, e) = (layer as usize, expert as usize);
+                if l >= self.n_layers || e >= self.max_experts {
+                    return;
+                }
+                let idx = l * self.max_experts + e;
+                // Ignore stale publishes superseded by a concurrent remove/re-upload.
+                if generation > h.last_gen[idx] && payload.ptrs[2] != 0 {
+                    h.last_gen[idx] = generation;
+                    h.pending_updates.push((layer, expert, payload.ptrs));
+                    self.dirty.store(true, Ordering::Release);
+                }
+            }
+            SlotChange::Removed {
+                layer,
+                expert,
+                generation,
+                payload,
+            } => {
+                let (l, e) = (layer as usize, expert as usize);
+                if l < self.n_layers && e < self.max_experts {
+                    let idx = l * self.max_experts + e;
+                    // Removed beats Published of the same generation, but never
+                    // clobbers a newer upload.
+                    if generation >= h.last_gen[idx] {
+                        h.last_gen[idx] = generation;
+                        h.pending_updates.push((layer, expert, [0, 0, 0]));
+                    }
+                }
+                // Always keep removed payloads alive until synced on stream.
+                h.deferred_drop.push(payload);
+                self.dirty.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Apply any pending publish/evict pointer updates to `dev_table` on
+    /// `stream`, and reclaim previously evicted slots whose CUDA fence event
+    /// has completed. Zero-lock fast path when nothing changed.
+    fn sync_on_stream(&self, stream: &CudaStream) -> Result<()> {
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut h = self.host.lock().unwrap_or_else(|p| p.into_inner());
+        let updates = std::mem::take(&mut h.pending_updates);
+        let dropped = std::mem::take(&mut h.deferred_drop);
+        // Clear dirty while holding the mutex so any concurrent `on_change`
+        // that runs after we unlock will set `dirty = true`.
+        self.dirty.store(false, Ordering::Release);
+
+        // Drain completed deferred drops first.
+        let mut reclaimed: Vec<Arc<GateUp>> = Vec::new();
+        let mut i = 0;
+        while i < h.in_flight_drops.len() {
+            if h.in_flight_drops[i].0.is_complete() {
+                let (_, payloads) = h.in_flight_drops.swap_remove(i);
+                reclaimed.extend(payloads);
+            } else {
+                i += 1;
+            }
+        }
+
+        for (layer, expert, ptrs) in updates {
+            let base = (layer as usize * self.max_experts + expert as usize) * 3;
+            let mut dst = h.dev_table.slice_mut(base..base + 3);
+            self.dev.memcpy_htod(&ptrs, &mut dst)?;
+        }
+
+        if !dropped.is_empty() {
+            let ev = stream.record_event(None).w()?;
+            h.in_flight_drops.push((ev, dropped));
+            // Bound VRAM held by retired evicted slots.
+            while h.in_flight_drops.len() > MAX_IN_FLIGHT_SLOT_DROPS {
+                let (old_ev, payloads) = h.in_flight_drops.remove(0);
+                old_ev.synchronize().w()?;
+                reclaimed.extend(payloads);
+            }
+        }
+        // Keep dirty set if in-flight drops still await reclamation so they
+        // get drained promptly on a later call without leaking VRAM.
+        if !h.in_flight_drops.is_empty() {
+            self.dirty.store(true, Ordering::Release);
+        }
+        drop(h);
+        drop(reclaimed);
+        Ok(())
+    }
+
+    fn has_pending_removes(&self) -> bool {
+        let h = self.host.lock().unwrap_or_else(|p| p.into_inner());
+        !h.deferred_drop.is_empty()
+    }
+}
+
 struct Scratch {
     pairs: CudaSlice<f32>,
     down: CudaSlice<f32>,
     q8_x: CudaSlice<u32>,
     q8_acts: CudaSlice<u32>,
     draft_w: CudaSlice<f32>,
+    gpu_slot: Option<GpuSlotScratch>,
 }
 
 impl Scratch {
@@ -443,6 +710,11 @@ impl Scratch {
         } else {
             1
         };
+        let gpu_slot = if full {
+            Some(GpuSlotScratch::new(dev, rows, hidden, MAX_CACHED_ROUTES)?)
+        } else {
+            None
+        };
         // SAFETY: written completely before any read on the CUDA stream.
         Ok(Self {
             pairs: unsafe { dev.alloc::<f32>(2 * MAX_CACHED_ROUTES * rows)? },
@@ -450,7 +722,66 @@ impl Scratch {
             q8_x: unsafe { dev.alloc::<u32>(q8_x_words)? },
             q8_acts: unsafe { dev.alloc::<u32>(q8_acts_words)? },
             draft_w: unsafe { dev.alloc::<f32>(MAX_CACHED_ROUTES)? },
+            gpu_slot,
         })
+    }
+}
+
+struct VerifyScratch {
+    pairs: CudaSlice<f32>,
+    down: CudaSlice<f32>,
+    q8_x: CudaSlice<u32>,
+    q8_acts: CudaSlice<u32>,
+    tasks: CudaSlice<u8>,
+    out_indices: CudaSlice<u32>,
+    weights: CudaSlice<f32>,
+}
+
+impl VerifyScratch {
+    fn new(dev: &CudaDevice, rows: usize, hidden: usize) -> Result<Self> {
+        let q8_x_words = MAX_VERIFY_TOKENS * (hidden / 32) * Q8_1_WORDS_PER_BLOCK;
+        let q8_acts_words = MAX_VERIFY_ROUTES * (rows / 32) * Q8_1_WORDS_PER_BLOCK;
+        let max_tasks = 2 * MAX_VERIFY_ROUTES;
+        // SAFETY: written completely before any read on the CUDA stream.
+        Ok(Self {
+            pairs: unsafe { dev.alloc::<f32>(2 * MAX_VERIFY_ROUTES * rows)? },
+            down: unsafe { dev.alloc::<f32>(MAX_VERIFY_ROUTES * hidden)? },
+            q8_x: unsafe { dev.alloc::<u32>(q8_x_words)? },
+            q8_acts: unsafe { dev.alloc::<u32>(q8_acts_words)? },
+            tasks: unsafe { dev.alloc::<u8>(max_tasks * std::mem::size_of::<RoutedBatchTask>())? },
+            out_indices: unsafe { dev.alloc::<u32>(MAX_VERIFY_ROUTES)? },
+            weights: unsafe { dev.alloc::<f32>(MAX_VERIFY_ROUTES)? },
+        })
+    }
+}
+
+struct VerifyScratchGuard<'a> {
+    cache: &'a GateUpCache,
+    buf: Option<VerifyScratch>,
+}
+
+impl Deref for VerifyScratchGuard<'_> {
+    type Target = VerifyScratch;
+    fn deref(&self) -> &Self::Target {
+        self.buf.as_ref().expect("verify scratch present until Drop")
+    }
+}
+
+impl DerefMut for VerifyScratchGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.buf.as_mut().expect("verify scratch present until Drop")
+    }
+}
+
+impl Drop for VerifyScratchGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            if let Ok(mut slot) = self.cache.verify_scratch.lock() {
+                if slot.is_none() {
+                    *slot = Some(buf);
+                }
+            }
+        }
     }
 }
 
@@ -495,7 +826,12 @@ pub(super) struct GateUpCache {
     rows: usize,
     hidden: usize,
     pub(super) full: bool,
+    layer_dtypes: Vec<Option<(GgmlDType, Option<GgmlDType>)>>,
+    layer_experts: Vec<usize>,
+    total_experts: usize,
+    slot_table: Option<Arc<DeviceSlotTable>>,
     scratch: Mutex<Option<Scratch>>,
+    verify_scratch: Mutex<Option<VerifyScratch>>,
 }
 
 #[repr(C)]
@@ -545,9 +881,15 @@ impl GateUpCache {
         let mut shape = None;
         let mut max_slot_bytes = 0u64;
         let mut projections = Vec::with_capacity(layers.len());
+        let mut layer_dtypes = Vec::with_capacity(layers.len());
+        let mut layer_experts = Vec::with_capacity(layers.len());
+        let mut max_experts = 0usize;
+        let mut total_experts = 0usize;
         for layer in layers {
             let FeedForward::Moe(m) = &layer.ffn else {
                 projections.push(Vec::new());
+                layer_dtypes.push(None);
+                layer_experts.push(0);
                 continue;
             };
             if !m.expert_device.is_cpu()
@@ -611,6 +953,11 @@ impl GateUpCache {
                 };
                 max_slot_bytes = max_slot_bytes.max(gu_bytes.checked_add(down_bytes)?);
             }
+            let n_exp = pairs.len();
+            max_experts = max_experts.max(n_exp);
+            total_experts = total_experts.saturating_add(n_exp);
+            layer_dtypes.push(layer_gu_dtype.map(|gu| (gu, layer_down_dtype)));
+            layer_experts.push(n_exp);
             projections.push(pairs);
         }
         let (rows, hidden) = shape?;
@@ -619,10 +966,15 @@ impl GateUpCache {
         if bytes == 0 || bytes > budget {
             return None;
         }
-        let scratch = device
-            .as_cuda_device()
-            .ok()
-            .and_then(|d| Scratch::new(d, rows, hidden, full).ok());
+        let cuda_dev = device.as_cuda_device().ok();
+        let scratch = cuda_dev.and_then(|d| Scratch::new(d, rows, hidden, full).ok());
+        let slot_table = if full {
+            cuda_dev
+                .and_then(|d| DeviceSlotTable::new(d, layers.len(), max_experts))
+                .map(Arc::new)
+        } else {
+            None
+        };
         let device = device.clone();
         let upload = move |l: u32, e: u32| {
             let ([gate, up], down) = projections.get(l as usize)?.get(e as usize)?;
@@ -650,10 +1002,29 @@ impl GateUpCache {
                         .ok_or_else(|| candle_core::Error::Msg("invalid down slot size".into()))?,
                     None => 0,
                 };
+                // Extract fixed device virtual addresses on the transfer stream
+                // (already synchronized by `from_data_transfer`) so the GPU
+                // slot table listener never needs to touch CUDA streams.
+                let ptrs = if let Ok(cdev) = device.as_cuda_device() {
+                    let tstream = cdev.cuda_transfer_stream()?;
+                    let (g_ptr, _g_guard) = weights[0].device_ptr_with_guard(&tstream)?;
+                    let (u_ptr, _u_guard) = weights[1].device_ptr_with_guard(&tstream)?;
+                    let d_ptr = match &down {
+                        Some((_, w)) => {
+                            let (p, _d_guard) = w.device_ptr_with_guard(&tstream)?;
+                            p as u64
+                        }
+                        None => 0,
+                    };
+                    [g_ptr as u64, u_ptr as u64, d_ptr]
+                } else {
+                    [0, 0, 0]
+                };
                 Ok(GateUp {
                     gate_up_dtype,
                     weights,
                     down,
+                    ptrs,
                     bytes: gu_bytes + down_bytes,
                 })
             };
@@ -666,12 +1037,25 @@ impl GateUpCache {
             }
         };
         let pool = Arc::new(DeviceResidency::new(budget, bytes, Arc::new(upload)));
+        if let Some(table) = &slot_table {
+            let weak = Arc::downgrade(table);
+            pool.set_on_slot_change(Arc::new(move |change| {
+                if let Some(t) = weak.upgrade() {
+                    t.on_change(change);
+                }
+            }));
+        }
         Some(Self {
             uploader: Arc::new(ExpertUploader::spawn(pool)),
             rows,
             hidden,
             full,
+            layer_dtypes,
+            layer_experts,
+            total_experts,
+            slot_table,
             scratch: Mutex::new(scratch),
+            verify_scratch: Mutex::new(None),
         })
     }
 
@@ -710,6 +1094,242 @@ impl GateUpCache {
         self.uploader.wait_idle();
     }
 
+    pub(super) fn dims(&self) -> (usize, usize) {
+        (self.rows, self.hidden)
+    }
+
+    pub(super) fn supports_gpu_slot_lookup(&self, layer: u32) -> bool {
+        self.full
+            && self.slot_table.is_some()
+            && self.layer_indirect_kernels(layer).is_some()
+            && self
+                .layer_experts
+                .get(layer as usize)
+                .is_some_and(|&n| n > 0)
+    }
+
+    pub(super) fn layer_indirect_kernels(&self, layer: u32) -> Option<(&'static str, &'static str)> {
+        let (gu_dt, down_dt) = (*self.layer_dtypes.get(layer as usize)?)?;
+        let down_dt = down_dt?;
+        Some((
+            routed_q8_1_indirect_kernel(gu_dt)?,
+            routed_q8_1_indirect_kernel(down_dt)?,
+        ))
+    }
+
+    /// Whether every expert across every MoE layer is resident in Tier-1 VRAM
+    /// AND the pool's capacity holds all of them without eviction.
+    pub(super) fn all_experts_permanently_resident(&self) -> bool {
+        let pool = self.uploader.pool();
+        self.full
+            && self.slot_table.is_some()
+            && self.total_experts > 0
+            && pool.capacity() >= self.total_experts
+            && pool.resident() == self.total_experts
+            && self
+                .slot_table
+                .as_ref()
+                .is_some_and(|t| !t.has_pending_removes())
+    }
+
+    pub(super) fn sync_slot_table(&self, stream: &CudaStream) -> Result<()> {
+        if let Some(table) = &self.slot_table {
+            table.sync_on_stream(stream)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_gpu_hits(&self, layer: u32, ids: &[u32]) {
+        self.uploader.pool().record_gpu_hits(layer, ids);
+    }
+
+    /// Launch GPU-side slot lookup + predicated indirect routed MoE dispatch
+    /// (`lookup -> quantize_q8_1 -> gate/up -> silu_mul_q8_1 -> down -> weighted_sum`)
+    /// entirely on `dev`'s active stream with zero allocations (CUDA Graph capture-safe).
+    ///
+    /// On any miss or out-of-range expert id, `scratch.miss_flag` is set to `1`
+    /// and all downstream routed kernels exit immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_gpu_slot_dispatch(
+        &self,
+        dev: &CudaDevice,
+        layer: u32,
+        k: usize,
+        x: &CudaView<'_, f32>,
+        topk_idx: &CudaView<'_, u32>,
+        weights: &CudaView<'_, f32>,
+        scratch: &mut GpuSlotScratch,
+    ) -> Result<()> {
+        let Some(table) = &self.slot_table else {
+            candle_core::bail!("GPU slot table not initialized");
+        };
+        let Some((gu_dt, Some(down_dt))) = self
+            .layer_dtypes
+            .get(layer as usize)
+            .copied()
+            .flatten()
+        else {
+            candle_core::bail!("layer {layer} missing full GateUpCache dtypes");
+        };
+        let gu_kernel = routed_q8_1_indirect_kernel(gu_dt).ok_or_else(|| {
+            candle_core::Error::Msg(format!("unsupported indirect routed dtype {gu_dt:?}"))
+        })?;
+        let down_kernel = routed_q8_1_indirect_kernel(down_dt).ok_or_else(|| {
+            candle_core::Error::Msg(format!("unsupported indirect routed dtype {down_dt:?}"))
+        })?;
+        let n_experts = *self.layer_experts.get(layer as usize).unwrap_or(&0);
+        if k == 0 || k > MAX_CACHED_ROUTES || n_experts == 0 {
+            candle_core::bail!("invalid GPU slot lookup geometry: k={k}, n_experts={n_experts}");
+        }
+        let n_experts_u32 = u32::try_from(n_experts).map_err(candle_core::Error::wrap)?;
+        let k_u32 = u32::try_from(k).map_err(candle_core::Error::wrap)?;
+
+        // 1. Resolve `(layer, topk_idx[0..k])` against the fixed-address GPU slot table.
+        {
+            let h = table.host.lock().unwrap_or_else(|p| p.into_inner());
+            let base = layer as usize * table.max_experts * 3;
+            let layer_slice = h.dev_table.slice(base..base + n_experts * 3);
+            let mut gu_ptrs = scratch.gu_ptrs.slice_mut(0..2 * k);
+            let mut down_ptrs = scratch.down_ptrs.slice_mut(0..k);
+            let mut miss_flag = scratch.miss_flag.slice_mut(0..1);
+            let f_lookup = dev.get_or_load_func("routed_table_lookup", &kernels::QUANTIZED)?;
+            let cfg = LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (1, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut args = f_lookup.builder();
+            args.arg(&layer_slice)
+                .arg(topk_idx)
+                .arg(&mut gu_ptrs)
+                .arg(&mut down_ptrs)
+                .arg(&mut miss_flag)
+                .arg(&n_experts_u32)
+                .arg(&k_u32);
+            // SAFETY: `layer_slice` stays valid for the lifetime of `DeviceSlotTable`,
+            // and scratch buffers are sized for up to `MAX_CACHED_ROUTES`.
+            unsafe { args.launch(cfg) }.w()?;
+        }
+
+        let q8_x_words = (self.hidden / 32) * Q8_1_WORDS_PER_BLOCK;
+        let q8_acts_words = k * (self.rows / 32) * Q8_1_WORDS_PER_BLOCK;
+
+        // 2. Quantize input row to Q8_1.
+        {
+            let mut q8_x_out = scratch.q8_x.slice_mut(0..q8_x_words);
+            quantize_q8_1_rows(dev, x, &mut q8_x_out, self.hidden, 1)?;
+        }
+
+        // 3. Predicated indirect Gate + Up projections.
+        {
+            let gu_ptrs = scratch.gu_ptrs.slice(0..2 * k);
+            let miss_flag = scratch.miss_flag.slice(0..1);
+            let q8_x_in = scratch.q8_x.slice(0..q8_x_words);
+            let mut pairs_out = scratch.pairs.slice_mut(0..2 * k * self.rows);
+            let blocks = self.hidden / gu_dt.block_size();
+            let x_stride_blocks = 0usize;
+            let cfg = LaunchConfig {
+                grid_dim: (
+                    u32::try_from(self.rows.div_ceil(ROUTED_Q8_1_ROWS_PER_BLOCK))
+                        .map_err(candle_core::Error::wrap)?,
+                    (2 * k) as u32,
+                    1,
+                ),
+                block_dim: ((ROUTED_Q8_1_WARPS_PER_BLOCK * 32) as u32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let func = dev.get_or_load_func(gu_kernel, &kernels::QUANTIZED)?;
+            let mut args = func.builder();
+            args.arg(&gu_ptrs)
+                .arg(&miss_flag)
+                .arg(&q8_x_in)
+                .arg(&mut pairs_out)
+                .arg(&self.rows)
+                .arg(&blocks)
+                .arg(&x_stride_blocks);
+            unsafe { args.launch(cfg) }.w()?;
+        }
+
+        // 4. Predicated fused SwiGLU + Q8_1 quantization.
+        {
+            let pairs_in = scratch.pairs.slice(0..2 * k * self.rows);
+            let miss_flag = scratch.miss_flag.slice(0..1);
+            let mut q8_acts_out = scratch.q8_acts.slice_mut(0..q8_acts_words);
+            let total_blocks = k * (self.rows / 32);
+            let func = dev.get_or_load_func("routed_silu_mul_q8_1_pred", &kernels::QUANTIZED)?;
+            let cfg = LaunchConfig {
+                grid_dim: (
+                    u32::try_from(total_blocks.div_ceil(4)).map_err(candle_core::Error::wrap)?,
+                    1,
+                    1,
+                ),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut args = func.builder();
+            args.arg(&pairs_in)
+                .arg(&miss_flag)
+                .arg(&mut q8_acts_out)
+                .arg(&self.rows)
+                .arg(&k);
+            unsafe { args.launch(cfg) }.w()?;
+        }
+
+        // 5. Predicated indirect Down projections.
+        {
+            let down_ptrs = scratch.down_ptrs.slice(0..k);
+            let miss_flag = scratch.miss_flag.slice(0..1);
+            let q8_acts_in = scratch.q8_acts.slice(0..q8_acts_words);
+            let mut down_out = scratch.down.slice_mut(0..k * self.hidden);
+            let blocks = self.rows / down_dt.block_size();
+            let x_stride_blocks = self.rows / 32;
+            let cfg = LaunchConfig {
+                grid_dim: (
+                    u32::try_from(self.hidden.div_ceil(ROUTED_Q8_1_ROWS_PER_BLOCK))
+                        .map_err(candle_core::Error::wrap)?,
+                    k as u32,
+                    1,
+                ),
+                block_dim: ((ROUTED_Q8_1_WARPS_PER_BLOCK * 32) as u32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let func = dev.get_or_load_func(down_kernel, &kernels::QUANTIZED)?;
+            let mut args = func.builder();
+            args.arg(&down_ptrs)
+                .arg(&miss_flag)
+                .arg(&q8_acts_in)
+                .arg(&mut down_out)
+                .arg(&self.hidden)
+                .arg(&blocks)
+                .arg(&x_stride_blocks);
+            unsafe { args.launch(cfg) }.w()?;
+        }
+
+        // 6. Predicated weighted sum across the `k` routed outputs.
+        {
+            let down_v = scratch.down.slice(0..k * self.hidden);
+            let miss_flag = scratch.miss_flag.slice(0..1);
+            let (mut os, ol) = scratch.out_tensor.storage_mut_and_layout();
+            let Storage::Cuda(oc) = &mut *os else {
+                candle_core::bail!("expected CUDA f32 storage for GPU slot output");
+            };
+            let mut out_v = oc
+                .as_cuda_slice_mut::<f32>()?
+                .slice_mut(ol.start_offset()..ol.start_offset() + self.hidden);
+            let func = dev.get_or_load_func("routed_weighted_sum_f32_pred", &kernels::QUANTIZED)?;
+            let cfg = LaunchConfig::for_num_elems(self.hidden as u32);
+            let mut args = func.builder();
+            args.arg(&down_v)
+                .arg(weights)
+                .arg(&miss_flag)
+                .arg(&mut out_v)
+                .arg(&self.hidden)
+                .arg(&k);
+            unsafe { args.launch(cfg) }.w()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn verify(
         &self,
         moe: &Moe,
@@ -720,27 +1340,567 @@ impl GateUpCache {
         let (tokens, h) = x.dims2()?;
         let k = moe.n_expert_used;
         let routes = crate::moe::Routing::read(indices, weights)?;
-        if k == 0 || k > MAX_CACHED_ROUTES || routes.ids.len() != tokens * k
+        if k == 0
+            || k > MAX_CACHED_ROUTES
+            || routes.ids.len() != tokens * k
             || routes.weights.len() != tokens * k
         {
             candle_core::bail!("invalid CUDA verification routes");
         }
-        let mut y = vec![0f32; tokens * h];
         for (t, ids) in routes.ids.chunks_exact(k).enumerate() {
             for (s, &id) in ids.iter().enumerate() {
                 crate::moe::check_expert_id(moe.arch, id as usize, moe.experts.len(), t, s)?;
             }
+        }
+        if !self.full
+            || tokens == 0
+            || tokens > MAX_VERIFY_TOKENS
+            || h != self.hidden
+            || !x.device().is_cuda()
+            || x.dtype() != DType::F32
+        {
+            return self.verify_serial(moe, x, &routes, tokens, h, k);
+        }
+
+        // Partition every (t, s) route to preserve exact per-route hit/miss stats
+        // and upload requests, while coalescing duplicate (expert_id, token) work.
+        let pool = self.uploader.pool();
+        let t1_full = pool.resident() >= pool.capacity();
+        let total_routes = tokens * k;
+        #[derive(Clone, Copy)]
+        enum RouteSource {
+            Tier1(usize),
+            Tier2(usize),
+            Cpu(usize),
+        }
+        let mut route_src = vec![RouteSource::Cpu(0); total_routes];
+
+        // Unique Tier-1 experts -> (Arc<GateUp>, Vec<(token_idx, unique_pair_idx)>)
+        let mut t1_expert_map: HashMap<u32, usize> = HashMap::new();
+        let mut t1_groups: Vec<(Arc<GateUp>, Vec<(usize, usize)>)> = Vec::new();
+        let mut t1_pair_map: HashMap<(u32, usize), usize> = HashMap::new();
+        let mut n_t1_pairs = 0usize;
+
+        // Unique Tier-2 hits -> (Arc<Expert>, Vec<(token_idx, unique_out_idx)>)
+        let mut t2_expert_map: HashMap<u32, usize> = HashMap::new();
+        let mut t2_groups: Vec<(Arc<dyn crate::moe::Expert + Send + Sync>, Vec<(usize, usize)>)> =
+            Vec::new();
+        let mut t2_pair_map: HashMap<(u32, usize), usize> = HashMap::new();
+        let mut n_t2_pairs = 0usize;
+
+        // Unique CPU misses -> (expert_id, Vec<(token_idx, unique_out_idx)>)
+        let mut cpu_expert_map: HashMap<u32, usize> = HashMap::new();
+        let mut cpu_groups: Vec<(u32, Vec<(usize, usize)>)> = Vec::new();
+        let mut cpu_pair_map: HashMap<(u32, usize), usize> = HashMap::new();
+        let mut n_cpu_pairs = 0usize;
+        let mut cpu_miss_ids: Vec<u32> = Vec::new();
+
+        for t in 0..tokens {
+            for s in 0..k {
+                let r = t * k + s;
+                let id = routes.ids[r];
+                if let Some(slot) = pool.lookup(moe.layer, id) {
+                    let u_idx = *t1_pair_map.entry((id, t)).or_insert_with(|| {
+                        let idx = n_t1_pairs;
+                        n_t1_pairs += 1;
+                        let g_idx = *t1_expert_map.entry(id).or_insert_with(|| {
+                            let gi = t1_groups.len();
+                            t1_groups.push((slot, Vec::new()));
+                            gi
+                        });
+                        t1_groups[g_idx].1.push((t, idx));
+                        idx
+                    });
+                    route_src[r] = RouteSource::Tier1(u_idx);
+                    continue;
+                }
+                if !t1_full || pool.is_hot(moe.layer, id) {
+                    self.uploader.request(moe.layer, id);
+                }
+                if let Some(t2) = &moe.overflow_cache {
+                    let handles = moe.experts.get(id as usize).and_then(|m| m.prefetch.as_ref());
+                    if let Some(dev_exp) = t2.lookup_overflow(moe.layer, id, t1_full, handles) {
+                        let u_idx = *t2_pair_map.entry((id, t)).or_insert_with(|| {
+                            let idx = n_t2_pairs;
+                            n_t2_pairs += 1;
+                            let g_idx = *t2_expert_map.entry(id).or_insert_with(|| {
+                                let gi = t2_groups.len();
+                                t2_groups.push((dev_exp, Vec::new()));
+                                gi
+                            });
+                            t2_groups[g_idx].1.push((t, idx));
+                            idx
+                        });
+                        route_src[r] = RouteSource::Tier2(u_idx);
+                        continue;
+                    }
+                }
+                let u_idx = *cpu_pair_map.entry((id, t)).or_insert_with(|| {
+                    let idx = n_cpu_pairs;
+                    n_cpu_pairs += 1;
+                    let g_idx = *cpu_expert_map.entry(id).or_insert_with(|| {
+                        let gi = cpu_groups.len();
+                        cpu_groups.push((id, Vec::new()));
+                        cpu_miss_ids.push(id);
+                        gi
+                    });
+                    cpu_groups[g_idx].1.push((t, idx));
+                    idx
+                });
+                route_src[r] = RouteSource::Cpu(u_idx);
+            }
+        }
+
+        let dev = x.device().as_cuda_device()?;
+        let x_contig = x.contiguous()?;
+
+        // Fast path: ALL routes across ALL `tokens` hit Tier-1 CUDA slots.
+        // Quantizes all `T` rows once, runs coalesced Gate+Up / SwiGLU+Q8_1 /
+        // Down across all tokens, and reduces on-device in exact expert-major
+        // order with zero activation DtoH or output HtoD transfers.
+        if cpu_groups.is_empty() && t2_groups.is_empty() && n_t1_pairs > 0 {
+            let mut scratch = self.acquire_verify_scratch(dev)?;
+            {
+                let (xs, xl) = x_contig.storage_and_layout();
+                let xv = view(&xs, xl)?;
+                self.run_verify_t1_on_device(
+                    dev,
+                    &t1_groups,
+                    n_t1_pairs,
+                    tokens,
+                    &xv,
+                    &mut scratch,
+                )?;
+            }
+            // Build per-token expert-major reduction indices & weights (matching
+            // prefill's `(expert_id, slot)` order including duplicate routes).
+            let mut out_indices = Vec::with_capacity(total_routes);
+            let mut sorted_weights = Vec::with_capacity(total_routes);
+            for t in 0..tokens {
+                let ids = &routes.ids[t * k..(t + 1) * k];
+                let mut order: [usize; MAX_CACHED_ROUTES] = std::array::from_fn(|s| s);
+                order[..k].sort_unstable_by_key(|&s| (ids[s], s));
+                for &s in &order[..k] {
+                    let RouteSource::Tier1(u_idx) = route_src[t * k + s] else {
+                        unreachable!("checked all Tier-1");
+                    };
+                    out_indices.push(u_idx as u32);
+                    sorted_weights.push(routes.weights[t * k + s]);
+                }
+            }
+            {
+                let mut idx_dst = scratch.out_indices.slice_mut(0..total_routes);
+                dev.memcpy_htod(&out_indices, &mut idx_dst)?;
+                let mut w_dst = scratch.weights.slice_mut(0..total_routes);
+                dev.memcpy_htod(&sorted_weights, &mut w_dst)?;
+            }
+            let down_v = scratch.down.slice(0..n_t1_pairs * h);
+            let idx_v = scratch.out_indices.slice(0..total_routes);
+            let w_v = scratch.weights.slice(0..total_routes);
+            // SAFETY: kernel writes every element in `0..tokens * h`.
+            let mut out_buf = unsafe { dev.alloc::<f32>(tokens * h)? };
+            let func = dev.get_or_load_func("routed_batch_weighted_sum_f32", &kernels::QUANTIZED)?;
+            let cfg = LaunchConfig {
+                grid_dim: (
+                    u32::try_from(h.div_ceil(256)).map_err(candle_core::Error::wrap)?,
+                    u32::try_from(tokens).map_err(candle_core::Error::wrap)?,
+                    1,
+                ),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut args = func.builder();
+            args.arg(&down_v)
+                .arg(&idx_v)
+                .arg(&w_v)
+                .arg(&mut out_buf)
+                .arg(&h)
+                .arg(&tokens)
+                .arg(&k);
+            unsafe { args.launch(cfg) }.w()?;
+            let out_tensor = Tensor::from_storage(
+                Storage::Cuda(CudaStorage::wrap_cuda_slice(out_buf, dev.clone())),
+                candle_core::Shape::from((tokens, h)),
+                BackpropOp::none(),
+                false,
+            );
+            return Ok((out_tensor, routes.ids));
+        }
+
+        // Mixed path: stage host / Tier-2 inputs BEFORE launching Tier-1 GPU
+        // kernels so copies never stall behind the GPU expert queue.
+        let host_x = if cpu_groups.is_empty() {
+            None
+        } else {
+            Some(crate::moe::on_device(&x_contig, &Device::Cpu)?)
+        };
+        let t2_x = if t2_groups.is_empty() {
+            None
+        } else {
+            let t2 = moe
+                .overflow_cache
+                .as_ref()
+                .expect("t2_groups implies overflow_cache");
+            Some(crate::moe::on_device(&x_contig, &t2.device)?)
+        };
+
+        // Enqueue ALL batched Tier-1 GPU work asynchronously across all `tokens`.
+        let pending_t1 = if n_t1_pairs > 0 {
+            let mut scratch = self.acquire_verify_scratch(dev)?;
+            {
+                let (xs, xl) = x_contig.storage_and_layout();
+                let xv = view(&xs, xl)?;
+                self.run_verify_t1_on_device(
+                    dev,
+                    &t1_groups,
+                    n_t1_pairs,
+                    tokens,
+                    &xv,
+                    &mut scratch,
+                )?;
+            }
+            Some((scratch, t1_groups))
+        } else {
+            None
+        };
+
+        // Run Tier-2 hits and CPU misses while the GPU executes Tier-1.
+        let host_and_t2 = (|| -> Result<(Vec<Option<Tensor>>, Vec<Option<Tensor>>)> {
+            let mut t2_outs: Vec<Option<Tensor>> = vec![None; n_t2_pairs];
+            if let Some(x_t2) = t2_x.as_ref() {
+                for (exp, toks) in &t2_groups {
+                    if toks.len() == 1 {
+                        let (t, u_idx) = toks[0];
+                        let y = exp.forward(&x_t2.narrow(0, t, 1)?)?;
+                        t2_outs[u_idx] = Some(crate::moe::on_device(&y, &Device::Cpu)?.into_owned());
+                    } else {
+                        let rows: Vec<Tensor> = toks
+                            .iter()
+                            .map(|&(t, _)| x_t2.narrow(0, t, 1))
+                            .collect::<Result<_>>()?;
+                        let bx = Tensor::cat(&rows, 0)?;
+                        let by_dev = exp.forward(&bx)?;
+                        let by = crate::moe::on_device(&by_dev, &Device::Cpu)?;
+                        for (i, &(_, u_idx)) in toks.iter().enumerate() {
+                            t2_outs[u_idx] = Some(by.narrow(0, i, 1)?);
+                        }
+                    }
+                }
+            }
+
+            let mut cpu_outs: Vec<Option<Tensor>> = vec![None; n_cpu_pairs];
+            if let Some(hx) = host_x.as_ref() {
+                let _busy = moe
+                    .overflow_cache
+                    .as_ref()
+                    .and_then(|t2| t2.busy_guard(moe.layer, &cpu_miss_ids));
+                let computed: Vec<Vec<(usize, Tensor)>> = crate::simd::in_matmul_pool(|| {
+                    cpu_groups
+                        .par_iter()
+                        .map(|(eid, toks)| -> Result<Vec<(usize, Tensor)>> {
+                            let expert = &moe.experts[*eid as usize];
+                            if toks.len() == 1 {
+                                let (t, u_idx) = toks[0];
+                                let y = expert.forward(&hx.narrow(0, t, 1)?)?;
+                                Ok(vec![(u_idx, y)])
+                            } else {
+                                let rows: Vec<Tensor> = toks
+                                    .iter()
+                                    .map(|&(t, _)| hx.narrow(0, t, 1))
+                                    .collect::<Result<_>>()?;
+                                let bx = Tensor::cat(&rows, 0)?;
+                                let by = expert.forward(&bx)?;
+                                let mut out = Vec::with_capacity(toks.len());
+                                for (i, &(_, u_idx)) in toks.iter().enumerate() {
+                                    out.push((u_idx, by.narrow(0, i, 1)?));
+                                }
+                                Ok(out)
+                            }
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })?;
+                for group in computed {
+                    for (u_idx, y) in group {
+                        cpu_outs[u_idx] = Some(y);
+                    }
+                }
+            }
+            Ok((cpu_outs, t2_outs))
+        })();
+
+        let (cpu_outs, t2_outs) = match host_and_t2 {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some((_scratch, _groups)) = pending_t1 {
+                    let _ = candle_core::backend::BackendDevice::synchronize(dev);
+                }
+                return Err(e);
+            }
+        };
+
+        let t1_host = if let Some((scratch, _groups)) = pending_t1 {
+            let ys = dev.clone_dtoh(&scratch.down.slice(0..n_t1_pairs * h))?;
+            drop(scratch);
+            ys
+        } else {
+            Vec::new()
+        };
+
+        // Accumulate every token's routes in exact expert-major `(expert_id, s)` order.
+        let mut y = vec![0f32; tokens * h];
+        for t in 0..tokens {
+            let ids = &routes.ids[t * k..(t + 1) * k];
+            let mut order: [usize; MAX_CACHED_ROUTES] = std::array::from_fn(|s| s);
+            order[..k].sort_unstable_by_key(|&s| (ids[s], s));
+            for &s in &order[..k] {
+                let w = routes.weights[t * k + s];
+                match route_src[t * k + s] {
+                    RouteSource::Tier1(u_idx) => {
+                        let dst = &mut y[t * h..(t + 1) * h];
+                        let src = &t1_host[u_idx * h..(u_idx + 1) * h];
+                        for (d, &v) in dst.iter_mut().zip(src) {
+                            *d += v * w;
+                        }
+                    }
+                    RouteSource::Tier2(u_idx) => {
+                        let ten = t2_outs[u_idx].as_ref().expect("T2 output computed");
+                        crate::moe::accumulate_cpu_expert(
+                            ten,
+                            h,
+                            std::iter::once((t as u32, w)),
+                            &mut y,
+                        )?;
+                    }
+                    RouteSource::Cpu(u_idx) => {
+                        let ten = cpu_outs[u_idx].as_ref().expect("CPU output computed");
+                        crate::moe::accumulate_cpu_expert(
+                            ten,
+                            h,
+                            std::iter::once((t as u32, w)),
+                            &mut y,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok((Tensor::from_vec(y, (tokens, h), x.device())?, routes.ids))
+    }
+
+    fn verify_serial(
+        &self,
+        moe: &Moe,
+        x: &Tensor,
+        routes: &crate::moe::Routing,
+        tokens: usize,
+        h: usize,
+        k: usize,
+    ) -> Result<(Tensor, Vec<u32>)> {
+        let mut y = vec![0f32; tokens * h];
+        for (t, ids) in routes.ids.chunks_exact(k).enumerate() {
             let outputs = self.decode(moe, ids, &x.narrow(0, t, 1)?)?;
-            // Match prefill's expert-major reduction, including duplicate routes.
             let mut order: [usize; MAX_CACHED_ROUTES] = std::array::from_fn(|s| s);
             order[..k].sort_unstable_by_key(|&s| (ids[s], s));
             for &s in &order[..k] {
                 crate::moe::accumulate_cpu_expert(
-                    &outputs[s], h, std::iter::once((t as u32, routes.weights[t * k + s])), &mut y,
+                    &outputs[s],
+                    h,
+                    std::iter::once((t as u32, routes.weights[t * k + s])),
+                    &mut y,
                 )?;
             }
         }
-        Ok((Tensor::from_vec(y, (tokens, h), x.device())?, routes.ids))
+        Ok((Tensor::from_vec(y, (tokens, h), x.device())?, routes.ids.clone()))
+    }
+
+    fn acquire_verify_scratch(&self, dev: &CudaDevice) -> Result<VerifyScratchGuard<'_>> {
+        let buf = self.verify_scratch.lock().ok().and_then(|mut s| s.take());
+        let buf = match buf {
+            Some(b) => b,
+            None => VerifyScratch::new(dev, self.rows, self.hidden)?,
+        };
+        Ok(VerifyScratchGuard {
+            cache: self,
+            buf: Some(buf),
+        })
+    }
+
+    fn run_verify_t1_on_device(
+        &self,
+        dev: &CudaDevice,
+        groups: &[(Arc<GateUp>, Vec<(usize, usize)>)],
+        n_pairs: usize,
+        n_tokens: usize,
+        x: &CudaView<'_, f32>,
+        scratch: &mut VerifyScratch,
+    ) -> Result<()> {
+        let stream = dev.cuda_stream();
+        let gu_dt = groups[0].0.gate_up_dtype;
+        let down_dt = groups[0]
+            .0
+            .down
+            .as_ref()
+            .expect("full slot required for batched verify")
+            .0;
+        let gu_kernel = routed_q8_1_batch_kernel(gu_dt).ok_or_else(|| {
+            candle_core::Error::Msg(format!("unsupported batched routed dtype {gu_dt:?}"))
+        })?;
+        let down_kernel = routed_q8_1_batch_kernel(down_dt).ok_or_else(|| {
+            candle_core::Error::Msg(format!("unsupported batched routed dtype {down_dt:?}"))
+        })?;
+
+        let mut gu_tasks = Vec::with_capacity(groups.len() * 2);
+        let mut down_tasks = Vec::with_capacity(groups.len());
+        let mut guards = Vec::with_capacity(groups.len() * 3);
+        for (slot, toks) in groups {
+            if slot.gate_up_dtype != gu_dt {
+                candle_core::bail!(
+                    "mismatched batched gate/up dtypes: {:?} vs {gu_dt:?}",
+                    slot.gate_up_dtype
+                );
+            }
+            let (dt_d, w_down) = slot.down.as_ref().expect("full slot required");
+            if *dt_d != down_dt {
+                candle_core::bail!("mismatched batched down dtypes: {dt_d:?} vs {down_dt:?}");
+            }
+            let (g_ptr, g_guard) = slot.weights[0].device_ptr_with_guard(&stream)?;
+            let (u_ptr, u_guard) = slot.weights[1].device_ptr_with_guard(&stream)?;
+            let (d_ptr, d_guard) = w_down.device_ptr_with_guard(&stream)?;
+            guards.push(g_guard);
+            guards.push(u_guard);
+            guards.push(d_guard);
+
+            for chunk in toks.chunks(ROUTED_BATCH_MAX_TOKENS) {
+                let mut g_task = RoutedBatchTask {
+                    weight: g_ptr as u64,
+                    in_idx: [0; ROUTED_BATCH_MAX_TOKENS],
+                    out_idx: [0; ROUTED_BATCH_MAX_TOKENS],
+                    count: chunk.len() as u32,
+                    _pad: 0,
+                };
+                let mut u_task = RoutedBatchTask {
+                    weight: u_ptr as u64,
+                    in_idx: [0; ROUTED_BATCH_MAX_TOKENS],
+                    out_idx: [0; ROUTED_BATCH_MAX_TOKENS],
+                    count: chunk.len() as u32,
+                    _pad: 0,
+                };
+                let mut d_task = RoutedBatchTask {
+                    weight: d_ptr as u64,
+                    in_idx: [0; ROUTED_BATCH_MAX_TOKENS],
+                    out_idx: [0; ROUTED_BATCH_MAX_TOKENS],
+                    count: chunk.len() as u32,
+                    _pad: 0,
+                };
+                for (j, &(tok, u_idx)) in chunk.iter().enumerate() {
+                    g_task.in_idx[j] = tok as u32;
+                    g_task.out_idx[j] = (2 * u_idx) as u32;
+                    u_task.in_idx[j] = tok as u32;
+                    u_task.out_idx[j] = (2 * u_idx + 1) as u32;
+                    d_task.in_idx[j] = u_idx as u32;
+                    d_task.out_idx[j] = u_idx as u32;
+                }
+                gu_tasks.push(g_task);
+                gu_tasks.push(u_task);
+                down_tasks.push(d_task);
+            }
+        }
+
+        let q8_x_words = n_tokens * (self.hidden / 32) * Q8_1_WORDS_PER_BLOCK;
+        let q8_acts_words = n_pairs * (self.rows / 32) * Q8_1_WORDS_PER_BLOCK;
+
+        // 1. Batched T-token Q8_1 quantization in one launch.
+        {
+            let mut q8_x_out = scratch.q8_x.slice_mut(0..q8_x_words);
+            quantize_q8_1_rows(dev, x, &mut q8_x_out, self.hidden, n_tokens)?;
+        }
+
+        // 2. Coalesced Gate+Up across all unique (expert, token) pairs.
+        {
+            let bytes = tasks_as_bytes(&gu_tasks);
+            let mut t_dst = scratch.tasks.slice_mut(0..bytes.len());
+            dev.memcpy_htod(bytes, &mut t_dst)?;
+            let tasks_v = scratch.tasks.slice(0..bytes.len());
+            let q8_x_in = scratch.q8_x.slice(0..q8_x_words);
+            let mut pairs_out = scratch.pairs.slice_mut(0..2 * n_pairs * self.rows);
+            let blocks = self.hidden / gu_dt.block_size();
+            let x_stride_blocks = self.hidden / 32;
+            let cfg = LaunchConfig {
+                grid_dim: (
+                    u32::try_from(self.rows.div_ceil(ROUTED_BATCH_ROWS_PER_BLOCK))
+                        .map_err(candle_core::Error::wrap)?,
+                    u32::try_from(gu_tasks.len()).map_err(candle_core::Error::wrap)?,
+                    1,
+                ),
+                block_dim: ((ROUTED_BATCH_WARPS_PER_BLOCK * 32) as u32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let func = dev.get_or_load_func(gu_kernel, &kernels::QUANTIZED)?;
+            let mut args = func.builder();
+            args.arg(&tasks_v)
+                .arg(&q8_x_in)
+                .arg(&mut pairs_out)
+                .arg(&self.rows)
+                .arg(&blocks)
+                .arg(&x_stride_blocks);
+            unsafe { args.launch(cfg) }.w()?;
+        }
+
+        // 3. Fused SwiGLU + Q8_1 quantization across all unique pairs in one launch.
+        {
+            let pairs_in = scratch.pairs.slice(0..2 * n_pairs * self.rows);
+            let mut q8_acts_out = scratch.q8_acts.slice_mut(0..q8_acts_words);
+            let total_blocks = n_pairs * (self.rows / 32);
+            let func = dev.get_or_load_func("routed_silu_mul_q8_1", &kernels::QUANTIZED)?;
+            let cfg = LaunchConfig {
+                grid_dim: (
+                    u32::try_from(total_blocks.div_ceil(4)).map_err(candle_core::Error::wrap)?,
+                    1,
+                    1,
+                ),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut args = func.builder();
+            args.arg(&pairs_in)
+                .arg(&mut q8_acts_out)
+                .arg(&self.rows)
+                .arg(&n_pairs);
+            unsafe { args.launch(cfg) }.w()?;
+        }
+
+        // 4. Coalesced Down projection across all unique (expert, token) pairs.
+        {
+            let bytes = tasks_as_bytes(&down_tasks);
+            let mut t_dst = scratch.tasks.slice_mut(0..bytes.len());
+            dev.memcpy_htod(bytes, &mut t_dst)?;
+            let tasks_v = scratch.tasks.slice(0..bytes.len());
+            let q8_acts_in = scratch.q8_acts.slice(0..q8_acts_words);
+            let mut down_out = scratch.down.slice_mut(0..n_pairs * self.hidden);
+            let blocks = self.rows / down_dt.block_size();
+            let x_stride_blocks = self.rows / 32;
+            let cfg = LaunchConfig {
+                grid_dim: (
+                    u32::try_from(self.hidden.div_ceil(ROUTED_BATCH_ROWS_PER_BLOCK))
+                        .map_err(candle_core::Error::wrap)?,
+                    u32::try_from(down_tasks.len()).map_err(candle_core::Error::wrap)?,
+                    1,
+                ),
+                block_dim: ((ROUTED_BATCH_WARPS_PER_BLOCK * 32) as u32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let func = dev.get_or_load_func(down_kernel, &kernels::QUANTIZED)?;
+            let mut args = func.builder();
+            args.arg(&tasks_v)
+                .arg(&q8_acts_in)
+                .arg(&mut down_out)
+                .arg(&self.hidden)
+                .arg(&blocks)
+                .arg(&x_stride_blocks);
+            unsafe { args.launch(cfg) }.w()?;
+        }
+
+        drop(guards);
+        Ok(())
     }
 
     pub(super) fn decode(&self, moe: &Moe, ids: &[u32], x: &Tensor) -> Result<Vec<Tensor>> {
@@ -943,8 +2103,9 @@ impl GateUpCache {
     }
 
     /// Decode a single MoE row directly against `topk_idx` and `weights`.
-    /// When every active expert hits full Tier-1 CUDA slots, SwiGLU and the
-    /// weighted reduction stay on-device with zero DtoH/HtoD transfers.
+    /// When the GPU-side slot table is active, launches slot lookup + indirect
+    /// routed experts directly on-device before any `topk_idx` DtoH sync,
+    /// falling back cleanly on any miss.
     pub(super) fn decode_row(
         &self,
         moe: &Moe,
@@ -952,7 +2113,75 @@ impl GateUpCache {
         topk_idx: &Tensor,
         weights: &Tensor,
     ) -> Result<(Tensor, Vec<u32>)> {
+        let k = moe.n_expert_used;
+        if self.supports_gpu_slot_lookup(moe.layer)
+            && k > 0
+            && k <= MAX_CACHED_ROUTES
+            && x.device().is_cuda()
+            && x.dtype() == DType::F32
+            && x.dims() == [1, self.hidden]
+            && x.is_contiguous()
+            && topk_idx.device().is_cuda()
+            && topk_idx.dtype() == DType::U32
+            && topk_idx.elem_count() == k
+            && topk_idx.is_contiguous()
+            && weights.device().is_cuda()
+            && weights.dtype() == DType::F32
+            && weights.elem_count() == k
+        {
+            let dev = x.device().as_cuda_device()?;
+            self.sync_slot_table(&dev.cuda_stream())?;
+            let w_contig = weights.contiguous()?;
+            let mut scratch = self.acquire_scratch(dev)?;
+            if let Some(gpu_slot) = scratch.gpu_slot.as_mut() {
+                {
+                    let (xs, xl) = x.storage_and_layout();
+                    let xv = view(&xs, xl)?;
+                    let (ts, tl) = topk_idx.storage_and_layout();
+                    let tv = view_u32(&ts, tl)?;
+                    let (ws, wl) = w_contig.storage_and_layout();
+                    let wv = view(&ws, wl)?;
+                    self.launch_gpu_slot_dispatch(dev, moe.layer, k, &xv, &tv, &wv, gpu_slot)?;
+                }
+                let mut miss = [0u32; 1];
+                dev.memcpy_dtoh(&gpu_slot.miss_flag.slice(0..1), &mut miss)?;
+                let ids: Vec<u32> = topk_idx.flatten_all()?.to_vec1()?;
+                if miss[0] == 0 {
+                    // Copy result out before releasing scratch.
+                    let mut out_buf = unsafe { dev.alloc::<f32>(self.hidden)? };
+                    {
+                        let (os, ol) = gpu_slot.out_tensor.storage_and_layout();
+                        let src = view(&os, ol)?;
+                        let mut dst = out_buf.slice_mut(0..self.hidden);
+                        dev.memcpy_dtod(&src, &mut dst)?;
+                    }
+                    drop(scratch);
+                    self.record_gpu_hits(moe.layer, &ids);
+                    let out_tensor = Tensor::from_storage(
+                        Storage::Cuda(CudaStorage::wrap_cuda_slice(out_buf, dev.clone())),
+                        candle_core::Shape::from((1, self.hidden)),
+                        BackpropOp::none(),
+                        false,
+                    );
+                    return Ok((out_tensor, ids));
+                }
+                drop(scratch);
+                return self.decode_row_with_ids(moe, x, ids, weights);
+            }
+        }
         let ids: Vec<u32> = topk_idx.flatten_all()?.to_vec1()?;
+        self.decode_row_with_ids(moe, x, ids, weights)
+    }
+
+    /// Fallback single-row decode when routed expert `ids` have already been
+    /// read to host (avoids a redundant `topk_idx` DtoH sync after a GPU-table miss).
+    pub(super) fn decode_row_with_ids(
+        &self,
+        moe: &Moe,
+        x: &Tensor,
+        ids: Vec<u32>,
+        weights: &Tensor,
+    ) -> Result<(Tensor, Vec<u32>)> {
         for (s, &e) in ids.iter().enumerate() {
             crate::moe::check_expert_id(moe.arch, e as usize, moe.experts.len(), 0, s)?;
         }
@@ -1776,6 +3005,213 @@ mod tests {
                 old_us / new_us
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn routed_q8_1_batch_matches_reference_all_dtypes() -> candle_core::Result<()> {
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle_core::cuda_backend::{kernels, WrapErr};
+        use candle_core::quantized::{GgmlDType, QStorage, QTensor};
+        let Ok(dev) = candle_core::Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let cuda = dev.as_cuda_device()?;
+        let stream = cuda.cuda_stream();
+        let dtypes = [
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+            GgmlDType::Q2K,
+            GgmlDType::Q3K,
+            GgmlDType::Q8_0,
+        ];
+        // Test all counts 1, 2, 3, 4 in one grouped launch (total 10 outputs).
+        let (rows, cols, n_tokens) = (130usize, 512usize, 6usize);
+        let x_data: Vec<f32> = (0..n_tokens * cols)
+            .map(|i| ((i as f32) * 0.137 + 0.3).sin() * 1.5)
+            .collect();
+        let x_t = candle_core::Tensor::from_vec(x_data.clone(), (n_tokens, cols), &dev)?;
+        let mut q8_buf = unsafe {
+            cuda.alloc::<u32>(n_tokens * (cols / 32) * super::Q8_1_WORDS_PER_BLOCK)?
+        };
+        {
+            let (xs, xl) = x_t.storage_and_layout();
+            let xv = super::view(&xs, xl)?;
+            let mut q8_mut = q8_buf.slice_mut(0..);
+            super::quantize_q8_1_rows(cuda, &xv, &mut q8_mut, cols, n_tokens)?;
+        }
+        let q8_v = q8_buf.slice(0..);
+        let x_stride_blocks = cols / 32;
+        let groups: [&[usize]; 4] = [&[0], &[1, 3], &[0, 2, 5], &[1, 2, 4, 5]];
+        let n_outs: usize = groups.iter().map(|g| g.len()).sum();
+
+        for dt in dtypes {
+            let mut q_storages = Vec::with_capacity(groups.len());
+            let mut ref_out = vec![0f32; n_outs * rows];
+            let mut tasks = Vec::with_capacity(groups.len());
+            let mut out_cursor = 0usize;
+            for toks in groups {
+                let w_cpu = candle_core::Tensor::randn(
+                    0f32,
+                    0.05f32,
+                    (rows, cols),
+                    &candle_core::Device::Cpu,
+                )?;
+                let qt = QTensor::quantize(&w_cpu, dt)?;
+                let w_deq = qt.dequantize(&candle_core::Device::Cpu)?.to_vec2::<f32>()?;
+                for &tok in toks {
+                    let x_row = &x_data[tok * cols..(tok + 1) * cols];
+                    for r in 0..rows {
+                        let mut acc = 0.0f32;
+                        for c in 0..cols {
+                            acc += w_deq[r][c] * x_row[c];
+                        }
+                        ref_out[out_cursor * rows + r] = acc;
+                    }
+                    out_cursor += 1;
+                }
+                q_storages.push(QStorage::from_data_transfer(qt.data()?, &dev, dt)?);
+            }
+            let mut guards = Vec::with_capacity(groups.len());
+            let mut out_cursor = 0usize;
+            for (g_idx, toks) in groups.iter().enumerate() {
+                let (ptr, guard) = q_storages[g_idx].device_ptr_with_guard(&stream)?;
+                guards.push(guard);
+                let mut task = super::RoutedBatchTask {
+                    weight: ptr as u64,
+                    in_idx: [0; super::ROUTED_BATCH_MAX_TOKENS],
+                    out_idx: [0; super::ROUTED_BATCH_MAX_TOKENS],
+                    count: toks.len() as u32,
+                    _pad: 0,
+                };
+                for (j, &tok) in toks.iter().enumerate() {
+                    task.in_idx[j] = tok as u32;
+                    task.out_idx[j] = out_cursor as u32;
+                    out_cursor += 1;
+                }
+                tasks.push(task);
+            }
+            let task_bytes = super::tasks_as_bytes(&tasks);
+            let mut d_tasks = unsafe { cuda.alloc::<u8>(task_bytes.len())? };
+            cuda.memcpy_htod(task_bytes, &mut d_tasks)?;
+            let tasks_v = d_tasks.slice(0..task_bytes.len());
+            let mut d_out = unsafe { cuda.alloc::<f32>(n_outs * rows)? };
+            let blocks = cols / dt.block_size();
+            let kernel = super::routed_q8_1_batch_kernel(dt).unwrap();
+            let func = cuda.get_or_load_func(kernel, &kernels::QUANTIZED)?;
+            let cfg = LaunchConfig {
+                grid_dim: (
+                    rows.div_ceil(super::ROUTED_BATCH_ROWS_PER_BLOCK) as u32,
+                    tasks.len() as u32,
+                    1,
+                ),
+                block_dim: ((super::ROUTED_BATCH_WARPS_PER_BLOCK * 32) as u32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut args = func.builder();
+            args.arg(&tasks_v)
+                .arg(&q8_v)
+                .arg(&mut d_out)
+                .arg(&rows)
+                .arg(&blocks)
+                .arg(&x_stride_blocks);
+            unsafe { args.launch(cfg) }.w()?;
+            let got = cuda.clone_dtoh(&d_out)?;
+            drop(guards);
+
+            let ref_norm = ref_out.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+            let err_norm = got
+                .iter()
+                .zip(&ref_out)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+                .sqrt();
+            let rel_err = err_norm / ref_norm;
+            assert!(
+                rel_err < 2e-2,
+                "dt={dt:?}: batched Q8_1 rel_err={rel_err} >= 2e-2"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn routed_table_lookup_sets_hit_and_miss_flags() -> candle_core::Result<()> {
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle_core::cuda_backend::{kernels, WrapErr};
+        let Ok(dev) = candle_core::Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let cuda = dev.as_cuda_device()?;
+        // 4 experts: experts 1 and 3 resident, 0 and 2 absent.
+        let table_host: Vec<u64> = vec![
+            0, 0, 0, // expert 0: miss
+            11, 12, 13, // expert 1: hit
+            0, 0, 0, // expert 2: miss
+            31, 32, 33, // expert 3: hit
+        ];
+        let mut d_table = cuda.alloc_zeros::<u64>(table_host.len())?;
+        cuda.memcpy_htod(&table_host, &mut d_table)?;
+        let mut d_gu = cuda.alloc_zeros::<u64>(6)?;
+        let mut d_down = cuda.alloc_zeros::<u64>(3)?;
+        let mut d_miss = cuda.alloc_zeros::<u32>(1)?;
+        let func = cuda.get_or_load_func("routed_table_lookup", &kernels::QUANTIZED)?;
+        let cfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (1, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let n_experts = 4u32;
+        let k = 3u32;
+
+        // Case 1: all hit (with duplicate route [3, 1, 3]).
+        let mut d_topk = cuda.alloc_zeros::<u32>(3)?;
+        cuda.memcpy_htod(&[3u32, 1, 3], &mut d_topk)?;
+        {
+            let mut args = func.builder();
+            args.arg(&d_table)
+                .arg(&d_topk)
+                .arg(&mut d_gu)
+                .arg(&mut d_down)
+                .arg(&mut d_miss)
+                .arg(&n_experts)
+                .arg(&k);
+            unsafe { args.launch(cfg) }.w()?;
+        }
+        assert_eq!(cuda.clone_dtoh(&d_miss)?, vec![0]);
+        assert_eq!(cuda.clone_dtoh(&d_gu)?, vec![31, 32, 11, 12, 31, 32]);
+        assert_eq!(cuda.clone_dtoh(&d_down)?, vec![33, 13, 33]);
+
+        // Case 2: one miss ([3, 2, 1]).
+        cuda.memcpy_htod(&[3u32, 2, 1], &mut d_topk)?;
+        {
+            let mut args = func.builder();
+            args.arg(&d_table)
+                .arg(&d_topk)
+                .arg(&mut d_gu)
+                .arg(&mut d_down)
+                .arg(&mut d_miss)
+                .arg(&n_experts)
+                .arg(&k);
+            unsafe { args.launch(cfg) }.w()?;
+        }
+        assert_eq!(cuda.clone_dtoh(&d_miss)?, vec![1]);
+
+        // Case 3: out-of-bounds expert id ([1, 99, 3]).
+        cuda.memcpy_htod(&[1u32, 99, 3], &mut d_topk)?;
+        {
+            let mut args = func.builder();
+            args.arg(&d_table)
+                .arg(&d_topk)
+                .arg(&mut d_gu)
+                .arg(&mut d_down)
+                .arg(&mut d_miss)
+                .arg(&n_experts)
+                .arg(&k);
+            unsafe { args.launch(cfg) }.w()?;
+        }
+        assert_eq!(cuda.clone_dtoh(&d_miss)?, vec![1]);
         Ok(())
     }
 }
