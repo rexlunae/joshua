@@ -125,6 +125,31 @@ pub trait LayerStack: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Whether [`Self::layer_batch`] supports grouping `b > 1` independent
+    /// single-token decode sessions with ragged per-sequence positions into
+    /// one batched forward pass.
+    fn supports_batch_decode(&self) -> bool {
+        false
+    }
+
+    /// Run layer `l` over a batch of `b` independent single-token decode
+    /// activations `xs` (`[b, 1, residual]`) at per-sequence positions
+    /// `offsets`, updating each slot's `states[i]` in place.
+    ///
+    /// Returns `(out, routed)` where `out` has shape `[b, 1, residual]` and
+    /// `routed` is token-major (`b * k` expert ids for MoE layers, empty for
+    /// dense layers).
+    fn layer_batch(
+        &self,
+        _l: usize,
+        _states: &mut [&mut Self::State],
+        _xs: &Tensor,
+        _offsets: &[usize],
+        _lora: Option<&ActiveSet>,
+    ) -> Result<(Tensor, Vec<u32>)> {
+        candle_core::bail!("batched decode is not implemented for this loader")
+    }
+
     /// Whether the weights carry a NextN / MTP draft block (see
     /// [`Session::mtp_draft`]).  The three methods below serve only such
     /// weights.
@@ -678,6 +703,127 @@ impl<W: LayerStack> Session<W> {
     /// Number of sessions (including this one) sharing these weights.
     pub fn shared_session_count(&self) -> usize {
         Arc::strong_count(&self.weights)
+    }
+
+    /// Raw pointer identity of the shared weights (`Arc::as_ptr`), for
+    /// grouping concurrent sessions that share the same immutable weights.
+    pub fn weights_ptr(&self) -> usize {
+        Arc::as_ptr(&self.weights) as usize
+    }
+
+    /// Whether this session can participate in a batched single-token decode
+    /// pass ([`Self::forward_batch`]).
+    pub fn supports_batch_decode(&self) -> bool {
+        self.weights.supports_batch_decode()
+            && !self.weights.wants_tokens()
+            && self.mtp.is_none()
+            && self.verify.is_none()
+    }
+
+    /// Whether `self` and `other` can be grouped into the same batched decode
+    /// forward pass (same weights, both eligible, matching LoRA adapter set).
+    pub fn can_batch_with(&self, other: &Self) -> bool {
+        self.supports_batch_decode()
+            && other.supports_batch_decode()
+            && Arc::ptr_eq(&self.weights, &other.weights)
+            && self.adapter_key() == other.adapter_key()
+    }
+
+    /// Batched single-token decode across `b` independent sessions sharing the
+    /// same immutable weights, each at its own ragged position `offsets[i]`.
+    ///
+    /// Returns `[b, vocab]` f32 logits on the model's compute device. Every
+    /// session's per-layer KV cache and routing statistics are updated in
+    /// place, preserving exact parity with serial `b == 1` [`Self::forward`].
+    pub fn forward_batch(
+        sessions: &mut [&mut Self],
+        tokens: &[u32],
+        offsets: &[usize],
+    ) -> Result<Tensor> {
+        let b = sessions.len();
+        if b == 0 {
+            candle_core::bail!("forward_batch requires at least one session");
+        }
+        if tokens.len() != b || offsets.len() != b {
+            candle_core::bail!(
+                "forward_batch length mismatch: sessions={b}, tokens={}, offsets={}",
+                tokens.len(),
+                offsets.len()
+            );
+        }
+        if b == 1 {
+            let dev = sessions[0].input_device();
+            let input = Tensor::new(&[tokens[0]], &dev)?.unsqueeze(0)?;
+            return sessions[0].forward(&input, offsets[0]);
+        }
+        if !sessions[0].supports_batch_decode() {
+            candle_core::bail!("session does not support batched decode");
+        }
+        for (i, s) in sessions.iter().enumerate().skip(1) {
+            if !sessions[0].can_batch_with(s) {
+                candle_core::bail!(
+                    "session {i} is incompatible with session 0 for batched decode"
+                );
+            }
+        }
+
+        let w = Arc::clone(&sessions[0].weights);
+        let lora = sessions[0].lora.clone();
+        let n_layers = w.n_layers();
+
+        let mut steps = Vec::with_capacity(b);
+        for (s, &offset) in sessions.iter_mut().zip(offsets) {
+            s.prefix.invalidate_after(offset);
+            s.verify = None;
+            let step = s.hot_experts.begin_step(true);
+            steps.push(step);
+            if s.hot_experts.refresh_due(true) {
+                let hot = s.hot_experts.refresh();
+                w.residency().replace_hot_set(&hot);
+                for (l, e) in hot {
+                    w.residency().acquire(l, e);
+                }
+            }
+            if s.predict_experts {
+                for (l, ids) in s.last_routed.iter().enumerate() {
+                    for &e in ids {
+                        w.residency().prefetch_hint(l as u32, e);
+                    }
+                }
+            }
+        }
+
+        let emb_table = w.tok_embeddings();
+        let ids = Tensor::new(tokens, &emb_table.lookup_device())?;
+        let emb = emb_table.forward(&ids)?.reshape((b, 1, emb_table.hidden()?))?;
+        let mut xs = w.lift(emb)?;
+
+        for l in 0..n_layers {
+            let (out, routed) = {
+                let mut layer_states: Vec<&mut W::State> =
+                    sessions.iter_mut().map(|s| &mut s.state[l]).collect();
+                w.layer_batch(l, &mut layer_states, &xs, offsets, lora.as_deref())?
+            };
+            if !routed.is_empty() {
+                for (i, s) in sessions.iter_mut().enumerate() {
+                    let r = routed_at(&routed, b, i);
+                    s.hot_experts.record(l, r, steps[i]);
+                    if s.predict_experts {
+                        record_last_routed(&mut s.last_routed[l], r, 1);
+                    }
+                }
+            } else {
+                for (i, s) in sessions.iter_mut().enumerate() {
+                    s.hot_experts.record(l, &[], steps[i]);
+                    if s.predict_experts {
+                        s.last_routed[l].clear();
+                    }
+                }
+            }
+            xs = out;
+        }
+
+        w.head(&xs)?.squeeze(1)
     }
 
     /// The device token-ID tensors should be created on before passing to

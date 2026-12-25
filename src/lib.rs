@@ -26,6 +26,7 @@ mod precise;
 pub mod anthropic;
 pub mod attention;
 pub mod auto_placement;
+pub mod batch_decode;
 pub mod compression;
 pub mod completions;
 pub mod llama_server;

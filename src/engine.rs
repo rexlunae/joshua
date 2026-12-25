@@ -1072,6 +1072,10 @@ pub struct Engine {
     /// accelerator, one upload — of the model.  `None` until the first load,
     /// and always for architectures whose instances own their weights.
     weights_template: Mutex<Option<QuantizedModel>>,
+    /// Iteration-level continuous-batching coordinator grouping concurrent
+    /// single-token decode steps (up to [`crate::batch_decode::MAX_DECODE_BATCH`])
+    /// into one batched forward pass across weight-sharing sessions.
+    batch_decode: crate::batch_decode::BatchDecodeCoordinator<Box<QuantizedModel>>,
     /// The LoRA adapters loaded for this model (see [`crate::lora_registry`]).
     lora: crate::lora_registry::Registry,
     /// The projections LoRA adapters are validated against, read from the
@@ -1227,20 +1231,63 @@ enum DecodeStepOut {
     Argmax(u32),
 }
 
+/// Feed `tokens` through a Candle model at `pos`, returning last-token host logits.
+fn forward_candle_tokens(
+    model: &mut QuantizedModel,
+    tokens: &[u32],
+    pos: usize,
+    device: &Device,
+) -> Result<Vec<f32>> {
+    let input_dev = model.input_device(device);
+    let input = Tensor::new(tokens, &input_dev)
+        .and_then(|t| t.unsqueeze(0))
+        .map_err(|e| JoshuaError::Inference(e.to_string()))?;
+    let logits = model
+        .forward(&input, pos)
+        .map_err(|e| JoshuaError::Inference(e.to_string()))?;
+    squeeze_batch_logits(&logits)
+}
+
+/// Feed a single decode token through a Candle model on the unconstrained
+/// greedy path, taking the on-device GPU `argmax_f32` fast path when eligible.
+fn forward_candle_tokens_greedy(
+    model: &mut QuantizedModel,
+    tokens: &[u32],
+    pos: usize,
+    device: &Device,
+    scratch: &mut crate::gpu_argmax::GpuArgmaxScratch,
+) -> Result<DecodeStepOut> {
+    let input_dev = model.input_device(device);
+    let input = Tensor::new(tokens, &input_dev)
+        .and_then(|t| t.unsqueeze(0))
+        .map_err(|e| JoshuaError::Inference(e.to_string()))?;
+    let logits = match model
+        .forward_greedy(&input, pos)
+        .map_err(|e| JoshuaError::Inference(e.to_string()))?
+    {
+        #[cfg(feature = "cuda")]
+        crate::native_session::FusedDecodeOut::Token(tok) => {
+            return Ok(DecodeStepOut::Argmax(tok));
+        }
+        #[cfg(not(feature = "cuda"))]
+        crate::native_session::FusedDecodeOut::Token(_) => {
+            unreachable!("non-CUDA builds never return FusedDecodeOut::Token")
+        }
+        crate::native_session::FusedDecodeOut::Logits(logits) => logits,
+    };
+    if let Some(tok) = crate::gpu_argmax::gpu_argmax_last_row_with_scratch(&logits, scratch)
+        .map_err(|e| JoshuaError::Inference(e.to_string()))?
+    {
+        return Ok(DecodeStepOut::Argmax(tok));
+    }
+    squeeze_batch_logits(&logits).map(DecodeStepOut::Logits)
+}
+
 impl GenSession {
     /// Feed `tokens` at absolute position `pos`, returning last-token logits.
     fn forward_tokens(&mut self, tokens: &[u32], pos: usize, device: &Device) -> Result<Vec<f32>> {
         match self {
-            Self::Candle(model) => {
-                let input_dev = model.input_device(device);
-                let input = Tensor::new(tokens, &input_dev)
-                    .and_then(|t| t.unsqueeze(0))
-                    .map_err(|e| JoshuaError::Inference(e.to_string()))?;
-                let logits = model
-                    .forward(&input, pos)
-                    .map_err(|e| JoshuaError::Inference(e.to_string()))?;
-                squeeze_batch_logits(&logits)
-            }
+            Self::Candle(model) => forward_candle_tokens(model, tokens, pos, device),
             Self::Npu(session) => session.forward(tokens, pos).map_err(JoshuaError::Inference),
         }
     }
@@ -1257,32 +1304,7 @@ impl GenSession {
     ) -> Result<DecodeStepOut> {
         match self {
             Self::Candle(model) => {
-                let input_dev = model.input_device(device);
-                let input = Tensor::new(tokens, &input_dev)
-                    .and_then(|t| t.unsqueeze(0))
-                    .map_err(|e| JoshuaError::Inference(e.to_string()))?;
-                let logits = match model
-                    .forward_greedy(&input, pos)
-                    .map_err(|e| JoshuaError::Inference(e.to_string()))?
-                {
-                    #[cfg(feature = "cuda")]
-                    crate::native_session::FusedDecodeOut::Token(tok) => {
-                        return Ok(DecodeStepOut::Argmax(tok));
-                    }
-                    #[cfg(not(feature = "cuda"))]
-                    crate::native_session::FusedDecodeOut::Token(_) => {
-                        unreachable!("non-CUDA builds never return FusedDecodeOut::Token")
-                    }
-                    crate::native_session::FusedDecodeOut::Logits(logits) => logits,
-                };
-                if let Some(tok) = crate::gpu_argmax::gpu_argmax_last_row_with_scratch(
-                    &logits, scratch,
-                )
-                .map_err(|e| JoshuaError::Inference(e.to_string()))?
-                {
-                    return Ok(DecodeStepOut::Argmax(tok));
-                }
-                squeeze_batch_logits(&logits).map(DecodeStepOut::Logits)
+                forward_candle_tokens_greedy(model, tokens, pos, device, scratch)
             }
             Self::Npu(session) => session
                 .forward(tokens, pos)
@@ -1544,6 +1566,15 @@ impl GenSession {
 
     fn is_npu(&self) -> bool {
         matches!(self, Self::Npu(_))
+    }
+
+    /// Compatibility key for grouping this session into batched decode steps,
+    /// or `None` when the session must run serial `b == 1`.
+    fn batch_decode_key(&self) -> Option<crate::batch_decode::BatchKey> {
+        match self {
+            Self::Candle(model) => model.batch_decode_key(),
+            Self::Npu(_) => None,
+        }
     }
 
     /// Whether this session can prefill multimodal prompts.
@@ -3288,6 +3319,7 @@ impl Engine {
             dense_device,
             expert_device,
             weights_template: Mutex::new(None),
+            batch_decode: crate::batch_decode::BatchDecodeCoordinator::default(),
             lora: Default::default(),
             lora_slots: Default::default(),
             device_session_cap,
@@ -3425,6 +3457,7 @@ impl Engine {
             dense_device: Device::Cpu,
             expert_device: Device::Cpu,
             weights_template: Mutex::new(None),
+            batch_decode: crate::batch_decode::BatchDecodeCoordinator::default(),
             lora: Default::default(),
             lora_slots: std::sync::OnceLock::new(),
             device_session_cap: None,
@@ -4421,6 +4454,11 @@ impl Engine {
         self.max_concurrency
     }
 
+    /// Snapshot of iteration-level continuous-batching decode counters.
+    pub fn batch_decode_stats(&self) -> crate::batch_decode::BatchDecodeStats {
+        self.batch_decode.stats()
+    }
+
     // ─── Prompt formatting ────────────────────────────────────────────────────
 
     /// Whether the loaded GGUF ships its own chat template.
@@ -5145,7 +5183,10 @@ impl Engine {
         }
 
         let prefill_start = Instant::now();
-        let result = session
+        let mut session_slot = Some(session);
+        let result = session_slot
+            .as_mut()
+            .expect("session present")
             .media_prefill(prompt, images)
             .and_then(|(n_past, logits)| {
                 // Only now is the prompt's length (text plus media positions)
@@ -5155,8 +5196,9 @@ impl Engine {
                     return Err(JoshuaError::PromptTooLong(n_past, n_ctx));
                 }
                 let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
-                let outcome = self.decode_loop(
-                    &mut session,
+                let s = session_slot.take().expect("session present");
+                let (s, outcome) = self.decode_loop(
+                    s,
                     logits,
                     n_past,
                     &[],
@@ -5164,9 +5206,12 @@ impl Engine {
                     options,
                     cancel,
                     on_text,
-                )?;
+                );
+                session_slot = Some(s);
+                let outcome = outcome?;
                 Ok((n_past, prefill_ms, outcome))
             });
+        let mut session = session_slot.expect("session restored");
 
         match result {
             Ok((n_past, prefill_ms, outcome)) => {
@@ -5565,7 +5610,7 @@ impl Engine {
         // ── Acquire a session, generate, retry on CPU if the NPU fails ──────
         // Prefer a pooled instance whose state already covers a prefix of
         // this prompt; fall back to a reset instance or a fresh load.
-        let (mut session, n_reused) =
+        let (session, n_reused) =
             self.acquire_session(
                 prompt_tokens,
                 allow_npu,
@@ -5575,8 +5620,8 @@ impl Engine {
         let was_npu = session.is_npu();
 
         let streaming = on_text.is_some();
-        let result = self.run_generation(
-            &mut session,
+        let (mut session, result) = self.run_generation(
+            session,
             prompt_tokens,
             n_reused,
             options,
@@ -5625,15 +5670,15 @@ impl Engine {
                     return Err(e);
                 }
                 tracing::warn!("Retrying request on the candle path after NPU failure: {e}");
-                let (mut session, n_reused) =
+                let (session, n_reused) =
                     self.acquire_session(
                         prompt_tokens,
                         false,
                         options.cache_namespace(),
                         options.adapters.as_ref(),
                     )?;
-                match self.run_generation(
-                    &mut session,
+                let (mut session, retry) = self.run_generation(
+                    session,
                     prompt_tokens,
                     n_reused,
                     options,
@@ -5641,7 +5686,8 @@ impl Engine {
                     root,
                     reasoning_open,
                     None,
-                ) {
+                );
+                match retry {
                     Ok((completion, kv_tokens)) => {
                         self.release_model(session, kv_tokens, options.cache_namespace());
                         Ok(completion)
@@ -5762,11 +5808,12 @@ impl Engine {
 
     /// Prefill + decode on an acquired session.
     ///
-    /// Returns the generated text, usage, throughput figures, and the exact
-    /// token sequence now held in the session's state.
+    /// Returns the session alongside the generated text, usage, throughput
+    /// figures, and the exact token sequence now held in the session's state.
+    #[allow(clippy::too_many_arguments)]
     fn run_generation(
         &self,
-        model: &mut GenSession,
+        mut model: GenSession,
         prompt_tokens: &[u32],
         n_reused: usize,
         options: &GenerationOptions,
@@ -5774,7 +5821,7 @@ impl Engine {
         root: Option<usize>,
         reasoning_open: bool,
         on_text: Option<&mut (dyn FnMut(&str) + '_)>,
-    ) -> Result<(Completion, Vec<u32>)> {
+    ) -> (GenSession, Result<(Completion, Vec<u32>)>) {
         let n_prompt = prompt_tokens.len();
         let new_tokens = &prompt_tokens[n_reused..];
 
@@ -5801,30 +5848,40 @@ impl Engine {
                 && self.root_wanted(&prompt_tokens[..r], options.cache_namespace())
         });
         let prefill_start = Instant::now();
-        let logits_vec = match root {
+        let prefill_res = match root {
             Some(r) if !model.supports_truncate() => {
-                self.prefill(model, &prompt_tokens[n_reused..r], n_reused)?;
-                self.store_root(model, &prompt_tokens[..r], r, options.cache_namespace());
-                self.prefill(model, &prompt_tokens[r..], r)?
+                match self.prefill(&mut model, &prompt_tokens[n_reused..r], n_reused) {
+                    Ok(_) => {
+                        self.store_root(&model, &prompt_tokens[..r], r, options.cache_namespace());
+                        self.prefill(&mut model, &prompt_tokens[r..], r)
+                    }
+                    Err(e) => Err(e),
+                }
             }
-            Some(r) => {
-                let logits = self.prefill(model, new_tokens, n_reused)?;
-                self.store_root(
-                    model,
-                    &prompt_tokens[..r],
-                    n_prompt,
-                    options.cache_namespace(),
-                );
-                logits
-            }
-            None => self.prefill(model, new_tokens, n_reused)?,
+            Some(r) => match self.prefill(&mut model, new_tokens, n_reused) {
+                Ok(logits) => {
+                    self.store_root(
+                        &model,
+                        &prompt_tokens[..r],
+                        n_prompt,
+                        options.cache_namespace(),
+                    );
+                    Ok(logits)
+                }
+                Err(e) => Err(e),
+            },
+            None => self.prefill(&mut model, new_tokens, n_reused),
+        };
+        let logits_vec = match prefill_res {
+            Ok(v) => v,
+            Err(e) => return (model, Err(e)),
         };
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
         self.kv_tokens_reused
             .fetch_add(n_reused as u64, Ordering::Relaxed);
 
         // ── Repetition-penalty history ────────────────────────────────────────
-        let outcome = self.decode_loop(
+        let (model, outcome_res) = self.decode_loop(
             model,
             logits_vec,
             n_prompt,
@@ -5833,7 +5890,11 @@ impl Engine {
             options,
             cancel,
             on_text,
-        )?;
+        );
+        let outcome = match outcome_res {
+            Ok(o) => o,
+            Err(e) => return (model, Err(e)),
+        };
         kv_tokens.extend_from_slice(&outcome.fed_tokens);
 
         // Throughput reflects the tokens actually processed in the prefill
@@ -5855,17 +5916,20 @@ impl Engine {
             "Completion finished"
         );
 
-        Ok((
-            Self::finished(
-                outcome,
-                n_prompt,
-                n_reused,
-                prefill_ms,
-                prefill_tps,
-                reasoning_open,
-            ),
-            kv_tokens,
-        ))
+        (
+            model,
+            Ok((
+                Self::finished(
+                    outcome,
+                    n_prompt,
+                    n_reused,
+                    prefill_ms,
+                    prefill_tps,
+                    reasoning_open,
+                ),
+                kv_tokens,
+            )),
+        )
     }
 
     /// Greedy/sampled token generation from an initial logit vector.
@@ -5906,9 +5970,138 @@ impl Engine {
             .map_err(|e| JoshuaError::InvalidRequest(format!("response_format: {e}")))
     }
 
+    /// Execute one single-token decode step for a batch-eligible Candle
+    /// session through [`Engine::batch_decode`], returning the session and
+    /// either a 4-byte GPU argmax token or host logits.
+    fn step_batched_decode(
+        &self,
+        candle_model: Box<QuantizedModel>,
+        key: crate::batch_decode::BatchKey,
+        token: u32,
+        pos: usize,
+        want_argmax: bool,
+        argmax_scratch: &mut crate::gpu_argmax::GpuArgmaxScratch,
+    ) -> (Box<QuantizedModel>, Result<DecodeStepOut>) {
+        use crate::batch_decode::{BatchStepOut, DecodeExecutor};
+
+        struct EngineBatchExecutor<'a> {
+            device: &'a Device,
+            scratch: &'a mut crate::gpu_argmax::GpuArgmaxScratch,
+        }
+
+        impl DecodeExecutor<Box<QuantizedModel>> for EngineBatchExecutor<'_> {
+            fn run_serial(
+                &mut self,
+                model: &mut Box<QuantizedModel>,
+                token: u32,
+                pos: usize,
+                want_argmax: bool,
+            ) -> Result<BatchStepOut> {
+                if want_argmax {
+                    match forward_candle_tokens_greedy(
+                        model,
+                        &[token],
+                        pos,
+                        self.device,
+                        self.scratch,
+                    )? {
+                        DecodeStepOut::Argmax(t) => Ok(BatchStepOut::Argmax(t)),
+                        DecodeStepOut::Logits(v) => Ok(BatchStepOut::Logits(v)),
+                    }
+                } else {
+                    forward_candle_tokens(model, &[token], pos, self.device)
+                        .map(BatchStepOut::Logits)
+                }
+            }
+
+            fn run_batch(
+                &mut self,
+                models: &mut [&mut Box<QuantizedModel>],
+                tokens: &[u32],
+                offsets: &[usize],
+                want_argmax: &[bool],
+            ) -> Result<Vec<BatchStepOut>> {
+                let mut refs: Vec<&mut QuantizedModel> =
+                    models.iter_mut().map(|m| m.as_mut()).collect();
+                let logits = QuantizedModel::forward_batch_decode(&mut refs, tokens, offsets)
+                    .map_err(|e| JoshuaError::Inference(e.to_string()))?;
+                let b = tokens.len();
+                let try_gpu_argmax = want_argmax.iter().any(|&w| w)
+                    && (logits.device().is_cuda()
+                        || logits.device().is_vulkan()
+                        || logits.device().is_metal());
+                if !try_gpu_argmax {
+                    let rows = logits
+                        .to_vec2::<f32>()
+                        .map_err(|e| JoshuaError::Inference(e.to_string()))?;
+                    return Ok(rows.into_iter().map(BatchStepOut::Logits).collect());
+                }
+                let mut outs = Vec::with_capacity(b);
+                for (i, &wa) in want_argmax.iter().enumerate() {
+                    let row = logits
+                        .narrow(0, i, 1)
+                        .map_err(|e| JoshuaError::Inference(e.to_string()))?;
+                    if wa {
+                        if let Some(tok) = crate::gpu_argmax::gpu_argmax_last_row_with_scratch(
+                            &row,
+                            self.scratch,
+                        )
+                        .map_err(|e| JoshuaError::Inference(e.to_string()))?
+                        {
+                            outs.push(BatchStepOut::Argmax(tok));
+                            continue;
+                        }
+                    }
+                    outs.push(BatchStepOut::Logits(squeeze_batch_logits(&row)?));
+                }
+                Ok(outs)
+            }
+        }
+
+        let mut exec = EngineBatchExecutor {
+            device: &self.dense_device,
+            scratch: argmax_scratch,
+        };
+        let (model, res) =
+            self.batch_decode
+                .step(candle_model, key, token, pos, want_argmax, &mut exec);
+        let mapped = res.map(|out| match out {
+            BatchStepOut::Argmax(t) => DecodeStepOut::Argmax(t),
+            BatchStepOut::Logits(v) => DecodeStepOut::Logits(v),
+        });
+        (model, mapped)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn decode_loop(
         &self,
-        model: &mut GenSession,
+        model: GenSession,
+        logits_vec: Vec<f32>,
+        start_pos: usize,
+        penalty_seed: &[u32],
+        reasoning_open: bool,
+        options: &GenerationOptions,
+        cancel: Option<&AtomicBool>,
+        on_text: Option<&mut (dyn FnMut(&str) + '_)>,
+    ) -> (GenSession, Result<DecodeOutcome>) {
+        let mut slot = Some(model);
+        let res = self.decode_loop_inner(
+            &mut slot,
+            logits_vec,
+            start_pos,
+            penalty_seed,
+            reasoning_open,
+            options,
+            cancel,
+            on_text,
+        );
+        (slot.expect("session always restored"), res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_loop_inner(
+        &self,
+        model_slot: &mut Option<GenSession>,
         mut logits_vec: Vec<f32>,
         start_pos: usize,
         penalty_seed: &[u32],
@@ -5987,8 +6180,12 @@ impl Engine {
         // A separate draft model comes first; MTP drafting (the model's own
         // NextN block) takes the place of prompt lookup where the session
         // has it.
+        let supports_speculative = model_slot
+            .as_ref()
+            .expect("session present")
+            .supports_speculative();
         let mut draft_model = match &self.draft {
-            Some(d) if !plain && !penalty_seed.is_empty() && model.supports_speculative() => {
+            Some(d) if !plain && !penalty_seed.is_empty() && supports_speculative => {
                 match self.start_draft(d, penalty_seed) {
                     Ok(s) => Some(DraftModelState::new(s, penalty_seed, window)),
                     Err(e) => {
@@ -6002,8 +6199,8 @@ impl Engine {
         let mtp = if !plain
             && draft_model.is_none()
             && self.mtp > 0
-            && model.mtp_enabled()
-            && model.supports_speculative()
+            && model_slot.as_ref().expect("session present").mtp_enabled()
+            && supports_speculative
         {
             self.mtp
         } else {
@@ -6013,8 +6210,11 @@ impl Engine {
             && draft_model.is_none()
             && mtp == 0
             && self.cached_draft > 0
-            && model.supports_cached_draft()
-            && model.supports_speculative()
+            && model_slot
+                .as_ref()
+                .expect("session present")
+                .supports_cached_draft()
+            && supports_speculative
         {
             self.cached_draft
         } else {
@@ -6026,8 +6226,25 @@ impl Engine {
                 && mtp == 0
                 && cached_draft == 0
                 && !penalty_seed.is_empty()
-                && model.supports_speculative()
+                && supports_speculative
         });
+        // Register with the iteration-level continuous-batching coordinator
+        // only for plain single-token decode on batch-compatible sessions when
+        // concurrency > 1; speculative/hybrid/MTP/NPU requests stay serial.
+        let batch_key = if self.max_concurrency > 1
+            && draft_model.is_none()
+            && mtp == 0
+            && cached_draft == 0
+            && spec.is_none()
+        {
+            model_slot
+                .as_ref()
+                .expect("session present")
+                .batch_decode_key()
+        } else {
+            None
+        };
+        let _decoder_guard = batch_key.map(|k| self.batch_decode.enter_decoder(k));
         let mut drafter = spec.map(|c| NgramDrafter::new(c, penalty_seed));
         let max_draft = if draft_model.is_some() {
             self.draft_max
@@ -6223,7 +6440,10 @@ impl Engine {
                     None => draft_len.min(room).min(ctx_room),
                 };
                 if n > 0 {
-                    drafts = model.mtp_draft(next_token, n_cur, n)?;
+                    drafts = model_slot
+                        .as_mut()
+                        .expect("session present")
+                        .mtp_draft(next_token, n_cur, n)?;
                 }
             } else if cached_draft > 0 {
                 // Like MTP: always a draft, so the planner picks its length.
@@ -6232,7 +6452,10 @@ impl Engine {
                     None => draft_len.min(room).min(ctx_room),
                 };
                 if n > 0 {
-                    drafts = model.cached_draft(next_token, n_cur, n)?;
+                    drafts = model_slot
+                        .as_mut()
+                        .expect("session present")
+                        .cached_draft(next_token, n_cur, n)?;
                 }
             } else if let Some(d) = drafter.as_mut() {
                 d.draft_into(draft_len.min(room).min(ctx_room), &mut drafts);
@@ -6242,19 +6465,43 @@ impl Engine {
             }
 
             if drafts.is_empty() {
-                // Single-token decode step.
-                if gpu_argmax_eligible {
-                    match model.forward_tokens_greedy(
-                        &[next_token],
+                // Single-token decode step (batched across concurrent peers
+                // when `batch_key` is active, else serial b == 1).
+                if let Some(key) = batch_key {
+                    let GenSession::Candle(candle_model) =
+                        model_slot.take().expect("session present")
+                    else {
+                        unreachable!("batch_key is only Some for Candle sessions");
+                    };
+                    let (candle_model, step_res) = self.step_batched_decode(
+                        candle_model,
+                        key,
+                        next_token,
                         n_cur,
-                        &self.dense_device,
+                        gpu_argmax_eligible,
                         &mut argmax_scratch,
-                    )? {
+                    );
+                    *model_slot = Some(GenSession::Candle(candle_model));
+                    match step_res? {
                         DecodeStepOut::Argmax(tok) => gpu_next_token = Some(tok),
                         DecodeStepOut::Logits(v) => logits_vec = v,
                     }
                 } else {
-                    logits_vec = model.forward_tokens(&[next_token], n_cur, &self.dense_device)?;
+                    let model = model_slot.as_mut().expect("session present");
+                    if gpu_argmax_eligible {
+                        match model.forward_tokens_greedy(
+                            &[next_token],
+                            n_cur,
+                            &self.dense_device,
+                            &mut argmax_scratch,
+                        )? {
+                            DecodeStepOut::Argmax(tok) => gpu_next_token = Some(tok),
+                            DecodeStepOut::Logits(v) => logits_vec = v,
+                        }
+                    } else {
+                        logits_vec =
+                            model.forward_tokens(&[next_token], n_cur, &self.dense_device)?;
+                    }
                 }
                 fed_tokens.push(next_token);
                 n_cur += 1;
@@ -6275,7 +6522,10 @@ impl Engine {
             block.reserve(drafts.len() + 1);
             block.push(next_token);
             block.extend_from_slice(&drafts);
-            let mut rows = model.forward_tokens_all(&block, n_cur, &self.dense_device, true)?;
+            let mut rows = model_slot
+                .as_mut()
+                .expect("session present")
+                .forward_tokens_all(&block, n_cur, &self.dense_device, true)?;
             fed_tokens.push(next_token);
             n_cur += 1;
             // `drafts[i]` is decided by row i at this absolute position.  An
@@ -6350,7 +6600,12 @@ impl Engine {
             draft_len = next_draft_len(draft_len, drafts.len(), accepted, max_draft);
 
             // Roll the KV cache back past every draft token not kept.
-            if kept < drafts.len() && !model.truncate_to(n_cur) {
+            if kept < drafts.len()
+                && !model_slot
+                    .as_mut()
+                    .expect("session present")
+                    .truncate_to(n_cur)
+            {
                 return Err(JoshuaError::Inference(format!(
                     "speculative decoding could not roll the KV cache back to {n_cur} tokens"
                 )));
@@ -6384,7 +6639,10 @@ impl Engine {
             // The step is over: the last verification pass is either already
             // rolled back or needs no rollback, so its snapshots can go rather
             // than linger until the next forward pass replaced them.
-            model.discard_verify();
+            model_slot
+                .as_mut()
+                .expect("session present")
+                .discard_verify();
         }
         if let (Some(pool), Some(d)) = (self.draft.as_ref(), draft_model) {
             pool.release(d.session);
