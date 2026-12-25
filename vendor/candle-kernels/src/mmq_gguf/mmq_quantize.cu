@@ -86,7 +86,7 @@ static __global__ void quantize_mmq_q8_1(
             return;
         }
 
-        const float d = amax / 127.0f;
+        const float d = (amax == 0.0f) ? 0.0f : (1.0f / d_inv);
 
         y[ib].d2s6[iqs/64] = d;
 
@@ -97,7 +97,7 @@ static __global__ void quantize_mmq_q8_1(
         return;
     }
 
-    const float d = amax / 127.0f;
+    const float d = (amax == 0.0f) ? 0.0f : (1.0f / d_inv);
 
     if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
         y[ib].ds4[iqs/32] = make_half2(d, sum);
