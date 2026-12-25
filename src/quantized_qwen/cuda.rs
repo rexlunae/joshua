@@ -17,7 +17,7 @@ use candle_core::{CudaDevice, CudaStorage, DType, Device, Layout, Result, Storag
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(super) fn view<'a>(storage: &'a Storage, layout: &Layout) -> Result<CudaView<'a, f32>> {
@@ -617,7 +617,19 @@ struct DeviceSlotTable {
     dev: CudaDevice,
     max_experts: usize,
     dirty: AtomicBool,
+    /// Number of capture-stream graph warmups currently executing against this
+    /// table. While non-zero, retired payloads stay deferred instead of being
+    /// fenced solely on `main_stream` and freed.
+    warmups_in_flight: AtomicUsize,
     host: Mutex<SlotTableHost>,
+}
+
+pub(super) struct WarmupPinGuard<'a>(&'a AtomicUsize);
+
+impl Drop for WarmupPinGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Drop for DeviceSlotTable {
@@ -639,6 +651,7 @@ impl DeviceSlotTable {
             dev: dev.clone(),
             max_experts,
             dirty: AtomicBool::new(false),
+            warmups_in_flight: AtomicUsize::new(0),
             host: Mutex::new(SlotTableHost {
                 dev_table,
                 tracker,
@@ -646,6 +659,11 @@ impl DeviceSlotTable {
                 in_flight_drops: Vec::new(),
             }),
         })
+    }
+
+    fn pin_warmup(&self) -> WarmupPinGuard<'_> {
+        self.warmups_in_flight.fetch_add(1, Ordering::AcqRel);
+        WarmupPinGuard(&self.warmups_in_flight)
     }
 
     fn on_change(&self, change: SlotChange<GateUp>) {
@@ -686,20 +704,25 @@ impl DeviceSlotTable {
         }
         let mut h = self.host.lock().unwrap_or_else(|p| p.into_inner());
         let updates = std::mem::take(&mut h.tracker.pending_updates);
-        let dropped = std::mem::take(&mut h.deferred_drop);
-        // Clear dirty while holding the mutex so any concurrent `on_change`
-        // that runs after we unlock will set `dirty = true`.
-        self.dirty.store(false, Ordering::Release);
+        let warmup_active = self.warmups_in_flight.load(Ordering::Acquire) > 0;
+        let dropped = if warmup_active {
+            Vec::new()
+        } else {
+            std::mem::take(&mut h.deferred_drop)
+        };
 
-        // Drain completed deferred drops first.
+        // Drain completed deferred drops first (unless a capture-stream warmup
+        // may still be reading retired slot pointers).
         let mut reclaimed: Vec<Arc<GateUp>> = Vec::new();
-        let mut i = 0;
-        while i < h.in_flight_drops.len() {
-            if h.in_flight_drops[i].0.is_complete() {
-                let (_, payloads) = h.in_flight_drops.swap_remove(i);
-                reclaimed.extend(payloads);
-            } else {
-                i += 1;
+        if !warmup_active {
+            let mut i = 0;
+            while i < h.in_flight_drops.len() {
+                if h.in_flight_drops[i].0.is_complete() {
+                    let (_, payloads) = h.in_flight_drops.swap_remove(i);
+                    reclaimed.extend(payloads);
+                } else {
+                    i += 1;
+                }
             }
         }
 
@@ -708,10 +731,9 @@ impl DeviceSlotTable {
             let mut dst = h.dev_table.slice_mut(base..base + 3);
             if let Err(err) = self.dev.memcpy_htod(&ptrs, &mut dst) {
                 // Restore unapplied updates and unfenced payloads so nothing is
-                // lost or prematurely freed on error.
+                // lost or prematurely freed on error. `dirty` remains true.
                 h.tracker.pending_updates.extend_from_slice(&updates[idx..]);
                 h.deferred_drop.extend(dropped);
-                self.dirty.store(true, Ordering::Release);
                 drop(h);
                 drop(reclaimed);
                 return Err(err);
@@ -723,7 +745,6 @@ impl DeviceSlotTable {
                 Ok(ev) => ev,
                 Err(err) => {
                     h.deferred_drop.extend(dropped);
-                    self.dirty.store(true, Ordering::Release);
                     drop(h);
                     drop(reclaimed);
                     return Err(err);
@@ -733,7 +754,6 @@ impl DeviceSlotTable {
             // Bound VRAM held by retired evicted slots.
             while h.in_flight_drops.len() > MAX_IN_FLIGHT_SLOT_DROPS {
                 if let Err(err) = h.in_flight_drops[0].0.synchronize().w() {
-                    self.dirty.store(true, Ordering::Release);
                     drop(h);
                     drop(reclaimed);
                     return Err(err);
@@ -742,10 +762,15 @@ impl DeviceSlotTable {
                 reclaimed.extend(payloads);
             }
         }
-        // Keep dirty set if in-flight drops still await reclamation so they
-        // get drained promptly on a later call without leaking VRAM.
-        if !h.in_flight_drops.is_empty() {
-            self.dirty.store(true, Ordering::Release);
+        // Keep `dirty` set across all copies/fences and only clear it while
+        // still holding the mutex when no pending updates or retired payloads
+        // remain. Any concurrent `on_change` blocks on `host` and sets `dirty`
+        // again after we unlock.
+        if h.tracker.pending_updates.is_empty()
+            && h.deferred_drop.is_empty()
+            && h.in_flight_drops.is_empty()
+        {
+            self.dirty.store(false, Ordering::Release);
         }
         drop(h);
         drop(reclaimed);
@@ -1204,6 +1229,10 @@ impl GateUpCache {
         Ok(())
     }
 
+    pub(super) fn pin_slot_table_warmup(&self) -> Option<WarmupPinGuard<'_>> {
+        self.slot_table.as_ref().map(|t| t.pin_warmup())
+    }
+
     pub(super) fn record_gpu_hits(&self, layer: u32, ids: &[u32]) {
         self.uploader.pool().record_gpu_hits(layer, ids);
     }
@@ -1416,6 +1445,10 @@ impl GateUpCache {
             for (s, &id) in ids.iter().enumerate() {
                 crate::moe::check_expert_id(moe.arch, id as usize, moe.experts.len(), t, s)?;
             }
+        }
+        if x.device().is_cuda() {
+            let dev = x.device().as_cuda_device()?;
+            self.sync_slot_table(&dev.cuda_stream())?;
         }
         if !self.full
             || tokens == 0
@@ -2713,6 +2746,70 @@ mod tests {
         tr.record_remove(0, 1, 5);
         assert_eq!(tr.live_count, 0);
         assert_eq!(tr.pending_updates.last(), Some(&(0, 1, [0, 0, 0])));
+    }
+
+    #[test]
+    fn slot_table_defers_drop_during_warmup_and_keeps_dirty_until_drained()
+    -> candle_core::Result<()> {
+        let Ok(dev) = candle_core::Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let cuda = dev.as_cuda_device()?;
+        let table = super::DeviceSlotTable::new(cuda, 1, 2).expect("slot table");
+        let stream = cuda.cuda_stream();
+        let mk_payload = || -> candle_core::Result<std::sync::Arc<super::GateUp>> {
+            let aligned = [0f32; 32];
+            let bytes = unsafe {
+                std::slice::from_raw_parts(aligned.as_ptr() as *const u8, aligned.len() * 4)
+            };
+            let mk_s = || {
+                candle_core::quantized::QStorage::from_data(
+                    std::borrow::Cow::Borrowed(bytes),
+                    &dev,
+                    candle_core::quantized::GgmlDType::F32,
+                )
+            };
+            Ok(std::sync::Arc::new(super::GateUp {
+                gate_up_dtype: candle_core::quantized::GgmlDType::F32,
+                weights: [mk_s()?, mk_s()?],
+                down: None,
+                ptrs: [10, 20, 30],
+                bytes: 0,
+            }))
+        };
+        let p = mk_payload()?;
+        let weak = std::sync::Arc::downgrade(&p);
+        table.on_change(crate::residency::SlotChange::Published {
+            layer: 0,
+            expert: 0,
+            generation: 1,
+            payload: p.clone(),
+        });
+        table.on_change(crate::residency::SlotChange::Removed {
+            layer: 0,
+            expert: 0,
+            generation: 1,
+            payload: p,
+        });
+
+        // While a capture-stream warmup is pinned, sync must retain the
+        // retired payload and keep `dirty == true`.
+        let pin = table.pin_warmup();
+        table.sync_on_stream(&stream)?;
+        assert!(table.dirty.load(std::sync::atomic::Ordering::Acquire));
+        assert!(weak.upgrade().is_some(), "payload freed while warmup pinned");
+        assert_eq!(table.host.lock().unwrap().deferred_drop.len(), 1);
+        drop(pin);
+
+        // Once the warmup pin drops, sync fences the retired payload on the
+        // main stream, keeping `dirty == true` until the event completes.
+        table.sync_on_stream(&stream)?;
+        stream.synchronize().map_err(candle_core::Error::wrap)?;
+        // A second sync drains the completed fence and clears `dirty`.
+        table.sync_on_stream(&stream)?;
+        assert!(!table.dirty.load(std::sync::atomic::Ordering::Acquire));
+        assert!(weak.upgrade().is_none(), "payload should be reclaimed after fence");
+        Ok(())
     }
 
     #[test]

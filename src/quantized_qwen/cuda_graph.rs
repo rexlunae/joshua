@@ -133,6 +133,10 @@ impl Drop for GraphState {
             &self.dev,
             &self.capture_stream,
         );
+        candle_core::quantized::fast_mmq::release_stream_workspace(
+            &self.dev,
+            &self.capture_stream,
+        );
     }
 }
 
@@ -893,6 +897,10 @@ impl Drop for HybridGraphState {
         self.head_graph = None;
         self.slots.clear();
         candle_core::quantized::fast_mmvq::release_stream_workspace(
+            &self.dev,
+            &self.capture_stream,
+        );
+        candle_core::quantized::fast_mmq::release_stream_workspace(
             &self.dev,
             &self.capture_stream,
         );
@@ -1829,6 +1837,17 @@ impl HybridCudaGraph {
             launch_on_stream(graph, &main_stream).w()?;
             self.replays.fetch_add(1, Ordering::Relaxed);
         } else if !st.slots[layer_idx].warmed.contains(&warm_key) {
+            let _warmup_pin = if gpu_moe_dispatch {
+                if let FeedForward::Moe(m) = &layer.ffn {
+                    m.gate_up_cache
+                        .as_ref()
+                        .and_then(|c| c.pin_slot_table_warmup())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let ev = main_stream.record_event(None).w()?;
             st.capture_stream.wait(&ev).w()?;
             let cap_stream = st.capture_stream.clone();
@@ -1847,6 +1866,7 @@ impl HybridCudaGraph {
                 layout,
             )?;
             cap_stream.synchronize().w()?;
+            drop(_warmup_pin);
             st.slots[layer_idx].warmed.insert(warm_key);
         } else {
             if st.slots[layer_idx].captured.is_some() {
