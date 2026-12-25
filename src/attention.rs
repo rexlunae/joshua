@@ -1661,6 +1661,7 @@ pub(crate) fn cached_attention_cuda_decode_qk_fused(
         &q_roped,
         &cache.k,
         &cache.v,
+        None,
         &mut cache.split_scratch,
         n_head,
         n_kv,

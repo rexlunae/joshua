@@ -38,7 +38,7 @@ use crate::cuda_argmax::{
     argmax_is_single_block, launch_argmax_f32_into_scratch, ArgmaxScratch, ARGMAX_INVALID_IDX,
 };
 use crate::kv_compress::KvCacheType;
-use crate::native_session::{FusedDecodeOut, LayerStack};
+use crate::native_session::FusedDecodeOut;
 
 const MAX_SPLITS: usize = 32;
 
