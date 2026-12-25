@@ -2892,7 +2892,9 @@ impl Moe {
         }
         let cache = self.gate_up_cache.as_ref()?;
         let decode = n_tokens == 1;
-        let verify = verify && (2..=crate::speculative::MAX_MTP_DRAFT + 1).contains(&n_tokens) && cache.full;
+        let verify = verify
+            && (2..=crate::speculative::MAX_VERIFY_TOKENS).contains(&n_tokens)
+            && cache.full;
         (decode || verify).then_some(cache)
     }
 
@@ -3796,6 +3798,15 @@ impl crate::native_session::LayerStack for Weights {
         out
     }
 
+    fn head_greedy(&self, xs: &Tensor) -> Result<Option<crate::native_session::FusedDecodeOut>> {
+        #[cfg(feature = "cuda")]
+        if let Some(hg) = &self.hybrid_cuda_graph {
+            return hg.head_greedy(self, xs);
+        }
+        let _ = xs;
+        Ok(None)
+    }
+
     fn fused_decode_greedy(
         &self,
         states: &mut [LayerState],
@@ -3805,6 +3816,10 @@ impl crate::native_session::LayerStack for Weights {
         #[cfg(feature = "cuda")]
         if let Some(cg) = &self.cuda_graph {
             return cg.decode_greedy(self, states, xs, offset);
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(hg) = &self.hybrid_cuda_graph {
+            return hg.decode_greedy(self, states, xs, offset);
         }
         let _ = (states, xs, offset);
         Ok(None)
