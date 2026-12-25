@@ -44,42 +44,53 @@ pub fn supports_qstorage(qstorage: &QCudaStorage) -> bool {
 const MMVQ_MAX_BATCH: usize = 8;
 
 // ---------------------------------------------------------------------------
-// Per-device Q8_1 scratch workspace (grows-only, reused across calls).
+// Per-(device, stream) Q8_1 scratch workspace (grows-only, retains retired
+// slices so pointers captured into CUDA Graphs stay valid across growth and
+// concurrent streams never overwrite each other's quantized activations).
 // ---------------------------------------------------------------------------
 
 struct WorkspaceSlot {
     slice: CudaSlice<u8>,
     cap: usize,
+    retired: Vec<CudaSlice<u8>>,
 }
 
-static WORKSPACE: OnceLock<Mutex<HashMap<DeviceId, WorkspaceSlot>>> = OnceLock::new();
+type WorkspaceKey = (DeviceId, usize);
+type WorkspaceMap = HashMap<WorkspaceKey, WorkspaceSlot>;
 
-/// Returns a device pointer to the scratch workspace, growing it if needed.
-/// The returned `MutexGuard` must be held alive until the kernels using
-/// this pointer have been launched (all launches are on the device's
-/// default stream, so they are serialised).
+static WORKSPACE: OnceLock<Mutex<WorkspaceMap>> = OnceLock::new();
+
+/// Returns a device pointer to the scratch workspace for `dev`'s currently
+/// active stream (respecting `CUDA_GRAPH_CAPTURE_OVERRIDE`), growing it if
+/// needed while retaining any previous buffer so captured CUDA Graphs never
+/// hold dangling pointers. The returned `MutexGuard` must be held alive until
+/// the kernels using this pointer have been launched.
 fn workspace_ensure(
     dev: &CudaDevice,
     bytes: usize,
-) -> Result<(
-    u64,
-    std::sync::MutexGuard<'static, HashMap<DeviceId, WorkspaceSlot>>,
-)> {
+) -> Result<(u64, std::sync::MutexGuard<'static, WorkspaceMap>)> {
     let map = WORKSPACE.get_or_init(|| Mutex::new(HashMap::new()));
-    let device_key = dev.id();
+    let stream_key = dev.cuda_stream().cu_stream() as usize;
+    let key = (dev.id(), stream_key);
     let mut guard = map.lock().unwrap();
-    let slot = match guard.entry(device_key) {
+    let slot = match guard.entry(key) {
         std::collections::hash_map::Entry::Occupied(entry) => {
             let slot = entry.into_mut();
             if slot.cap < bytes {
-                slot.slice = unsafe { dev.alloc::<u8>(bytes)? };
+                let new_slice = unsafe { dev.alloc::<u8>(bytes)? };
+                let old_slice = std::mem::replace(&mut slot.slice, new_slice);
+                slot.retired.push(old_slice);
                 slot.cap = bytes;
             }
             slot
         }
         std::collections::hash_map::Entry::Vacant(entry) => {
             let slice = unsafe { dev.alloc::<u8>(bytes)? };
-            entry.insert(WorkspaceSlot { slice, cap: bytes })
+            entry.insert(WorkspaceSlot {
+                slice,
+                cap: bytes,
+                retired: Vec::new(),
+            })
         }
     };
     let ptr = slot.slice.device_ptr(slot.slice.stream()).0;
@@ -171,7 +182,7 @@ fn plain_launcher_f32(dtype: GgmlDType) -> Option<PlainLauncher> {
 pub struct PreQuantizedQ8_1<'a> {
     dev: &'a CudaDevice,
     scratch_ptr: u64,
-    _workspace_guard: std::sync::MutexGuard<'static, HashMap<DeviceId, WorkspaceSlot>>,
+    _workspace_guard: std::sync::MutexGuard<'static, WorkspaceMap>,
     input_dtype: DType,
     b_size: usize,
     k: usize,
