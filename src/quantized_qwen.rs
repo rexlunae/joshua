@@ -693,7 +693,13 @@ enum Qkv {
 }
 
 /// Run `N` sibling quantized projections (`Q/K/V` or `gate/up`) on a shared
-/// normed activation while quantizing `xs` to `Q8_1` exactly once on CUDA.
+/// normed activation while quantizing `xs` once on CUDA:
+/// - Batch 1..=8 (`fast_mmvq`): quantizes to `Q8_1` once and dispatches fused
+///   2-/3-output sibling kernels when dtypes match (with clean per-weight
+///   fallback when dtypes differ).
+/// - Batch > 8 (`fast_mmq`): quantizes to `Q8_1_mmq` once per distinct
+///   `DsLayout` (casting non-F32 input to F32 once when layouts are mixed).
+///
 /// Returns `Ok(None)` when ineligible so callers fall back to per-weight `forward`.
 #[cfg(feature = "cuda")]
 fn try_shared_mmvq<const N: usize>(
@@ -701,7 +707,7 @@ fn try_shared_mmvq<const N: usize>(
     weights: [&Weight; N],
 ) -> Result<Option<[Tensor; N]>> {
     use candle_core::op::BackpropOp;
-    use candle_core::quantized::{fast_mmvq, QStorage};
+    use candle_core::quantized::{fast_mmq, fast_mmvq, QStorage};
     use candle_core::{CudaStorage, Storage};
 
     if !xs.device().is_cuda() || !xs.is_contiguous() {
@@ -716,12 +722,9 @@ fn try_shared_mmvq<const N: usize>(
         let Weight::Candle(QMatMul::QTensor(q)) = w else {
             return Ok(None);
         };
-        let QStorage::Cuda(qs) = q.storage() else {
+        let QStorage::Cuda(_) = q.storage() else {
             return Ok(None);
         };
-        if !fast_mmvq::supports_qstorage(qs) {
-            return Ok(None);
-        }
         let Ok((_, ncols)) = q.shape().dims2() else {
             return Ok(None);
         };
@@ -735,28 +738,179 @@ fn try_shared_mmvq<const N: usize>(
     let Storage::Cuda(xs_cuda) = &*s else {
         return Ok(None);
     };
-    let Some(preq) = fast_mmvq::quantize_input_q8_1(dev, xs_cuda, l)? else {
-        return Ok(None);
-    };
-    let mut outs: [Option<(CudaStorage, candle_core::Shape)>; N] = [const { None }; N];
-    for (i, q) in qtensors.iter().enumerate() {
-        let q = q.expect("checked above");
+
+    // Small-batch path: fast_mmvq (fused 2-/3-output sibling launch when dtypes match).
+    let mmvq_supported = qtensors.iter().all(|q| {
+        matches!(q.expect("checked").storage(), QStorage::Cuda(qs) if fast_mmvq::supports_qstorage(qs))
+    });
+    if mmvq_supported {
+        if let Some(preq) = fast_mmvq::quantize_input_q8_1(dev, xs_cuda, l)? {
+            let mut outs: [Option<(CudaStorage, candle_core::Shape)>; N] = [const { None }; N];
+            let qs_at = |idx: usize| -> (&candle_core::quantized::cuda::QCudaStorage, &candle_core::Shape) {
+                let q = qtensors[idx].expect("checked above");
+                let QStorage::Cuda(qs) = q.storage() else { unreachable!() };
+                (qs, q.shape())
+            };
+            let mut done = false;
+            if N == 3 {
+                let (q0, s0) = qs_at(0);
+                let (q1, s1) = qs_at(1);
+                let (q2, s2) = qs_at(2);
+                if let Some([o0, o1, o2]) = preq.fwd_fused3(q0, s0, q1, s1, q2, s2)? {
+                    outs[0] = Some(o0);
+                    outs[1] = Some(o1);
+                    outs[2] = Some(o2);
+                    done = true;
+                } else if q0.dtype() == q1.dtype() {
+                    if let (Some([o0, o1]), Some(o2)) =
+                        (preq.fwd_fused2(q0, s0, q1, s1)?, preq.fwd(q2, s2)?)
+                    {
+                        outs[0] = Some(o0);
+                        outs[1] = Some(o1);
+                        outs[2] = Some(o2);
+                        done = true;
+                    }
+                } else if q1.dtype() == q2.dtype() {
+                    if let (Some(o0), Some([o1, o2])) =
+                        (preq.fwd(q0, s0)?, preq.fwd_fused2(q1, s1, q2, s2)?)
+                    {
+                        outs[0] = Some(o0);
+                        outs[1] = Some(o1);
+                        outs[2] = Some(o2);
+                        done = true;
+                    }
+                } else if q0.dtype() == q2.dtype() {
+                    if let (Some([o0, o2]), Some(o1)) =
+                        (preq.fwd_fused2(q0, s0, q2, s2)?, preq.fwd(q1, s1)?)
+                    {
+                        outs[0] = Some(o0);
+                        outs[1] = Some(o1);
+                        outs[2] = Some(o2);
+                        done = true;
+                    }
+                }
+            } else if N == 2 {
+                let (q0, s0) = qs_at(0);
+                let (q1, s1) = qs_at(1);
+                if let Some([o0, o1]) = preq.fwd_fused2(q0, s0, q1, s1)? {
+                    outs[0] = Some(o0);
+                    outs[1] = Some(o1);
+                    done = true;
+                }
+            }
+            if !done {
+                for i in 0..N {
+                    let (qs, sh) = qs_at(i);
+                    let Some(res) = preq.fwd(qs, sh)? else {
+                        return Ok(None);
+                    };
+                    outs[i] = Some(res);
+                }
+            }
+            // Release the MMVQ workspace mutex before wrapping or running LoRA/bias ops.
+            drop(preq);
+            drop(s);
+            let res = outs.map(|entry| {
+                let (st, sh) = entry.expect("populated above");
+                Tensor::from_storage(Storage::Cuda(st), sh, BackpropOp::none(), false)
+            });
+            return Ok(Some(res));
+        }
+    }
+
+    // Prefill path (batch > 8): fast_mmq with shared PreQuantizedQ8_1Mmq.
+    let mut layouts = [None::<fast_mmq::DsLayout>; N];
+    for i in 0..N {
+        let q = qtensors[i].expect("checked above");
         let QStorage::Cuda(qs) = q.storage() else {
             unreachable!()
         };
-        let Some(res) = preq.fwd(qs, q.shape())? else {
+        if !fast_mmq::supports_qstorage(qs) {
+            return Ok(None);
+        }
+        let Some(dl) = fast_mmq::ds_layout_for(qs.dtype()) else {
             return Ok(None);
         };
-        outs[i] = Some(res);
+        layouts[i] = Some(dl);
     }
-    // Release the MMVQ workspace mutex before wrapping or running LoRA/bias ops.
-    drop(preq);
+    let first_layout = layouts[0].expect("N > 0");
+    let all_same_layout = layouts.iter().all(|&dl| dl == Some(first_layout));
+    if all_same_layout {
+        let Some(preq) = fast_mmq::quantize_input_q8_1_mmq(dev, xs_cuda, l, first_layout)? else {
+            return Ok(None);
+        };
+        let mut outs: [Option<(CudaStorage, candle_core::Shape)>; N] = [const { None }; N];
+        for i in 0..N {
+            let q = qtensors[i].expect("checked above");
+            let QStorage::Cuda(qs) = q.storage() else {
+                unreachable!()
+            };
+            let Some(res) = preq.fwd(qs, q.shape())? else {
+                return Ok(None);
+            };
+            outs[i] = Some(res);
+        }
+        drop(preq);
+        drop(s);
+        let res = outs.map(|entry| {
+            let (st, sh) = entry.expect("populated above");
+            Tensor::from_storage(Storage::Cuda(st), sh, BackpropOp::none(), false)
+        });
+        return Ok(Some(res));
+    }
+
+    // Mixed DsLayout (e.g. Q4_K_M where Q/K are Q4_K [DS4] and V is Q6_K [D4]):
+    // cast BF16/F16 -> F32 once and quantize once per distinct DsLayout.
+    let orig_dtype = xs.dtype();
+    if !matches!(orig_dtype, DType::BF16 | DType::F16 | DType::F32) {
+        return Ok(None);
+    }
     drop(s);
-    let res = outs.map(|entry| {
+    let xs_f32 = if orig_dtype != DType::F32 {
+        xs.to_dtype(DType::F32)?
+    } else {
+        xs.clone()
+    };
+    let (sf, lf) = xs_f32.storage_and_layout();
+    let Storage::Cuda(xf_cuda) = &*sf else {
+        return Ok(None);
+    };
+    let mut outs: [Option<(CudaStorage, candle_core::Shape)>; N] = [const { None }; N];
+    let mut done_mask = [false; N];
+    for start in 0..N {
+        if done_mask[start] {
+            continue;
+        }
+        let dl = layouts[start].expect("checked above");
+        let Some(preq) = fast_mmq::quantize_input_q8_1_mmq(dev, xf_cuda, lf, dl)? else {
+            return Ok(None);
+        };
+        for i in start..N {
+            if !done_mask[i] && layouts[i] == Some(dl) {
+                let q = qtensors[i].expect("checked above");
+                let QStorage::Cuda(qs) = q.storage() else {
+                    unreachable!()
+                };
+                let Some(res) = preq.fwd(qs, q.shape())? else {
+                    return Ok(None);
+                };
+                outs[i] = Some(res);
+                done_mask[i] = true;
+            }
+        }
+        drop(preq);
+    }
+    drop(sf);
+    let mut tensors = outs.map(|entry| {
         let (st, sh) = entry.expect("populated above");
         Tensor::from_storage(Storage::Cuda(st), sh, BackpropOp::none(), false)
     });
-    Ok(Some(res))
+    if orig_dtype != DType::F32 {
+        for t in &mut tensors {
+            *t = t.to_dtype(orig_dtype)?;
+        }
+    }
+    Ok(Some(tensors))
 }
 
 impl Qkv {
@@ -7589,6 +7743,66 @@ mod tests {
             assert!(diff < 1e-4, "step {step}: max_abs_diff={diff}");
         }
         assert!(weights.hybrid_cuda_graph.as_ref().unwrap().replays() > 25);
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn try_shared_mmvq_matches_separate_mmvq_and_mmq_mixed_layouts() -> Result<()> {
+        use candle_core::quantized::{GgmlDType, QTensor};
+
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let k = 256usize;
+        let mk_w = |nrows: usize, dt: GgmlDType, seed: f32| -> Result<Weight> {
+            let wf: Vec<f32> = (0..nrows * k)
+                .map(|i| ((i as f32) * 0.059 + seed).sin() * 0.4)
+                .collect();
+            let t = Tensor::from_vec(wf, (nrows, k), &Device::Cpu)?.to_device(&dev)?;
+            let qt = QTensor::quantize(&t, dt)?;
+            Ok(Weight::Candle(QMatMul::from_qtensor(qt)?))
+        };
+
+        let wq = mk_w(64, GgmlDType::Q4K, 0.1)?;
+        let wk = mk_w(32, GgmlDType::Q4K, 0.7)?;
+        let wv_same = mk_w(32, GgmlDType::Q4K, 1.3)?;
+        let wv_q6 = mk_w(32, GgmlDType::Q6K, 1.9)?;
+
+        for dtype in [DType::F32, DType::BF16] {
+            for batch in [1usize, 3, 16] {
+                let x_host: Vec<f32> = (0..batch * k)
+                    .map(|i| ((i as f32) * 0.127).cos() * 0.7)
+                    .collect();
+                let xs = Tensor::from_vec(x_host, (1, batch, k), &Device::Cpu)?
+                    .to_dtype(dtype)?
+                    .to_device(&dev)?;
+
+                // Homogeneous triple (Q4K/Q4K/Q4K): fused3 MMVQ (b<=8) or shared DS4 MMQ (b>8).
+                let got_same = try_shared_mmvq(&xs, [&wq, &wk, &wv_same])?
+                    .expect("homogeneous shared path");
+                for (g, w) in got_same.iter().zip([&wq, &wk, &wv_same]) {
+                    let r = w.forward(&xs)?;
+                    assert_eq!(g.dtype(), dtype);
+                    assert_eq!(g.dims(), r.dims());
+                    let gv = g.to_dtype(DType::F32)?.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+                    let rv = r.to_dtype(DType::F32)?.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+                    assert_eq!(gv, rv, "homogeneous mismatch dtype={dtype:?} b={batch}");
+                }
+
+                // Mixed triple (Q4K/Q4K/Q6K): fused2+plain MMVQ (b<=8) or 1 cast + 2 DS4/D4 MMQ groups (b>8).
+                let got_mix = try_shared_mmvq(&xs, [&wq, &wk, &wv_q6])?
+                    .expect("mixed shared path");
+                for (g, w) in got_mix.iter().zip([&wq, &wk, &wv_q6]) {
+                    let r = w.forward(&xs)?;
+                    assert_eq!(g.dtype(), dtype);
+                    assert_eq!(g.dims(), r.dims());
+                    let gv = g.to_dtype(DType::F32)?.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+                    let rv = r.to_dtype(DType::F32)?.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+                    assert_eq!(gv, rv, "mixed mismatch dtype={dtype:?} b={batch}");
+                }
+            }
+        }
         Ok(())
     }
 }

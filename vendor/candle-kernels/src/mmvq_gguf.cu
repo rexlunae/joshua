@@ -705,11 +705,176 @@ static __device__ void mmvq_core_impl(
       }
       tmp[j][i] = warp_reduce_sum_f32(tmp[j][i]);
     }
-    if (threadIdx.x < rows_per_cuda_block &&
-        (rows_per_cuda_block == 1 ||
-         uint32_t(row0 + threadIdx.x) < (uint32_t)nrows_x)) {
-      dst[j * stride_col_dst + row0 + threadIdx.x] =
-          (dst_t)tmp[j][threadIdx.x];
+    if (threadIdx.x == 0 &&
+        (rows_per_cuda_block == 1 || uint32_t(row0) < (uint32_t)nrows_x)) {
+      dst[j * stride_col_dst + row0] = (dst_t)tmp[j][0];
+    }
+    if constexpr (rows_per_cuda_block > 1) {
+      if (threadIdx.x == 1 && uint32_t(row0 + 1) < (uint32_t)nrows_x) {
+        dst[j * stride_col_dst + row0 + 1] = (dst_t)tmp[j][1];
+      }
+    }
+  }
+}
+
+// Fused 2- and 3-output sibling mat-vec-q template.
+// Each block processes the same row index across siblings, reusing the Q8_1
+// activation buffer `y` within a single kernel launch and reduction barrier.
+static constexpr __device__ int mmvq_fused_rows_per_cuda_block_for(int ncols_dst) {
+  return (ncols_dst == 1 || ncols_dst > 4) ? 1 : 2;
+}
+
+template <int SIBLINGS, typename dst_t, int qk, int qi, typename block_q_t,
+          int vdr, vec_dot_q_cuda_t vec_dot_q_cuda, int ncols_dst>
+static __device__ void mmvq_fused_core_impl(
+    const void *__restrict__ vx0,
+    const void *__restrict__ vx1,
+    const void *__restrict__ vx2,
+    const block_q8_1 *__restrict__ y,
+    dst_t *__restrict__ dst0,
+    dst_t *__restrict__ dst1,
+    dst_t *__restrict__ dst2,
+    const int ncols_x,
+    const int nrows_0,
+    const int nrows_1,
+    const int nrows_2,
+    const int stride_col_y,
+    const int stride_col_dst0,
+    const int stride_col_dst1,
+    const int stride_col_dst2) {
+
+  static_assert(SIBLINGS == 2 || SIBLINGS == 3, "SIBLINGS must be 2 or 3");
+  constexpr int nwarps = mmvq_nwarps_for(ncols_dst);
+  constexpr int rows_per_cuda_block =
+      mmvq_fused_rows_per_cuda_block_for(ncols_dst);
+
+  const int tid = WARP_SIZE * threadIdx.y + threadIdx.x;
+  const int row0 = rows_per_cuda_block * blockIdx.x;
+  const bool has0 = (row0 < nrows_0);
+  const bool has1 = (row0 < nrows_1);
+  const bool has2 = (SIBLINGS == 3) && (row0 < nrows_2);
+  if (!has0 && !has1 && !has2) {
+    return;
+  }
+
+  const int blocks_per_row_x = ncols_x / qk;
+  constexpr int blocks_per_iter = vdr * nwarps * WARP_SIZE / qi;
+
+  float tmp0[ncols_dst][rows_per_cuda_block] = {{0.0f}};
+  float tmp1[ncols_dst][rows_per_cuda_block] = {{0.0f}};
+  float tmp2[SIBLINGS == 3 ? ncols_dst : 1][rows_per_cuda_block] = {{0.0f}};
+
+  for (int kbx = tid / (qi / vdr); kbx < blocks_per_row_x;
+       kbx += blocks_per_iter) {
+    const int kby = kbx * (qk / QK8_1);
+    const int kqs = vdr * (tid % (qi / vdr));
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+      const block_q8_1 *__restrict__ y_j = &y[j * stride_col_y + kby];
+#pragma unroll
+      for (int i = 0; i < rows_per_cuda_block; ++i) {
+        const int row = row0 + i;
+        const int weight_kbx = row * blocks_per_row_x + kbx;
+        if (has0 && (rows_per_cuda_block == 1 || row < nrows_0)) {
+          tmp0[j][i] += vec_dot_q_cuda(vx0, y_j, weight_kbx, kqs);
+        }
+        if (has1 && (rows_per_cuda_block == 1 || row < nrows_1)) {
+          tmp1[j][i] += vec_dot_q_cuda(vx1, y_j, weight_kbx, kqs);
+        }
+        if constexpr (SIBLINGS == 3) {
+          if (has2 && (rows_per_cuda_block == 1 || row < nrows_2)) {
+            tmp2[j][i] += vec_dot_q_cuda(vx2, y_j, weight_kbx, kqs);
+          }
+        }
+      }
+    }
+  }
+
+  __shared__ float tmp_shared[nwarps - 1 > 0 ? nwarps - 1 : 1][SIBLINGS]
+                             [ncols_dst][rows_per_cuda_block][WARP_SIZE];
+
+  if (threadIdx.y > 0) {
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+      for (int i = 0; i < rows_per_cuda_block; ++i) {
+        if (has0) {
+          tmp_shared[threadIdx.y - 1][0][j][i][threadIdx.x] = tmp0[j][i];
+        }
+        if (has1) {
+          tmp_shared[threadIdx.y - 1][1][j][i][threadIdx.x] = tmp1[j][i];
+        }
+        if constexpr (SIBLINGS == 3) {
+          if (has2) {
+            tmp_shared[threadIdx.y - 1][2][j][i][threadIdx.x] = tmp2[j][i];
+          }
+        }
+      }
+    }
+  }
+  __syncthreads();
+  if (threadIdx.y > 0) {
+    return;
+  }
+
+#pragma unroll
+  for (int j = 0; j < ncols_dst; ++j) {
+    if (has0) {
+#pragma unroll
+      for (int i = 0; i < rows_per_cuda_block; ++i) {
+#pragma unroll
+        for (int l = 0; l < nwarps - 1; ++l) {
+          tmp0[j][i] += tmp_shared[l][0][j][i][threadIdx.x];
+        }
+        tmp0[j][i] = warp_reduce_sum_f32(tmp0[j][i]);
+      }
+      if (threadIdx.x == 0) {
+        dst0[j * stride_col_dst0 + row0] = (dst_t)tmp0[j][0];
+      }
+      if constexpr (rows_per_cuda_block > 1) {
+        if (threadIdx.x == 1 && uint32_t(row0 + 1) < (uint32_t)nrows_0) {
+          dst0[j * stride_col_dst0 + row0 + 1] = (dst_t)tmp0[j][1];
+        }
+      }
+    }
+    if (has1) {
+#pragma unroll
+      for (int i = 0; i < rows_per_cuda_block; ++i) {
+#pragma unroll
+        for (int l = 0; l < nwarps - 1; ++l) {
+          tmp1[j][i] += tmp_shared[l][1][j][i][threadIdx.x];
+        }
+        tmp1[j][i] = warp_reduce_sum_f32(tmp1[j][i]);
+      }
+      if (threadIdx.x == 0) {
+        dst1[j * stride_col_dst1 + row0] = (dst_t)tmp1[j][0];
+      }
+      if constexpr (rows_per_cuda_block > 1) {
+        if (threadIdx.x == 1 && uint32_t(row0 + 1) < (uint32_t)nrows_1) {
+          dst1[j * stride_col_dst1 + row0 + 1] = (dst_t)tmp1[j][1];
+        }
+      }
+    }
+    if constexpr (SIBLINGS == 3) {
+      if (has2) {
+#pragma unroll
+        for (int i = 0; i < rows_per_cuda_block; ++i) {
+#pragma unroll
+          for (int l = 0; l < nwarps - 1; ++l) {
+            tmp2[j][i] += tmp_shared[l][2][j][i][threadIdx.x];
+          }
+          tmp2[j][i] = warp_reduce_sum_f32(tmp2[j][i]);
+        }
+        if (threadIdx.x == 0) {
+          dst2[j * stride_col_dst2 + row0] = (dst_t)tmp2[j][0];
+        }
+        if constexpr (rows_per_cuda_block > 1) {
+          if (threadIdx.x == 1 && uint32_t(row0 + 1) < (uint32_t)nrows_2) {
+            dst2[j * stride_col_dst2 + row0 + 1] = (dst_t)tmp2[j][1];
+          }
+        }
+      }
     }
   }
 }
@@ -805,6 +970,103 @@ MMVQ_PLAIN_BATCH_SET(q5_k, block_q5_K, QK_K, QI5_K, VDR_Q5_K_Q8_1_MMVQ,
                      vec_dot_q5_K_q8_1)
 MMVQ_PLAIN_BATCH_SET(q6_k, block_q6_K, QK_K, QI6_K, VDR_Q6_K_Q8_1_MMVQ,
                      vec_dot_q6_K_q8_1)
+
+// -- fused 2- and 3-output sibling entries for all 10 supported quant types, batch 1..8, bf16 + f16 + f32 --
+
+#define MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot,    \
+                          dst_tag, dst_c_type, ncols)                          \
+  extern "C" __global__ void                                                   \
+      mmvq_gguf_##tag##_##dst_tag##_fused2_cuda##ncols(                        \
+          const void *__restrict__ vx0, const void *__restrict__ vx1,          \
+          const void *__restrict__ vy, dst_c_type *__restrict__ dst0,          \
+          dst_c_type *__restrict__ dst1, const int ncols_x,                    \
+          const int nrows_0, const int nrows_1, const int stride_col_y,        \
+          const int stride_col_dst0, const int stride_col_dst1) {              \
+    mmvq_fused_core_impl<2, dst_c_type, qk_val, qi_val, block_q_t, vdr_val,    \
+                         vec_dot, ncols>(                                      \
+        vx0, vx1, nullptr, (const block_q8_1 *)vy, dst0, dst1, nullptr,        \
+        ncols_x, nrows_0, nrows_1, 0, stride_col_y, stride_col_dst0,           \
+        stride_col_dst1, 0);                                                   \
+  }
+
+#define MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot,    \
+                          dst_tag, dst_c_type, ncols)                          \
+  extern "C" __global__ void                                                   \
+      mmvq_gguf_##tag##_##dst_tag##_fused3_cuda##ncols(                        \
+          const void *__restrict__ vx0, const void *__restrict__ vx1,          \
+          const void *__restrict__ vx2, const void *__restrict__ vy,           \
+          dst_c_type *__restrict__ dst0, dst_c_type *__restrict__ dst1,        \
+          dst_c_type *__restrict__ dst2, const int ncols_x,                    \
+          const int nrows_0, const int nrows_1, const int nrows_2,             \
+          const int stride_col_y, const int stride_col_dst0,                   \
+          const int stride_col_dst1, const int stride_col_dst2) {              \
+    mmvq_fused_core_impl<3, dst_c_type, qk_val, qi_val, block_q_t, vdr_val,    \
+                         vec_dot, ncols>(                                      \
+        vx0, vx1, vx2, (const block_q8_1 *)vy, dst0, dst1, dst2, ncols_x,      \
+        nrows_0, nrows_1, nrows_2, stride_col_y, stride_col_dst0,              \
+        stride_col_dst1, stride_col_dst2);                                     \
+  }
+
+#define MMVQ_FUSED_BATCH_SET(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, bf16, __nv_bfloat16, 1) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, bf16, __nv_bfloat16, 2) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, bf16, __nv_bfloat16, 3) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, bf16, __nv_bfloat16, 4) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, bf16, __nv_bfloat16, 5) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, bf16, __nv_bfloat16, 6) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, bf16, __nv_bfloat16, 7) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, bf16, __nv_bfloat16, 8) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f16, half, 1) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f16, half, 2) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f16, half, 3) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f16, half, 4) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f16, half, 5) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f16, half, 6) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f16, half, 7) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f16, half, 8) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f32, float, 1) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f32, float, 2) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f32, float, 3) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f32, float, 4) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f32, float, 5) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f32, float, 6) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f32, float, 7) \
+  MMVQ_FUSED2_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f32, float, 8) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, bf16, __nv_bfloat16, 1) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, bf16, __nv_bfloat16, 2) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, bf16, __nv_bfloat16, 3) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, bf16, __nv_bfloat16, 4) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, bf16, __nv_bfloat16, 5) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, bf16, __nv_bfloat16, 6) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, bf16, __nv_bfloat16, 7) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, bf16, __nv_bfloat16, 8) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f16, half, 1) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f16, half, 2) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f16, half, 3) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f16, half, 4) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f16, half, 5) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f16, half, 6) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f16, half, 7) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f16, half, 8) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f32, float, 1) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f32, float, 2) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f32, float, 3) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f32, float, 4) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f32, float, 5) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f32, float, 6) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f32, float, 7) \
+  MMVQ_FUSED3_ENTRY(tag, block_q_t, qk_val, qi_val, vdr_val, vec_dot, f32, float, 8)
+
+MMVQ_FUSED_BATCH_SET(q4_0, block_q4_0, QK4_0, QI4_0, VDR_Q4_0_Q8_1_MMVQ, vec_dot_q4_0_q8_1)
+MMVQ_FUSED_BATCH_SET(q4_1, block_q4_1, QK4_1, QI4_1, VDR_Q4_1_Q8_1_MMVQ, vec_dot_q4_1_q8_1)
+MMVQ_FUSED_BATCH_SET(q5_0, block_q5_0, QK5_0, QI5_0, VDR_Q5_0_Q8_1_MMVQ, vec_dot_q5_0_q8_1)
+MMVQ_FUSED_BATCH_SET(q5_1, block_q5_1, QK5_1, QI5_1, VDR_Q5_1_Q8_1_MMVQ, vec_dot_q5_1_q8_1)
+MMVQ_FUSED_BATCH_SET(q8_0, block_q8_0, QK8_0, QI8_0, VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1)
+MMVQ_FUSED_BATCH_SET(q2_k, block_q2_K, QK_K, QI2_K, VDR_Q2_K_Q8_1_MMVQ, vec_dot_q2_K_q8_1)
+MMVQ_FUSED_BATCH_SET(q3_k, block_q3_K, QK_K, QI3_K, VDR_Q3_K_Q8_1_MMVQ, vec_dot_q3_K_q8_1)
+MMVQ_FUSED_BATCH_SET(q4_k, block_q4_K, QK_K, QI4_K, VDR_Q4_K_Q8_1_MMVQ, vec_dot_q4_K_q8_1)
+MMVQ_FUSED_BATCH_SET(q5_k, block_q5_K, QK_K, QI5_K, VDR_Q5_K_Q8_1_MMVQ, vec_dot_q5_K_q8_1)
+MMVQ_FUSED_BATCH_SET(q6_k, block_q6_K, QK_K, QI6_K, VDR_Q6_K_Q8_1_MMVQ, vec_dot_q6_K_q8_1)
 
 // Padding-aware BF16/F16/F32 -> Q8_1 quantize kernels.
 
@@ -1006,6 +1268,162 @@ MMVQ_LAUNCHER_PLAIN(q3_k, f32, float)
 MMVQ_LAUNCHER_PLAIN(q4_k, f32, float)
 MMVQ_LAUNCHER_PLAIN(q5_k, f32, float)
 MMVQ_LAUNCHER_PLAIN(q6_k, f32, float)
+
+#define MMVQ_LAUNCHER_FUSED2(tag, dst_tag, dst_c_type)                         \
+  extern "C" void launch_mmvq_gguf_##tag##_##dst_tag##_fused2(                 \
+      const void *vx0, const void *vx1, const void *vy, void *dst0,            \
+      void *dst1, int ncols_x, int nrows_0, int nrows_1, int stride_col_y,     \
+      int stride_col_dst0, int stride_col_dst1, int b_size, void *stream) {    \
+    const unsigned int rows_per_block =                                        \
+        (b_size <= 1 || b_size > 4) ? 1 : 2;                                   \
+    const int max_nrows = (nrows_0 > nrows_1) ? nrows_0 : nrows_1;             \
+    const unsigned int nblocks =                                               \
+        (unsigned int)((max_nrows + rows_per_block - 1) / rows_per_block);     \
+    const unsigned int nwarps = (b_size <= 4) ? 4 : 2;                         \
+    dim3 grid(nblocks, 1, 1);                                                  \
+    dim3 block(WARP_SIZE, nwarps, 1);                                          \
+    cudaStream_t s = static_cast<cudaStream_t>(stream);                        \
+    switch (b_size) {                                                          \
+    case 1:                                                                    \
+      mmvq_gguf_##tag##_##dst_tag##_fused2_cuda1<<<grid, block, 0, s>>>(       \
+          vx0, vx1, vy, (dst_c_type *)dst0, (dst_c_type *)dst1, ncols_x,       \
+          nrows_0, nrows_1, stride_col_y, stride_col_dst0, stride_col_dst1);   \
+      break;                                                                   \
+    case 2:                                                                    \
+      mmvq_gguf_##tag##_##dst_tag##_fused2_cuda2<<<grid, block, 0, s>>>(       \
+          vx0, vx1, vy, (dst_c_type *)dst0, (dst_c_type *)dst1, ncols_x,       \
+          nrows_0, nrows_1, stride_col_y, stride_col_dst0, stride_col_dst1);   \
+      break;                                                                   \
+    case 3:                                                                    \
+      mmvq_gguf_##tag##_##dst_tag##_fused2_cuda3<<<grid, block, 0, s>>>(       \
+          vx0, vx1, vy, (dst_c_type *)dst0, (dst_c_type *)dst1, ncols_x,       \
+          nrows_0, nrows_1, stride_col_y, stride_col_dst0, stride_col_dst1);   \
+      break;                                                                   \
+    case 4:                                                                    \
+      mmvq_gguf_##tag##_##dst_tag##_fused2_cuda4<<<grid, block, 0, s>>>(       \
+          vx0, vx1, vy, (dst_c_type *)dst0, (dst_c_type *)dst1, ncols_x,       \
+          nrows_0, nrows_1, stride_col_y, stride_col_dst0, stride_col_dst1);   \
+      break;                                                                   \
+    case 5:                                                                    \
+      mmvq_gguf_##tag##_##dst_tag##_fused2_cuda5<<<grid, block, 0, s>>>(       \
+          vx0, vx1, vy, (dst_c_type *)dst0, (dst_c_type *)dst1, ncols_x,       \
+          nrows_0, nrows_1, stride_col_y, stride_col_dst0, stride_col_dst1);   \
+      break;                                                                   \
+    case 6:                                                                    \
+      mmvq_gguf_##tag##_##dst_tag##_fused2_cuda6<<<grid, block, 0, s>>>(       \
+          vx0, vx1, vy, (dst_c_type *)dst0, (dst_c_type *)dst1, ncols_x,       \
+          nrows_0, nrows_1, stride_col_y, stride_col_dst0, stride_col_dst1);   \
+      break;                                                                   \
+    case 7:                                                                    \
+      mmvq_gguf_##tag##_##dst_tag##_fused2_cuda7<<<grid, block, 0, s>>>(       \
+          vx0, vx1, vy, (dst_c_type *)dst0, (dst_c_type *)dst1, ncols_x,       \
+          nrows_0, nrows_1, stride_col_y, stride_col_dst0, stride_col_dst1);   \
+      break;                                                                   \
+    case 8:                                                                    \
+      mmvq_gguf_##tag##_##dst_tag##_fused2_cuda8<<<grid, block, 0, s>>>(       \
+          vx0, vx1, vy, (dst_c_type *)dst0, (dst_c_type *)dst1, ncols_x,       \
+          nrows_0, nrows_1, stride_col_y, stride_col_dst0, stride_col_dst1);   \
+      break;                                                                   \
+    default:                                                                   \
+      break;                                                                   \
+    }                                                                          \
+  }
+
+#define MMVQ_LAUNCHER_FUSED3(tag, dst_tag, dst_c_type)                         \
+  extern "C" void launch_mmvq_gguf_##tag##_##dst_tag##_fused3(                 \
+      const void *vx0, const void *vx1, const void *vx2, const void *vy,       \
+      void *dst0, void *dst1, void *dst2, int ncols_x, int nrows_0,            \
+      int nrows_1, int nrows_2, int stride_col_y, int stride_col_dst0,         \
+      int stride_col_dst1, int stride_col_dst2, int b_size, void *stream) {    \
+    const unsigned int rows_per_block =                                        \
+        (b_size <= 1 || b_size > 4) ? 1 : 2;                                   \
+    int max_nrows = (nrows_0 > nrows_1) ? nrows_0 : nrows_1;                   \
+    if (nrows_2 > max_nrows) max_nrows = nrows_2;                              \
+    const unsigned int nblocks =                                               \
+        (unsigned int)((max_nrows + rows_per_block - 1) / rows_per_block);     \
+    const unsigned int nwarps = (b_size <= 4) ? 4 : 2;                         \
+    dim3 grid(nblocks, 1, 1);                                                  \
+    dim3 block(WARP_SIZE, nwarps, 1);                                          \
+    cudaStream_t s = static_cast<cudaStream_t>(stream);                        \
+    switch (b_size) {                                                          \
+    case 1:                                                                    \
+      mmvq_gguf_##tag##_##dst_tag##_fused3_cuda1<<<grid, block, 0, s>>>(       \
+          vx0, vx1, vx2, vy, (dst_c_type *)dst0, (dst_c_type *)dst1,           \
+          (dst_c_type *)dst2, ncols_x, nrows_0, nrows_1, nrows_2,              \
+          stride_col_y, stride_col_dst0, stride_col_dst1, stride_col_dst2);    \
+      break;                                                                   \
+    case 2:                                                                    \
+      mmvq_gguf_##tag##_##dst_tag##_fused3_cuda2<<<grid, block, 0, s>>>(       \
+          vx0, vx1, vx2, vy, (dst_c_type *)dst0, (dst_c_type *)dst1,           \
+          (dst_c_type *)dst2, ncols_x, nrows_0, nrows_1, nrows_2,              \
+          stride_col_y, stride_col_dst0, stride_col_dst1, stride_col_dst2);    \
+      break;                                                                   \
+    case 3:                                                                    \
+      mmvq_gguf_##tag##_##dst_tag##_fused3_cuda3<<<grid, block, 0, s>>>(       \
+          vx0, vx1, vx2, vy, (dst_c_type *)dst0, (dst_c_type *)dst1,           \
+          (dst_c_type *)dst2, ncols_x, nrows_0, nrows_1, nrows_2,              \
+          stride_col_y, stride_col_dst0, stride_col_dst1, stride_col_dst2);    \
+      break;                                                                   \
+    case 4:                                                                    \
+      mmvq_gguf_##tag##_##dst_tag##_fused3_cuda4<<<grid, block, 0, s>>>(       \
+          vx0, vx1, vx2, vy, (dst_c_type *)dst0, (dst_c_type *)dst1,           \
+          (dst_c_type *)dst2, ncols_x, nrows_0, nrows_1, nrows_2,              \
+          stride_col_y, stride_col_dst0, stride_col_dst1, stride_col_dst2);    \
+      break;                                                                   \
+    case 5:                                                                    \
+      mmvq_gguf_##tag##_##dst_tag##_fused3_cuda5<<<grid, block, 0, s>>>(       \
+          vx0, vx1, vx2, vy, (dst_c_type *)dst0, (dst_c_type *)dst1,           \
+          (dst_c_type *)dst2, ncols_x, nrows_0, nrows_1, nrows_2,              \
+          stride_col_y, stride_col_dst0, stride_col_dst1, stride_col_dst2);    \
+      break;                                                                   \
+    case 6:                                                                    \
+      mmvq_gguf_##tag##_##dst_tag##_fused3_cuda6<<<grid, block, 0, s>>>(       \
+          vx0, vx1, vx2, vy, (dst_c_type *)dst0, (dst_c_type *)dst1,           \
+          (dst_c_type *)dst2, ncols_x, nrows_0, nrows_1, nrows_2,              \
+          stride_col_y, stride_col_dst0, stride_col_dst1, stride_col_dst2);    \
+      break;                                                                   \
+    case 7:                                                                    \
+      mmvq_gguf_##tag##_##dst_tag##_fused3_cuda7<<<grid, block, 0, s>>>(       \
+          vx0, vx1, vx2, vy, (dst_c_type *)dst0, (dst_c_type *)dst1,           \
+          (dst_c_type *)dst2, ncols_x, nrows_0, nrows_1, nrows_2,              \
+          stride_col_y, stride_col_dst0, stride_col_dst1, stride_col_dst2);    \
+      break;                                                                   \
+    case 8:                                                                    \
+      mmvq_gguf_##tag##_##dst_tag##_fused3_cuda8<<<grid, block, 0, s>>>(       \
+          vx0, vx1, vx2, vy, (dst_c_type *)dst0, (dst_c_type *)dst1,           \
+          (dst_c_type *)dst2, ncols_x, nrows_0, nrows_1, nrows_2,              \
+          stride_col_y, stride_col_dst0, stride_col_dst1, stride_col_dst2);    \
+      break;                                                                   \
+    default:                                                                   \
+      break;                                                                   \
+    }                                                                          \
+  }
+
+#define MMVQ_LAUNCHER_FUSED_ALL(dst_tag, dst_c_type)                           \
+  MMVQ_LAUNCHER_FUSED2(q4_0, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED2(q4_1, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED2(q5_0, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED2(q5_1, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED2(q8_0, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED2(q2_k, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED2(q3_k, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED2(q4_k, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED2(q5_k, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED2(q6_k, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED3(q4_0, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED3(q4_1, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED3(q5_0, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED3(q5_1, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED3(q8_0, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED3(q2_k, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED3(q3_k, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED3(q4_k, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED3(q5_k, dst_tag, dst_c_type)                              \
+  MMVQ_LAUNCHER_FUSED3(q6_k, dst_tag, dst_c_type)
+
+MMVQ_LAUNCHER_FUSED_ALL(bf16, __nv_bfloat16)
+MMVQ_LAUNCHER_FUSED_ALL(f16, half)
+MMVQ_LAUNCHER_FUSED_ALL(f32, float)
 
 // Quantize launchers.
 
