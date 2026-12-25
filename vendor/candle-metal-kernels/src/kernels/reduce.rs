@@ -425,3 +425,103 @@ pub fn call_rope(
     encoder.dispatch_thread_groups(thread_group_count, thread_group_size);
     Ok(())
 }
+
+/// Stage 1 of the two-stage exact F32 argmax reduction on Metal.
+#[allow(clippy::too_many_arguments)]
+pub fn call_argmax_f32_stage1(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    src: BufferOffset,
+    partial_vals: &Buffer,
+    partial_idxs: &Buffer,
+    partial_flags: &Buffer,
+    n: u32,
+    num_blocks: u32,
+    reject_non_finite: u32,
+) -> Result<(), MetalKernelError> {
+    let pipeline = kernels.load_pipeline(device, Source::Reduce, "argmax_f32_stage1")?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    debug_group!(
+        encoder,
+        "argmax_f32_stage1 n={n} num_blocks={num_blocks} reject={reject_non_finite}"
+    );
+    set_params!(
+        encoder,
+        (
+            &src,
+            Output::new(partial_vals),
+            Output::new(partial_idxs),
+            Output::new(partial_flags),
+            n,
+            num_blocks,
+            reject_non_finite
+        )
+    );
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: num_blocks as usize,
+            height: 1,
+            depth: 1,
+        },
+        MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(())
+}
+
+/// Stage 2 of the two-stage exact F32 argmax reduction on Metal.
+#[allow(clippy::too_many_arguments)]
+pub fn call_argmax_f32_stage2(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    src: BufferOffset,
+    partial_vals: &Buffer,
+    partial_idxs: &Buffer,
+    partial_flags: &Buffer,
+    n: u32,
+    num_blocks: u32,
+    reject_non_finite: u32,
+    out_idx: &Buffer,
+) -> Result<(), MetalKernelError> {
+    let pipeline = kernels.load_pipeline(device, Source::Reduce, "argmax_f32_stage2")?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    debug_group!(
+        encoder,
+        "argmax_f32_stage2 n={n} num_blocks={num_blocks} reject={reject_non_finite}"
+    );
+    set_params!(
+        encoder,
+        (
+            &src,
+            partial_vals,
+            partial_idxs,
+            partial_flags,
+            n,
+            num_blocks,
+            reject_non_finite,
+            Output::new(out_idx)
+        )
+    );
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: 1,
+            height: 1,
+            depth: 1,
+        },
+        MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(())
+}

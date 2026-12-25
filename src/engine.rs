@@ -1224,7 +1224,6 @@ enum GenSession {
 
 enum DecodeStepOut {
     Logits(Vec<f32>),
-    #[cfg(feature = "cuda")]
     Argmax(u32),
 }
 
@@ -1247,14 +1246,14 @@ impl GenSession {
     }
 
     /// Feed a single decode token on the unconstrained greedy path, taking the
-    /// on-device CUDA `argmax_f32` fast path (4-byte D2H) when available and
-    /// all logits are finite.
+    /// on-device GPU `argmax_f32` fast path (4-byte D2H) when available on
+    /// CUDA, Vulkan, or Metal and all logits are finite.
     fn forward_tokens_greedy(
         &mut self,
         tokens: &[u32],
         pos: usize,
         device: &Device,
-        #[cfg(feature = "cuda")] scratch: &mut Option<crate::cuda_argmax::ArgmaxScratch>,
+        scratch: &mut crate::gpu_argmax::GpuArgmaxScratch,
     ) -> Result<DecodeStepOut> {
         match self {
             Self::Candle(model) => {
@@ -1265,8 +1264,7 @@ impl GenSession {
                 let logits = model
                     .forward(&input, pos)
                     .map_err(|e| JoshuaError::Inference(e.to_string()))?;
-                #[cfg(feature = "cuda")]
-                if let Some(tok) = crate::cuda_argmax::cuda_argmax_last_row_with_scratch(
+                if let Some(tok) = crate::gpu_argmax::gpu_argmax_last_row_with_scratch(
                     &logits, scratch,
                 )
                 .map_err(|e| JoshuaError::Inference(e.to_string()))?
@@ -6059,8 +6057,7 @@ impl Engine {
                 constraint.is_some(),
                 bad_words.is_empty(),
             );
-        #[cfg(feature = "cuda")]
-        let mut argmax_scratch: Option<crate::cuda_argmax::ArgmaxScratch> = None;
+        let mut argmax_scratch = crate::gpu_argmax::GpuArgmaxScratch::default();
         let mut gpu_next_token: Option<u32> = None;
         let mut drafts = Vec::new();
         let mut block = Vec::new();
@@ -6240,10 +6237,8 @@ impl Engine {
                         &[next_token],
                         n_cur,
                         &self.dense_device,
-                        #[cfg(feature = "cuda")]
                         &mut argmax_scratch,
                     )? {
-                        #[cfg(feature = "cuda")]
                         DecodeStepOut::Argmax(tok) => gpu_next_token = Some(tok),
                         DecodeStepOut::Logits(v) => logits_vec = v,
                     }

@@ -16,7 +16,7 @@ pub mod unary;
 
 pub use affine::*;
 pub use binary::{call_binary_contiguous, call_binary_strided};
-pub use cast::{call_cast_contiguous, call_cast_strided};
+pub use cast::{call_cast_contiguous, call_cast_strided, call_kv_append_f16};
 pub use convolution::*;
 pub use fill::*;
 pub use indexing::*;

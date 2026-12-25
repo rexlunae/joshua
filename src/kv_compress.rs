@@ -24,7 +24,10 @@
 //! fused decode kernels, bulk prefill append, FlashAttention-2 causal prefill,
 //! non-causal GEMM fallback, and CUDA graphs (with F16 also keeping narrowed
 //! F16 views in GEMM prefill and Q8 dequantizing on device via
-//! `kv_dequant_q8_f32`).  Other accelerator backends stay f32.
+//! `kv_dequant_q8_f32`).  Metal and Vulkan caches support [`KvCacheType::F16`]
+//! natively in their fused attention kernels and append paths (with GEMM
+//! fallback on non-causal masks); Q8 stays CPU and CUDA only.  Other
+//! accelerator backends stay f32.
 //!
 //! The type is chosen per loaded model: the engine wraps the load in
 //! [`with_kv_cache_type`] and each attention layer records

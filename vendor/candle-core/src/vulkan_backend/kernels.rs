@@ -2507,7 +2507,11 @@ void main() {
     }
 }
 
-pub use super::sdpa::{run_sdpa_decode, run_sdpa_prefill, sdpa_enabled, VulkanSplitScratch};
+pub use super::argmax::{run_argmax_f32, VulkanArgmaxScratch};
+pub use super::sdpa::{
+    run_cast_f32_to_f16_clamped, run_kv_append_f16, run_sdpa_decode, run_sdpa_prefill,
+    sdpa_enabled, VulkanSplitScratch,
+};
 
 pub fn run_precise_unary(d:&VulkanDevice,x:Buf,out:Buf,n:usize,off:usize,op:u32)->Result<()> {
  let p=Push::default().us(n)?.us(off)?.i(op as i32);let lim=d.limits();

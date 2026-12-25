@@ -653,7 +653,10 @@ pub fn cached_attention_with_mask(
     }
     #[cfg(feature = "vulkan")]
     if q.device().is_vulkan()
-        && cache.ty == KvCacheType::F32
+        && matches!(cache.ty, KvCacheType::F32 | KvCacheType::F16)
+        && n_kv > 0
+        && n_head > 0
+        && n_head.is_multiple_of(n_kv)
         && dk > 0
         && dk <= 256
         && dv > 0
@@ -699,6 +702,70 @@ pub fn cached_attention_with_mask(
                     dv,
                     softmax_scale as f32,
                     causal,
+                );
+            }
+        }
+    }
+    #[cfg(feature = "metal")]
+    if q.device().is_metal()
+        && matches!(cache.ty, KvCacheType::F32 | KvCacheType::F16)
+        && n_kv > 0
+        && n_head > 0
+        && n_head.is_multiple_of(n_kv)
+        && dk == dv
+        && matches!(q.dtype(), DType::F32 | DType::F16)
+        && ((cache.k.dtype() == DType::F32 && cache.v.dtype() == DType::F32)
+            || (cache.k.dtype() == DType::F16 && cache.v.dtype() == DType::F16))
+        && cache.k.is_contiguous()
+        && cache.v.is_contiguous()
+        && !crate::activation_trace::enabled()
+    {
+        // Metal `sdpa_vector` / `sdpa_vector_2pass` use `elem_per_thread = D / 32`,
+        // so single-token decode supports `{32, 64, 96, 128, 256}` (multiples of 32).
+        // `steel_attention` (`sdpa_full`, `seq_len > 1`) supports `{32, 64, 72, 80, 96, 128, 256}`.
+        if unmasked_decode && matches!(dk, 32 | 64 | 96 | 128 | 256) {
+            return cached_attention_metal_sdpa(
+                q,
+                &cache.k,
+                &cache.v,
+                b,
+                n_head,
+                seq_len,
+                seq_total,
+                dv,
+                softmax_scale as f32,
+                false,
+            );
+        // `steel_attention` (`sdpa_full`, `seq_len > 1`) supports `{32, 64, 72, 80, 96, 128, 256}`.
+        // For `dk == 256` with F32 KV, `steel_attention` needs 53,760 B of threadgroup memory,
+        // exceeding Apple GPUs' 32 KiB limit; fall back to GEMM there (F16 fits in 26,880 B).
+        } else if seq_len > 1
+            && matches!(dk, 32 | 64 | 72 | 80 | 96 | 128 | 256)
+            && !(cache.k.dtype() == DType::F32 && dk >= 256)
+        {
+            let offset = seq_total - seq_len;
+            let do_causal = match mask {
+                AttentionMask::None => Some(false),
+                AttentionMask::Causal => Some(true),
+                AttentionMask::Explicit(m) if b == 1 => {
+                    (matches!(m.dims4(), Ok((1, 1, s, w)) if s == seq_len && w == seq_total)
+                        && crate::moe::is_causal_mask(m, seq_len, offset))
+                    .then_some(true)
+                }
+                AttentionMask::Explicit(_) => None,
+            };
+            if let Some(do_causal) = do_causal {
+                return cached_attention_metal_sdpa(
+                    q,
+                    &cache.k,
+                    &cache.v,
+                    b,
+                    n_head,
+                    seq_len,
+                    seq_total,
+                    dv,
+                    softmax_scale as f32,
+                    do_causal,
                 );
             }
         }
@@ -758,6 +825,10 @@ fn cached_attention_vulkan_decode(
     use candle_core::op::BackpropOp;
     let dev = q.device().as_vulkan_device()?;
     let cap = k_buf.dim(2)?;
+    let v_cap = v_buf.dim(2)?;
+    if v_cap != cap {
+        bail!("vulkan sdpa decode: k cap ({cap}) != v cap ({v_cap})");
+    }
     let q = q.contiguous()?;
     let (qs, ql) = q.storage_and_layout();
     let (ks, kl) = k_buf.storage_and_layout();
@@ -810,6 +881,10 @@ fn cached_attention_vulkan_prefill(
     use candle_core::op::BackpropOp;
     let dev = q.device().as_vulkan_device()?;
     let cap = k_buf.dim(2)?;
+    let v_cap = v_buf.dim(2)?;
+    if v_cap != cap {
+        bail!("vulkan sdpa prefill: k cap ({cap}) != v cap ({v_cap})");
+    }
     let past = seq_total.saturating_sub(seq_len);
     let q = q.contiguous()?;
     let (qs, ql) = q.storage_and_layout();
@@ -844,6 +919,52 @@ fn cached_attention_vulkan_prefill(
         BackpropOp::none(),
         false,
     ))
+}
+
+#[cfg(feature = "metal")]
+#[allow(clippy::too_many_arguments)]
+fn cached_attention_metal_sdpa(
+    q: &Tensor,
+    k_buf: &Tensor,
+    v_buf: &Tensor,
+    b: usize,
+    n_head: usize,
+    seq_len: usize,
+    seq_total: usize,
+    dv: usize,
+    scale: f32,
+    do_causal: bool,
+) -> Result<Tensor> {
+    let q_dtype = q.dtype();
+    let kv_dtype = k_buf.dtype();
+    let k_view = k_buf.narrow(2, 0, seq_total)?;
+    let v_view = v_buf.narrow(2, 0, seq_total)?;
+    let q_in = if q_dtype != kv_dtype {
+        // Cast tiny `q` to F16 so Metal SDPA runs natively against F16 KV.
+        // `to_dtype` on Metal always outputs a contiguous tensor.
+        q.to_dtype(kv_dtype)?
+    } else {
+        q.contiguous()?
+    };
+    let out = candle_nn::ops::sdpa(&q_in, &k_view, &v_view, None, do_causal, scale, 1.0)?;
+    if seq_len == 1 {
+        let out = out.reshape((b, 1, n_head * dv))?;
+        if out.dtype() != q_dtype {
+            out.to_dtype(q_dtype)
+        } else {
+            Ok(out)
+        }
+    } else {
+        let out = out.transpose(1, 2)?;
+        let out = if out.dtype() != q_dtype {
+            // `to_dtype` on a strided Metal tensor runs `cast_f16_f32_strided`,
+            // fusing the transpose copy and cast back to F32 into one dispatch.
+            out.to_dtype(q_dtype)?
+        } else {
+            out.contiguous()?
+        };
+        out.reshape((b, seq_len, n_head * dv))
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -1514,15 +1635,15 @@ fn cached_attention_gemm(
     let rep = n_head / n_kv;
     let seq_total = cache.len;
     let q_dtype = q.dtype();
-    // On CUDA with F16 KV caches, keep K/V in their compact F16 buffers and
-    // run the matmuls against narrowed F16 views (scaling Q in F32 before
-    // casting to F16 so scores stay in normal range, and keeping masking +
-    // softmax in F32).  Other compressed caches expand transiently via
-    // `f32_rows()`.
-    let cuda_f16_kv = q.device().is_cuda()
+    // On CUDA and Metal with F16 KV caches, keep K/V in their compact F16
+    // buffers and run the matmuls against narrowed F16 views (scaling Q in F32
+    // before casting to F16 so scores stay in normal range, and keeping
+    // masking + softmax in F32).  Other compressed caches expand transiently
+    // via `f32_rows()`.
+    let accel_f16_kv = (q.device().is_cuda() || q.device().is_metal())
         && cache.k.dtype() == DType::F16
         && cache.v.dtype() == DType::F16;
-    let (k_rows, v_rows) = if cuda_f16_kv {
+    let (k_rows, v_rows) = if accel_f16_kv {
         (cache.k.narrow(2, 0, seq_total)?, cache.v.narrow(2, 0, seq_total)?)
     } else {
         cache.f32_rows()?
@@ -1531,7 +1652,7 @@ fn cached_attention_gemm(
 
     // Scaled dot-product attention over the whole cached context.
     let q = q.contiguous()?.reshape((b, n_kv, rep * seq_len, dk))?;
-    let scores = if cuda_f16_kv {
+    let scores = if accel_f16_kv {
         let q_scaled = (q * softmax_scale)?.to_dtype(DType::F16)?;
         q_scaled.matmul(&k_cache)?.to_dtype(DType::F32)?
     } else {
@@ -1565,7 +1686,7 @@ fn cached_attention_gemm(
     // change their kernels' summation order.
     let v_cache = v_rows.transpose(2, 3)?; // [b, n_kv, dv, seq_total]
     let probs_t = probs.transpose(2, 3)?.contiguous()?;
-    let ctx = if cuda_f16_kv {
+    let ctx = if accel_f16_kv {
         v_cache
             .matmul(&probs_t.to_dtype(DType::F16)?)?
             .to_dtype(q_dtype)?
@@ -1757,8 +1878,9 @@ impl SeqKvCache {
     }
 
     /// [`Self::new`] storing the rows as `ty`.  CPU and CUDA support `F16` and
-    /// `Q8` (for f32 inputs).  Any other combination keeps the inputs' dtype,
-    /// as [`Self::new`] does (see [`crate::kv_compress`]).
+    /// `Q8`; Metal and Vulkan support `F16` (for f32 inputs).  Any other
+    /// combination keeps the inputs' dtype, as [`Self::new`] does (see
+    /// [`crate::kv_compress`]).
     pub fn new_typed(k_new: &Tensor, v_new: &Tensor, ty: KvCacheType) -> Result<Self> {
         let (b, n_kv, seq, dk) = k_new.dims4()?;
         let (_, _, _, dv) = v_new.dims4()?;
@@ -1766,7 +1888,9 @@ impl SeqKvCache {
         let supported_dev = dev.is_cpu()
             || (cfg!(feature = "cuda")
                 && dev.is_cuda()
-                && matches!(ty, KvCacheType::F16 | KvCacheType::Q8));
+                && matches!(ty, KvCacheType::F16 | KvCacheType::Q8))
+            || (cfg!(feature = "metal") && dev.is_metal() && ty == KvCacheType::F16)
+            || (cfg!(feature = "vulkan") && dev.is_vulkan() && ty == KvCacheType::F16);
         let ty = if ty.is_compressed()
             && supported_dev
             && k_new.dtype() == DType::F32
@@ -1836,6 +1960,12 @@ impl SeqKvCache {
             return Ok((
                 Self::dequant_q8_cuda(&self.k, k_sc, seq)?,
                 Self::dequant_q8_cuda(&self.v, v_sc, seq)?,
+            ));
+        }
+        if self.ty == KvCacheType::F16 && !self.k.device().is_cpu() {
+            return Ok((
+                self.k.narrow(2, 0, seq)?.to_dtype(DType::F32)?,
+                self.v.narrow(2, 0, seq)?.to_dtype(DType::F32)?,
             ));
         }
         let expand = |t: &Tensor, sc: &Option<Tensor>| -> Result<Tensor> {
@@ -2030,6 +2160,38 @@ impl SeqKvCache {
             self.len += seq;
             return Ok(());
         }
+        #[cfg(feature = "vulkan")]
+        if self.ty == KvCacheType::F16
+            && k_new.device().is_vulkan()
+            && k_new.dtype() == DType::F32
+            && v_new.dtype() == DType::F32
+            && self.k.dtype() == DType::F16
+            && self.v.dtype() == DType::F16
+            && self.k.is_contiguous()
+            && self.v.is_contiguous()
+        {
+            let heads = b * n_kv;
+            Self::append_f16_vulkan(&k_new, &self.k, heads, seq, cap, self.len, dk)?;
+            Self::append_f16_vulkan(&v_new, &self.v, heads, seq, cap, self.len, vd)?;
+            self.len += seq;
+            return Ok(());
+        }
+        #[cfg(feature = "metal")]
+        if self.ty == KvCacheType::F16
+            && k_new.device().is_metal()
+            && k_new.dtype() == DType::F32
+            && v_new.dtype() == DType::F32
+            && self.k.dtype() == DType::F16
+            && self.v.dtype() == DType::F16
+            && self.k.is_contiguous()
+            && self.v.is_contiguous()
+        {
+            let heads = b * n_kv;
+            Self::append_f16_metal(&k_new, &self.k, heads, seq, cap, self.len, dk)?;
+            Self::append_f16_metal(&v_new, &self.v, heads, seq, cap, self.len, vd)?;
+            self.len += seq;
+            return Ok(());
+        }
         if self.ty.is_compressed() {
             let heads = b * n_kv;
             encode_rows(self.ty, &k_new, &self.k, self.k_scale.as_ref(), heads, cap, self.len, seq, dk)?;
@@ -2082,6 +2244,108 @@ impl SeqKvCache {
             .arg(&d);
         // SAFETY: shapes validated in `append` and `dst_cap >= dst_row + src_seq`.
         unsafe { args.launch(cfg) }.w()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[allow(clippy::too_many_arguments)]
+    fn append_f16_vulkan(
+        src: &Tensor,
+        dst: &Tensor,
+        heads: usize,
+        src_seq: usize,
+        dst_cap: usize,
+        dst_row: usize,
+        d: usize,
+    ) -> Result<()> {
+        let total = heads * src_seq * d;
+        if total == 0 {
+            return Ok(());
+        }
+        let dev = src.device().as_vulkan_device()?;
+        let dst_off = dst.layout().start_offset();
+        if d.is_multiple_of(2) && dst_off.is_multiple_of(2) {
+            let (ss, sl) = src.storage_and_layout();
+            let (mut ds, dl) = dst.storage_mut_and_layout();
+            let (Storage::Vulkan(ss), Storage::Vulkan(ds)) = (&*ss, &mut *ds) else {
+                bail!("expected Vulkan storage for kv_append_f16");
+            };
+            return dev.kv_append_f16(
+                ss,
+                sl.start_offset(),
+                ds,
+                dl.start_offset(),
+                heads,
+                src_seq,
+                dst_cap,
+                dst_row,
+                d,
+            );
+        }
+        // Odd head dim or odd storage offset: convert contiguous F32 -> F16 with
+        // NaN-preserving ±65504 clamp, then scatter rows via `copy_rows` (which
+        // safely handles shared u32 words across row boundaries).
+        let f16_tmp = {
+            use candle_core::op::BackpropOp;
+            let (ss, sl) = src.storage_and_layout();
+            let Storage::Vulkan(ss) = &*ss else {
+                bail!("expected Vulkan storage for cast_f32_to_f16_clamped");
+            };
+            let out = dev.cast_f32_to_f16_clamped(ss, sl.start_offset(), total)?;
+            Tensor::from_storage(
+                Storage::Vulkan(out),
+                src.shape().clone(),
+                BackpropOp::none(),
+                false,
+            )
+        };
+        copy_rows(&f16_tmp, src_seq, dst, dst_cap, dst_row, src_seq)
+    }
+
+    #[cfg(feature = "metal")]
+    #[allow(clippy::too_many_arguments)]
+    fn append_f16_metal(
+        src: &Tensor,
+        dst: &Tensor,
+        heads: usize,
+        src_seq: usize,
+        dst_cap: usize,
+        dst_row: usize,
+        d: usize,
+    ) -> Result<()> {
+        use candle_metal_kernels::BufferOffset;
+        let total = heads * src_seq * d;
+        if total == 0 {
+            return Ok(());
+        }
+        let dev = src.device().as_metal_device()?;
+        let (ss, sl) = src.storage_and_layout();
+        let (mut ds, dl) = dst.storage_mut_and_layout();
+        let (Storage::Metal(ss), Storage::Metal(ds)) = (&*ss, &mut *ds) else {
+            bail!("expected Metal storage for kv_append_f16");
+        };
+        let src_bo = BufferOffset {
+            buffer: ss.buffer(),
+            offset_in_bytes: sl.start_offset() * DType::F32.size_in_bytes(),
+        };
+        let dst_bo = BufferOffset {
+            buffer: ds.buffer(),
+            offset_in_bytes: dl.start_offset() * DType::F16.size_in_bytes(),
+        };
+        let encoder = dev.command_encoder()?;
+        candle_metal_kernels::call_kv_append_f16(
+            dev.metal_device(),
+            &encoder,
+            dev.kernels(),
+            heads,
+            src_seq,
+            dst_cap,
+            dst_row,
+            d,
+            src_bo,
+            dst_bo,
+        )
+        .map_err(candle_core::Error::wrap)?;
         Ok(())
     }
 
@@ -4940,10 +5204,14 @@ mod tests {
 
     #[cfg(feature = "vulkan")]
     fn vulkan_test_device() -> Option<Device> {
-        match Device::new_vulkan(0) {
+        let ordinal: usize = std::env::var("JOSHUA_TEST_VULKAN_GPU")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        match Device::new_vulkan(ordinal) {
             Ok(dev) => Some(dev),
             Err(e) => {
-                eprintln!("skipping vulkan sdpa test: no device ({e})");
+                eprintln!("skipping vulkan sdpa test: no device {ordinal} ({e})");
                 None
             }
         }
@@ -5285,6 +5553,473 @@ mod tests {
         )?;
         let diff_wide_pre = max_abs_diff(&got_wide_pre, &want_wide_pre)?;
         assert!(diff_wide_pre <= 1e-4, "wide head prefill fallback diff={diff_wide_pre}");
+        Ok(())
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_f16_kv_cache_append_clamp_nan_grow_fork_and_bytes() -> Result<()> {
+        let Some(dev) = vulkan_test_device() else {
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        // Exercise both even (64) and odd (65) head dims.
+        for &d in &[64usize, 65usize] {
+            let (b, n_kv) = (1usize, 2usize);
+            let mut vals0 = vec![0.25f32; b * n_kv * 2 * d];
+            vals0[0] = 1e6;
+            vals0[1] = -1e6;
+            vals0[2] = f32::INFINITY;
+            vals0[3] = f32::NEG_INFINITY;
+            vals0[4] = f32::NAN;
+            vals0[5] = -0.333;
+            let k0_cpu = Tensor::from_vec(vals0.clone(), (b, n_kv, 2, d), &cpu)?;
+            let v0_cpu = det_trig_tensor((b, n_kv, 2, d), 0.9, &cpu)?;
+            let k0_gpu = k0_cpu.to_device(&dev)?;
+            let v0_gpu = v0_cpu.to_device(&dev)?;
+
+            let mut kv_f16 = Some(SeqKvCache::new_typed(&k0_gpu, &v0_gpu, KvCacheType::F16)?);
+            let mut kv_f32 = Some(SeqKvCache::new_typed(&k0_gpu, &v0_gpu, KvCacheType::F32)?);
+            assert_eq!(kv_f16.as_ref().unwrap().cache_type(), KvCacheType::F16);
+            assert_eq!(kv_f16.as_ref().unwrap().k.dtype(), DType::F16);
+            assert_eq!(kv_f16.as_ref().unwrap().v.dtype(), DType::F16);
+
+            kv_f16.as_mut().unwrap().append(&k0_gpu, &v0_gpu)?;
+            kv_f32.as_mut().unwrap().append(&k0_gpu, &v0_gpu)?;
+            assert_eq!(kv_bytes(&kv_f16) * 2, kv_bytes(&kv_f32), "d={d}: F16 cache must halve bytes");
+
+            // Check clamp to ±65504 and NaN preservation on GPU F16 buffer.
+            let (k_back, _) = kv_f16.as_ref().unwrap().f32_rows()?;
+            let k_vals = k_back.to_device(&cpu)?.flatten_all()?.to_vec1::<f32>()?;
+            assert_eq!(k_vals[0], 65504.0, "d={d}: +1e6 clamped to +65504");
+            assert_eq!(k_vals[1], -65504.0, "d={d}: -1e6 clamped to -65504");
+            assert_eq!(k_vals[2], 65504.0, "d={d}: +inf clamped to +65504");
+            assert_eq!(k_vals[3], -65504.0, "d={d}: -inf clamped to -65504");
+            assert!(k_vals[4].is_nan(), "d={d}: NaN must be preserved");
+            assert!((k_vals[5] + 0.333).abs() < 1e-3, "d={d}: normal value round-trip");
+
+            // Trigger geometric grow past initial capacity (16) and verify fork_kv.
+            let k_more = det_trig_tensor((b, n_kv, 20, d), 1.5, &cpu)?;
+            let v_more = det_trig_tensor((b, n_kv, 20, d), 2.5, &cpu)?;
+            kv_f16.as_mut().unwrap().append(&k_more.to_device(&dev)?, &v_more.to_device(&dev)?)?;
+            assert_eq!(kv_f16.as_ref().unwrap().len(), 22);
+
+            let forked = fork_kv(&kv_f16, 10, &dev)?;
+            assert_eq!(forked.as_ref().unwrap().cache_type(), KvCacheType::F16);
+            assert_eq!(forked.as_ref().unwrap().len(), 10);
+            let (fk, _) = forked.as_ref().unwrap().f32_rows()?;
+            let fk_vals = fk.to_device(&cpu)?.flatten_all()?.to_vec1::<f32>()?;
+            assert_eq!(fk_vals[0], 65504.0);
+            assert!(fk_vals[4].is_nan());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_sdpa_f16_decode_and_prefill_matches_f32_ref() -> Result<()> {
+        let Some(dev) = vulkan_test_device() else {
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        let seq_totals = [1usize, 31, 512, 513, 1024];
+        // Include GQA 1x/4x/8x, dv != dk, and odd dk/dv (65).
+        let decode_shapes: &[(usize, usize, usize, usize)] = &[
+            (8, 8, 64, 64),
+            (8, 2, 96, 96),
+            (8, 1, 128, 128),
+            (4, 1, 256, 256),
+            (8, 2, 192, 128),
+            (4, 2, 65, 65),
+        ];
+        let max_len = *seq_totals.iter().max().unwrap();
+        for &(n_head, n_kv, dk, dv) in decode_shapes {
+            let scale = 1.0 / (dk as f64).sqrt();
+            let k_all_cpu = det_trig_tensor((1, n_kv, max_len, dk), 1.3, &cpu)?;
+            let v_all_cpu = det_trig_tensor((1, n_kv, max_len, dv), 2.7, &cpu)?;
+            let q_cpu = det_trig_tensor((1, n_head, 1, dk), 4.1, &cpu)?;
+            let q_gpu = q_cpu.to_device(&dev)?;
+
+            let mut kv_gpu: KvCache = None;
+            let mut pos = 0usize;
+            for &target_len in &seq_totals {
+                let need = target_len - pos;
+                if need > 1 {
+                    let k_bulk = k_all_cpu.narrow(2, pos, need - 1)?.to_device(&dev)?;
+                    let v_bulk = v_all_cpu.narrow(2, pos, need - 1)?.to_device(&dev)?;
+                    if kv_gpu.is_none() {
+                        kv_gpu = Some(SeqKvCache::new_typed(&k_bulk, &v_bulk, KvCacheType::F16)?);
+                    }
+                    kv_gpu.as_mut().unwrap().append(&k_bulk, &v_bulk)?;
+                    pos += need - 1;
+                }
+                let k_one = k_all_cpu.narrow(2, pos, 1)?.to_device(&dev)?;
+                let v_one = v_all_cpu.narrow(2, pos, 1)?.to_device(&dev)?;
+                VULKAN_SDPA_DISPATCHES.with(|c| c.set(0));
+                let got = cached_attention_with_mask(
+                    &mut kv_gpu,
+                    KvCacheType::F16,
+                    &q_gpu,
+                    k_one,
+                    v_one,
+                    AttentionMask::None,
+                    scale,
+                )?
+                .to_device(&cpu)?;
+                pos += 1;
+
+                assert_eq!(kv_gpu.as_ref().unwrap().cache_type(), KvCacheType::F16);
+                let expect_sdpa = candle_core::vulkan_backend::sdpa_enabled()
+                    && dev.as_vulkan_device()?.limits().subgroup_arithmetic;
+                if expect_sdpa {
+                    assert_eq!(
+                        VULKAN_SDPA_DISPATCHES.with(|c| c.get()),
+                        1,
+                        "expected Vulkan F16 SDPA decode dispatch"
+                    );
+                }
+
+                // 1) Exact SDPA kernel parity against CPU GEMM on the exact stored F16 KV rows.
+                let (k_f32_gpu, v_f32_gpu) = kv_gpu.as_ref().unwrap().f32_rows()?;
+                let exact_kv = SeqKvCache {
+                    k: k_f32_gpu.to_device(&cpu)?,
+                    v: v_f32_gpu.to_device(&cpu)?,
+                    k_scale: None,
+                    v_scale: None,
+                    ty: KvCacheType::F32,
+                    len: target_len,
+                    #[cfg(feature = "cuda")]
+                    split_scratch: None,
+                    #[cfg(feature = "vulkan")]
+                    vulkan_split_scratch: None,
+                };
+                let want_exact = cached_attention_gemm(
+                    &exact_kv, &q_cpu, 1, n_head, n_kv, 1, dk, dv, None, scale,
+                )?;
+                let diff_exact = max_abs_diff(&got, &want_exact)?;
+                assert!(
+                    diff_exact <= 1e-4,
+                    "vulkan f16 decode kernel parity shape=({n_head},{n_kv},{dk},{dv}) seq_total={target_len}: max_abs_diff={diff_exact}"
+                );
+
+                // 2) End-to-end parity against CPU F16 cache (allows 1 F16 ULP for SPIR-V
+                //    `PackHalf2x16` RTZ rounding on RADV vs IEEE RTE on CPU).
+                let mut ref_kv = SeqKvCache::new_typed(
+                    &k_all_cpu.narrow(2, 0, target_len)?,
+                    &v_all_cpu.narrow(2, 0, target_len)?,
+                    KvCacheType::F16,
+                )?;
+                ref_kv.append(
+                    &k_all_cpu.narrow(2, 0, target_len)?,
+                    &v_all_cpu.narrow(2, 0, target_len)?,
+                )?;
+                let want = cached_attention_gemm(
+                    &ref_kv, &q_cpu, 1, n_head, n_kv, 1, dk, dv, None, scale,
+                )?;
+                let diff = max_abs_diff(&got, &want)?;
+                assert!(
+                    diff <= 5e-4,
+                    "vulkan f16 decode e2e shape=({n_head},{n_kv},{dk},{dv}) seq_total={target_len}: max_abs_diff={diff}"
+                );
+            }
+        }
+
+        // Prefill causal parity with past == 0 and past > 0, plus non-causal explicit fallback.
+        let prefill_shapes: &[(usize, usize, usize, usize)] = &[
+            (8, 2, 64, 64),
+            (4, 4, 96, 96),
+            (8, 1, 192, 128),
+            (4, 2, 256, 256),
+            (4, 2, 65, 65),
+        ];
+        for &(n_head, n_kv, dk, dv) in prefill_shapes {
+            let scale = 1.0 / (dk as f64).sqrt();
+            for &past in &[0usize, 19usize] {
+                for &seq_len in &[7usize, 33usize] {
+                    let seq_total = past + seq_len;
+                    let k_all_cpu = det_trig_tensor((1, n_kv, seq_total, dk), 0.7, &cpu)?;
+                    let v_all_cpu = det_trig_tensor((1, n_kv, seq_total, dv), 1.9, &cpu)?;
+                    let q_cpu = det_trig_tensor((1, n_head, seq_len, dk), 3.1, &cpu)?;
+
+                    let mut kv_gpu: KvCache = None;
+                    if past > 0 {
+                        let k_past = k_all_cpu.narrow(2, 0, past)?.to_device(&dev)?;
+                        let v_past = v_all_cpu.narrow(2, 0, past)?.to_device(&dev)?;
+                        let mut c = SeqKvCache::new_typed(&k_past, &v_past, KvCacheType::F16)?;
+                        c.append(&k_past, &v_past)?;
+                        kv_gpu = Some(c);
+                    }
+                    VULKAN_SDPA_DISPATCHES.with(|c| c.set(0));
+                    let got = cached_attention_with_mask(
+                        &mut kv_gpu,
+                        KvCacheType::F16,
+                        &q_cpu.to_device(&dev)?,
+                        k_all_cpu.narrow(2, past, seq_len)?.to_device(&dev)?,
+                        v_all_cpu.narrow(2, past, seq_len)?.to_device(&dev)?,
+                        AttentionMask::Causal,
+                        scale,
+                    )?
+                    .to_device(&cpu)?;
+
+                    if candle_core::vulkan_backend::sdpa_enabled()
+                        && dev.as_vulkan_device()?.limits().supports_workgroup([256, 1, 1])
+                    {
+                        assert_eq!(
+                            VULKAN_SDPA_DISPATCHES.with(|c| c.get()),
+                            1,
+                            "expected Vulkan F16 SDPA prefill dispatch"
+                        );
+                    }
+
+                    let (k_f32_gpu, v_f32_gpu) = kv_gpu.as_ref().unwrap().f32_rows()?;
+                    let exact_kv = SeqKvCache {
+                        k: k_f32_gpu.to_device(&cpu)?,
+                        v: v_f32_gpu.to_device(&cpu)?,
+                        k_scale: None,
+                        v_scale: None,
+                        ty: KvCacheType::F32,
+                        len: seq_total,
+                        #[cfg(feature = "cuda")]
+                        split_scratch: None,
+                        #[cfg(feature = "vulkan")]
+                        vulkan_split_scratch: None,
+                    };
+                    let mask = crate::moe::causal_mask(seq_len, past, &cpu)?;
+                    let want_exact = cached_attention_gemm(
+                        &exact_kv,
+                        &q_cpu,
+                        1,
+                        n_head,
+                        n_kv,
+                        seq_len,
+                        dk,
+                        dv,
+                        Some(&mask),
+                        scale,
+                    )?;
+                    let diff_exact = max_abs_diff(&got, &want_exact)?;
+                    assert!(
+                        diff_exact <= 1e-4,
+                        "vulkan f16 prefill kernel parity shape=({n_head},{n_kv},{dk},{dv}) past={past} seq_len={seq_len}: max_abs_diff={diff_exact}"
+                    );
+
+                    let mut ref_kv = SeqKvCache::new_typed(&k_all_cpu, &v_all_cpu, KvCacheType::F16)?;
+                    ref_kv.append(&k_all_cpu, &v_all_cpu)?;
+                    let want = cached_attention_gemm(
+                        &ref_kv,
+                        &q_cpu,
+                        1,
+                        n_head,
+                        n_kv,
+                        seq_len,
+                        dk,
+                        dv,
+                        Some(&mask),
+                        scale,
+                    )?;
+                    let diff = max_abs_diff(&got, &want)?;
+                    assert!(
+                        diff <= 5e-4,
+                        "vulkan f16 prefill e2e shape=({n_head},{n_kv},{dk},{dv}) past={past} seq_len={seq_len}: max_abs_diff={diff}"
+                    );
+                }
+            }
+        }
+
+        // Explicit non-causal mask with F16 KV cache must fall back to cached_attention_gemm cleanly.
+        let (n_head, n_kv, dk, dv, seq_len) = (4usize, 2usize, 64usize, 64usize, 6usize);
+        let scale = 1.0 / (dk as f64).sqrt();
+        let k_cpu = det_trig_tensor((1, n_kv, seq_len, dk), 0.4, &cpu)?;
+        let v_cpu = det_trig_tensor((1, n_kv, seq_len, dv), 1.4, &cpu)?;
+        let q_cpu = det_trig_tensor((1, n_head, seq_len, dk), 2.4, &cpu)?;
+        let mut mask_vals = vec![0f32; seq_len * seq_len];
+        for r in 0..seq_len {
+            mask_vals[r * seq_len] = f32::NEG_INFINITY;
+        }
+        let mask_cpu = Tensor::from_vec(mask_vals, (1, 1, seq_len, seq_len), &cpu)?;
+        let mask_gpu = mask_cpu.to_device(&dev)?;
+        let mut kv_exp: KvCache = None;
+        VULKAN_SDPA_DISPATCHES.with(|c| c.set(0));
+        let got_exp = cached_attention_with_mask(
+            &mut kv_exp,
+            KvCacheType::F16,
+            &q_cpu.to_device(&dev)?,
+            k_cpu.to_device(&dev)?,
+            v_cpu.to_device(&dev)?,
+            AttentionMask::Explicit(&mask_gpu),
+            scale,
+        )?
+        .to_device(&cpu)?;
+        assert_eq!(VULKAN_SDPA_DISPATCHES.with(|c| c.get()), 0);
+        let (k_f32_exp, v_f32_exp) = kv_exp.as_ref().unwrap().f32_rows()?;
+        let exact_exp = SeqKvCache {
+            k: k_f32_exp.to_device(&cpu)?,
+            v: v_f32_exp.to_device(&cpu)?,
+            k_scale: None,
+            v_scale: None,
+            ty: KvCacheType::F32,
+            len: seq_len,
+            #[cfg(feature = "cuda")]
+            split_scratch: None,
+            #[cfg(feature = "vulkan")]
+            vulkan_split_scratch: None,
+        };
+        let want_exp_exact = cached_attention_gemm(
+            &exact_exp,
+            &q_cpu,
+            1,
+            n_head,
+            n_kv,
+            seq_len,
+            dk,
+            dv,
+            Some(&mask_cpu),
+            scale,
+        )?;
+        let diff_exp_exact = max_abs_diff(&got_exp, &want_exp_exact)?;
+        assert!(diff_exp_exact <= 1e-4, "vulkan f16 explicit mask exact diff={diff_exp_exact}");
+
+        let mut ref_exp = SeqKvCache::new_typed(&k_cpu, &v_cpu, KvCacheType::F16)?;
+        ref_exp.append(&k_cpu, &v_cpu)?;
+        let want_exp = cached_attention_gemm(
+            &ref_exp,
+            &q_cpu,
+            1,
+            n_head,
+            n_kv,
+            seq_len,
+            dk,
+            dv,
+            Some(&mask_cpu),
+            scale,
+        )?;
+        let diff_exp = max_abs_diff(&got_exp, &want_exp)?;
+        assert!(diff_exp <= 5e-4, "vulkan f16 explicit mask e2e diff={diff_exp}");
+        Ok(())
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_sdpa_f16_microbench() -> Result<()> {
+        let Some(dev) = vulkan_test_device() else {
+            return Ok(());
+        };
+        let vk = dev.as_vulkan_device()?;
+        if !vk.limits().subgroup_arithmetic || !candle_core::vulkan_backend::sdpa_enabled() {
+            return Ok(());
+        }
+        let cpu = Device::Cpu;
+        let (n_head, n_kv, dk, dv, seq_total) = (32usize, 8usize, 128usize, 128usize, 2048usize);
+        let scale = 1.0 / (dk as f64).sqrt();
+        let k_cpu = det_trig_tensor((1, n_kv, seq_total, dk), 1.1, &cpu)?;
+        let v_cpu = det_trig_tensor((1, n_kv, seq_total, dv), 2.3, &cpu)?;
+        let q_cpu = det_trig_tensor((1, n_head, 1, dk), 3.7, &cpu)?;
+        let q_gpu = q_cpu.to_device(&dev)?;
+
+        let k_gpu = k_cpu.to_device(&dev)?;
+        let v_gpu = v_cpu.to_device(&dev)?;
+        let mut kv_f32 = SeqKvCache::new_typed(&k_gpu, &v_gpu, KvCacheType::F32)?;
+        kv_f32.append(&k_gpu, &v_gpu)?;
+        let mut kv_f16 = SeqKvCache::new_typed(&k_gpu, &v_gpu, KvCacheType::F16)?;
+        kv_f16.append(&k_gpu, &v_gpu)?;
+
+        let out_f32 = cached_attention_vulkan_decode(
+            &q_gpu,
+            &kv_f32.k,
+            &kv_f32.v,
+            &mut kv_f32.vulkan_split_scratch,
+            n_head,
+            n_kv,
+            seq_total,
+            dk,
+            dv,
+            scale as f32,
+        )?
+        .to_device(&cpu)?;
+        let out_f16 = cached_attention_vulkan_decode(
+            &q_gpu,
+            &kv_f16.k,
+            &kv_f16.v,
+            &mut kv_f16.vulkan_split_scratch,
+            n_head,
+            n_kv,
+            seq_total,
+            dk,
+            dv,
+            scale as f32,
+        )?
+        .to_device(&cpu)?;
+        let diff = max_abs_diff(&out_f32, &out_f16)?;
+        assert!(diff <= 2e-3, "F16 vs F32 decode diff too high: {diff}");
+
+        let iters = 30usize;
+        for _ in 0..5 {
+            let _ = cached_attention_vulkan_decode(
+                &q_gpu,
+                &kv_f32.k,
+                &kv_f32.v,
+                &mut kv_f32.vulkan_split_scratch,
+                n_head,
+                n_kv,
+                seq_total,
+                dk,
+                dv,
+                scale as f32,
+            )?;
+            let _ = cached_attention_vulkan_decode(
+                &q_gpu,
+                &kv_f16.k,
+                &kv_f16.v,
+                &mut kv_f16.vulkan_split_scratch,
+                n_head,
+                n_kv,
+                seq_total,
+                dk,
+                dv,
+                scale as f32,
+            )?;
+        }
+        vk.flush()?;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let _ = cached_attention_vulkan_decode(
+                &q_gpu,
+                &kv_f32.k,
+                &kv_f32.v,
+                &mut kv_f32.vulkan_split_scratch,
+                n_head,
+                n_kv,
+                seq_total,
+                dk,
+                dv,
+                scale as f32,
+            )?;
+        }
+        vk.flush()?;
+        let f32_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            let _ = cached_attention_vulkan_decode(
+                &q_gpu,
+                &kv_f16.k,
+                &kv_f16.v,
+                &mut kv_f16.vulkan_split_scratch,
+                n_head,
+                n_kv,
+                seq_total,
+                dk,
+                dv,
+                scale as f32,
+            )?;
+        }
+        vk.flush()?;
+        let f16_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!(
+            "vulkan_sdpa_decode ({}) nh={n_head} nkv={n_kv} d={dk} seq={seq_total}: f32={f32_us:.1} us f16={f16_us:.1} us ({:.2}x) max_diff={diff:.2e}",
+            vk.name(),
+            f32_us / f16_us
+        );
         Ok(())
     }
 }

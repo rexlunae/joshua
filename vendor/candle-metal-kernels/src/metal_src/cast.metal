@@ -102,3 +102,34 @@ init_cast_all(bf16, bfloat);
 init_cast_all(i64, int64_t);
 init_cast_all(u32, uint32_t);
 init_cast_all(u8, uint8_t);
+
+// Fused F32 -> F16 KV cache append: copies contiguous [heads, src_seq, d] f32
+// rows into [heads, dst_cap, d] half at rows [dst_row .. dst_row + src_seq),
+// clamping magnitudes above 65504.0f while preserving NaN (fast-math immune).
+[[kernel]] void kv_append_f16(
+    constant size_t &heads [[buffer(0)]],
+    constant size_t &src_seq [[buffer(1)]],
+    constant size_t &dst_cap [[buffer(2)]],
+    constant size_t &dst_row [[buffer(3)]],
+    constant size_t &d [[buffer(4)]],
+    device const float *src [[buffer(5)]],
+    device half *dst [[buffer(6)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    const size_t total = heads * src_seq * d;
+    if (size_t(tid) >= total) {
+        return;
+    }
+    const size_t j = size_t(tid) % d;
+    const size_t row_flat = size_t(tid) / d;
+    const size_t t = row_flat % src_seq;
+    const size_t h = row_flat / src_seq;
+    float v = src[tid];
+    const uint bits = as_type<uint>(v);
+    const uint abs_bits = bits & 0x7FFFFFFFu;
+    // Clamp non-NaN values (including +-inf) exceeding 65504.0f (0x477FE000u).
+    if (abs_bits <= 0x7F800000u && abs_bits > 0x477FE000u) {
+        v = (bits & 0x80000000u) != 0u ? -65504.0f : 65504.0f;
+    }
+    dst[(h * dst_cap + dst_row + t) * d + j] = half(v);
+}

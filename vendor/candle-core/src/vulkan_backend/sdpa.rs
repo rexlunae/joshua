@@ -1,12 +1,18 @@
 //! Fused Vulkan FlashAttention / SDPA compute kernels (WGSL → SPIR-V via `naga`).
 //!
-//! - `k_sdpa_decode_f32`: single-pass decode (`seq_total <= 512`, 1 workgroup
+//! - `k_sdpa_decode_{f32,f16}`: single-pass decode (`seq_total <= 512`, 1 workgroup
 //!   per query head) with subgroup-reduced `Q·K^T` and online softmax.
-//! - `k_sdpa_decode_split_f32` + `k_sdpa_decode_combine_f32`: split-K
+//! - `k_sdpa_decode_split_{f32,f16}` + `k_sdpa_decode_combine_f32`: split-K
 //!   FlashDecoding (`seq_total > 512`), reusing [`VulkanSplitScratch`] stored
 //!   per layer on `SeqKvCache`.
-//! - `k_sdpa_prefill_f32`: FlashAttention-2 (`Br = 32, Bc = 32, Bd = 32`)
+//! - `k_sdpa_prefill_{f32,f16}`: FlashAttention-2 (`Br = 32, Bc = 32, Bd = 32`)
 //!   tiled online softmax with optional causal masking (`k_pos <= past + q_row`).
+//! - `k_kv_append_f16` / `k_cast_f32_to_f16_clamped`: NaN-preserving clamp to
+//!   `±65504` and packed F16 conversion via `pack2x16float`.
+//!
+//! F16 KV variants read packed `u32` pairs via `unpack2x16float` with F32
+//! accumulation so they work on every Vulkan 1.1+ GPU without requiring
+//! `shader_float16` or `storageBuffer16BitAccess`.
 //!
 //! Shared memory stays at `<= 13 KiB` across all kernels so every Vulkan 1.1+
 //! device fits within the guaranteed `16 KiB` minimum.  The decode kernels use
@@ -116,16 +122,17 @@ fn ensure_split_scratch<'a>(
     Ok(scratch.as_mut().expect("scratch initialized"))
 }
 
-fn check_f32_buf(
+fn check_buf(
     label: &str,
     name: &str,
     s: &VulkanStorage,
+    expected_dtype: DType,
     off: usize,
     need: usize,
 ) -> Result<Buf> {
-    if s.dtype != DType::F32 {
+    if s.dtype != expected_dtype {
         return Err(Error::Msg(format!(
-            "vulkan {label}: {name} must be f32, got {:?}",
+            "vulkan {label}: {name} must be {expected_dtype:?}, got {:?}",
             s.dtype
         )));
     }
@@ -139,13 +146,44 @@ fn check_f32_buf(
     let end = off
         .checked_add(need)
         .ok_or_else(|| Error::Msg(format!("vulkan {label}: {name} element offset overflow")))?;
-    if end > s.numel || (end as u64) * 4 > buf.bytes {
+    let elem_bytes = expected_dtype.size_in_bytes() as u64;
+    let raw_bytes = (end as u64).checked_mul(elem_bytes).ok_or_else(|| {
+        Error::Msg(format!("vulkan {label}: {name} byte size overflow"))
+    })?;
+    // Packed F16 shaders read `array<u32>` words, so ensure the backing buffer
+    // covers the rounded-up u32 word count (guaranteed by `VulkanDevice::alloc`).
+    let req_bytes = if expected_dtype == DType::F16 {
+        raw_bytes.div_ceil(4) * 4
+    } else {
+        raw_bytes
+    };
+    if end > s.numel || req_bytes > buf.bytes {
         return Err(Error::Msg(format!(
             "vulkan {label}: {name} range [{off}..{end}) out of bounds (numel={}, bytes={})",
             s.numel, buf.bytes
         )));
     }
     Ok(buf)
+}
+
+fn check_f32_buf(
+    label: &str,
+    name: &str,
+    s: &VulkanStorage,
+    off: usize,
+    need: usize,
+) -> Result<Buf> {
+    check_buf(label, name, s, DType::F32, off, need)
+}
+
+fn check_kv_dtype(label: &str, k_buf: &VulkanStorage, v_buf: &VulkanStorage) -> Result<DType> {
+    if k_buf.dtype != v_buf.dtype || !matches!(k_buf.dtype, DType::F32 | DType::F16) {
+        return Err(Error::Msg(format!(
+            "vulkan {label}: k and v must have matching F32 or F16 dtype, got k={:?}, v={:?}",
+            k_buf.dtype, v_buf.dtype
+        )));
+    }
+    Ok(k_buf.dtype)
 }
 
 fn wgsl_decode_reduce_helpers() -> &'static str {
@@ -188,14 +226,88 @@ fn wg_reduce_sum(val: f32, sg_size: u32, sg_lane: u32, sg_id: u32) -> f32 {
 "#
 }
 
-/// WGSL source for `k_sdpa_decode_f32` (`split = false`) or
-/// `k_sdpa_decode_split_f32` (`split = true`).
+/// WGSL source for `k_sdpa_decode_{f32,f16}` (`split = false`) or
+/// `k_sdpa_decode_split_{f32,f16}` (`split = true`).
 ///
 /// Push constants: `n_head, n_kv, seq_total, cap, dk, dv, n_splits, q_off, k_off, v_off, scale`.
 /// Bindings:
 /// - `split = false`: `Q, K, V, O`
 /// - `split = true`: `Q, K, V, ML, PV`
-pub fn k_sdpa_decode_wgsl(split: bool) -> String {
+pub fn k_sdpa_decode_wgsl(split: bool, kv_f16: bool) -> String {
+    let kv_elem_ty = if kv_f16 { "u32" } else { "f32" };
+    let kv_helpers = if kv_f16 {
+        r#"
+fn load_k(idx: u32) -> f32 {
+    let p = unpack2x16float(K[idx >> 1u]);
+    return select(p.x, p.y, (idx & 1u) != 0u);
+}
+
+fn load_v(idx: u32) -> f32 {
+    let p = unpack2x16float(V[idx >> 1u]);
+    return select(p.x, p.y, (idx & 1u) != 0u);
+}
+"#
+    } else {
+        ""
+    };
+    let d_lanes = if kv_f16 {
+        r#"let even_k = ((pc.dk | pc.k_off) & 1u) == 0u;
+    let even_v = ((pc.dv | pc.v_off) & 1u) == 0u;
+    let d0 = tid << 1u;
+    let d1 = d0 + 1u;
+    let d2 = d0 + 2u * WG;
+    let d3 = d2 + 1u;"#
+    } else {
+        r#"let d0 = tid;
+    let d1 = tid + WG;
+    let d2 = tid + 2u * WG;
+    let d3 = tid + 3u * WG;"#
+    };
+    let qk_dot_loop = if kv_f16 {
+        r#"if (even_k) {
+                let kb2 = kb >> 1u;
+                let dk2 = pc.dk >> 1u;
+                for (var d2 = sg_lane; d2 < dk2; d2 += sg_size) {
+                    let kv2 = unpack2x16float(K[kb2 + d2]);
+                    let d = d2 << 1u;
+                    partial = fma(q_sh[d], kv2.x, partial);
+                    partial = fma(q_sh[d + 1u], kv2.y, partial);
+                }
+            } else {
+                for (var d = sg_lane; d < pc.dk; d += sg_size) {
+                    partial = fma(q_sh[d], load_k(kb + d), partial);
+                }
+            }"#
+    } else {
+        r#"for (var d = sg_lane; d < pc.dk; d += sg_size) {
+                partial = fma(q_sh[d], K[kb + d], partial);
+            }"#
+    };
+    let v_acc_body = if kv_f16 {
+        r#"if (even_v) {
+                    let vb2 = vb >> 1u;
+                    if (d0 < pc.dv) {
+                        let vv01 = unpack2x16float(V[vb2 + tid]);
+                        acc0 = fma(p, vv01.x, acc0);
+                        acc1 = fma(p, vv01.y, acc1);
+                    }
+                    if (d2 < pc.dv) {
+                        let vv23 = unpack2x16float(V[vb2 + tid + WG]);
+                        acc2 = fma(p, vv23.x, acc2);
+                        acc3 = fma(p, vv23.y, acc3);
+                    }
+                } else {
+                    if (d0 < pc.dv) { acc0 = fma(p, load_v(vb + d0), acc0); }
+                    if (d1 < pc.dv) { acc1 = fma(p, load_v(vb + d1), acc1); }
+                    if (d2 < pc.dv) { acc2 = fma(p, load_v(vb + d2), acc2); }
+                    if (d3 < pc.dv) { acc3 = fma(p, load_v(vb + d3), acc3); }
+                }"#
+    } else {
+        r#"if (d0 < pc.dv) { acc0 = fma(p, V[vb + d0], acc0); }
+                if (d1 < pc.dv) { acc1 = fma(p, V[vb + d1], acc1); }
+                if (d2 < pc.dv) { acc2 = fma(p, V[vb + d2], acc2); }
+                if (d3 < pc.dv) { acc3 = fma(p, V[vb + d3], acc3); }"#
+    };
     let out_bindings = if split {
         r#"@group(0) @binding(3) var<storage, read_write> ML: array<f32>;
 @group(0) @binding(4) var<storage, read_write> PV: array<f32>;"#
@@ -250,8 +362,8 @@ struct PC {{
 }}
 var<push_constant> pc: PC;
 @group(0) @binding(0) var<storage, read> Q: array<f32>;
-@group(0) @binding(1) var<storage, read> K: array<f32>;
-@group(0) @binding(2) var<storage, read> V: array<f32>;
+@group(0) @binding(1) var<storage, read> K: array<{kv_elem_ty}>;
+@group(0) @binding(2) var<storage, read> V: array<{kv_elem_ty}>;
 {out_bindings}
 const WG: u32 = {DECODE_WG}u;
 const TILE: u32 = {DECODE_WG}u;
@@ -259,7 +371,7 @@ const NEG_INF: f32 = -3.4028234663852886e38;
 var<workgroup> q_sh: array<f32, {SDPA_MAX_HEAD_DIM}>;
 var<workgroup> scores: array<f32, {DECODE_WG}>;
 var<workgroup> red: array<f32, {DECODE_WG}>;
-{helpers}
+{kv_helpers}{helpers}
 @compute @workgroup_size({DECODE_WG}, 1, 1)
 fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -283,10 +395,7 @@ fn main(
 
     {range_init}
     let n_sg = (WG + sg_size - 1u) / sg_size;
-    let d0 = tid;
-    let d1 = tid + WG;
-    let d2 = tid + 2u * WG;
-    let d3 = tid + 3u * WG;
+    {d_lanes}
     var acc0 = 0.0;
     var acc1 = 0.0;
     var acc2 = 0.0;
@@ -300,9 +409,7 @@ fn main(
         for (var ti = sg_id; ti < tile_len; ti += n_sg) {{
             let kb = k_base + (t0 + ti) * pc.dk;
             var partial = 0.0;
-            for (var d = sg_lane; d < pc.dk; d += sg_size) {{
-                partial = fma(q_sh[d], K[kb + d], partial);
-            }}
+            {qk_dot_loop}
             let dot = subgroupAdd(partial) * pc.scale;
             if (sg_lane == 0u) {{
                 scores[ti] = dot;
@@ -343,10 +450,7 @@ fn main(
             for (var ti = 0u; ti < tile_len; ti++) {{
                 let p = scores[ti];
                 let vb = v_base + (t0 + ti) * pc.dv;
-                if (d0 < pc.dv) {{ acc0 = fma(p, V[vb + d0], acc0); }}
-                if (d1 < pc.dv) {{ acc1 = fma(p, V[vb + d1], acc1); }}
-                if (d2 < pc.dv) {{ acc2 = fma(p, V[vb + d2], acc2); }}
-                if (d3 < pc.dv) {{ acc3 = fma(p, V[vb + d3], acc3); }}
+                {v_acc_body}
             }}
         }}
         workgroupBarrier();
@@ -427,7 +531,7 @@ fn main(
     )
 }
 
-/// WGSL source for `k_sdpa_prefill_f32`: FlashAttention-2 with `Br = 32, Bc = 32, Bd = 32`
+/// WGSL source for `k_sdpa_prefill_{f32,f16}`: FlashAttention-2 with `Br = 32, Bc = 32, Bd = 32`
 /// tiled online softmax and optional causal masking (`k_pos <= past + q_row`).
 ///
 /// Specialized on `n_chunks = ceil(dv / 32)` (`1..=8`) so output accumulators stay
@@ -436,8 +540,88 @@ fn main(
 ///
 /// Push constants: `batch, n_head, n_kv, seq_len, past, cap, dk, dv, causal, q_off, k_off, v_off, scale`.
 /// Bindings: `Q, K, V, O`.
-pub fn k_sdpa_prefill_wgsl(n_chunks: usize) -> String {
+pub fn k_sdpa_prefill_wgsl(n_chunks: usize, kv_f16: bool) -> String {
     assert!((1..=8).contains(&n_chunks), "n_chunks must be in 1..=8, got {n_chunks}");
+    let kv_elem_ty = if kv_f16 { "u32" } else { "f32" };
+    let kv_helpers = if kv_f16 {
+        r#"
+fn load_k(idx: u32) -> f32 {
+    let p = unpack2x16float(K[idx >> 1u]);
+    return select(p.x, p.y, (idx & 1u) != 0u);
+}
+
+fn load_v(idx: u32) -> f32 {
+    let p = unpack2x16float(V[idx >> 1u]);
+    return select(p.x, p.y, (idx & 1u) != 0u);
+}
+"#
+    } else {
+        ""
+    };
+    let even_flags = if kv_f16 {
+        "    let even_k = ((pc.dk | pc.k_off) & 1u) == 0u;\n    let even_v = ((pc.dv | pc.v_off) & 1u) == 0u;\n"
+    } else {
+        ""
+    };
+    let qk_load_tile = if kv_f16 {
+        r#"            for (var i = tid; i < 1024u; i += 256u) {
+                let qr = i >> 5u;
+                let qd = i & 31u;
+                let gq = q0 + qr;
+                let gd = d0 + qd;
+                var qv = 0.0;
+                if (gq < pc.seq_len && gd < pc.dk) {
+                    qv = Q[q_base + gq * pc.dk + gd];
+                }
+                A_sh[i] = qv;
+            }
+            if (even_k) {
+                for (var p = tid; p < 512u; p += 256u) {
+                    let kr = p >> 4u;
+                    let kd = (p & 15u) << 1u;
+                    let gk = k0 + kr;
+                    let gd = d0 + kd;
+                    var kv2 = vec2<f32>(0.0, 0.0);
+                    if (gk < k_total && gd < pc.dk) {
+                        kv2 = unpack2x16float(K[(k_base + gk * pc.dk + gd) >> 1u]);
+                    }
+                    let si = p << 1u;
+                    B_sh[si] = kv2.x;
+                    B_sh[si + 1u] = kv2.y;
+                }
+            } else {
+                for (var i = tid; i < 1024u; i += 256u) {
+                    let kr = i >> 5u;
+                    let kd = i & 31u;
+                    let gk = k0 + kr;
+                    let gd = d0 + kd;
+                    var kv = 0.0;
+                    if (gk < k_total && gd < pc.dk) {
+                        kv = load_k(k_base + gk * pc.dk + gd);
+                    }
+                    B_sh[i] = kv;
+                }
+            }"#
+    } else {
+        r#"            for (var i = tid; i < 1024u; i += 256u) {
+                let qr = i >> 5u;
+                let qd = i & 31u;
+                let gq = q0 + qr;
+                let gd = d0 + qd;
+                var qv = 0.0;
+                if (gq < pc.seq_len && gd < pc.dk) {
+                    qv = Q[q_base + gq * pc.dk + gd];
+                }
+                A_sh[i] = qv;
+
+                let gk = k0 + qr;
+                var kv = 0.0;
+                if (gk < k_total && gd < pc.dk) {
+                    kv = K[k_base + gk * pc.dk + gd];
+                }
+                B_sh[i] = kv;
+            }"#
+    };
     let mut acc_decls = String::new();
     let mut acc_rescale = String::new();
     let mut pv_chunks = String::new();
@@ -450,9 +634,39 @@ pub fn k_sdpa_prefill_wgsl(n_chunks: usize) -> String {
         acc_rescale.push_str(&format!(
             "        acc{c}_0 *= alpha; acc{c}_1 *= alpha; acc{c}_2 *= alpha; acc{c}_3 *= alpha;\n"
         ));
-        pv_chunks.push_str(&format!(
-            r#"        if ({d0}u < pc.dv) {{
-            for (var i = tid; i < 1024u; i += 256u) {{
+        let v_load = if kv_f16 {
+            format!(
+                r#"            if (even_v) {{
+                for (var p = tid; p < 512u; p += 256u) {{
+                    let vr = p >> 4u;
+                    let vd = (p & 15u) << 1u;
+                    let gk = k0 + vr;
+                    let gd = {d0}u + vd;
+                    var vv2 = vec2<f32>(0.0, 0.0);
+                    if (gk < k_total && gd < pc.dv) {{
+                        vv2 = unpack2x16float(V[(v_base + gk * pc.dv + gd) >> 1u]);
+                    }}
+                    let si = p << 1u;
+                    A_sh[si] = vv2.x;
+                    A_sh[si + 1u] = vv2.y;
+                }}
+            }} else {{
+                for (var i = tid; i < 1024u; i += 256u) {{
+                    let vr = i >> 5u;
+                    let vd = i & 31u;
+                    let gk = k0 + vr;
+                    let gd = {d0}u + vd;
+                    var vv = 0.0;
+                    if (gk < k_total && gd < pc.dv) {{
+                        vv = load_v(v_base + gk * pc.dv + gd);
+                    }}
+                    A_sh[i] = vv;
+                }}
+            }}"#
+            )
+        } else {
+            format!(
+                r#"            for (var i = tid; i < 1024u; i += 256u) {{
                 let vr = i >> 5u;
                 let vd = i & 31u;
                 let gk = k0 + vr;
@@ -462,7 +676,12 @@ pub fn k_sdpa_prefill_wgsl(n_chunks: usize) -> String {
                     vv = V[v_base + gk * pc.dv + gd];
                 }}
                 A_sh[i] = vv;
-            }}
+            }}"#
+            )
+        };
+        pv_chunks.push_str(&format!(
+            r#"        if ({d0}u < pc.dv) {{
+{v_load}
             workgroupBarrier();
             var t0 = 0.0;
             var t1 = 0.0;
@@ -517,15 +736,15 @@ struct PC {{
 }}
 var<push_constant> pc: PC;
 @group(0) @binding(0) var<storage, read> Q: array<f32>;
-@group(0) @binding(1) var<storage, read> K: array<f32>;
-@group(0) @binding(2) var<storage, read> V: array<f32>;
+@group(0) @binding(1) var<storage, read> K: array<{kv_elem_ty}>;
+@group(0) @binding(2) var<storage, read> V: array<{kv_elem_ty}>;
 @group(0) @binding(3) var<storage, read_write> O: array<f32>;
 const NEG_INF: f32 = -3.4028234663852886e38;
 var<workgroup> A_sh: array<f32, 1024>;
 var<workgroup> B_sh: array<f32, 1024>;
 var<workgroup> S_sh: array<f32, 1024>;
 var<workgroup> row_red: array<f32, 256>;
-@compute @workgroup_size(256, 1, 1)
+{kv_helpers}@compute @workgroup_size(256, 1, 1)
 fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
@@ -541,7 +760,7 @@ fn main(
     let q_base = pc.q_off + ((b * pc.n_head + h) * pc.seq_len) * pc.dk;
     let k_base = pc.k_off + ((b * pc.n_kv + kv_h) * pc.cap) * pc.dk;
     let v_base = pc.v_off + ((b * pc.n_kv + kv_h) * pc.cap) * pc.dv;
-    let k_total = min(pc.past + pc.seq_len, pc.cap);
+{even_flags}    let k_total = min(pc.past + pc.seq_len, pc.cap);
     let q_max = min(q0 + 31u, pc.seq_len - 1u);
     var k_limit = k_total;
     if (pc.causal != 0u) {{
@@ -559,24 +778,7 @@ fn main(
         var s2 = 0.0;
         var s3 = 0.0;
         for (var d0 = 0u; d0 < pc.dk; d0 += 32u) {{
-            for (var i = tid; i < 1024u; i += 256u) {{
-                let qr = i >> 5u;
-                let qd = i & 31u;
-                let gq = q0 + qr;
-                let gd = d0 + qd;
-                var qv = 0.0;
-                if (gq < pc.seq_len && gd < pc.dk) {{
-                    qv = Q[q_base + gq * pc.dk + gd];
-                }}
-                A_sh[i] = qv;
-
-                let gk = k0 + qr;
-                var kv = 0.0;
-                if (gk < k_total && gd < pc.dk) {{
-                    kv = K[k_base + gk * pc.dk + gd];
-                }}
-                B_sh[i] = kv;
-            }}
+{qk_load_tile}
             workgroupBarrier();
             let q_row_off = r * 32u;
             let k_col_off = (cg * 4u) * 32u;
@@ -656,6 +858,202 @@ fn main(
     )
 }
 
+/// WGSL source for fused F32 -> F16 KV cache append (`d` even, `dst_off` even).
+/// Clamps to `[-65504.0, 65504.0]` while preserving NaN, matching CPU `encode_f16`
+/// and CUDA `f32_to_kv<__half>`.
+pub fn k_kv_append_f16_wgsl() -> String {
+    r#"
+struct PC {
+    heads: u32,
+    src_seq: u32,
+    dst_cap: u32,
+    dst_row: u32,
+    d: u32,
+    src_off: u32,
+    dst_off: u32,
+    total_pairs: u32,
+    stride: u32,
+}
+var<push_constant> pc: PC;
+@group(0) @binding(0) var<storage, read> SRC: array<f32>;
+@group(0) @binding(1) var<storage, read_write> DST: array<u32>;
+
+fn clamp_f16(x: f32) -> f32 {
+    let bits = bitcast<u32>(x);
+    let abs_bits = bits & 0x7FFFFFFFu;
+    if (abs_bits <= 0x7F800000u && abs_bits > 0x477FE000u) {
+        return select(65504.0, -65504.0, (bits & 0x80000000u) != 0u);
+    }
+    return x;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let gid = wid.x * 64u + lid.x;
+    let d2 = pc.d >> 1u;
+    for (var idx = gid; idx < pc.total_pairs; idx += pc.stride) {
+        let j2 = idx % d2;
+        let row_flat = idx / d2;
+        let t = row_flat % pc.src_seq;
+        let h = row_flat / pc.src_seq;
+        let s_idx = pc.src_off + (h * pc.src_seq + t) * pc.d + (j2 << 1u);
+        let d_word = ((pc.dst_off + (h * pc.dst_cap + pc.dst_row + t) * pc.d) >> 1u) + j2;
+        let v0 = clamp_f16(SRC[s_idx]);
+        let v1 = clamp_f16(SRC[s_idx + 1u]);
+        DST[d_word] = pack2x16float(vec2<f32>(v0, v1));
+    }
+}
+"#
+    .to_string()
+}
+
+/// WGSL source for contiguous F32 -> F16 cast with NaN-preserving clamp to `±65504`
+/// (used for odd head-dim KV cache appends where rows share `u32` words).
+pub fn k_cast_f32_to_f16_clamped_wgsl() -> String {
+    r#"
+struct PC {
+    n: u32,
+    nw: u32,
+    src_off: u32,
+    stride: u32,
+}
+var<push_constant> pc: PC;
+@group(0) @binding(0) var<storage, read> SRC: array<f32>;
+@group(0) @binding(1) var<storage, read_write> DST: array<u32>;
+
+fn clamp_f16(x: f32) -> f32 {
+    let bits = bitcast<u32>(x);
+    let abs_bits = bits & 0x7FFFFFFFu;
+    if (abs_bits <= 0x7F800000u && abs_bits > 0x477FE000u) {
+        return select(65504.0, -65504.0, (bits & 0x80000000u) != 0u);
+    }
+    return x;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let gid = wid.x * 64u + lid.x;
+    for (var w = gid; w < pc.nw; w += pc.stride) {
+        let i0 = w << 1u;
+        let i1 = i0 + 1u;
+        let v0 = clamp_f16(SRC[pc.src_off + i0]);
+        var v1 = 0.0;
+        if (i1 < pc.n) {
+            v1 = clamp_f16(SRC[pc.src_off + i1]);
+        }
+        DST[w] = pack2x16float(vec2<f32>(v0, v1));
+    }
+}
+"#
+    .to_string()
+}
+
+/// Append contiguous F32 `[heads, src_seq, d]` rows into an F16 KV buffer
+/// `[heads, dst_cap, d]` at `dst_row..dst_row + src_seq`, clamping to `±65504`
+/// while preserving NaN. Requires even `d` and even `dst_off`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_kv_append_f16(
+    d: &VulkanDevice,
+    src: &VulkanStorage,
+    src_off: usize,
+    dst: &VulkanStorage,
+    dst_off: usize,
+    heads: usize,
+    src_seq: usize,
+    dst_cap: usize,
+    dst_row: usize,
+    dim: usize,
+) -> Result<()> {
+    let total = heads
+        .checked_mul(src_seq)
+        .and_then(|v| v.checked_mul(dim))
+        .ok_or_else(|| Error::Msg("vulkan kv_append_f16: size overflow".into()))?;
+    if total == 0 {
+        return Ok(());
+    }
+    if dim % 2 != 0 || dst_off % 2 != 0 {
+        return Err(Error::Msg(format!(
+            "vulkan kv_append_f16 requires even dim and dst_off, got dim={dim}, dst_off={dst_off}"
+        )));
+    }
+    let dst_need = heads
+        .checked_mul(dst_cap)
+        .and_then(|v| v.checked_mul(dim))
+        .ok_or_else(|| Error::Msg("vulkan kv_append_f16: dst size overflow".into()))?;
+    if dst_row.checked_add(src_seq).is_none_or(|end| end > dst_cap) {
+        return Err(Error::Msg(format!(
+            "vulkan kv_append_f16: dst_row({dst_row}) + src_seq({src_seq}) > dst_cap({dst_cap})"
+        )));
+    }
+    let sb = check_f32_buf("kv_append_f16", "src", src, src_off, total)?;
+    let db = check_buf("kv_append_f16", "dst", dst, DType::F16, dst_off, dst_need)?;
+    let total_pairs = total / 2;
+    let groups = total_pairs
+        .div_ceil(64)
+        .min(d.limits().max_groups_x as usize)
+        .max(1);
+    let stride = groups * 64;
+    let push = Push::default()
+        .us(heads)?
+        .us(src_seq)?
+        .us(dst_cap)?
+        .us(dst_row)?
+        .us(dim)?
+        .us(src_off)?
+        .us(dst_off)?
+        .us(total_pairs)?
+        .us(stride)?;
+    d.launch_spirv(
+        "kv_append_f16",
+        |_| wgsl_to_spirv(&k_kv_append_f16_wgsl()),
+        &[sb, db],
+        push,
+        &[],
+        [groups as u32, 1, 1],
+    )
+}
+
+/// Convert contiguous F32 elements `src[src_off..src_off + n]` to packed F16
+/// with NaN-preserving clamp to `±65504`.
+pub fn run_cast_f32_to_f16_clamped(
+    d: &VulkanDevice,
+    src: &VulkanStorage,
+    src_off: usize,
+    n: usize,
+) -> Result<VulkanStorage> {
+    let out = d.alloc(DType::F16, n)?;
+    if n == 0 {
+        return Ok(out);
+    }
+    let sb = check_f32_buf("cast_f32_to_f16_clamped", "src", src, src_off, n)?;
+    let nw = n.div_ceil(2);
+    let groups = nw
+        .div_ceil(64)
+        .min(d.limits().max_groups_x as usize)
+        .max(1);
+    let stride = groups * 64;
+    let push = Push::default()
+        .us(n)?
+        .us(nw)?
+        .us(src_off)?
+        .us(stride)?;
+    d.launch_spirv(
+        "cast_f32_to_f16_clamped",
+        |_| wgsl_to_spirv(&k_cast_f32_to_f16_clamped_wgsl()),
+        &[sb, out.buf()],
+        push,
+        &[],
+        [groups as u32, 1, 1],
+    )?;
+    Ok(out)
+}
+
 /// Launch fused single-token GQA decode attention (`b = 1, seq_len = 1`).
 ///
 /// Uses `k_sdpa_decode_f32` for `seq_total <= 512` and
@@ -713,9 +1111,11 @@ pub fn run_sdpa_decode(
         .and_then(|v| v.checked_mul(dv))
         .ok_or_else(|| Error::Msg("vulkan sdpa_decode: v size overflow".into()))?;
 
+    let kv_dt = check_kv_dtype("sdpa_decode", k_buf, v_buf)?;
+    let kv_f16 = kv_dt == DType::F16;
     let qb = check_f32_buf("sdpa_decode", "q", q, q_off, q_need)?;
-    let kb = check_f32_buf("sdpa_decode", "k", k_buf, k_off, k_need)?;
-    let vb = check_f32_buf("sdpa_decode", "v", v_buf, v_off, v_need)?;
+    let kb = check_buf("sdpa_decode", "k", k_buf, kv_dt, k_off, k_need)?;
+    let vb = check_buf("sdpa_decode", "v", v_buf, kv_dt, v_off, v_need)?;
 
     let out = d.alloc(DType::F32, out_elems)?;
     if seq_total == 0 {
@@ -745,9 +1145,10 @@ pub fn run_sdpa_decode(
         .f(scale);
 
     if n_splits == 1 {
+        let key = if kv_f16 { "sdpa_decode_f16" } else { "sdpa_decode_f32" };
         d.launch_spirv(
-            "sdpa_decode_f32",
-            |_| wgsl_to_spirv(&k_sdpa_decode_wgsl(false)),
+            key,
+            |_| wgsl_to_spirv(&k_sdpa_decode_wgsl(false, kv_f16)),
             &[qb, kb, vb, out.buf()],
             push,
             &[],
@@ -755,10 +1156,15 @@ pub fn run_sdpa_decode(
         )?;
     } else {
         let sc = ensure_split_scratch(d, scratch, n_head, n_splits, dv)?;
+        let key = if kv_f16 {
+            "sdpa_decode_split_f16"
+        } else {
+            "sdpa_decode_split_f32"
+        };
         // Writes ml (3) and v (4).
         d.launch_spirv_writes(
-            "sdpa_decode_split_f32",
-            |_| wgsl_to_spirv(&k_sdpa_decode_wgsl(true)),
+            key,
+            |_| wgsl_to_spirv(&k_sdpa_decode_wgsl(true, kv_f16)),
             &[qb, kb, vb, sc.ml.buf(), sc.v.buf()],
             (1 << 3) | (1 << 4),
             push,
@@ -841,9 +1247,11 @@ pub fn run_sdpa_prefill(
         .and_then(|v| v.checked_mul(dv))
         .ok_or_else(|| Error::Msg("vulkan sdpa_prefill: v size overflow".into()))?;
 
+    let kv_dt = check_kv_dtype("sdpa_prefill", k_buf, v_buf)?;
+    let kv_f16 = kv_dt == DType::F16;
     let qb = check_f32_buf("sdpa_prefill", "q", q, q_off, q_need)?;
-    let kb = check_f32_buf("sdpa_prefill", "k", k_buf, k_off, k_need)?;
-    let vb = check_f32_buf("sdpa_prefill", "v", v_buf, v_off, v_need)?;
+    let kb = check_buf("sdpa_prefill", "k", k_buf, kv_dt, k_off, k_need)?;
+    let vb = check_buf("sdpa_prefill", "v", v_buf, kv_dt, v_off, v_need)?;
 
     let out = d.alloc(DType::F32, out_elems)?;
     let lim = d.limits();
@@ -864,7 +1272,8 @@ pub fn run_sdpa_prefill(
         )));
     }
     let n_chunks = dv.div_ceil(32).clamp(1, 8);
-    let key = format!("sdpa_prefill_f32_c{n_chunks}");
+    let dt_tag = if kv_f16 { "f16" } else { "f32" };
+    let key = format!("sdpa_prefill_{dt_tag}_c{n_chunks}");
     let push = Push::default()
         .us(batch)?
         .us(n_head)?
@@ -881,7 +1290,7 @@ pub fn run_sdpa_prefill(
         .f(scale);
     d.launch_spirv(
         &key,
-        |_| wgsl_to_spirv(&k_sdpa_prefill_wgsl(n_chunks)),
+        |_| wgsl_to_spirv(&k_sdpa_prefill_wgsl(n_chunks, kv_f16)),
         &[qb, kb, vb, out.buf()],
         push,
         &[],
@@ -896,12 +1305,16 @@ mod tests {
 
     #[test]
     fn sdpa_wgsl_compiles_to_spirv() -> Result<()> {
-        let _ = wgsl_to_spirv(&k_sdpa_decode_wgsl(false))?;
-        let _ = wgsl_to_spirv(&k_sdpa_decode_wgsl(true))?;
-        let _ = wgsl_to_spirv(&k_sdpa_decode_combine_wgsl())?;
-        for c in 1..=8 {
-            let _ = wgsl_to_spirv(&k_sdpa_prefill_wgsl(c))?;
+        for kv_f16 in [false, true] {
+            let _ = wgsl_to_spirv(&k_sdpa_decode_wgsl(false, kv_f16))?;
+            let _ = wgsl_to_spirv(&k_sdpa_decode_wgsl(true, kv_f16))?;
+            for c in 1..=8 {
+                let _ = wgsl_to_spirv(&k_sdpa_prefill_wgsl(c, kv_f16))?;
+            }
         }
+        let _ = wgsl_to_spirv(&k_sdpa_decode_combine_wgsl())?;
+        let _ = wgsl_to_spirv(&k_kv_append_f16_wgsl())?;
+        let _ = wgsl_to_spirv(&k_cast_f32_to_f16_clamped_wgsl())?;
         Ok(())
     }
 
