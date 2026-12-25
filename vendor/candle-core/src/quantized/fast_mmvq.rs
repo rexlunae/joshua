@@ -110,6 +110,16 @@ pub fn release_stream_workspace(dev: &CudaDevice, stream: &cudarc::driver::CudaS
     }
 }
 
+/// Drops all cached Q8_1 scratch workspaces for `dev_id`. Called automatically
+/// when the last `CudaDevice` clone drops.
+pub(crate) fn release_device_workspaces(dev_id: DeviceId) {
+    if let Some(map) = WORKSPACE.get() {
+        if let Ok(mut guard) = map.lock() {
+            guard.retain(|&(id, _), _| id != dev_id);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Launcher dispatch by weight dtype and output dtype.
 // ---------------------------------------------------------------------------

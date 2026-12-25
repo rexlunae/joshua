@@ -164,10 +164,21 @@ impl Drop for PortablePinnedBuffer {
     }
 }
 
+struct DeviceWorkspaceGuard(DeviceId);
+
+impl Drop for DeviceWorkspaceGuard {
+    fn drop(&mut self) {
+        crate::quantized::fast_mmq::release_device_workspaces(self.0);
+        crate::quantized::fast_mmvq::release_device_workspaces(self.0);
+    }
+}
+
 #[derive(Clone)]
 pub struct CudaDevice {
     id: DeviceId,
-    // Declared before `context` so pinned host allocations drop before context teardown.
+    // Declared before `context` so cached MMQ/MMVQ workspaces and pinned host
+    // allocations drop before context teardown once the last clone drops.
+    _workspaces: Arc<DeviceWorkspaceGuard>,
     #[cfg(feature = "sycl")]
     pinned_staging: Arc<Mutex<Option<PortablePinnedBuffer>>>,
     peer_access: Arc<Mutex<Vec<(Weak<cudarc::driver::CudaContext>, bool)>>>,
@@ -196,6 +207,12 @@ impl CudaDevice {
                 }
             }
             self.stream.clone()
+        })
+    }
+
+    pub(crate) fn is_capture_stream_active(&self) -> bool {
+        CUDA_GRAPH_CAPTURE_OVERRIDE.with(|slot| {
+            matches!(slot.borrow().as_ref(), Some((id, _, _)) if *id == self.id)
         })
     }
 
@@ -747,8 +764,10 @@ impl CudaDevice {
         let module_store = ModuleStore {
             mdls: [const { None }; kernels::ALL_IDS.len()],
         };
+        let id = DeviceId::new();
         Ok(Self {
-            id: DeviceId::new(),
+            id,
+            _workspaces: Arc::new(DeviceWorkspaceGuard(id)),
             #[cfg(feature = "sycl")]
             pinned_staging: Arc::new(Mutex::new(None)),
             peer_access: Arc::new(Mutex::new(Vec::new())),

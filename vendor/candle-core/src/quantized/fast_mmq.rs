@@ -174,7 +174,15 @@ fn workspace_ensure(
             if slot.cap < needed {
                 let new_slice = unsafe { dev.alloc::<u8>(needed)? };
                 let old_slice = std::mem::replace(&mut slot.slice, new_slice);
-                slot.retired.push(old_slice);
+                // Only retain replaced buffers when a CUDA Graph capture stream
+                // may still reference the old pointer; on the ordinary model
+                // stream, drop `old_slice` so variable-length prefill never
+                // strands previous scratch allocations.
+                if dev.is_capture_stream_active() {
+                    slot.retired.push(old_slice);
+                } else {
+                    drop(old_slice);
+                }
                 slot.cap = needed;
             }
             slot
@@ -206,6 +214,18 @@ pub fn release_stream_workspace(dev: &CudaDevice, stream: &cudarc::driver::CudaS
     if let Some(map) = FIXUP_WORKSPACE.get() {
         if let Ok(mut guard) = map.lock() {
             guard.remove(&key);
+        }
+    }
+}
+
+/// Drops all cached `Q8_1_mmq` and stream-K fixup scratch workspaces for
+/// `dev_id`. Called automatically when the last `CudaDevice` clone drops.
+pub(crate) fn release_device_workspaces(dev_id: DeviceId) {
+    for ws in [&MMQ_WORKSPACE, &FIXUP_WORKSPACE] {
+        if let Some(map) = ws.get() {
+            if let Ok(mut guard) = map.lock() {
+                guard.retain(|&(id, _), _| id != dev_id);
+            }
         }
     }
 }
@@ -855,6 +875,43 @@ mod tests {
                 !guard.contains_key(&private_key),
                 "private stream entry must be removed"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn default_stream_growth_drops_old_and_device_drop_releases_workspaces() -> Result<()> {
+        let Ok(dev_enum) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let dev = dev_enum.as_cuda_device()?;
+        let dev_id = dev.id();
+        let main_key = (dev_id, dev.cuda_stream().cu_stream() as usize);
+
+        // Growing on the non-capture default stream must NOT accumulate retired buffers.
+        drop(workspace_ensure(&MMQ_WORKSPACE, dev, 256)?);
+        drop(workspace_ensure(&MMQ_WORKSPACE, dev, 4096)?);
+        drop(workspace_ensure(&FIXUP_WORKSPACE, dev, 256)?);
+        {
+            let guard = MMQ_WORKSPACE.get().unwrap().lock().unwrap();
+            let slot = guard.get(&main_key).expect("mmq slot present");
+            assert!(slot.cap >= 4096);
+            assert!(
+                slot.retired.is_empty(),
+                "non-capture growth must not retain retired buffers"
+            );
+        }
+
+        // Dropping the last clone of `CudaDevice` must remove all entries for `dev_id`.
+        drop(dev_enum);
+        for ws in [&MMQ_WORKSPACE, &FIXUP_WORKSPACE] {
+            if let Some(map) = ws.get() {
+                let guard = map.lock().unwrap();
+                assert!(
+                    !guard.keys().any(|&(id, _)| id == dev_id),
+                    "workspaces for dropped DeviceId must be removed"
+                );
+            }
         }
         Ok(())
     }
