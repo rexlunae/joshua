@@ -1008,6 +1008,33 @@ fn split_scratch_lens(b: usize, n_head: usize, n_splits: usize, dv: usize) -> (u
 }
 
 #[cfg(feature = "cuda")]
+fn select_gqa_decode_tile(b: usize, n_head: usize, n_kv: usize, seq_total: usize) -> usize {
+    let rep = n_head / n_kv;
+    if rep <= 1 {
+        return 1;
+    }
+    // For single-request short contexts that fit comfortably in L2, keep one
+    // query head per CTA so all `n_head` CTAs fill SMs without split-K launch
+    // overhead. At longer contexts or batched decode (`b >= 2`), group query
+    // heads sharing one KV head into the same CTA so each K/V row is read once
+    // instead of `rep` times.
+    if b == 1 && seq_total <= 256 {
+        return 1;
+    }
+    if rep >= 5 { 8 } else { 4 }
+}
+
+#[cfg(feature = "cuda")]
+fn gqa_decode_grid_x(n_head: usize, n_kv: usize, g_tile: usize) -> usize {
+    if g_tile <= 1 {
+        n_head
+    } else {
+        let rep = n_head / n_kv;
+        n_kv * rep.div_ceil(g_tile)
+    }
+}
+
+#[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn launch_gqa_decode_split(
     dev: &candle_core::CudaDevice,
@@ -1020,6 +1047,7 @@ fn launch_gqa_decode_split(
     pos_arg: GqaPosArg<'_>,
     dk: usize,
     dv: usize,
+    g_tile: usize,
     n_splits: usize,
     scale: f32,
     ml_buf: &mut candle_core::cuda_backend::cudarc::driver::CudaSlice<f32>,
@@ -1030,6 +1058,15 @@ fn launch_gqa_decode_split(
     use candle_core::op::BackpropOp;
     use candle_core::CudaStorage;
 
+    if n_kv == 0 || n_head == 0 || !n_head.is_multiple_of(n_kv) {
+        bail!("fused GQA decode requires n_head ({n_head}) % n_kv ({n_kv}) == 0");
+    }
+    if dk == 0 || dv == 0 || dk > 256 || dv > 256 {
+        bail!("fused GQA decode supports 1..=256 head dims, got dk={dk}, dv={dv}");
+    }
+    if !k_buf.is_contiguous() || !v_buf.is_contiguous() {
+        bail!("fused GQA decode requires contiguous K and V cache buffers");
+    }
     let cap = k_buf.dim(2)?;
     if v_buf.dim(2)? != cap || q.dim(0)? != b || k_buf.dim(0)? != b || v_buf.dim(0)? != b {
         bail!(
@@ -1055,6 +1092,23 @@ fn launch_gqa_decode_split(
     }
     let qv = qs.as_cuda_slice::<f32>()?.slice(ql.start_offset()..);
     let (need_ml, need_v) = split_scratch_lens(b, n_head, n_splits, dv);
+    let d128 = dk <= 128 && dv <= 128;
+    let (kname, eff_tile) = match (k_buf.dtype(), &pos_arg, g_tile, d128) {
+        (DType::F32, GqaPosArg::Device(_), _, _) => ("gqa_decode_split_pos_f32", 1),
+        (DType::F16, GqaPosArg::Device(_), _, _) => ("gqa_decode_split_pos_f16", 1),
+        (DType::F32, GqaPosArg::Host(_), 1, _) => ("gqa_decode_split_f32", 1),
+        (DType::F32, GqaPosArg::Host(_), 4, true) => ("gqa_decode_split_g4_d128_f32", 4),
+        (DType::F32, GqaPosArg::Host(_), 4, false) => ("gqa_decode_split_g4_f32", 4),
+        (DType::F32, GqaPosArg::Host(_), 8, true) => ("gqa_decode_split_g8_d128_f32", 8),
+        (DType::F32, GqaPosArg::Host(_), 8, false) => ("gqa_decode_split_g8_f32", 8),
+        (DType::F16, GqaPosArg::Host(_), 1, _) => ("gqa_decode_split_f16", 1),
+        (DType::F16, GqaPosArg::Host(_), 4, true) => ("gqa_decode_split_g4_d128_f16", 4),
+        (DType::F16, GqaPosArg::Host(_), 4, false) => ("gqa_decode_split_g4_f16", 4),
+        (DType::F16, GqaPosArg::Host(_), 8, true) => ("gqa_decode_split_g8_d128_f16", 8),
+        (DType::F16, GqaPosArg::Host(_), 8, false) => ("gqa_decode_split_g8_f16", 8),
+        (dt, _, _, _) => bail!("unsupported KV cache dtype/tile for fused GQA decode: {dt:?}, g_tile={g_tile}"),
+    };
+    let grid_x = gqa_decode_grid_x(n_head, n_kv, eff_tile);
 
     // SAFETY: kernel writes every element in 0..b * n_head * dv before use.
     let mut out = unsafe { dev.alloc::<f32>(b * n_head * dv)? };
@@ -1062,16 +1116,9 @@ fn launch_gqa_decode_split(
         let mut ml_view = ml_buf.slice_mut(0..need_ml);
         let mut pv_view = pv_buf.slice_mut(0..need_v);
         let cfg = LaunchConfig {
-            grid_dim: (n_head as u32, n_splits as u32, b as u32),
+            grid_dim: (grid_x as u32, n_splits as u32, b as u32),
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
-        };
-        let kname = match (k_buf.dtype(), &pos_arg) {
-            (DType::F32, GqaPosArg::Host(_)) => "gqa_decode_split_f32",
-            (DType::F32, GqaPosArg::Device(_)) => "gqa_decode_split_pos_f32",
-            (DType::F16, GqaPosArg::Host(_)) => "gqa_decode_split_f16",
-            (DType::F16, GqaPosArg::Device(_)) => "gqa_decode_split_pos_f16",
-            (dt, _) => bail!("unsupported KV cache dtype for fused GQA decode: {dt:?}"),
         };
         let func = dev.get_or_load_func(kname, &kernels::MLP_OPS)?;
         let host_seq = match pos_arg {
@@ -1745,6 +1792,7 @@ pub(crate) fn cached_attention_cuda_decode_pos(
             GqaPosArg::Device(pos_dev),
             dk,
             dv,
+            1,
             n_splits,
             scale,
             ml_scratch,
@@ -1770,17 +1818,23 @@ fn cached_attention_cuda_decode(
     scale: f32,
 ) -> Result<Tensor> {
     let dev = q.device().as_cuda_device()?;
-    let total_heads = b * n_head;
+    let g_tile = if kv_scales.is_some() {
+        1
+    } else {
+        select_gqa_decode_tile(b, n_head, n_kv, seq_total)
+    };
+    let grid_x = gqa_decode_grid_x(n_head, n_kv, g_tile);
+    let total_blocks_x = b * grid_x;
     let n_splits = if seq_total <= 128 {
         1
-    } else if b == 1 {
+    } else if b == 1 && g_tile == 1 {
         256usize
             .div_ceil(n_head)
             .clamp(2, 32)
             .min(seq_total.div_ceil(64))
             .max(1)
     } else {
-        let target = 256usize.div_ceil(total_heads);
+        let target = 256usize.div_ceil(total_blocks_x);
         if target <= 1 {
             if seq_total >= 1024 {
                 seq_total.div_ceil(1024).clamp(2, 8)
@@ -1864,6 +1918,7 @@ fn cached_attention_cuda_decode(
             GqaPosArg::Host(seq_total),
             dk,
             dv,
+            g_tile,
             n_splits,
             scale,
             &mut s_ref.ml,
@@ -1873,7 +1928,7 @@ fn cached_attention_cuda_decode(
 }
 
 #[cfg(feature = "cuda")]
-const FLASH_ATTN_TC_MIN_SEQ: usize = 128;
+const FLASH_ATTN_TC_MIN_SEQ: usize = 32;
 
 #[cfg(feature = "cuda")]
 fn cuda_device_supports_flash_attn_tc(dev: &candle_core::CudaDevice) -> bool {
@@ -1893,10 +1948,19 @@ fn cuda_device_supports_flash_attn_tc(dev: &candle_core::CudaDevice) -> bool {
         }
     }
     let ptx = kernels::FLASH_ATTN_TC.ptx();
-    let ptx_has_kernels = ptx.contains("flash_attn_tc_prefill_f32_d64")
-        && ptx.contains("flash_attn_tc_prefill_f32_d128")
-        && ptx.contains("flash_attn_tc_prefill_f16_d64")
-        && ptx.contains("flash_attn_tc_prefill_f16_d128");
+    let ptx_has_kernels = [
+        "flash_attn_tc_prefill_f32_d64",
+        "flash_attn_tc_prefill_f32_d128",
+        "flash_attn_tc_prefill_f32_d256",
+        "flash_attn_tc_prefill_f16_d64",
+        "flash_attn_tc_prefill_f16_d128",
+        "flash_attn_tc_prefill_f16_d256",
+        "flash_attn_tc_prefill_q8_d64",
+        "flash_attn_tc_prefill_q8_d128",
+        "flash_attn_tc_prefill_q8_d256",
+    ]
+    .iter()
+    .all(|name| ptx.contains(name));
     let supported = ptx_has_kernels
         && ctx
             .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
@@ -1916,6 +1980,7 @@ fn cached_attention_cuda_flash_tc_prefill(
     q: &Tensor,
     k_buf: &Tensor,
     v_buf: &Tensor,
+    kv_scales: Option<(&Tensor, &Tensor)>,
     n_head: usize,
     n_kv: usize,
     seq_len: usize,
@@ -1928,6 +1993,17 @@ fn cached_attention_cuda_flash_tc_prefill(
     use candle_core::op::BackpropOp;
     use candle_core::CudaStorage;
 
+    if !k_buf.is_contiguous() || !v_buf.is_contiguous() {
+        bail!("flash_attn_tc requires contiguous K and V cache buffers");
+    }
+    if q.dim(0)? != 1 || k_buf.dim(0)? != 1 || v_buf.dim(0)? != 1 {
+        bail!(
+            "flash_attn_tc supports b == 1, got q={:?}, k={:?}, v={:?}",
+            q.dims(),
+            k_buf.dims(),
+            v_buf.dims()
+        );
+    }
     let cap = k_buf.dim(2)?;
     let v_cap = v_buf.dim(2)?;
     let seq_total = offset
@@ -1941,11 +2017,19 @@ fn cached_attention_cuda_flash_tc_prefill(
     if n_kv == 0 || n_head == 0 || !n_head.is_multiple_of(n_kv) {
         bail!("flash attention requires n_head ({n_head}) % n_kv ({n_kv}) == 0");
     }
-    if d != 64 && d != 128 {
-        bail!("flash_attn_tc supports dk == dv in {{64, 128}}, got d={d}");
+    if !matches!(d, 64 | 128 | 256) {
+        bail!("flash_attn_tc supports dk == dv in {{64, 128, 256}}, got d={d}");
     }
+    let is_q8 = kv_scales.is_some();
     let kv_dtype = k_buf.dtype();
-    if kv_dtype != v_buf.dtype() || !matches!(kv_dtype, DType::F32 | DType::F16) {
+    if is_q8 {
+        if kv_dtype != DType::U8 || v_buf.dtype() != DType::U8 {
+            bail!(
+                "flash_attn_tc Q8 requires U8 K/V codes, got k={kv_dtype:?}, v={:?}",
+                v_buf.dtype()
+            );
+        }
+    } else if kv_dtype != v_buf.dtype() || !matches!(kv_dtype, DType::F32 | DType::F16) {
         bail!(
             "flash attention requires matching F32 or F16 KV dtypes, got k={kv_dtype:?}, v={:?}",
             v_buf.dtype()
@@ -1961,20 +2045,30 @@ fn cached_attention_cuda_flash_tc_prefill(
     };
     let qv = qs.as_cuda_slice::<f32>()?.slice(ql.start_offset()..);
 
-    let kname: &str = match (kv_dtype, d) {
-        (DType::F32, 64) => "flash_attn_tc_prefill_f32_d64",
-        (DType::F32, 128) => "flash_attn_tc_prefill_f32_d128",
-        (DType::F16, 64) => "flash_attn_tc_prefill_f16_d64",
-        (DType::F16, 128) => "flash_attn_tc_prefill_f16_d128",
+    let kname: &str = match (is_q8, kv_dtype, d) {
+        (true, _, 64) => "flash_attn_tc_prefill_q8_d64",
+        (true, _, 128) => "flash_attn_tc_prefill_q8_d128",
+        (true, _, 256) => "flash_attn_tc_prefill_q8_d256",
+        (false, DType::F32, 64) => "flash_attn_tc_prefill_f32_d64",
+        (false, DType::F32, 128) => "flash_attn_tc_prefill_f32_d128",
+        (false, DType::F32, 256) => "flash_attn_tc_prefill_f32_d256",
+        (false, DType::F16, 64) => "flash_attn_tc_prefill_f16_d64",
+        (false, DType::F16, 128) => "flash_attn_tc_prefill_f16_d128",
+        (false, DType::F16, 256) => "flash_attn_tc_prefill_f16_d256",
         _ => unreachable!(),
     };
     const WARPS: usize = 4;
     const BLOCK_M: usize = WARPS * 16;
-    const BC: usize = 64;
     let rep = n_head / n_kv;
     let total_qr = seq_len * rep;
     let grid_x = total_qr.div_ceil(BLOCK_M) as u32;
-    let shared_mem_bytes = (BLOCK_M.max(2 * BC) * d * std::mem::size_of::<u16>()) as u32;
+    // D=64/128 keep Q in registers and overlap s_q with [s_k, s_v] (BC=64);
+    // D=256 keeps s_q in smem and streams K then V through a shared [32, 256] tile (48 KiB).
+    let shared_mem_bytes = if d == 256 {
+        ((BLOCK_M + 32) * d * std::mem::size_of::<u16>()) as u32
+    } else {
+        (BLOCK_M.max(2 * 64) * d * std::mem::size_of::<u16>()) as u32
+    };
 
     let func = dev.get_or_load_func(kname, &kernels::FLASH_ATTN_TC)?;
     // SAFETY: kernel writes every element in 0..seq_len * n_head * d before use.
@@ -1986,38 +2080,77 @@ fn cached_attention_cuda_flash_tc_prefill(
     };
     let mut args = func.builder();
     args.arg(&qv);
-    match kv_dtype {
-        DType::F32 => {
-            let kv = ks.as_cuda_slice::<f32>()?.slice(kl.start_offset()..);
-            let vv = vs.as_cuda_slice::<f32>()?.slice(vl.start_offset()..);
-            args.arg(&kv)
-                .arg(&vv)
-                .arg(&mut out)
-                .arg(&n_head)
-                .arg(&n_kv)
-                .arg(&seq_len)
-                .arg(&offset)
-                .arg(&cap)
-                .arg(&scale);
-            // SAFETY: shapes, head dims, alignment, and capacity validated above.
-            unsafe { args.launch(cfg) }.w()?;
+    if let Some((k_scale, v_scale)) = kv_scales {
+        let nb = q8_blocks(d);
+        debug_assert_eq!(nb, d / 32);
+        if !k_scale.is_contiguous() || !v_scale.is_contiguous() {
+            bail!("flash_attn_tc Q8 requires contiguous K and V scale tensors");
         }
-        DType::F16 => {
-            let kv = ks.as_cuda_slice::<half::f16>()?.slice(kl.start_offset()..);
-            let vv = vs.as_cuda_slice::<half::f16>()?.slice(vl.start_offset()..);
-            args.arg(&kv)
-                .arg(&vv)
-                .arg(&mut out)
-                .arg(&n_head)
-                .arg(&n_kv)
-                .arg(&seq_len)
-                .arg(&offset)
-                .arg(&cap)
-                .arg(&scale);
-            // SAFETY: shapes, head dims, alignment, and capacity validated above.
-            unsafe { args.launch(cfg) }.w()?;
+        if k_scale.dims() != [k_buf.dim(0)?, n_kv, cap, nb]
+            || v_scale.dims() != [v_buf.dim(0)?, n_kv, v_cap, nb]
+        {
+            bail!(
+                "Q8 KV scale shape mismatch in flash_attn_tc_prefill: k_scale={:?}, v_scale={:?}",
+                k_scale.dims(),
+                v_scale.dims()
+            );
         }
-        dt => bail!("unsupported KV cache dtype for flash_attn_tc_prefill: {dt:?}"),
+        let (kss, ksl) = k_scale.storage_and_layout();
+        let (vss, vsl) = v_scale.storage_and_layout();
+        let (Storage::Cuda(kss), Storage::Cuda(vss)) = (&*kss, &*vss) else {
+            bail!("expected CUDA scale storage for flash_attn_tc_prefill_q8");
+        };
+        let kv = ks.as_cuda_slice::<u8>()?.slice(kl.start_offset()..);
+        let ksv = kss.as_cuda_slice::<f32>()?.slice(ksl.start_offset()..);
+        let vv = vs.as_cuda_slice::<u8>()?.slice(vl.start_offset()..);
+        let vsv = vss.as_cuda_slice::<f32>()?.slice(vsl.start_offset()..);
+        args.arg(&kv)
+            .arg(&ksv)
+            .arg(&vv)
+            .arg(&vsv)
+            .arg(&mut out)
+            .arg(&n_head)
+            .arg(&n_kv)
+            .arg(&seq_len)
+            .arg(&offset)
+            .arg(&cap)
+            .arg(&scale);
+        // SAFETY: shapes, head dims, scale shapes, alignment, and capacity validated above.
+        unsafe { args.launch(cfg) }.w()?;
+    } else {
+        match kv_dtype {
+            DType::F32 => {
+                let kv = ks.as_cuda_slice::<f32>()?.slice(kl.start_offset()..);
+                let vv = vs.as_cuda_slice::<f32>()?.slice(vl.start_offset()..);
+                args.arg(&kv)
+                    .arg(&vv)
+                    .arg(&mut out)
+                    .arg(&n_head)
+                    .arg(&n_kv)
+                    .arg(&seq_len)
+                    .arg(&offset)
+                    .arg(&cap)
+                    .arg(&scale);
+                // SAFETY: shapes, head dims, alignment, and capacity validated above.
+                unsafe { args.launch(cfg) }.w()?;
+            }
+            DType::F16 => {
+                let kv = ks.as_cuda_slice::<half::f16>()?.slice(kl.start_offset()..);
+                let vv = vs.as_cuda_slice::<half::f16>()?.slice(vl.start_offset()..);
+                args.arg(&kv)
+                    .arg(&vv)
+                    .arg(&mut out)
+                    .arg(&n_head)
+                    .arg(&n_kv)
+                    .arg(&seq_len)
+                    .arg(&offset)
+                    .arg(&cap)
+                    .arg(&scale);
+                // SAFETY: shapes, head dims, alignment, and capacity validated above.
+                unsafe { args.launch(cfg) }.w()?;
+            }
+            dt => bail!("unsupported KV cache dtype for flash_attn_tc_prefill: {dt:?}"),
+        }
     }
     Ok(Tensor::from_storage(
         Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
@@ -2036,7 +2169,7 @@ fn should_use_cuda_flash_attn_tc(
 ) -> bool {
     seq_len >= FLASH_ATTN_TC_MIN_SEQ
         && dk == dv
-        && (dk == 64 || dk == 128)
+        && matches!(dk, 64 | 128 | 256)
         && cuda_device_supports_flash_attn_tc(dev)
 }
 
@@ -2055,11 +2188,9 @@ fn cached_attention_cuda_flash_prefill(
     dv: usize,
     scale: f32,
 ) -> Result<Tensor> {
-    if kv_scales.is_none()
-        && should_use_cuda_flash_attn_tc(q.device().as_cuda_device()?, seq_len, dk, dv)
-    {
+    if should_use_cuda_flash_attn_tc(q.device().as_cuda_device()?, seq_len, dk, dv) {
         return cached_attention_cuda_flash_tc_prefill(
-            q, k_buf, v_buf, n_head, n_kv, seq_len, offset, dk, scale,
+            q, k_buf, v_buf, kv_scales, n_head, n_kv, seq_len, offset, dk, scale,
         );
     }
     cached_attention_cuda_flash_scalar_prefill(
@@ -4824,9 +4955,139 @@ mod tests {
                     }
 
                     // Explicitly test both single-split (n_splits=1) and multi-split (n_splits=4)
-                    // directly through `launch_gqa_decode_split` for every batch size.
+                    // across ungrouped (`g_tile=1`) and grouped (`g_tile=4, 8`) kernels.
                     let c = kv_gpu.as_ref().unwrap();
                     let cuda_dev = dev.as_cuda_device()?;
+                    let (rk, rv) = if ty == KvCacheType::F16 {
+                        (&k_f16_ref, &v_f16_ref)
+                    } else {
+                        (&k_all, &v_all)
+                    };
+                    let ref_cache = SeqKvCache {
+                        k: rk.contiguous()?,
+                        v: rv.contiguous()?,
+                        k_scale: None,
+                        v_scale: None,
+                        ty: KvCacheType::F32,
+                        len: max_len,
+                        #[cfg(feature = "cuda")]
+                        split_scratch: None,
+                        #[cfg(feature = "vulkan")]
+                        vulkan_split_scratch: None,
+                    };
+                    let want = cached_attention_gemm(
+                        &ref_cache, &q_step, b, n_head, n_kv, 1, dk, dv, None, scale,
+                    )?;
+                    for &g_tile in &[1usize, 4, 8] {
+                        for &n_splits in &[1usize, 4] {
+                            let (need_ml, need_v) = split_scratch_lens(b, n_head, n_splits, dv);
+                            let mut ml = cuda_dev.alloc_zeros::<f32>(need_ml)?;
+                            let mut pv = cuda_dev.alloc_zeros::<f32>(need_v)?;
+                            let got = launch_gqa_decode_split(
+                                cuda_dev,
+                                &q_gpu,
+                                c.k(),
+                                c.v(),
+                                b,
+                                n_head,
+                                n_kv,
+                                GqaPosArg::Host(max_len),
+                                dk,
+                                dv,
+                                g_tile,
+                                n_splits,
+                                scale as f32,
+                                &mut ml,
+                                &mut pv,
+                            )?
+                            .to_device(&cpu)?;
+                            let diff = max_abs_diff(&got, &want)?;
+                            assert!(
+                                diff < 1e-4,
+                                "direct b={b} ty={ty:?} g_tile={g_tile} n_splits={n_splits} shape=({n_head},{n_kv},{dk},{dv}): max_abs_diff={diff}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn gqa_cuda_decode_grouped_tiles_match_reference() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        // Exercise arbitrary GQA ratios (rep = 1, 2, 3, 5, 7, 8, 12), d <= 128 and d > 128
+        // (including d=256 and asymmetric 192/128 and non-vec4 70/66), across b = 1 and b = 4.
+        let cases: &[(usize, usize, usize, usize, usize, usize)] = &[
+            (1, 4, 4, 64, 64, 300),     // rep=1 (MHA)
+            (1, 8, 4, 128, 128, 300),   // rep=2
+            (1, 12, 4, 128, 128, 300),  // rep=3 (partial g4/g8 tile)
+            (1, 20, 4, 128, 128, 300),  // rep=5 (partial g8 tile, 2 g4 tiles)
+            (1, 28, 4, 128, 128, 300),  // rep=7 (Qwen2.5-7B shape)
+            (1, 32, 4, 128, 128, 300),  // rep=8 (exact g8 tile)
+            (1, 24, 2, 256, 256, 300),  // rep=12 (multi-tile g4 & g8, d=256)
+            (4, 16, 4, 192, 128, 260),  // rep=4, b=4, asymmetric dk/dv > 128
+            (4, 14, 2, 70, 66, 130),    // rep=7, b=4, non-vec4 scalar fallback
+        ];
+        let make = |shape: (usize, usize, usize, usize), seed: f32| -> Result<Tensor> {
+            let n = shape.0 * shape.1 * shape.2 * shape.3;
+            let v: Vec<f32> = (0..n)
+                .map(|i| ((i as f32) * 0.107 + seed).sin() * 0.5)
+                .collect();
+            Tensor::from_vec(v, shape, &cpu)
+        };
+        let cuda_dev = dev.as_cuda_device()?;
+        for &(b, n_head, n_kv, dk, dv, seq_total) in cases {
+            let scale = 1.0 / (dk as f64).sqrt();
+            let q_cpu = make((b, n_head, 1, dk), 0.7)?;
+            let k_cpu = make((b, n_kv, seq_total, dk), 1.9)?;
+            let v_cpu = make((b, n_kv, seq_total, dv), 3.1)?;
+            let q_gpu = q_cpu.to_device(&dev)?;
+            for &ty in &[KvCacheType::F32, KvCacheType::F16] {
+                let mut kv_gpu = SeqKvCache::new_typed(&k_cpu.to_device(&dev)?, &v_cpu.to_device(&dev)?, ty)?;
+                kv_gpu.append(&k_cpu.to_device(&dev)?, &v_cpu.to_device(&dev)?)?;
+                let (k_ref, v_ref) = kv_gpu.f32_rows()?;
+                let ref_cache = SeqKvCache {
+                    k: k_ref.to_device(&cpu)?,
+                    v: v_ref.to_device(&cpu)?,
+                    k_scale: None,
+                    v_scale: None,
+                    ty: KvCacheType::F32,
+                    len: seq_total,
+                    split_scratch: None,
+                    #[cfg(feature = "vulkan")]
+                    vulkan_split_scratch: None,
+                };
+                let want = cached_attention_gemm(
+                    &ref_cache, &q_cpu, b, n_head, n_kv, 1, dk, dv, None, scale,
+                )?;
+                let mut scratch = None;
+                let got_dispatch = cached_attention_cuda_decode(
+                    &q_gpu,
+                    kv_gpu.k(),
+                    kv_gpu.v(),
+                    None,
+                    &mut scratch,
+                    b,
+                    n_head,
+                    n_kv,
+                    seq_total,
+                    dk,
+                    dv,
+                    scale as f32,
+                )?
+                .to_device(&cpu)?;
+                let diff_d = max_abs_diff(&got_dispatch, &want)?;
+                assert!(
+                    diff_d < 1e-4,
+                    "dispatch b={b} ty={ty:?} ({n_head},{n_kv},{dk},{dv}) seq={seq_total}: diff={diff_d}"
+                );
+                for &g_tile in &[1usize, 4, 8] {
                     for &n_splits in &[1usize, 4] {
                         let (need_ml, need_v) = split_scratch_lens(b, n_head, n_splits, dv);
                         let mut ml = cuda_dev.alloc_zeros::<f32>(need_ml)?;
@@ -4834,44 +5095,25 @@ mod tests {
                         let got = launch_gqa_decode_split(
                             cuda_dev,
                             &q_gpu,
-                            c.k(),
-                            c.v(),
+                            kv_gpu.k(),
+                            kv_gpu.v(),
                             b,
                             n_head,
                             n_kv,
-                            GqaPosArg::Host(max_len),
+                            GqaPosArg::Host(seq_total),
                             dk,
                             dv,
+                            g_tile,
                             n_splits,
                             scale as f32,
                             &mut ml,
                             &mut pv,
                         )?
                         .to_device(&cpu)?;
-                        let (rk, rv) = if ty == KvCacheType::F16 {
-                            (&k_f16_ref, &v_f16_ref)
-                        } else {
-                            (&k_all, &v_all)
-                        };
-                        let ref_cache = SeqKvCache {
-                            k: rk.contiguous()?,
-                            v: rv.contiguous()?,
-                            k_scale: None,
-                            v_scale: None,
-                            ty: KvCacheType::F32,
-                            len: max_len,
-                            #[cfg(feature = "cuda")]
-                            split_scratch: None,
-                            #[cfg(feature = "vulkan")]
-                            vulkan_split_scratch: None,
-                        };
-                        let want = cached_attention_gemm(
-                            &ref_cache, &q_step, b, n_head, n_kv, 1, dk, dv, None, scale,
-                        )?;
                         let diff = max_abs_diff(&got, &want)?;
                         assert!(
                             diff < 1e-4,
-                            "direct b={b} ty={ty:?} n_splits={n_splits} shape=({n_head},{n_kv},{dk},{dv}): max_abs_diff={diff}"
+                            "grouped b={b} ty={ty:?} g_tile={g_tile} n_splits={n_splits} ({n_head},{n_kv},{dk},{dv}): diff={diff}"
                         );
                     }
                 }
@@ -4901,6 +5143,7 @@ mod tests {
             (8, 2, 64, 64),
             (16, 4, 128, 128),
             (32, 8, 128, 128),
+            (8, 2, 256, 256),
             (16, 4, 192, 128),
             (4, 4, 192, 128),
             (8, 2, 70, 66),
@@ -5129,6 +5372,7 @@ mod tests {
             (8, 2, 64, 64),
             (16, 4, 128, 128),
             (32, 8, 128, 128),
+            (8, 2, 256, 256),
             (16, 4, 192, 128),
             (4, 4, 192, 128),
             (8, 2, 70, 66),
@@ -5725,6 +5969,7 @@ mod tests {
             (8, 2, 64, 64),
             (16, 4, 128, 128),
             (32, 8, 128, 128),
+            (8, 2, 256, 256),
             (16, 4, 192, 128),
             (4, 4, 192, 128),
             (8, 2, 70, 66),
@@ -5819,14 +6064,42 @@ mod tests {
                     .to_device(&cpu)?;
                     let diff_direct = max_abs_diff(&got_direct, &want)?;
                     let diff_dispatch = max_abs_diff(&got_dispatch, &want)?;
+                    let uses_tc = should_use_cuda_flash_attn_tc(
+                        dev.as_cuda_device()?,
+                        seq_len,
+                        dk,
+                        dv,
+                    );
+                    let tol = if uses_tc { 2e-3 } else { 1e-4 };
                     assert!(
-                        diff_direct < 1e-4,
-                        "q8 direct shape=({n_head},{n_kv},{dk},{dv}) seq={seq_len} off={offset}: {diff_direct}"
+                        diff_direct < tol,
+                        "q8 direct shape=({n_head},{n_kv},{dk},{dv}) seq={seq_len} off={offset}: {diff_direct} (tol={tol})"
                     );
                     assert!(
-                        diff_dispatch < 1e-4,
-                        "q8 dispatch shape=({n_head},{n_kv},{dk},{dv}) seq={seq_len} off={offset}: {diff_dispatch}"
+                        diff_dispatch < tol,
+                        "q8 dispatch shape=({n_head},{n_kv},{dk},{dv}) seq={seq_len} off={offset}: {diff_dispatch} (tol={tol})"
                     );
+                    if uses_tc {
+                        let got_scalar = cached_attention_cuda_flash_scalar_prefill(
+                            &q_gpu,
+                            full_q8.k(),
+                            full_q8.v(),
+                            Some((full_q8.k_scale().unwrap(), full_q8.v_scale().unwrap())),
+                            n_head,
+                            n_kv,
+                            seq_len,
+                            offset,
+                            dk,
+                            dv,
+                            scale as f32,
+                        )?
+                        .to_device(&cpu)?;
+                        let diff_scalar = max_abs_diff(&got_scalar, &want)?;
+                        assert!(
+                            diff_scalar < 1e-4,
+                            "q8 scalar shape=({n_head},{n_kv},{dk},{dv}) seq={seq_len} off={offset}: {diff_scalar}"
+                        );
+                    }
                 }
             }
         }
@@ -6064,27 +6337,23 @@ mod tests {
             (8, 2, 64),   // GQA 4x d=64
             (16, 4, 128), // GQA 4x d=128
             (32, 4, 128), // GQA 8x d=128
+            (8, 2, 256),  // GQA 4x d=256
+            (4, 4, 256),  // MHA d=256
         ];
-        let seq_lens = [129usize, 193, 512];
+        let seq_lens = [FLASH_ATTN_TC_MIN_SEQ, FLASH_ATTN_TC_MIN_SEQ + 1, 193, 512];
         let offsets = [0usize, 33, 256];
 
-        for &kv_ty in &[KvCacheType::F32, KvCacheType::F16] {
-            let kv_dt = match kv_ty {
-                KvCacheType::F32 => DType::F32,
-                KvCacheType::F16 => DType::F16,
-                KvCacheType::Q8 => unreachable!(),
-            };
+        for &kv_ty in &[KvCacheType::F32, KvCacheType::F16, KvCacheType::Q8] {
             for &(n_head, n_kv, d) in shapes {
                 let scale = 1.0 / (d as f64).sqrt();
                 let max_total = offsets.iter().max().unwrap() + seq_lens.iter().max().unwrap();
                 let k_cpu = make((1, n_kv, max_total, d), 1.3)?;
                 let v_cpu = make((1, n_kv, max_total, d), 2.7)?;
-                let k_kv_cpu = k_cpu.to_dtype(kv_dt)?;
-                let v_kv_cpu = v_cpu.to_dtype(kv_dt)?;
-                let k_kv_gpu = k_kv_cpu.to_device(&dev)?;
-                let v_kv_gpu = v_kv_cpu.to_device(&dev)?;
-                let k_ref_gpu = k_kv_cpu.to_dtype(DType::F32)?.to_device(&dev)?;
-                let v_ref_gpu = v_kv_cpu.to_dtype(DType::F32)?.to_device(&dev)?;
+                let k_gpu_f32 = k_cpu.to_device(&dev)?;
+                let v_gpu_f32 = v_cpu.to_device(&dev)?;
+                let mut full_cache = SeqKvCache::new_typed(&k_gpu_f32, &v_gpu_f32, kv_ty)?;
+                full_cache.append(&k_gpu_f32, &v_gpu_f32)?;
+                let (k_ref_gpu, v_ref_gpu) = full_cache.f32_rows()?;
 
                 let mut mask_builder = crate::moe::CausalMask::new(&dev);
                 for &offset in &offsets {
@@ -6095,10 +6364,15 @@ mod tests {
                         let mask_gpu = mask_builder.mask(seq_len, offset)?;
 
                         // 1) Direct TC kernel launch against oversized buffer (cap > seq_total).
+                        let full_scales = match (full_cache.k_scale(), full_cache.v_scale()) {
+                            (Some(ks), Some(vs)) => Some((ks, vs)),
+                            _ => None,
+                        };
                         let got_direct = cached_attention_cuda_flash_tc_prefill(
                             &q_gpu,
-                            &k_kv_gpu,
-                            &v_kv_gpu,
+                            full_cache.k(),
+                            full_cache.v(),
+                            full_scales,
                             n_head,
                             n_kv,
                             seq_len,
@@ -6109,7 +6383,7 @@ mod tests {
                         .to_device(&cpu)?;
                         assert_eq!(got_direct.dims(), &[1, seq_len, n_head * d]);
 
-                        // 2) Full `cached_attention_typed` dispatch (hits TC path for seq_len >= 128).
+                        // 2) Full `cached_attention_typed` dispatch (hits TC path for seq_len >= FLASH_ATTN_TC_MIN_SEQ).
                         let mut kv_gpu: KvCache = None;
                         if offset > 0 {
                             let k_pre = k_cpu.narrow(2, 0, offset)?.to_device(&dev)?;
@@ -6132,7 +6406,7 @@ mod tests {
                         .to_device(&cpu)?;
                         assert_eq!(got_dispatch.dims(), &[1, seq_len, n_head * d]);
 
-                        // Reference: F32 `cached_attention_gemm`.
+                        // Reference: F32 `cached_attention_gemm` over dequantized K/V.
                         let ref_cache = SeqKvCache {
                             k: k_ref_gpu.clone(),
                             v: v_ref_gpu.clone(),
@@ -6178,7 +6452,7 @@ mod tests {
             }
         }
 
-        // Unaligned F16 and F32 start offsets exercise scalar load fallback in `load_kv_chunk8`.
+        // Unaligned F32, F16, and Q8 start offsets exercise scalar load fallback in `load_kv_chunk8` / `load_q8_chunk8`.
         for kv_dt in [DType::F32, DType::F16] {
             let (n_head, n_kv, d, seq_len, offset) = (8usize, 2usize, 64usize, 131usize, 19usize);
             let seq_total = offset + seq_len;
@@ -6200,7 +6474,7 @@ mod tests {
             let k_unaligned = k_flat.narrow(0, 1, n_kv_elems)?.reshape((1, n_kv, seq_total, d))?;
             let v_unaligned = v_flat.narrow(0, 1, n_kv_elems)?.reshape((1, n_kv, seq_total, d))?;
             let got = cached_attention_cuda_flash_tc_prefill(
-                &q_gpu, &k_unaligned, &v_unaligned, n_head, n_kv, seq_len, offset, d, scale as f32,
+                &q_gpu, &k_unaligned, &v_unaligned, None, n_head, n_kv, seq_len, offset, d, scale as f32,
             )?
             .to_device(&cpu)?;
             let mask_gpu = crate::moe::causal_mask(seq_len, offset, &dev)?;
@@ -6222,12 +6496,58 @@ mod tests {
             let diff = max_abs_diff(&got, &want)?;
             assert!(diff < 2e-3, "tc unaligned kv={kv_dt:?} diff={diff}");
         }
+        // Unaligned Q8 offset (addr % 8 == 1) for both d=64 and d=256.
+        for &d in &[64usize, 256usize] {
+            let (n_head, n_kv, seq_len, offset) = (8usize, 2usize, 67usize, 19usize);
+            let seq_total = offset + seq_len;
+            let scale = 1.0 / (d as f64).sqrt();
+            let q_gpu = make((1, n_head, seq_len, d), 0.5)?.to_device(&dev)?;
+            let k_src = make((1, n_kv, seq_total, d), 1.9)?.to_device(&dev)?;
+            let v_src = make((1, n_kv, seq_total, d), 3.1)?.to_device(&dev)?;
+            let mut src_q8 = SeqKvCache::new_typed(&k_src, &v_src, KvCacheType::Q8)?;
+            src_q8.append(&k_src, &v_src)?;
+            let n_kv_elems = n_kv * seq_total * d;
+            let mut k_pad = vec![0u8; 1 + n_kv_elems];
+            k_pad[1..].copy_from_slice(&src_q8.k().narrow(2, 0, seq_total)?.to_device(&cpu)?.flatten_all()?.to_vec1::<u8>()?);
+            let mut v_pad = vec![0u8; 1 + n_kv_elems];
+            v_pad[1..].copy_from_slice(&src_q8.v().narrow(2, 0, seq_total)?.to_device(&cpu)?.flatten_all()?.to_vec1::<u8>()?);
+            let k_unaligned = Tensor::from_vec(k_pad, 1 + n_kv_elems, &dev)?
+                .narrow(0, 1, n_kv_elems)?
+                .reshape((1, n_kv, seq_total, d))?;
+            let v_unaligned = Tensor::from_vec(v_pad, 1 + n_kv_elems, &dev)?
+                .narrow(0, 1, n_kv_elems)?
+                .reshape((1, n_kv, seq_total, d))?;
+            let ks_tight = src_q8.k_scale().unwrap().narrow(2, 0, seq_total)?.contiguous()?;
+            let vs_tight = src_q8.v_scale().unwrap().narrow(2, 0, seq_total)?.contiguous()?;
+            let got = cached_attention_cuda_flash_tc_prefill(
+                &q_gpu,
+                &k_unaligned,
+                &v_unaligned,
+                Some((&ks_tight, &vs_tight)),
+                n_head,
+                n_kv,
+                seq_len,
+                offset,
+                d,
+                scale as f32,
+            )?
+            .to_device(&cpu)?;
+            let mask_gpu = crate::moe::causal_mask(seq_len, offset, &dev)?;
+            let want = cached_attention_gemm(
+                &src_q8, &q_gpu, 1, n_head, n_kv, seq_len, d, d, Some(&mask_gpu), scale,
+            )?
+            .to_device(&cpu)?;
+            let diff = max_abs_diff(&got, &want)?;
+            assert!(diff < 2e-3, "tc unaligned q8 d={d} diff={diff}");
+        }
 
-        // Dispatch fallback cases (seq_len < 128, asymmetric dk != dv, non-64/128 head dim)
-        // must route to scalar `flash_attn.cu` bitwise.
+        // Dispatch fallback cases (seq_len < FLASH_ATTN_TC_MIN_SEQ, asymmetric dk != dv,
+        // non-64/128/256 head dim) must route to scalar `flash_attn.cu` bitwise.
+        let below_min = FLASH_ATTN_TC_MIN_SEQ - 1;
         let fallback_cases: &[(usize, usize, usize, usize, usize, usize)] = &[
-            (8, 2, 64, 64, 127, 17),
-            (16, 4, 128, 128, 127, 0),
+            (8, 2, 64, 64, below_min, 17),
+            (16, 4, 128, 128, below_min, 0),
+            (8, 2, 256, 256, below_min, 9),
             (16, 4, 192, 128, 129, 33),
             (8, 2, 96, 96, 129, 11),
         ];
@@ -6264,15 +6584,27 @@ mod tests {
         };
         let cpu = Device::Cpu;
         let cases: &[(usize, usize, usize, usize, usize)] = &[
+            (16, 4, 64, 16, 0),
+            (16, 4, 64, 32, 0),
+            (16, 4, 64, 48, 0),
+            (16, 4, 64, 64, 0),
             (16, 4, 64, 128, 0),
             (16, 4, 64, 512, 0),
-            (16, 4, 64, 1536, 0),
+            (16, 4, 128, 16, 0),
+            (16, 4, 128, 32, 0),
+            (16, 4, 128, 48, 0),
+            (16, 4, 128, 64, 0),
             (16, 4, 128, 128, 0),
             (16, 4, 128, 256, 0),
             (16, 4, 128, 512, 0),
+            (32, 8, 128, 32, 256),
+            (32, 8, 128, 64, 256),
             (32, 8, 128, 512, 0),
             (32, 8, 128, 1536, 0),
-            (32, 8, 128, 4096, 0),
+            (16, 4, 256, 32, 0),
+            (16, 4, 256, 64, 0),
+            (16, 4, 256, 256, 0),
+            (16, 4, 256, 512, 0),
         ];
         let warmups = 3;
         let make = |shape: (usize, usize, usize, usize), seed: f32| -> Result<Tensor> {
@@ -6283,66 +6615,43 @@ mod tests {
         eprintln!(
             "dtype shape(nh,nkv,d)   seq  off |   gemm_us | scalar_us |     tc_us | tc/gemm | tc/scal | max_diff"
         );
-        for &kv_ty in &[KvCacheType::F32, KvCacheType::F16] {
-            let kv_dt = match kv_ty {
-                KvCacheType::F32 => DType::F32,
-                KvCacheType::F16 => DType::F16,
-                KvCacheType::Q8 => unreachable!(),
-            };
+        for &kv_ty in &[KvCacheType::F32, KvCacheType::F16, KvCacheType::Q8] {
             let label = match kv_ty {
                 KvCacheType::F32 => "f32",
                 KvCacheType::F16 => "f16",
-                KvCacheType::Q8 => unreachable!(),
+                KvCacheType::Q8 => "q8",
             };
             for &(n_head, n_kv, d, seq_len, offset) in cases {
                 let iters = if seq_len >= 4096 { 5 } else if seq_len >= 1536 { 10 } else { 20 };
                 let seq_total = offset + seq_len;
                 let scale = 1.0 / (d as f64).sqrt();
                 let q = make((1, n_head, seq_len, d), 0.3)?;
-                let k = make((1, n_kv, seq_total, d), 1.1)?.to_dtype(kv_dt)?;
-                let v = make((1, n_kv, seq_total, d), 2.3)?.to_dtype(kv_dt)?;
+                let k_f32 = make((1, n_kv, seq_total, d), 1.1)?;
+                let v_f32 = make((1, n_kv, seq_total, d), 2.3)?;
                 let mask = crate::moe::causal_mask(seq_len, offset, &dev)?;
-                let cache = SeqKvCache {
-                    k,
-                    v,
+                let mut cache = SeqKvCache::new_typed(&k_f32, &v_f32, kv_ty)?;
+                cache.append(&k_f32, &v_f32)?;
+                let (k_ref, v_ref) = cache.f32_rows()?;
+                let ref_cache = SeqKvCache {
+                    k: k_ref,
+                    v: v_ref,
                     k_scale: None,
                     v_scale: None,
-                    ty: kv_ty,
+                    ty: KvCacheType::F32,
                     len: seq_total,
                     split_scratch: None,
                     #[cfg(feature = "vulkan")]
                     vulkan_split_scratch: None,
                 };
-                let ref_cache = if kv_ty == KvCacheType::F16 {
-                    SeqKvCache {
-                        k: cache.k.to_dtype(DType::F32)?,
-                        v: cache.v.to_dtype(DType::F32)?,
-                        k_scale: None,
-                        v_scale: None,
-                        ty: KvCacheType::F32,
-                        len: seq_total,
-                        split_scratch: None,
-                        #[cfg(feature = "vulkan")]
-                        vulkan_split_scratch: None,
-                    }
-                } else {
-                    SeqKvCache {
-                        k: cache.k.clone(),
-                        v: cache.v.clone(),
-                        k_scale: None,
-                        v_scale: None,
-                        ty: KvCacheType::F32,
-                        len: seq_total,
-                        split_scratch: None,
-                        #[cfg(feature = "vulkan")]
-                        vulkan_split_scratch: None,
-                    }
+                let kv_scales = match (cache.k_scale(), cache.v_scale()) {
+                    (Some(ks), Some(vs)) => Some((ks, vs)),
+                    _ => None,
                 };
                 let out_ref = cached_attention_gemm(
                     &ref_cache, &q, 1, n_head, n_kv, seq_len, d, d, Some(&mask), scale,
                 )?;
                 let out_tc = cached_attention_cuda_flash_tc_prefill(
-                    &q, &cache.k, &cache.v, n_head, n_kv, seq_len, offset, d, scale as f32,
+                    &q, cache.k(), cache.v(), kv_scales, n_head, n_kv, seq_len, offset, d, scale as f32,
                 )?;
                 let diff = max_abs_diff(&out_ref.to_device(&cpu)?, &out_tc.to_device(&cpu)?)?;
 
@@ -6365,14 +6674,14 @@ mod tests {
 
                 for _ in 0..warmups {
                     let _ = cached_attention_cuda_flash_scalar_prefill(
-                        &q, &cache.k, &cache.v, None, n_head, n_kv, seq_len, offset, d, d, scale as f32,
+                        &q, cache.k(), cache.v(), kv_scales, n_head, n_kv, seq_len, offset, d, d, scale as f32,
                     )?;
                 }
                 cu_dev.synchronize()?;
                 let t1 = std::time::Instant::now();
                 for _ in 0..iters {
                     let _ = cached_attention_cuda_flash_scalar_prefill(
-                        &q, &cache.k, &cache.v, None, n_head, n_kv, seq_len, offset, d, d, scale as f32,
+                        &q, cache.k(), cache.v(), kv_scales, n_head, n_kv, seq_len, offset, d, d, scale as f32,
                     )?;
                 }
                 cu_dev.synchronize()?;
@@ -6380,14 +6689,14 @@ mod tests {
 
                 for _ in 0..warmups {
                     let _ = cached_attention_cuda_flash_tc_prefill(
-                        &q, &cache.k, &cache.v, n_head, n_kv, seq_len, offset, d, scale as f32,
+                        &q, cache.k(), cache.v(), kv_scales, n_head, n_kv, seq_len, offset, d, scale as f32,
                     )?;
                 }
                 cu_dev.synchronize()?;
                 let t2 = std::time::Instant::now();
                 for _ in 0..iters {
                     let _ = cached_attention_cuda_flash_tc_prefill(
-                        &q, &cache.k, &cache.v, n_head, n_kv, seq_len, offset, d, scale as f32,
+                        &q, cache.k(), cache.v(), kv_scales, n_head, n_kv, seq_len, offset, d, scale as f32,
                     )?;
                 }
                 cu_dev.synchronize()?;
@@ -6397,6 +6706,127 @@ mod tests {
                     "{label:5} ({n_head:2},{n_kv:2},{d:3}) {seq_len:4} {offset:4} | {gemm_us:9.1} | {scalar_us:9.1} | {tc_us:9.1} | {:6.2}x | {:6.2}x | {diff:.2e}",
                     gemm_us / tc_us,
                     scalar_us / tc_us
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore]
+    fn gqa_cuda_decode_grouped_microbench() -> Result<()> {
+        use candle_core::backend::BackendDevice;
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let cu_dev = dev.as_cuda_device()?;
+        let cpu = Device::Cpu;
+        let cases: &[(usize, usize, usize, usize, usize)] = &[
+            (1, 32, 8, 128, 128),
+            (1, 32, 8, 128, 256),
+            (1, 32, 8, 128, 512),
+            (1, 32, 8, 128, 1024),
+            (1, 32, 8, 128, 2048),
+            (1, 32, 8, 128, 4096),
+            (4, 32, 8, 128, 256),
+            (4, 32, 8, 128, 1024),
+            (4, 32, 8, 128, 2048),
+            (8, 32, 8, 128, 1024),
+            (8, 32, 8, 128, 2048),
+            (4, 32, 4, 128, 1024),
+            (8, 32, 4, 128, 1024),
+        ];
+        let warmups = 10;
+        let iters = 50;
+        let make = |shape: (usize, usize, usize, usize), seed: f32| -> Result<Tensor> {
+            let n = shape.0 * shape.1 * shape.2 * shape.3;
+            let v: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.073 + seed).sin() * 0.4).collect();
+            Tensor::from_vec(v, shape, &cpu)?.to_device(&dev)
+        };
+        eprintln!("dtype  b (nh,nkv,d)   seq | ungrp_us |  grp_us | speedup | tile splits");
+        for &kv_ty in &[KvCacheType::F16, KvCacheType::F32] {
+            let label = if kv_ty == KvCacheType::F16 { "f16" } else { "f32" };
+            for &(b, n_head, n_kv, d, seq_total) in cases {
+                let scale = 1.0 / (d as f64).sqrt();
+                let q = make((b, n_head, 1, d), 0.3)?;
+                let k = make((b, n_kv, seq_total, d), 1.1)?;
+                let v = make((b, n_kv, seq_total, d), 2.3)?;
+                let mut cache = SeqKvCache::new_typed(&k, &v, kv_ty)?;
+                cache.append(&k, &v)?;
+
+                // Baseline ungrouped (`g_tile = 1`) with previous n_splits policy.
+                let total_heads = b * n_head;
+                let base_splits = if seq_total <= 128 {
+                    1
+                } else if b == 1 {
+                    256usize.div_ceil(n_head).clamp(2, 32).min(seq_total.div_ceil(64)).max(1)
+                } else {
+                    let target = 256usize.div_ceil(total_heads);
+                    if target <= 1 {
+                        if seq_total >= 1024 { seq_total.div_ceil(1024).clamp(2, 8) } else { 1 }
+                    } else {
+                        target.clamp(2, 32).min(seq_total.div_ceil(64)).max(1)
+                    }
+                };
+                let (need_ml, need_v) = split_scratch_lens(b, n_head, base_splits, d);
+                let mut ml = cu_dev.alloc_zeros::<f32>(need_ml)?;
+                let mut pv = cu_dev.alloc_zeros::<f32>(need_v)?;
+                for _ in 0..warmups {
+                    let _ = launch_gqa_decode_split(
+                        cu_dev, &q, cache.k(), cache.v(), b, n_head, n_kv,
+                        GqaPosArg::Host(seq_total), d, d, 1, base_splits, scale as f32,
+                        &mut ml, &mut pv,
+                    )?;
+                }
+                cu_dev.synchronize()?;
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let _ = launch_gqa_decode_split(
+                        cu_dev, &q, cache.k(), cache.v(), b, n_head, n_kv,
+                        GqaPosArg::Host(seq_total), d, d, 1, base_splits, scale as f32,
+                        &mut ml, &mut pv,
+                    )?;
+                }
+                cu_dev.synchronize()?;
+                let ungrp_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+                let mut scratch = None;
+                for _ in 0..warmups {
+                    let _ = cached_attention_cuda_decode(
+                        &q, cache.k(), cache.v(), None, &mut scratch,
+                        b, n_head, n_kv, seq_total, d, d, scale as f32,
+                    )?;
+                }
+                cu_dev.synchronize()?;
+                let t1 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let _ = cached_attention_cuda_decode(
+                        &q, cache.k(), cache.v(), None, &mut scratch,
+                        b, n_head, n_kv, seq_total, d, d, scale as f32,
+                    )?;
+                }
+                cu_dev.synchronize()?;
+                let grp_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+                let tile = select_gqa_decode_tile(b, n_head, n_kv, seq_total);
+                let grid_x = gqa_decode_grid_x(n_head, n_kv, tile);
+                let total_bx = b * grid_x;
+                let grp_splits = if seq_total <= 128 {
+                    1
+                } else if b == 1 && tile == 1 {
+                    256usize.div_ceil(n_head).clamp(2, 32).min(seq_total.div_ceil(64)).max(1)
+                } else {
+                    let target = 256usize.div_ceil(total_bx);
+                    if target <= 1 {
+                        if seq_total >= 1024 { seq_total.div_ceil(1024).clamp(2, 8) } else { 1 }
+                    } else {
+                        target.clamp(2, 32).min(seq_total.div_ceil(64)).max(1)
+                    }
+                };
+                eprintln!(
+                    "{label:5} {b:2} ({n_head:2},{n_kv:2},{d:3}) {seq_total:4} | {ungrp_us:8.1} | {grp_us:7.1} | {:6.2}x | g={tile} s={grp_splits}",
+                    ungrp_us / grp_us
                 );
             }
         }

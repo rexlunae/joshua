@@ -324,173 +324,32 @@ extern "C" __global__ void rope_single_pos_f32(
     }
 }
 
-template <typename T>
-static __device__ __forceinline__ void gqa_decode_split_impl(
-    const float * __restrict__ q,
-    const T * __restrict__ k_cache,
-    const T * __restrict__ v_cache,
+static __device__ __forceinline__ void gqa_decode_reduce_head_epilogue(
+    const float *smem_m_head,
+    const float *smem_l_head,
+    const float *smem_v,
     float * __restrict__ out,
     float * __restrict__ partial_ml,
     float * __restrict__ partial_v,
-    size_t n_head,
-    size_t n_kv,
-    size_t seq_total,
-    size_t cap,
-    size_t dk,
-    size_t dv,
+    size_t bh,
+    size_t split,
     size_t n_splits,
-    float scale) {
-    const size_t h = blockIdx.x;
-    const size_t split = blockIdx.y;
-    const size_t bi = blockIdx.z;
-    if (h >= n_head || split >= n_splits) return;
-    const size_t bh = bi * n_head + h;
-    const size_t kv_h = h / (n_head / n_kv);
-    const size_t b_kv_h = bi * n_kv + kv_h;
-    const int tid = threadIdx.x;
-    const int warp = tid / 32;
-    const int lane = tid % 32;
-
-    const size_t chunk = (seq_total + n_splits - 1) / n_splits;
-    const size_t t_start = split * chunk;
-    const size_t t_end = (t_start + chunk < seq_total) ? (t_start + chunk) : seq_total;
-
-    __shared__ __align__(16) float q_sh[256];
-    __shared__ float smem_m[4];
-    __shared__ float smem_l[4];
-    __shared__ __align__(16) float smem_v[4 * 256];
-
-    const float *q_row = q + bh * dk;
-    for (size_t d = (size_t)tid; d < dk; d += 128) {
-        q_sh[d] = q_row[d];
-    }
-    __syncthreads();
-
-    float m = -INFINITY;
-    float l = 0.0f;
-    const T *k_base = k_cache + (b_kv_h * cap) * dk;
-    const T *v_base = v_cache + (b_kv_h * cap) * dv;
-    const bool vec4 = ((dk & 3) == 0)
-        && ((dv & 3) == 0)
-        && ((((uintptr_t)k_base | (uintptr_t)v_base) & kv_vec4_align_mask<T>()) == 0u);
-
-    if (vec4) {
-        const size_t dk4 = dk >> 2;
-        const size_t dv4 = dv >> 2;
-        const float4 *q4 = (const float4 *)q_sh;
-        float4 acc4[2];
-        #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            acc4[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        }
-
-        for (size_t t = t_start + (size_t)warp; t < t_end; t += 4) {
-            const T *k_row = k_base + t * dk;
-            float dot = 0.0f;
-            for (size_t d4 = (size_t)lane; d4 < dk4; d4 += 32) {
-                const float4 qv = q4[d4];
-                const float4 kv = kv_load4<T>(k_row, d4);
-                dot = fmaf(qv.x, kv.x, dot);
-                dot = fmaf(qv.y, kv.y, dot);
-                dot = fmaf(qv.z, kv.z, dot);
-                dot = fmaf(qv.w, kv.w, dot);
-            }
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                dot += __shfl_down_sync(0xffffffffu, dot, off);
-            }
-            const float s = __shfl_sync(0xffffffffu, dot, 0) * scale;
-            const float m_new = fmaxf(m, s);
-            const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - m_new);
-            const float p = __expf(s - m_new);
-            l = l * alpha + p;
-            m = m_new;
-
-            const T *v_row = v_base + t * dv;
-            #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                const size_t d4 = (size_t)lane + (size_t)j * 32;
-                if (d4 < dv4) {
-                    const float4 vv = kv_load4<T>(v_row, d4);
-                    acc4[j].x = fmaf(p, vv.x, acc4[j].x * alpha);
-                    acc4[j].y = fmaf(p, vv.y, acc4[j].y * alpha);
-                    acc4[j].z = fmaf(p, vv.z, acc4[j].z * alpha);
-                    acc4[j].w = fmaf(p, vv.w, acc4[j].w * alpha);
-                }
-            }
-        }
-
-        float4 *smem_v4 = (float4 *)(smem_v + (size_t)warp * dv);
-        #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const size_t d4 = (size_t)lane + (size_t)j * 32;
-            if (d4 < dv4) {
-                smem_v4[d4] = acc4[j];
-            }
-        }
-    } else {
-        float acc[8];
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            acc[j] = 0.0f;
-        }
-
-        for (size_t t = t_start + (size_t)warp; t < t_end; t += 4) {
-            const T *k_row = k_base + t * dk;
-            float dot = 0.0f;
-            for (size_t d = (size_t)lane; d < dk; d += 32) {
-                dot = fmaf(q_sh[d], kv_to_f32<T>(k_row[d]), dot);
-            }
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                dot += __shfl_down_sync(0xffffffffu, dot, off);
-            }
-            const float s = __shfl_sync(0xffffffffu, dot, 0) * scale;
-            const float m_new = fmaxf(m, s);
-            const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - m_new);
-            const float p = __expf(s - m_new);
-            l = l * alpha + p;
-            m = m_new;
-
-            const T *v_row = v_base + t * dv;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const size_t d = (size_t)lane + (size_t)j * 32;
-                if (d < dv) {
-                    acc[j] = fmaf(p, kv_to_f32<T>(v_row[d]), acc[j] * alpha);
-                }
-            }
-        }
-
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const size_t d = (size_t)lane + (size_t)j * 32;
-            if (d < dv) {
-                smem_v[(size_t)warp * dv + d] = acc[j];
-            }
-        }
-    }
-
-    if (lane == 0) {
-        smem_m[warp] = m;
-        smem_l[warp] = l;
-    }
-    __syncthreads();
-
+    size_t dv,
+    int tid) {
     float m_all = -INFINITY;
     #pragma unroll
     for (int w = 0; w < 4; ++w) {
-        if (smem_l[w] > 0.0f) {
-            m_all = fmaxf(m_all, smem_m[w]);
+        if (smem_l_head[w] > 0.0f) {
+            m_all = fmaxf(m_all, smem_m_head[w]);
         }
     }
     float l_all = 0.0f;
     float scale_w[4];
     #pragma unroll
     for (int w = 0; w < 4; ++w) {
-        if (smem_l[w] > 0.0f) {
-            scale_w[w] = __expf(smem_m[w] - m_all);
-            l_all += smem_l[w] * scale_w[w];
+        if (smem_l_head[w] > 0.0f) {
+            scale_w[w] = __expf(smem_m_head[w] - m_all);
+            l_all += smem_l_head[w] * scale_w[w];
         } else {
             scale_w[w] = 0.0f;
         }
@@ -528,6 +387,347 @@ static __device__ __forceinline__ void gqa_decode_split_impl(
     }
 }
 
+template <typename T, int G_TILE = 1, int MAX_D = 256>
+static __device__ __forceinline__ void gqa_decode_split_impl(
+    const float * __restrict__ q,
+    const T * __restrict__ k_cache,
+    const T * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_total,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    static_assert(G_TILE >= 1 && G_TILE <= 8, "G_TILE must be in 1..=8");
+    static_assert(MAX_D == 128 || MAX_D == 256, "MAX_D must be 128 or 256");
+
+    constexpr int DV_CHUNKS = MAX_D / 128;    // 1 (MAX_D=128) or 2 (MAX_D=256)
+    constexpr int SCALAR_CHUNKS = MAX_D / 32; // 4 (MAX_D=128) or 8 (MAX_D=256)
+
+    const size_t split = blockIdx.y;
+    const size_t bi = blockIdx.z;
+    if (split >= n_splits) return;
+
+    const size_t rep = n_head / n_kv;
+    size_t kv_h;
+    size_t h_base;
+    int g_count;
+    if constexpr (G_TILE == 1) {
+        const size_t h = blockIdx.x;
+        if (h >= n_head) return;
+        kv_h = h / rep;
+        h_base = h;
+        g_count = 1;
+    } else {
+        const size_t g_tiles = (rep + (size_t)G_TILE - 1u) / (size_t)G_TILE;
+        kv_h = (size_t)blockIdx.x / g_tiles;
+        if (kv_h >= n_kv) return;
+        const size_t g_tile = (size_t)blockIdx.x % g_tiles;
+        const size_t g_start = g_tile * (size_t)G_TILE;
+        h_base = kv_h * rep + g_start;
+        const size_t rem = rep - g_start;
+        g_count = (rem < (size_t)G_TILE) ? (int)rem : G_TILE;
+    }
+
+    const size_t bh_base = bi * n_head + h_base;
+    const size_t b_kv_h = bi * n_kv + kv_h;
+    const int tid = threadIdx.x;
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+
+    const size_t chunk = (seq_total + n_splits - 1) / n_splits;
+    const size_t t_start = split * chunk;
+    const size_t t_end = (t_start + chunk < seq_total) ? (t_start + chunk) : seq_total;
+
+    __shared__ __align__(16) float q_sh[G_TILE * MAX_D];
+    __shared__ float smem_m[G_TILE][4];
+    __shared__ float smem_l[G_TILE][4];
+    __shared__ __align__(16) float smem_v[4 * MAX_D];
+
+    const size_t q_stride = (G_TILE == 1) ? 0u : ((dk + 3u) & ~3u);
+    if constexpr (G_TILE == 1) {
+        const float *q_row = q + bh_base * dk;
+        for (size_t d = (size_t)tid; d < dk; d += 128) {
+            q_sh[d] = q_row[d];
+        }
+    } else {
+        for (int g = 0; g < g_count; ++g) {
+            const float *q_row = q + (bh_base + (size_t)g) * dk;
+            float *q_dst = q_sh + (size_t)g * q_stride;
+            for (size_t d = (size_t)tid; d < dk; d += 128) {
+                q_dst[d] = q_row[d];
+            }
+        }
+    }
+    __syncthreads();
+
+    float m[G_TILE];
+    float l[G_TILE];
+    #pragma unroll
+    for (int g = 0; g < G_TILE; ++g) {
+        m[g] = -INFINITY;
+        l[g] = 0.0f;
+    }
+
+    const T *k_base = k_cache + (b_kv_h * cap) * dk;
+    const T *v_base = v_cache + (b_kv_h * cap) * dv;
+    const bool vec4 = ((dk & 3) == 0)
+        && ((dv & 3) == 0)
+        && ((((uintptr_t)k_base | (uintptr_t)v_base) & kv_vec4_align_mask<T>()) == 0u);
+
+    if (vec4) {
+        const size_t dk4 = dk >> 2;
+        const size_t dv4 = dv >> 2;
+        float4 acc4[G_TILE][DV_CHUNKS];
+        #pragma unroll
+        for (int g = 0; g < G_TILE; ++g) {
+            #pragma unroll
+            for (int j = 0; j < DV_CHUNKS; ++j) {
+                acc4[g][j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+
+        for (size_t t = t_start + (size_t)warp; t < t_end; t += 4) {
+            const T *k_row = k_base + t * dk;
+            float dot[G_TILE];
+            #pragma unroll
+            for (int g = 0; g < G_TILE; ++g) {
+                dot[g] = 0.0f;
+            }
+            if constexpr (MAX_D == 128) {
+                if ((size_t)lane < dk4) {
+                    const float4 kv = kv_load4<T>(k_row, (size_t)lane);
+                    #pragma unroll
+                    for (int g = 0; g < G_TILE; ++g) {
+                        if (G_TILE == 1 || g < g_count) {
+                            const float4 qv = ((const float4 *)(q_sh + (size_t)g * q_stride))[lane];
+                            dot[g] = fmaf(qv.x, kv.x, dot[g]);
+                            dot[g] = fmaf(qv.y, kv.y, dot[g]);
+                            dot[g] = fmaf(qv.z, kv.z, dot[g]);
+                            dot[g] = fmaf(qv.w, kv.w, dot[g]);
+                        }
+                    }
+                }
+            } else {
+                for (size_t d4 = (size_t)lane; d4 < dk4; d4 += 32) {
+                    const float4 kv = kv_load4<T>(k_row, d4);
+                    #pragma unroll
+                    for (int g = 0; g < G_TILE; ++g) {
+                        if (G_TILE == 1 || g < g_count) {
+                            const float4 qv = (G_TILE == 1)
+                                ? ((const float4 *)q_sh)[d4]
+                                : ((const float4 *)(q_sh + (size_t)g * q_stride))[d4];
+                            dot[g] = fmaf(qv.x, kv.x, dot[g]);
+                            dot[g] = fmaf(qv.y, kv.y, dot[g]);
+                            dot[g] = fmaf(qv.z, kv.z, dot[g]);
+                            dot[g] = fmaf(qv.w, kv.w, dot[g]);
+                        }
+                    }
+                }
+            }
+
+            float alpha[G_TILE];
+            float p[G_TILE];
+            #pragma unroll
+            for (int g = 0; g < G_TILE; ++g) {
+                if (G_TILE == 1 || g < g_count) {
+                    float dg = dot[g];
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        dg += __shfl_down_sync(0xffffffffu, dg, off);
+                    }
+                    const float s = __shfl_sync(0xffffffffu, dg, 0) * scale;
+                    const float m_new = fmaxf(m[g], s);
+                    const float ag = (m[g] == -INFINITY) ? 0.0f : __expf(m[g] - m_new);
+                    const float pg = __expf(s - m_new);
+                    l[g] = l[g] * ag + pg;
+                    m[g] = m_new;
+                    alpha[g] = ag;
+                    p[g] = pg;
+                }
+            }
+
+            const T *v_row = v_base + t * dv;
+            #pragma unroll
+            for (int j = 0; j < DV_CHUNKS; ++j) {
+                const size_t d4 = (size_t)lane + (size_t)j * 32;
+                if (d4 < dv4) {
+                    const float4 vv = kv_load4<T>(v_row, d4);
+                    #pragma unroll
+                    for (int g = 0; g < G_TILE; ++g) {
+                        if (G_TILE == 1 || g < g_count) {
+                            const float ag = alpha[g];
+                            const float pg = p[g];
+                            acc4[g][j].x = fmaf(pg, vv.x, acc4[g][j].x * ag);
+                            acc4[g][j].y = fmaf(pg, vv.y, acc4[g][j].y * ag);
+                            acc4[g][j].z = fmaf(pg, vv.z, acc4[g][j].z * ag);
+                            acc4[g][j].w = fmaf(pg, vv.w, acc4[g][j].w * ag);
+                        }
+                    }
+                }
+            }
+        }
+
+        if constexpr (G_TILE == 1) {
+            float4 *smem_v4 = (float4 *)(smem_v + (size_t)warp * dv);
+            #pragma unroll
+            for (int j = 0; j < DV_CHUNKS; ++j) {
+                const size_t d4 = (size_t)lane + (size_t)j * 32;
+                if (d4 < dv4) {
+                    smem_v4[d4] = acc4[0][j];
+                }
+            }
+        } else {
+            if (lane == 0) {
+                #pragma unroll
+                for (int g = 0; g < G_TILE; ++g) {
+                    smem_m[g][warp] = m[g];
+                    smem_l[g][warp] = l[g];
+                }
+            }
+            #pragma unroll
+            for (int g = 0; g < G_TILE; ++g) {
+                if (g < g_count) {
+                    float4 *smem_v4 = (float4 *)(smem_v + (size_t)warp * dv);
+                    #pragma unroll
+                    for (int j = 0; j < DV_CHUNKS; ++j) {
+                        const size_t d4 = (size_t)lane + (size_t)j * 32;
+                        if (d4 < dv4) {
+                            smem_v4[d4] = acc4[g][j];
+                        }
+                    }
+                    __syncthreads();
+                    gqa_decode_reduce_head_epilogue(
+                        smem_m[g], smem_l[g], smem_v, out, partial_ml, partial_v,
+                        bh_base + (size_t)g, split, n_splits, dv, tid);
+                    if (g + 1 < g_count) {
+                        __syncthreads();
+                    }
+                }
+            }
+        }
+    } else {
+        float acc[G_TILE][SCALAR_CHUNKS];
+        #pragma unroll
+        for (int g = 0; g < G_TILE; ++g) {
+            #pragma unroll
+            for (int j = 0; j < SCALAR_CHUNKS; ++j) {
+                acc[g][j] = 0.0f;
+            }
+        }
+
+        for (size_t t = t_start + (size_t)warp; t < t_end; t += 4) {
+            const T *k_row = k_base + t * dk;
+            float dot[G_TILE];
+            #pragma unroll
+            for (int g = 0; g < G_TILE; ++g) {
+                dot[g] = 0.0f;
+            }
+            for (size_t d = (size_t)lane; d < dk; d += 32) {
+                const float kv = kv_to_f32<T>(k_row[d]);
+                #pragma unroll
+                for (int g = 0; g < G_TILE; ++g) {
+                    if (G_TILE == 1 || g < g_count) {
+                        const float qv = (G_TILE == 1)
+                            ? q_sh[d]
+                            : q_sh[(size_t)g * q_stride + d];
+                        dot[g] = fmaf(qv, kv, dot[g]);
+                    }
+                }
+            }
+
+            float alpha[G_TILE];
+            float p[G_TILE];
+            #pragma unroll
+            for (int g = 0; g < G_TILE; ++g) {
+                if (G_TILE == 1 || g < g_count) {
+                    float dg = dot[g];
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        dg += __shfl_down_sync(0xffffffffu, dg, off);
+                    }
+                    const float s = __shfl_sync(0xffffffffu, dg, 0) * scale;
+                    const float m_new = fmaxf(m[g], s);
+                    const float ag = (m[g] == -INFINITY) ? 0.0f : __expf(m[g] - m_new);
+                    const float pg = __expf(s - m_new);
+                    l[g] = l[g] * ag + pg;
+                    m[g] = m_new;
+                    alpha[g] = ag;
+                    p[g] = pg;
+                }
+            }
+
+            const T *v_row = v_base + t * dv;
+            #pragma unroll
+            for (int j = 0; j < SCALAR_CHUNKS; ++j) {
+                const size_t d = (size_t)lane + (size_t)j * 32;
+                if (d < dv) {
+                    const float vv = kv_to_f32<T>(v_row[d]);
+                    #pragma unroll
+                    for (int g = 0; g < G_TILE; ++g) {
+                        if (G_TILE == 1 || g < g_count) {
+                            acc[g][j] = fmaf(p[g], vv, acc[g][j] * alpha[g]);
+                        }
+                    }
+                }
+            }
+        }
+
+        if constexpr (G_TILE == 1) {
+            #pragma unroll
+            for (int j = 0; j < SCALAR_CHUNKS; ++j) {
+                const size_t d = (size_t)lane + (size_t)j * 32;
+                if (d < dv) {
+                    smem_v[(size_t)warp * dv + d] = acc[0][j];
+                }
+            }
+        } else {
+            if (lane == 0) {
+                #pragma unroll
+                for (int g = 0; g < G_TILE; ++g) {
+                    smem_m[g][warp] = m[g];
+                    smem_l[g][warp] = l[g];
+                }
+            }
+            #pragma unroll
+            for (int g = 0; g < G_TILE; ++g) {
+                if (g < g_count) {
+                    #pragma unroll
+                    for (int j = 0; j < SCALAR_CHUNKS; ++j) {
+                        const size_t d = (size_t)lane + (size_t)j * 32;
+                        if (d < dv) {
+                            smem_v[(size_t)warp * dv + d] = acc[g][j];
+                        }
+                    }
+                    __syncthreads();
+                    gqa_decode_reduce_head_epilogue(
+                        smem_m[g], smem_l[g], smem_v, out, partial_ml, partial_v,
+                        bh_base + (size_t)g, split, n_splits, dv, tid);
+                    if (g + 1 < g_count) {
+                        __syncthreads();
+                    }
+                }
+            }
+        }
+    }
+
+    if constexpr (G_TILE == 1) {
+        if (lane == 0) {
+            smem_m[0][warp] = m[0];
+            smem_l[0][warp] = l[0];
+        }
+        __syncthreads();
+        gqa_decode_reduce_head_epilogue(
+            smem_m[0], smem_l[0], smem_v, out, partial_ml, partial_v,
+            bh_base, split, n_splits, dv, tid);
+    }
+}
+
 // Single-token (`seq_len == 1, mask == None`, batch `b = gridDim.z`)
 // FlashDecoding split-K GQA decode attention over `[b, n_kv, cap, dk/dv]` KV caches.
 extern "C" __global__ void gqa_decode_split_f32(
@@ -545,7 +745,7 @@ extern "C" __global__ void gqa_decode_split_f32(
     size_t dv,
     size_t n_splits,
     float scale) {
-    gqa_decode_split_impl<float>(
+    gqa_decode_split_impl<float, 1, 256>(
         q, k_cache, v_cache, out, partial_ml, partial_v,
         n_head, n_kv, seq_total, cap, dk, dv, n_splits, scale);
 }
@@ -566,9 +766,91 @@ extern "C" __global__ void gqa_decode_split_pos_f32(
     size_t dv,
     size_t n_splits,
     float scale) {
-    gqa_decode_split_impl<float>(
+    gqa_decode_split_impl<float, 1, 256>(
         q, k_cache, v_cache, out, partial_ml, partial_v,
         n_head, n_kv, (size_t)(*pos_ptr) + 1, cap, dk, dv, n_splits, scale);
+}
+
+// Grouped-GQA CTA-tiled variants: each CTA processes up to G_TILE query heads
+// sharing one KV head so each K/V row is loaded once per tile instead of `rep` times.
+extern "C" __global__ void gqa_decode_split_g4_d128_f32(
+    const float * __restrict__ q,
+    const float * __restrict__ k_cache,
+    const float * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_total,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl<float, 4, 128>(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, seq_total, cap, dk, dv, n_splits, scale);
+}
+
+extern "C" __global__ void gqa_decode_split_g4_f32(
+    const float * __restrict__ q,
+    const float * __restrict__ k_cache,
+    const float * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_total,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl<float, 4, 256>(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, seq_total, cap, dk, dv, n_splits, scale);
+}
+
+extern "C" __global__ void gqa_decode_split_g8_d128_f32(
+    const float * __restrict__ q,
+    const float * __restrict__ k_cache,
+    const float * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_total,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl<float, 8, 128>(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, seq_total, cap, dk, dv, n_splits, scale);
+}
+
+extern "C" __global__ void gqa_decode_split_g8_f32(
+    const float * __restrict__ q,
+    const float * __restrict__ k_cache,
+    const float * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_total,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl<float, 8, 256>(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, seq_total, cap, dk, dv, n_splits, scale);
 }
 
 // FP16 KV cache variants (outputs and split partials remain F32).
@@ -587,7 +869,7 @@ extern "C" __global__ void gqa_decode_split_f16(
     size_t dv,
     size_t n_splits,
     float scale) {
-    gqa_decode_split_impl<__half>(
+    gqa_decode_split_impl<__half, 1, 256>(
         q, k_cache, v_cache, out, partial_ml, partial_v,
         n_head, n_kv, seq_total, cap, dk, dv, n_splits, scale);
 }
@@ -607,9 +889,89 @@ extern "C" __global__ void gqa_decode_split_pos_f16(
     size_t dv,
     size_t n_splits,
     float scale) {
-    gqa_decode_split_impl<__half>(
+    gqa_decode_split_impl<__half, 1, 256>(
         q, k_cache, v_cache, out, partial_ml, partial_v,
         n_head, n_kv, (size_t)(*pos_ptr) + 1, cap, dk, dv, n_splits, scale);
+}
+
+extern "C" __global__ void gqa_decode_split_g4_d128_f16(
+    const float * __restrict__ q,
+    const __half * __restrict__ k_cache,
+    const __half * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_total,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl<__half, 4, 128>(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, seq_total, cap, dk, dv, n_splits, scale);
+}
+
+extern "C" __global__ void gqa_decode_split_g4_f16(
+    const float * __restrict__ q,
+    const __half * __restrict__ k_cache,
+    const __half * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_total,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl<__half, 4, 256>(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, seq_total, cap, dk, dv, n_splits, scale);
+}
+
+extern "C" __global__ void gqa_decode_split_g8_d128_f16(
+    const float * __restrict__ q,
+    const __half * __restrict__ k_cache,
+    const __half * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_total,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl<__half, 8, 128>(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, seq_total, cap, dk, dv, n_splits, scale);
+}
+
+extern "C" __global__ void gqa_decode_split_g8_f16(
+    const float * __restrict__ q,
+    const __half * __restrict__ k_cache,
+    const __half * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_total,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl<__half, 8, 256>(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, seq_total, cap, dk, dv, n_splits, scale);
 }
 
 static __device__ __forceinline__ void gqa_decode_split_q8_impl(
