@@ -2263,7 +2263,7 @@ impl Moe {
     }
 
     /// The shared CUDA gate/up cache when [`Self::dispatch`] runs this batch
-    /// through it: a single decode row on the parallel host-decode path, or
+    /// through it: any single decode row while `gate_up_cache` is attached, or
     /// a speculative verification block with full slots.
     #[cfg(feature = "cuda")]
     fn gate_up_dispatch(&self, n_tokens: usize, verify: bool) -> Option<&Arc<cuda::GateUpCache>> {
@@ -2271,7 +2271,7 @@ impl Moe {
             return None;
         }
         let cache = self.gate_up_cache.as_ref()?;
-        let decode = n_tokens == 1 && self.parallel_decode;
+        let decode = n_tokens == 1;
         let verify = verify && (2..=crate::speculative::MAX_MTP_DRAFT + 1).contains(&n_tokens) && cache.full;
         (decode || verify).then_some(cache)
     }
@@ -2311,6 +2311,12 @@ impl Moe {
             }
         }
         if n_tokens == 1 {
+            #[cfg(feature = "cuda")]
+            if !crate::activation_trace::enabled() {
+                if let Some(cache) = &self.gate_up_cache {
+                    return cache.decode_row(self, x2, topk_idx, weights);
+                }
+            }
             if self.parallel_decode && !crate::activation_trace::enabled() {
                 let (out, ids, _) = self.host_decode_row(x2, topk_idx, weights, None)?;
                 return Ok((out, ids));
@@ -2533,18 +2539,7 @@ impl Moe {
     fn dispatch_cached(&self, x2: &Tensor, topk_idx: &Tensor, weights: &Tensor) -> Result<(Tensor, Vec<u32>)> {
         #[cfg(feature = "cuda")]
         if let Some(cache) = &self.gate_up_cache {
-            return crate::moe::dispatch_cached_decode(
-                self.arch,
-                self.experts.len(),
-                x2,
-                topk_idx,
-                weights,
-                |e| cache.draft_cached(self, e),
-                |e, x| {
-                    let mut out = cache.decode_with(self, &[e as u32], x, true)?;
-                    Ok(out.remove(0))
-                },
-            );
+            return cache.decode_cached_row(self, x2, topk_idx, weights);
         }
         if let Some(cache) = &self.device_cache {
             // Take each handle when the route is kept, so a background upload
@@ -3461,8 +3456,23 @@ fn supports_whole_expert_cache_on(header: &crate::gguf_ext::GgufHeader, is_metal
     })
 }
 
-pub(crate) fn supports_gate_up_cache(header: &crate::gguf_ext::GgufHeader) -> bool {
+/// Quantized formats supported by the CUDA routed MoE `Q8_1` `dp4a` kernels
+/// (`vendor/candle-kernels/src/quantized.cu`). Shared between header-level
+/// auto-placement planning and runtime `GateUpCache::new`.
+pub(super) fn is_routed_cuda_dtype(dt: candle_core::quantized::GgmlDType) -> bool {
     use candle_core::quantized::GgmlDType;
+    matches!(
+        dt,
+        GgmlDType::Q4K
+            | GgmlDType::Q5K
+            | GgmlDType::Q6K
+            | GgmlDType::Q2K
+            | GgmlDType::Q3K
+            | GgmlDType::Q8_0
+    )
+}
+
+pub(crate) fn supports_gate_up_cache(header: &crate::gguf_ext::GgufHeader) -> bool {
     let meta = Meta::new(&header.metadata, "qwen4exp");
     let routes = meta.u32_or("expert_used_count", 0) as usize;
     (2..=MAX_CACHED_ROUTES).contains(&routes)
@@ -3472,11 +3482,7 @@ pub(crate) fn supports_gate_up_cache(header: &crate::gguf_ext::GgufHeader) -> bo
             if !crate::moe::is_routed_expert(name) {
                 return true;
             }
-            match crate::gguf_ext::ggml_dtype_from_id(tensor.dtype) {
-                Some(GgmlDType::Q4K) => true,
-                Some(GgmlDType::Q6K) => name.contains(".ffn_down_exps"),
-                _ => false,
-            }
+            crate::gguf_ext::ggml_dtype_from_id(tensor.dtype).is_some_and(is_routed_cuda_dtype)
         })
 }
 
@@ -4968,7 +4974,163 @@ mod tests {
     fn cuda_q4k_cache_mixes_hits_and_misses_in_route_order() -> Result<()> {
         check_cuda_cache(GgmlDType::Q6K, false, 256, 256)?;
         check_cuda_cache(GgmlDType::Q4K, true, 512, 256)?;
-        check_cuda_cache(GgmlDType::Q6K, true, 512, 256)
+        check_cuda_cache(GgmlDType::Q6K, true, 512, 256)?;
+        check_cuda_cache(GgmlDType::Q5K, true, 512, 256)?;
+        check_cuda_cache(GgmlDType::Q8_0, true, 512, 256)?;
+        check_cuda_cache(GgmlDType::Q2K, true, 512, 256)?;
+        check_cuda_cache(GgmlDType::Q3K, true, 512, 256)
+    }
+
+    #[test]
+    fn supports_gate_up_cache_accepts_q8_0_routed_header() {
+        use std::collections::HashMap;
+        use candle_core::quantized::gguf_file::Value;
+        use crate::gguf_ext::{GgufHeader, RawTensorInfo};
+        assert!(is_routed_cuda_dtype(GgmlDType::Q8_0));
+        assert!(is_routed_cuda_dtype(GgmlDType::Q5K));
+        assert!(is_routed_cuda_dtype(GgmlDType::Q2K));
+        assert!(is_routed_cuda_dtype(GgmlDType::Q3K));
+        assert!(!is_routed_cuda_dtype(GgmlDType::Q4_0));
+
+        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512
+            || crate::simd::pool_threads() <= 1
+        {
+            return;
+        }
+        let make_header = |dtype_id: u32| {
+            let mut metadata = HashMap::new();
+            metadata.insert("qwen4exp.expert_used_count".to_string(), Value::U32(8));
+            let mut tensors = HashMap::new();
+            for suffix in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                tensors.insert(
+                    format!("blk.0.{suffix}"),
+                    RawTensorInfo {
+                        dims: vec![4, 512, 256],
+                        dtype: dtype_id,
+                        offset: 0,
+                    },
+                );
+            }
+            GgufHeader {
+                version: 3,
+                metadata,
+                tensors,
+                tensor_data_offset: 0,
+            }
+        };
+        // GGML type id 8 = Q8_0 (supported), 2 = Q4_0 (unsupported).
+        assert!(supports_gate_up_cache(&make_header(8)));
+        assert!(!supports_gate_up_cache(&make_header(2)));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_gate_up_cache_rejects_raw_down_for_full_but_keeps_gu_only() -> Result<()> {
+        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
+            return Ok(());
+        }
+        let dev = Device::new_cuda(0)?;
+        let (rows, hidden) = (256usize, 256usize);
+        let q4k = |shape: (usize, usize)| -> Result<Weight> {
+            let t = Tensor::zeros(shape, DType::F32, &Device::Cpu)?;
+            Ok(Weight::Candle(QMatMul::from_qtensor(QTensor::quantize(&t, GgmlDType::Q4K)?)?))
+        };
+        let raw_down = || -> Result<Weight> {
+            let q = crate::mmap_tensor::owned_qtensor_raw::<crate::mxfp4::BlockMxfp4>(
+                &vec![0u8; hidden * 8 * 17],
+                (hidden, rows).into(),
+            )?;
+            assert_eq!(q.dtype(), GgmlDType::Q2K, "MXFP4 reports placeholder Q2_K dtype");
+            assert!(!crate::moe::device_decodable(&q));
+            Ok(Weight::Candle(QMatMul::from_qtensor(q)?))
+        };
+        let mut moe = tiny_moe(&Device::Cpu, true)?;
+        moe.parallel_decode = true;
+        moe.n_expert_used = 2;
+        for expert in &mut moe.experts {
+            expert.gate = Some(q4k((rows, hidden))?);
+            expert.up = q4k((rows, hidden))?;
+            expert.down = raw_down()?;
+            expert.prefetch = None;
+        }
+        let norm = || rms_from_f32(&[1.0; 8], 8, &Device::Cpu);
+        let layers = [Layer {
+            mixer: Mixer::Attention(tiny_attention(&Device::Cpu, false, false)?),
+            residual: Residual::PreNorm { attn_norm: norm()?, ffn_norm: norm()? },
+            ffn: FeedForward::Moe(moe),
+        }];
+        let budget = 64u64 << 20;
+        assert!(
+            cuda::GateUpCache::new(&layers, &dev, budget, true).is_none(),
+            "raw MXFP4 down tensor (placeholder Q2_K dtype) must reject full slots"
+        );
+        assert!(
+            cuda::GateUpCache::new(&layers, &dev, budget, false).is_some(),
+            "eligible Q4_K gate/up slots must remain usable when only down is raw"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_q8_0_attaches_and_dispatches_without_parallel_decode() -> Result<()> {
+        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
+            return Ok(());
+        }
+        let dev = Device::new_cuda(0)?;
+        let (rows, hidden) = (256usize, 256usize);
+        let q8 = |shape: (usize, usize)| -> Result<Weight> {
+            let t = Tensor::randn(0f32, 0.05, shape, &Device::Cpu)?;
+            Ok(Weight::Candle(QMatMul::from_qtensor(QTensor::quantize(&t, GgmlDType::Q8_0)?)?))
+        };
+        let mut moe = tiny_moe(&Device::Cpu, true)?;
+        moe.parallel_decode = false;
+        moe.n_expert_used = 2;
+        for expert in &mut moe.experts {
+            expert.gate = Some(q8((rows, hidden))?);
+            expert.up = q8((rows, hidden))?;
+            expert.down = q8((hidden, rows))?;
+            expert.prefetch = None;
+        }
+        let x_cpu = Tensor::randn(0f32, 0.5, (1, hidden), &Device::Cpu)?;
+        let x_gpu = x_cpu.to_device(&dev)?;
+        let topk_cpu = Tensor::from_vec(vec![0u32, 1], (1, 2), &Device::Cpu)?;
+        let topk_gpu = topk_cpu.to_device(&dev)?;
+        let w_cpu = Tensor::from_vec(vec![0.6f32, 0.4], (1, 2), &Device::Cpu)?;
+        let w_gpu = w_cpu.to_device(&dev)?;
+
+        let (want, want_ids) = moe.dispatch(&x_cpu, &topk_cpu, &w_cpu, 1, false)?;
+        let norm = || rms_from_f32(&[1.0; 8], 8, &Device::Cpu);
+        let mut layers = [Layer {
+            mixer: Mixer::Attention(tiny_attention(&Device::Cpu, false, false)?),
+            residual: Residual::PreNorm { attn_norm: norm()?, ffn_norm: norm()? },
+            ffn: FeedForward::Moe(moe),
+        }];
+        let _res = cuda::attach(
+            &mut layers,
+            &dev,
+            64u64 << 20,
+            crate::residency::CpuResidency::new(Vec::new()),
+        );
+        let FeedForward::Moe(ref attached) = layers[0].ffn else {
+            unreachable!();
+        };
+        let cache = attached
+            .gate_up_cache
+            .as_ref()
+            .expect("Q8_0 MoE with parallel_decode=false must attach GateUpCache");
+        assert!(cache.full, "Q8_0 experts should attach full CUDA slots");
+        cache.acquire(attached.layer, 0);
+        cache.acquire(attached.layer, 1);
+
+        let (got, got_ids) = attached.dispatch(&x_gpu, &topk_gpu, &w_gpu, 1, false)?;
+        assert_eq!(got_ids, want_ids);
+        let diff = (got.to_device(&Device::Cpu)? - want)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(diff < 1e-2, "Q8_0 CUDA GateUpCache dispatch vs CPU diff={diff}");
+        Ok(())
     }
 
     #[cfg(feature = "cuda")]
@@ -5019,12 +5181,83 @@ mod tests {
             assert_eq!(report.stats.misses, 3, "full={full}: routes [0,0,2] should miss");
             let g = actual.flatten_all()?.to_vec1::<f32>()?;
             let e = expected.flatten_all()?.to_vec1::<f32>()?;
-            let max_diff = g.iter().zip(&e).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let ref_norm = e.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+            let err_norm = g.iter().zip(&e).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+            let rel_err = err_norm / ref_norm;
             assert!(
-                max_diff < 1e-4,
-                "full={full}: overlapped mixed MoE max_abs_diff={max_diff} >= 1e-4"
+                rel_err < 2e-2,
+                "full={full}: overlapped mixed MoE Q8_1 rel_err={rel_err} >= 2e-2"
             );
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_decode_cached_row_batches_full_hits_and_skips_misses() -> Result<()> {
+        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
+            return Ok(());
+        }
+        let dev = Device::new_cuda(0)?;
+        let (rows, hidden) = (512usize, 256usize);
+        let weight = |dtype, shape: (usize, usize)| -> Result<Weight> {
+            let t = Tensor::randn(0f32, 0.05, shape, &Device::Cpu)?;
+            Ok(Weight::Candle(QMatMul::from_qtensor(QTensor::quantize(&t, dtype)?)?))
+        };
+        let mut moe = tiny_moe(&Device::Cpu, true)?;
+        moe.parallel_decode = true;
+        moe.n_expert_used = 4;
+        for expert in &mut moe.experts {
+            expert.gate = Some(weight(GgmlDType::Q4K, (rows, hidden))?);
+            expert.up = weight(GgmlDType::Q4K, (rows, hidden))?;
+            expert.down = weight(GgmlDType::Q6K, (hidden, rows))?;
+        }
+        let x = Tensor::randn(0f32, 1f32, (1, hidden), &Device::Cpu)?.to_device(&dev)?;
+        let norm = || rms_from_f32(&[1.0; 8], 8, &Device::Cpu);
+        let mut layers = [Layer {
+            mixer: Mixer::Attention(tiny_attention(&Device::Cpu, false, false)?),
+            residual: Residual::PreNorm { attn_norm: norm()?, ffn_norm: norm()? },
+            ffn: FeedForward::Moe(moe),
+        }];
+        let slot_bytes = ((rows * hidden + 512) / 256
+            * (2 * GgmlDType::Q4K.type_size() + GgmlDType::Q6K.type_size())) as u64;
+        let cache = Arc::new(cuda::GateUpCache::new(&layers, &dev, slot_bytes * 2, true).unwrap());
+        let FeedForward::Moe(m) = &mut layers[0].ffn else { unreachable!() };
+        m.gate_up_cache = Some(cache.clone());
+        cache.acquire(0, 3);
+        cache.acquire(0, 1);
+
+        // Cached {3, 1}, uncached {0, 2}: draft runs only [3, 1, 3] with rescaled weights.
+        let ids = Tensor::new(&[[3u32, 0, 1, 3]], &dev)?;
+        let w = Tensor::new(&[[0.4f32, 0.25, 0.2, 0.15]], &dev)?;
+        let (got, kept) = {
+            let _draft = crate::moe::CachedDraftScope::enter();
+            m.dispatch(&x, &ids, &w, 1, false)?
+        };
+        assert_eq!(kept, vec![3, 1, 3]);
+        assert!(got.device().is_cuda(), "full Tier-1 cached draft should stay on CUDA");
+        // Verify stats untouched by draft.
+        assert_eq!((cache.report().stats.hits, cache.report().stats.misses), (0, 0));
+
+        // Compare against running the rescaled routes directly through decode_row.
+        let scale = 1.0f32 / (0.4 + 0.2 + 0.15);
+        let ids_kept = Tensor::new(&[[3u32, 1, 3]], &dev)?;
+        let w_kept = Tensor::new(&[[0.4 * scale, 0.2 * scale, 0.15 * scale]], &dev)?;
+        let (want, _) = cache.decode_row(m, &x, &ids_kept, &w_kept)?;
+        let g = got.flatten_all()?.to_vec1::<f32>()?;
+        let e = want.flatten_all()?.to_vec1::<f32>()?;
+        for (i, (&a, &b)) in g.iter().zip(&e).enumerate() {
+            assert!((a - b).abs() <= 1e-6, "idx {i}: draft={a} ref={b}");
+        }
+
+        // All uncached -> zero tensor, empty routes.
+        let miss_ids = Tensor::new(&[[0u32, 2, 0, 2]], &dev)?;
+        let (zero, empty) = {
+            let _draft = crate::moe::CachedDraftScope::enter();
+            m.dispatch(&x, &miss_ids, &w, 1, false)?
+        };
+        assert!(empty.is_empty());
+        assert!(zero.flatten_all()?.to_vec1::<f32>()?.iter().all(|&v| v == 0.0));
         Ok(())
     }
 
@@ -5065,26 +5298,29 @@ mod tests {
         let cache = Arc::new(cuda::GateUpCache::new(&layers, &dev, slot, full).unwrap());
         let FeedForward::Moe(m) = &mut layers[0].ffn else { unreachable!() };
         m.gate_up_cache = Some(cache.clone());
-        let assert_close = |got: &Tensor, want: &Tensor, tol: f32| -> Result<()> {
+        let assert_close = |got: &Tensor, want: &Tensor, rel_tol: f32| -> Result<()> {
             let g = got.to_vec2::<f32>()?;
             let w = want.to_vec2::<f32>()?;
             assert_eq!(g.len(), w.len(), "row count mismatch");
             for (r, (gr, wr)) in g.iter().zip(&w).enumerate() {
                 assert_eq!(gr.len(), wr.len(), "col count mismatch at row {r}");
-                for (c, (&gv, &wv)) in gr.iter().zip(wr).enumerate() {
-                    assert!(
-                        (gv - wv).abs() <= tol,
-                        "mismatch at ({r}, {c}): {gv} vs {wv} (diff {}, tol {tol})",
-                        (gv - wv).abs()
-                    );
-                }
+                let ref_norm = wr.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+                let err_norm = gr
+                    .iter()
+                    .zip(wr)
+                    .map(|(a, b)| (a - b) * (a - b))
+                    .sum::<f32>()
+                    .sqrt();
+                let rel_err = err_norm / ref_norm;
+                assert!(
+                    rel_err <= rel_tol,
+                    "row {r} mismatch: rel_err {rel_err} > tol {rel_tol}"
+                );
             }
             Ok(())
         };
-        // Full-slot CUDA SwiGLU runs on-device via `routed_silu_mul_f32` using
-        // `(float)exp((double)(-g))`, which can differ from glibc `f32::exp` by
-        // 1 ULP on midpoint inputs.
-        let tol = if full { 1e-6 } else { 0.0 };
+        // Q8_1 + __dp4a quantizes activations to int8 per 32-element block.
+        let tol = 3e-2;
         assert_eq!(cache.report().slots, 1);
         for id in [3, 1] {
             cache.acquire(0, id);
