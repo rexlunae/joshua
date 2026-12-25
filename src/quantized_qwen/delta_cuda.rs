@@ -139,6 +139,56 @@ pub(super) fn conv(
     wrap(out, (t, dim), qkv.device())
 }
 
+/// Single-token (`t == 1`) causal depthwise conv + SiLU that shifts `state`
+/// (`[dim, k - 1]`) in place, keeping its device address fixed for CUDA Graph
+/// capture/replay.  Caller guarantees `state` is uniquely owned (no shared
+/// snapshots or checkpoints).
+pub(super) fn conv_inplace_t1(
+    qkv: &Tensor,
+    w: &Tensor,
+    state: &mut Tensor,
+    dim: usize,
+    k: usize,
+) -> Result<Tensor> {
+    if k < 2
+        || qkv.dims() != [1, dim]
+        || w.dims() != [dim, k]
+        || state.dims() != [dim, k - 1]
+        || ![qkv, w, state].iter().all(|x| x.is_contiguous())
+    {
+        candle_core::bail!("invalid DeltaNet in-place conv layout");
+    }
+    let dev = qkv.device().as_cuda_device()?;
+    let func = dev.get_or_load_func("qwen4delta_conv_inplace_t1", &kernels::QWEN4DELTA)?;
+    let mut out = unsafe { dev.alloc::<f32>(dim)? };
+    {
+        let (qs, ql) = qkv.storage_and_layout();
+        let (ws, wl) = w.storage_and_layout();
+        let (mut ss, sl) = state.storage_mut_and_layout();
+        let qv = view(&qs, &ql)?;
+        let wv = view(&ws, &wl)?;
+        let Storage::Cuda(sc) = &mut *ss else {
+            candle_core::bail!("expected CUDA f32 storage for conv state");
+        };
+        let mut sv = sc.as_cuda_slice_mut::<f32>()?.slice_mut(sl.start_offset()..);
+        let cfg = LaunchConfig {
+            grid_dim: ((dim as u64).div_ceil(256) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = func.builder();
+        args.arg(&qv)
+            .arg(&wv)
+            .arg(&mut sv)
+            .arg(&mut out)
+            .arg(&dim)
+            .arg(&k);
+        // SAFETY: one thread per channel; shapes and unique ownership checked by caller.
+        unsafe { args.launch(cfg) }.w()?;
+    }
+    wrap(out, (1, dim), qkv.device())
+}
+
 /// L2 norm over the last dim of `nk` heads `dk` wide, read from
 /// `mixed[ti * row_stride + offset + head * dk + j]`.  Returns `[t * nk, dk]`.
 pub(super) fn l2(

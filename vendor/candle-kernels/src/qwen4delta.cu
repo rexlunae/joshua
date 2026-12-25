@@ -64,6 +64,37 @@ extern "C" __global__ void qwen4delta_conv_state(
     }
 }
 
+// Single-token (t == 1) depthwise causal conv + SiLU with in-place state shift,
+// for CUDA Graph capture/replay when the session uniquely owns `state`.
+extern "C" __global__ void qwen4delta_conv_inplace_t1(
+    const float * __restrict__ qkv,
+    const float * __restrict__ w,
+    float * __restrict__ state,
+    float * __restrict__ out,
+    size_t dim,
+    size_t k) {
+    const size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= dim) return;
+    const size_t k1 = k - 1;
+    float *st = state + c * k1;
+    const float *wc = w + c * k;
+    float acc = 0.f;
+    for (size_t j = 0; j < k1; ++j) {
+        const float m = __fmul_rn(st[j], wc[j]);
+        acc = j == 0 ? m : __fadd_rn(acc, m);
+    }
+    const float qv = qkv[c];
+    const float m = __fmul_rn(qv, wc[k1]);
+    acc = k1 == 0 ? m : __fadd_rn(acc, m);
+    out[c] = acc / (1.0f + expf(-acc));
+    for (size_t j = 0; j + 1 < k1; ++j) {
+        st[j] = st[j + 1];
+    }
+    if (k1 > 0) {
+        st[k1 - 1] = qv;
+    }
+}
+
 // L2 norm over the last dim of `nk` heads `dk` wide, read from a slice of a
 // wider row (`x` is `[t, row_stride]`, the heads start at `offset`):
 //   out[row, j] = x[row, j] / sqrt(sum_j x[row, j]^2 + eps)
