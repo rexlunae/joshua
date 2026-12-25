@@ -39,6 +39,23 @@ use crate::lora::AdapterKey;
 /// matching `candle_core::quantized::fast_mmvq::MMVQ_MAX_BATCH`.
 pub const MAX_DECODE_BATCH: usize = 8;
 
+/// Default runtime batch cap preserving exact greedy parity with serial decode
+/// on CUDA (`mmvq_gguf.cu` uses 4 warps for `1..=4` rows and switches to 2 warps
+/// for `5..=8` rows). Opt in up to [`MAX_DECODE_BATCH`] via
+/// `JOSHUA_MAX_DECODE_BATCH`.
+pub const DEFAULT_DECODE_BATCH: usize = 4;
+
+/// Resolve the default batch cap from `JOSHUA_MAX_DECODE_BATCH`, falling back
+/// to [`DEFAULT_DECODE_BATCH`] and clamping to `1..=MAX_DECODE_BATCH`.
+pub fn default_max_decode_batch() -> usize {
+    parse_max_decode_batch(std::env::var("JOSHUA_MAX_DECODE_BATCH").ok().as_deref())
+}
+
+fn parse_max_decode_batch(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_DECODE_BATCH, |n| n.clamp(1, MAX_DECODE_BATCH))
+}
+
 /// Default coalescing window while waiting for peer decoders finishing their
 /// per-token CPU sampling/streaming work between iterations.
 pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_micros(500);
@@ -210,7 +227,7 @@ pub struct BatchDecodeCoordinator<M> {
 
 impl<M> Default for BatchDecodeCoordinator<M> {
     fn default() -> Self {
-        Self::new(MAX_DECODE_BATCH, DEFAULT_COALESCE_WINDOW)
+        Self::new(default_max_decode_batch(), DEFAULT_COALESCE_WINDOW)
     }
 }
 
@@ -547,7 +564,7 @@ mod tests {
         let _g = coord.enter_decoder(k);
         let start = Instant::now();
         let mut exec = FnExec {
-            serial: |s: &mut MockSession, tok, pos, want_arg| {
+            serial: |s: &mut MockSession, tok, pos, want_arg: bool| {
                 assert!(want_arg);
                 s.history.push((tok, pos));
                 Ok(BatchStepOut::Argmax(tok + pos as u32))
@@ -914,5 +931,17 @@ mod tests {
             &mut exec,
         );
         assert!(matches!(res.unwrap(), BatchStepOut::Argmax(7)));
+    }
+
+    #[test]
+    fn default_max_decode_batch_clamps_and_defaults_to_four() {
+        assert_eq!(DEFAULT_DECODE_BATCH, 4);
+        assert_eq!(parse_max_decode_batch(None), DEFAULT_DECODE_BATCH);
+        assert_eq!(parse_max_decode_batch(Some("")), DEFAULT_DECODE_BATCH);
+        assert_eq!(parse_max_decode_batch(Some("invalid")), DEFAULT_DECODE_BATCH);
+        assert_eq!(parse_max_decode_batch(Some("0")), 1);
+        assert_eq!(parse_max_decode_batch(Some("6")), 6);
+        assert_eq!(parse_max_decode_batch(Some("8")), MAX_DECODE_BATCH);
+        assert_eq!(parse_max_decode_batch(Some("32")), MAX_DECODE_BATCH);
     }
 }

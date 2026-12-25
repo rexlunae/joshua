@@ -3771,6 +3771,7 @@ impl crate::native_session::LayerStack for Weights {
                     l.residual,
                     Residual::PreNorm { .. } | Residual::Sandwich { .. }
                 ) && matches!(&l.mixer, Mixer::Attention(a) if a.qsa.is_none())
+                    && !matches!(&l.ffn, FeedForward::Moe(m) if m.overflow_cache.is_some())
             })
     }
 
@@ -8038,6 +8039,65 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn supports_batch_decode_rejects_moe_overflow_cache() -> Result<()> {
+        use crate::native_session::LayerStack;
+        use crate::residency::DeviceResidency;
+
+        let dev = Device::Cpu;
+        let h = 8usize;
+        let vocab = 16usize;
+        let moe = tiny_moe(&dev, false)?;
+        let experts = moe.experts.clone();
+        let n_expert = moe.experts.len();
+        let upload = Arc::new(move |l: u32, e: u32| {
+            (l == 0)
+                .then(|| experts.get(e as usize))
+                .flatten()
+                .map(|m| Arc::new(DeviceExpert { mlp: m.clone(), bytes: 1024 }))
+        });
+        let ov_pool = Arc::new(DeviceResidency::<DeviceExpert>::new(2048, 1024, upload));
+        let layer = Layer {
+            residual: Residual::PreNorm {
+                attn_norm: rms_from_f32(&[1.0; 8], h, &dev)?,
+                ffn_norm: rms_from_f32(&[1.0; 8], h, &dev)?,
+            },
+            mixer: Mixer::Attention(tiny_attention(&dev, false, false)?),
+            ffn: FeedForward::Moe(moe),
+        };
+        let mut weights = Weights {
+            arch: "qwen3moe",
+            tok_embeddings: TokenEmbedding::Dense(Tensor::zeros((vocab, h), DType::F32, &dev)?),
+            layers: vec![layer],
+            norm: HeadNorm::Rms(rms_from_f32(&[1.0; 8], h, &dev)?),
+            output: Linear {
+                w: Weight::Candle(QMatMul::Tensor(Tensor::zeros((vocab, h), DType::F32, &dev)?)),
+                b: None,
+            },
+            streams: 1,
+            device: dev.clone(),
+            residency: Arc::new(crate::residency::CpuResidency::new(Vec::new())),
+            n_expert,
+            mtp: None,
+            engram_residency: crate::placement::EngramResidency::ResolveFromMmap,
+            mega: None,
+            #[cfg(feature = "cuda")]
+            cuda_graph: None,
+            #[cfg(feature = "cuda")]
+            hybrid_cuda_graph: None,
+        };
+        assert!(weights.supports_batch_decode());
+
+        if let FeedForward::Moe(m) = &mut weights.layers[0].ffn {
+            m.overflow_cache = Some(DeviceCache::simple(ov_pool, dev));
+        }
+        assert!(
+            !weights.supports_batch_decode(),
+            "MoE layers with overflow_cache must stay on serial decode"
+        );
         Ok(())
     }
 }
