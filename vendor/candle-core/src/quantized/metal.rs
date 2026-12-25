@@ -454,6 +454,76 @@ impl QMetalStorage {
         self.device.flush_and_wait_current()?;
         Ok(read_to_vec::<u8>(&buffer, self.storage_size_in_bytes()))
     }
+
+    pub fn indexed_moe_forward(
+        &self,
+        self_shape: &Shape,   // [n_experts, n, k]
+        input: &MetalStorage, // [batch, 1 or topk, k] f32
+        input_l: &Layout,
+        ids: &MetalStorage,   // [batch, topk] u32
+        ids_l: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        use crate::MetalError;
+
+        let (n_experts, n, k) = self_shape.dims3()?;
+        if input.dtype() != DType::F32 {
+            crate::bail!(
+                "Metal indexed_moe_forward expects f32 input, got {:?}",
+                input.dtype()
+            );
+        }
+        if ids.dtype() != DType::U32 {
+            crate::bail!(
+                "Metal indexed_moe_forward expects u32 ids, got {:?}",
+                ids.dtype()
+            );
+        }
+        if !input_l.is_contiguous() || !ids_l.is_contiguous() {
+            crate::bail!("Metal indexed_moe_forward requires contiguous input and ids");
+        }
+        let (batch, x_dim1, in_k) = input_l.shape().dims3()?;
+        let (ids_batch, topk) = ids_l.shape().dims2()?;
+        if batch != ids_batch || in_k != k {
+            crate::bail!(
+                "Metal indexed_moe_forward shape mismatch: weight={self_shape:?}, input={:?}, ids={:?}",
+                input_l.shape(),
+                ids_l.shape()
+            );
+        }
+        if x_dim1 != 1 && x_dim1 != topk {
+            crate::bail!(
+                "Metal indexed_moe_forward expects input dim 1 to be 1 or topk ({topk}), got {x_dim1}"
+            );
+        }
+        let out_shape = Shape::from((batch, topk, n));
+        let device = input.device().clone();
+        let dst = device
+            .new_buffer_builder()
+            .with_size_for(out_shape.elem_count(), DType::F32)
+            .with_label("qmatmul_mv_id")
+            .build()?;
+        let encoder = device.command_encoder()?;
+        candle_metal_kernels::call_quantized_matmul_mv_id(
+            device.device(),
+            &encoder,
+            device.kernels(),
+            self.dtype.into(),
+            (n_experts, n, k),
+            (batch, x_dim1, topk),
+            &self.buffer,
+            input.buffer(),
+            input_l.start_offset() * DType::F32.size_in_bytes(),
+            ids.buffer(),
+            ids_l.start_offset() * DType::U32.size_in_bytes(),
+            ids_l.stride()[0] * DType::U32.size_in_bytes(),
+            &dst,
+            0,
+        )
+        .map_err(MetalError::from)?;
+        let dst_storage =
+            crate::MetalStorage::new(dst, device, out_shape.elem_count(), DType::F32);
+        Ok((dst_storage, out_shape))
+    }
 }
 
 pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(

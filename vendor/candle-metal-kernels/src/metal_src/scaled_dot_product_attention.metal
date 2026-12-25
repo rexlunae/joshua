@@ -2399,4 +2399,456 @@ instantiate_attn(bfloat16, bfloat16_t,  8, 8, 512, 1, 1, bool_,    bool)
 instantiate_sdpa_vector_heads(float)
 instantiate_sdpa_vector_heads(bfloat16_t)
 instantiate_sdpa_vector_heads(float16_t)
+
+// ============================================================================
+// Native Q8 KV cache SDPA (decode 1-pass / 2-pass and prefill)
+//   Q8 layout: signed int8 codes stored as uint8_t `[b, n_kv, cap, D]` +
+//   per-block f32 scales `[b, n_kv, cap, NB]` where NB = (D % 32 == 0) ? D/32 : 1.
+//   Decode head dims:  {32, 64, 96, 128, 256} (4,352 B / 1,088 B smem).
+//   Prefill head dims: {32, 64, 72, 80, 96, 128, 256} (max 18,432 B smem <= 32 KiB).
+// ============================================================================
+
+template <int D>
+[[kernel]] void sdpa_vector_q8(
+    const device float* queries [[buffer(0)]],
+    const device uint8_t* keys [[buffer(1)]],
+    const device float* key_scales [[buffer(2)]],
+    const device uint8_t* values [[buffer(3)]],
+    const device float* value_scales [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    const constant int& gqa_factor [[buffer(6)]],
+    const constant int& N [[buffer(7)]],
+    const constant size_t& k_stride [[buffer(8)]],
+    const constant size_t& ks_stride [[buffer(9)]],
+    const constant size_t& v_stride [[buffer(10)]],
+    const constant size_t& vs_stride [[buffer(11)]],
+    const constant float& scale [[buffer(12)]],
+    const constant float& softcapping [[buffer(13)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int BN = 32;
+  constexpr int BD = 32;
+  constexpr int elem_per_thread = D / BD;
+  constexpr int NB = D / 32;
+
+  thread float q[elem_per_thread];
+  thread float o[elem_per_thread];
+
+  // 4,096 + 128 + 128 = 4,352 bytes (<= 32 KiB)
+  threadgroup float outputs[BN * BD];
+  threadgroup float max_scores[BN];
+  threadgroup float sum_exp_scores[BN];
+
+  const int head_idx = int(tid.y);
+  const int kv_head_idx = head_idx / gqa_factor;
+  queries += size_t(head_idx) * D + size_t(simd_lid) * elem_per_thread;
+  const device uint8_t* k_base = keys + size_t(kv_head_idx) * k_stride;
+  const device float* ks_base = key_scales + size_t(kv_head_idx) * ks_stride;
+  const device uint8_t* v_base = values + size_t(kv_head_idx) * v_stride;
+  const device float* vs_base = value_scales + size_t(kv_head_idx) * vs_stride;
+  out += size_t(head_idx) * D + size_t(simd_gid) * elem_per_thread;
+
+  for (int i = 0; i < elem_per_thread; i++) {
+    q[i] = scale * queries[i];
+    o[i] = 0.0f;
+  }
+
+  float max_score = -INFINITY;
+  float sum_exp_score = 0.0f;
+
+  for (int i = int(simd_gid); i < N; i += BN) {
+    const device uint8_t* k_row = k_base + size_t(i) * D + size_t(simd_lid) * elem_per_thread;
+    const device float* ks_row = ks_base + size_t(i) * NB;
+    const device uint8_t* v_row = v_base + size_t(i) * D + size_t(simd_lid) * elem_per_thread;
+    const device float* vs_row = vs_base + size_t(i) * NB;
+
+    float score = 0.0f;
+    for (int j = 0; j < elem_per_thread; j++) {
+      const int bi = (int(simd_lid) * elem_per_thread + j) >> 5;
+      const float kv = float(static_cast<int8_t>(k_row[j])) * ks_row[bi];
+      score = fma(q[j], kv, score);
+    }
+    score = simd_sum(score);
+    if (softcapping != 1.0f) {
+      score = precise::tanh(score) * softcapping;
+    }
+
+    const float new_max = max(max_score, score);
+    const float factor = (max_score == -INFINITY) ? 0.0f : fast::exp(max_score - new_max);
+    const float exp_score = fast::exp(score - new_max);
+
+    max_score = new_max;
+    sum_exp_score = sum_exp_score * factor + exp_score;
+
+    for (int j = 0; j < elem_per_thread; j++) {
+      const int bi = (int(simd_lid) * elem_per_thread + j) >> 5;
+      const float vv = float(static_cast<int8_t>(v_row[j])) * vs_row[bi];
+      o[j] = o[j] * factor + exp_score * vv;
+    }
+  }
+
+  if (simd_lid == 0u) {
+    max_scores[simd_gid] = max_score;
+    sum_exp_scores[simd_gid] = sum_exp_score;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  max_score = max_scores[simd_lid];
+  const float new_max = simd_max(max_score);
+  const float factor = (max_score == -INFINITY) ? 0.0f : fast::exp(max_score - new_max);
+  sum_exp_score = simd_sum(sum_exp_scores[simd_lid] * factor);
+  const float inv_sum = (sum_exp_score > 0.0f) ? (1.0f / sum_exp_score) : 0.0f;
+
+  for (int i = 0; i < elem_per_thread; i++) {
+    outputs[simd_lid * BD + simd_gid] = o[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    o[i] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor) * inv_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (simd_lid == 0u) {
+    for (int i = 0; i < elem_per_thread; i++) {
+      out[i] = o[i];
+    }
+  }
+}
+
+template <int D>
+[[kernel]] void sdpa_vector_2pass_1_q8(
+    const device float* queries [[buffer(0)]],
+    const device uint8_t* keys [[buffer(1)]],
+    const device float* key_scales [[buffer(2)]],
+    const device uint8_t* values [[buffer(3)]],
+    const device float* value_scales [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    device float* sums [[buffer(6)]],
+    device float* maxs [[buffer(7)]],
+    const constant int& gqa_factor [[buffer(8)]],
+    const constant int& N [[buffer(9)]],
+    const constant size_t& k_stride [[buffer(10)]],
+    const constant size_t& ks_stride [[buffer(11)]],
+    const constant size_t& v_stride [[buffer(12)]],
+    const constant size_t& vs_stride [[buffer(13)]],
+    const constant float& scale [[buffer(14)]],
+    const constant float& softcapping [[buffer(15)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int BN = 8;
+  constexpr int BD = 32;
+  constexpr int blocks = 32;
+  constexpr int elem_per_thread = D / BD;
+  constexpr int NB = D / 32;
+
+  thread float q[elem_per_thread];
+  thread float o[elem_per_thread];
+
+  // 1,024 + 32 + 32 = 1,088 bytes (<= 32 KiB)
+  threadgroup float outputs[BN * BD];
+  threadgroup float max_scores[BN];
+  threadgroup float sum_exp_scores[BN];
+
+  const int block_idx = int(tid.z);
+  const int head_idx = int(tid.y);
+  const int kv_head_idx = head_idx / gqa_factor;
+  queries += size_t(head_idx) * D + size_t(simd_lid) * elem_per_thread;
+  const device uint8_t* k_base = keys + size_t(kv_head_idx) * k_stride;
+  const device float* ks_base = key_scales + size_t(kv_head_idx) * ks_stride;
+  const device uint8_t* v_base = values + size_t(kv_head_idx) * v_stride;
+  const device float* vs_base = value_scales + size_t(kv_head_idx) * vs_stride;
+  out += size_t(head_idx) * blocks * D + size_t(block_idx) * D + size_t(simd_lid) * elem_per_thread;
+  sums += size_t(head_idx) * blocks + size_t(block_idx);
+  maxs += size_t(head_idx) * blocks + size_t(block_idx);
+
+  for (int i = 0; i < elem_per_thread; i++) {
+    q[i] = scale * queries[i];
+    o[i] = 0.0f;
+  }
+
+  float max_score = -INFINITY;
+  float sum_exp_score = 0.0f;
+
+  for (int i = block_idx * BN + int(simd_gid); i < N; i += blocks * BN) {
+    const device uint8_t* k_row = k_base + size_t(i) * D + size_t(simd_lid) * elem_per_thread;
+    const device float* ks_row = ks_base + size_t(i) * NB;
+    const device uint8_t* v_row = v_base + size_t(i) * D + size_t(simd_lid) * elem_per_thread;
+    const device float* vs_row = vs_base + size_t(i) * NB;
+
+    float score = 0.0f;
+    for (int j = 0; j < elem_per_thread; j++) {
+      const int bi = (int(simd_lid) * elem_per_thread + j) >> 5;
+      const float kv = float(static_cast<int8_t>(k_row[j])) * ks_row[bi];
+      score = fma(q[j], kv, score);
+    }
+    score = simd_sum(score);
+    if (softcapping != 1.0f) {
+      score = precise::tanh(score) * softcapping;
+    }
+
+    const float new_max = max(max_score, score);
+    const float factor = (max_score == -INFINITY) ? 0.0f : fast::exp(max_score - new_max);
+    const float exp_score = fast::exp(score - new_max);
+
+    max_score = new_max;
+    sum_exp_score = sum_exp_score * factor + exp_score;
+
+    for (int j = 0; j < elem_per_thread; j++) {
+      const int bi = (int(simd_lid) * elem_per_thread + j) >> 5;
+      const float vv = float(static_cast<int8_t>(v_row[j])) * vs_row[bi];
+      o[j] = o[j] * factor + exp_score * vv;
+    }
+  }
+
+  if (simd_lid == 0u) {
+    max_scores[simd_gid] = max_score;
+    sum_exp_scores[simd_gid] = sum_exp_score;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  max_score = (simd_lid < BN) ? max_scores[simd_lid] : -INFINITY;
+  const float new_max = simd_max(max_score);
+  const float factor = (max_score == -INFINITY) ? 0.0f : fast::exp(max_score - new_max);
+  sum_exp_score = (simd_lid < BN) ? sum_exp_scores[simd_lid] : 0.0f;
+  sum_exp_score = simd_sum(sum_exp_score * factor);
+
+  if (simd_gid == 0u && simd_lid == 0u) {
+    sums[0] = sum_exp_score;
+    // Keep finite sentinel when this block saw zero keys so pass-2 `max - new_max` never produces NaN.
+    maxs[0] = (sum_exp_score > 0.0f) ? new_max : -1e9f;
+  }
+
+  const float sg_factor = (max_scores[simd_gid] == -INFINITY)
+      ? 0.0f
+      : fast::exp(max_scores[simd_gid] - new_max);
+  for (int i = 0; i < elem_per_thread; i++) {
+    outputs[simd_lid * BN + simd_gid] = o[i] * sg_factor;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_gid == 0u) {
+      float output = outputs[simd_lid * BN];
+      for (int j = 1; j < BN; j++) {
+        output += outputs[simd_lid * BN + j];
+      }
+      out[i] = output;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+struct SdpaPrefillQ8Params {
+  int b;
+  int h;
+  int ql;
+  int kl;
+  int gqa_factor;
+  int ql_off;
+  float scale;
+  int _pad;
+  int64_t q_strides[3];
+  int64_t k_strides[3];
+  int64_t ks_strides[3];
+  int64_t v_strides[3];
+  int64_t vs_strides[3];
+  int64_t o_strides[3];
+};
+
+template <int BD>
+[[kernel, max_total_threads_per_threadgroup(256)]] void sdpa_prefill_q8(
+    const device float* Q [[buffer(0)]],
+    const device uint8_t* K [[buffer(1)]],
+    const device float* KS [[buffer(2)]],
+    const device uint8_t* V [[buffer(3)]],
+    const device float* VS [[buffer(4)]],
+    device float* O [[buffer(5)]],
+    const constant SdpaPrefillQ8Params* params [[buffer(6)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint tiitg [[thread_index_in_threadgroup]]) {
+  constexpr int BQ = 8;
+  constexpr int BK = 32;
+  constexpr int E = (BD + 31) / 32;
+  constexpr int NB = (BD % 32 == 0) ? (BD / 32) : 1;
+
+  // Max threadgroup memory (BD=256): 2*(32*256*1 + 32*8*4) = 18,432 B <= 32,768 B.
+  threadgroup uint8_t K_codes[BK * BD];
+  threadgroup float K_scales[BK * NB];
+  threadgroup uint8_t V_codes[BK * BD];
+  threadgroup float V_scales[BK * NB];
+
+  const ulong b_idx = ulong(tid.z);
+  const ulong h_idx = ulong(tid.y);
+  const ulong kv_h = h_idx / ulong(params->gqa_factor);
+
+  Q += b_idx * ulong(params->q_strides[0]) + h_idx * ulong(params->q_strides[1]);
+  K += b_idx * ulong(params->k_strides[0]) + kv_h * ulong(params->k_strides[1]);
+  KS += b_idx * ulong(params->ks_strides[0]) + kv_h * ulong(params->ks_strides[1]);
+  V += b_idx * ulong(params->v_strides[0]) + kv_h * ulong(params->v_strides[1]);
+  VS += b_idx * ulong(params->vs_strides[0]) + kv_h * ulong(params->vs_strides[1]);
+  O += b_idx * ulong(params->o_strides[0]) + h_idx * ulong(params->o_strides[1]);
+
+  const int q_row = int(tid.x) * BQ + int(simd_gid);
+  const bool q_valid = q_row < params->ql;
+  const int q_pos = q_row + params->ql_off;
+
+  thread float q_reg[E];
+  thread float o_reg[E];
+  for (int e = 0; e < E; ++e) {
+    o_reg[e] = 0.0f;
+    const int d = e * 32 + int(simd_lid);
+    if (q_valid && (BD % 32 == 0 || d < BD)) {
+      q_reg[e] = Q[ulong(q_row) * ulong(params->q_strides[2]) + ulong(d)] * params->scale;
+    } else {
+      q_reg[e] = 0.0f;
+    }
+  }
+
+  float max_score = -INFINITY;
+  float sum_exp = 0.0f;
+
+  const int q_max_row = min(params->ql - 1, int(tid.x) * BQ + (BQ - 1));
+  const int k_lim = do_causal ? min(params->kl, q_max_row + params->ql_off + 1) : params->kl;
+  const int kb_lim = (k_lim > 0) ? ((k_lim + BK - 1) / BK) : 0;
+
+  const ulong k_s_stride = ulong(params->k_strides[2]);
+  const ulong ks_s_stride = ulong(params->ks_strides[2]);
+  const ulong v_s_stride = ulong(params->v_strides[2]);
+  const ulong vs_s_stride = ulong(params->vs_strides[2]);
+
+  for (int kb = 0; kb < kb_lim; ++kb) {
+    const int k_start = kb * BK;
+    const int tile_len = min(BK, k_lim - k_start);
+
+    const int total_codes = tile_len * BD;
+    for (int idx = int(tiitg); idx < total_codes; idx += 256) {
+      const int kk = idx / BD;
+      const int dd = idx % BD;
+      const ulong row_idx = ulong(k_start + kk);
+      K_codes[idx] = K[row_idx * k_s_stride + ulong(dd)];
+      V_codes[idx] = V[row_idx * v_s_stride + ulong(dd)];
+    }
+    const int total_scales = tile_len * NB;
+    for (int idx = int(tiitg); idx < total_scales; idx += 256) {
+      const int kk = idx / NB;
+      const int bi = idx % NB;
+      const ulong row_idx = ulong(k_start + kk);
+      K_scales[idx] = KS[row_idx * ks_s_stride + ulong(bi)];
+      V_scales[idx] = VS[row_idx * vs_s_stride + ulong(bi)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (q_valid) {
+      const int row_k_end = do_causal ? min(tile_len, q_pos - k_start + 1) : tile_len;
+      for (int kk = 0; kk < row_k_end; ++kk) {
+        float score = 0.0f;
+        for (int e = 0; e < E; ++e) {
+          const int d = e * 32 + int(simd_lid);
+          if (BD % 32 == 0 || d < BD) {
+            const int bi = (NB == 1) ? 0 : e;
+            const float kv = float(static_cast<int8_t>(K_codes[kk * BD + d])) * K_scales[kk * NB + bi];
+            score = fma(q_reg[e], kv, score);
+          }
+        }
+        score = simd_sum(score);
+
+        const float new_max = max(max_score, score);
+        const float factor = (max_score == -INFINITY) ? 0.0f : fast::exp(max_score - new_max);
+        const float exp_score = fast::exp(score - new_max);
+        max_score = new_max;
+        sum_exp = sum_exp * factor + exp_score;
+
+        for (int e = 0; e < E; ++e) {
+          const int d = e * 32 + int(simd_lid);
+          if (BD % 32 == 0 || d < BD) {
+            const int bi = (NB == 1) ? 0 : e;
+            const float vv = float(static_cast<int8_t>(V_codes[kk * BD + d])) * V_scales[kk * NB + bi];
+            o_reg[e] = o_reg[e] * factor + exp_score * vv;
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (q_valid) {
+    const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+    device float* o_row = O + ulong(q_row) * ulong(params->o_strides[2]);
+    for (int e = 0; e < E; ++e) {
+      const int d = e * 32 + int(simd_lid);
+      if (BD % 32 == 0 || d < BD) {
+        o_row[d] = o_reg[e] * inv_sum;
+      }
+    }
+  }
+}
+
+#define instantiate_sdpa_vector_q8(head_dim)                                 \
+  template [[host_name("sdpa_vector_q8_" #head_dim)]]                        \
+  [[kernel]] void sdpa_vector_q8<head_dim>(                                  \
+      const device float* queries [[buffer(0)]],                             \
+      const device uint8_t* keys [[buffer(1)]],                              \
+      const device float* key_scales [[buffer(2)]],                          \
+      const device uint8_t* values [[buffer(3)]],                            \
+      const device float* value_scales [[buffer(4)]],                        \
+      device float* out [[buffer(5)]],                                       \
+      const constant int& gqa_factor [[buffer(6)]],                          \
+      const constant int& N [[buffer(7)]],                                   \
+      const constant size_t& k_stride [[buffer(8)]],                         \
+      const constant size_t& ks_stride [[buffer(9)]],                        \
+      const constant size_t& v_stride [[buffer(10)]],                        \
+      const constant size_t& vs_stride [[buffer(11)]],                       \
+      const constant float& scale [[buffer(12)]],                            \
+      const constant float& softcapping [[buffer(13)]],                      \
+      uint3 tid [[threadgroup_position_in_grid]],                            \
+      uint simd_gid [[simdgroup_index_in_threadgroup]],                      \
+      uint simd_lid [[thread_index_in_simdgroup]]);                          \
+  template [[host_name("sdpa_vector_2pass_1_q8_" #head_dim)]]                \
+  [[kernel]] void sdpa_vector_2pass_1_q8<head_dim>(                          \
+      const device float* queries [[buffer(0)]],                             \
+      const device uint8_t* keys [[buffer(1)]],                              \
+      const device float* key_scales [[buffer(2)]],                          \
+      const device uint8_t* values [[buffer(3)]],                            \
+      const device float* value_scales [[buffer(4)]],                        \
+      device float* out [[buffer(5)]],                                       \
+      device float* sums [[buffer(6)]],                                      \
+      device float* maxs [[buffer(7)]],                                      \
+      const constant int& gqa_factor [[buffer(8)]],                          \
+      const constant int& N [[buffer(9)]],                                   \
+      const constant size_t& k_stride [[buffer(10)]],                        \
+      const constant size_t& ks_stride [[buffer(11)]],                       \
+      const constant size_t& v_stride [[buffer(12)]],                        \
+      const constant size_t& vs_stride [[buffer(13)]],                       \
+      const constant float& scale [[buffer(14)]],                            \
+      const constant float& softcapping [[buffer(15)]],                      \
+      uint3 tid [[threadgroup_position_in_grid]],                            \
+      uint simd_gid [[simdgroup_index_in_threadgroup]],                      \
+      uint simd_lid [[thread_index_in_simdgroup]]);
+
+instantiate_sdpa_vector_q8(32)
+instantiate_sdpa_vector_q8(64)
+instantiate_sdpa_vector_q8(96)
+instantiate_sdpa_vector_q8(128)
+instantiate_sdpa_vector_q8(256)
+
+#define instantiate_sdpa_prefill_q8(head_dim)                                \
+  template [[host_name("sdpa_prefill_q8_" #head_dim)]]                       \
+  [[kernel, max_total_threads_per_threadgroup(256)]]                         \
+  void sdpa_prefill_q8<head_dim>(                                            \
+      const device float* Q [[buffer(0)]],                                   \
+      const device uint8_t* K [[buffer(1)]],                                 \
+      const device float* KS [[buffer(2)]],                                  \
+      const device uint8_t* V [[buffer(3)]],                                 \
+      const device float* VS [[buffer(4)]],                                  \
+      device float* O [[buffer(5)]],                                         \
+      const constant SdpaPrefillQ8Params* params [[buffer(6)]],              \
+      uint3 tid [[threadgroup_position_in_grid]],                            \
+      uint simd_gid [[simdgroup_index_in_threadgroup]],                      \
+      uint simd_lid [[thread_index_in_simdgroup]],                           \
+      uint tiitg [[thread_index_in_threadgroup]]);
+
+instantiate_sdpa_prefill_q8(32)
+instantiate_sdpa_prefill_q8(64)
+instantiate_sdpa_prefill_q8(72)
+instantiate_sdpa_prefill_q8(80)
+instantiate_sdpa_prefill_q8(96)
+instantiate_sdpa_prefill_q8(128)
+instantiate_sdpa_prefill_q8(256)
     // clang-format on

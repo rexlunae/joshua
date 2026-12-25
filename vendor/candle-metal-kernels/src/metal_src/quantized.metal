@@ -7577,6 +7577,9 @@ kernel void kernel_mul_mv_id(
     tgpig.z = 0;
 
     const int32_t i02 = ((device const int32_t *) (ids + iid1*nbi1))[idx];
+    if (i02 < 0 || i02 >= ne02) {
+        return;
+    }
 
     const int64_t i11 = idx % ne11;
     const int64_t i12 = iid1;
