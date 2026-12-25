@@ -250,6 +250,101 @@ pub(super) fn delta_rule(
     Ok(output)
 }
 
+/// In-place CUDA DeltaNet recurrence with on-device FP64-rounded `exp(g)` for
+/// CUDA Graph capture/replay (zero host syncs, fixed `state` device address).
+/// Caller guarantees `state` is uniquely owned (no shared snapshots/checkpoints).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn delta_rule_inplace(
+    c: &SsmConfig,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    state: &mut Tensor,
+    tokens: usize,
+) -> Result<Tensor> {
+    let dev = state.device().as_cuda_device()?;
+    let (nk, nv, dk, dv) = (c.n_k_heads, c.n_v_heads, c.head_k_dim, c.head_v_dim);
+    let rows = q.dim(0)?;
+    if tokens == 0
+        || tokens > rows
+        || nk == 0
+        || nv == 0
+        || !nv.is_multiple_of(nk)
+        || dk == 0
+        || dv == 0
+        || q.dims() != [rows, nk, dk]
+        || k.dims() != q.dims()
+        || v.dims() != [rows, nv * dv]
+        || v.stride()[1] != 1
+        || g.dims() != [rows, nv]
+        || beta.dims() != g.dims()
+        || state.dims() != [nv * dk * dv]
+        || [q, k, g, beta, state].iter().any(|x| !x.is_contiguous())
+        || [q, k, v, g, beta]
+            .iter()
+            .any(|x| !x.device().same_device(state.device()))
+    {
+        candle_core::bail!("invalid CUDA in-place DeltaNet input layout");
+    }
+    let v_stride = v.stride()[0];
+    let tiled = u32::from(c.share == KeyHeadShare::Tiled);
+    let fused_cols = match simd_level() {
+        SimdLevel::Avx512 => dv / 16 * 16,
+        SimdLevel::Avx2 => dv / 8 * 8,
+        SimdLevel::Neon | SimdLevel::NeonDotProd | SimdLevel::NeonI8mm | SimdLevel::Sme => {
+            dv / 4 * 4
+        }
+        SimdLevel::Scalar => 0,
+    };
+    let scale = 1.0 / (dk as f32).sqrt();
+    let grid = u32::try_from((nv * dv).div_ceil(32)).map_err(candle_core::Error::wrap)?;
+    let cfg = LaunchConfig {
+        grid_dim: (grid, 1, 1),
+        block_dim: (32, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let func = dev.get_or_load_func("gated_delta_inplace_f32", &kernels::GATED_DELTA)?;
+    let mut out = unsafe { dev.alloc::<f32>(tokens * nv * dv)? };
+    {
+        let guards = [q, k, v, g, beta].map(Tensor::storage_and_layout);
+        let slices = guards.each_ref().map(|(s, l)| view(s, l));
+        let [q, k, v, g, beta] = slices;
+        let (q, k, v, g, beta) = (q?, k?, v?, g?, beta?);
+        let (mut ss, sl) = state.storage_mut_and_layout();
+        let Storage::Cuda(sc) = &mut *ss else {
+            candle_core::bail!("expected CUDA f32 storage for DeltaNet state");
+        };
+        let mut st = sc.as_cuda_slice_mut::<f32>()?.slice_mut(sl.start_offset()..);
+        let mut args = func.builder();
+        args.arg(&q)
+            .arg(&k)
+            .arg(&v)
+            .arg(&g)
+            .arg(&beta)
+            .arg(&mut st)
+            .arg(&mut out)
+            .arg(&tokens)
+            .arg(&nk)
+            .arg(&nv)
+            .arg(&dk)
+            .arg(&dv)
+            .arg(&v_stride)
+            .arg(&fused_cols)
+            .arg(&tiled)
+            .arg(&scale);
+        // SAFETY: sizes, layouts, unique state ownership, and device checked above.
+        unsafe { args.launch(cfg) }.w()?;
+    }
+    Ok(Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
+        (tokens, nv, dv),
+        BackpropOp::none(),
+        false,
+    ))
+}
+
 // Full slots run SwiGLU (`routed_silu_mul_f32`) and all-hit reduction on-device;
 // gate/up-only slots run SwiGLU on the host alongside the host down projection.
 struct GateUp {

@@ -342,8 +342,11 @@ static __device__ __forceinline__ void gqa_decode_split_impl(
     float scale) {
     const size_t h = blockIdx.x;
     const size_t split = blockIdx.y;
+    const size_t bi = blockIdx.z;
     if (h >= n_head || split >= n_splits) return;
+    const size_t bh = bi * n_head + h;
     const size_t kv_h = h / (n_head / n_kv);
+    const size_t b_kv_h = bi * n_kv + kv_h;
     const int tid = threadIdx.x;
     const int warp = tid / 32;
     const int lane = tid % 32;
@@ -357,7 +360,7 @@ static __device__ __forceinline__ void gqa_decode_split_impl(
     __shared__ float smem_l[4];
     __shared__ __align__(16) float smem_v[4 * 256];
 
-    const float *q_row = q + h * dk;
+    const float *q_row = q + bh * dk;
     for (size_t d = (size_t)tid; d < dk; d += 128) {
         q_sh[d] = q_row[d];
     }
@@ -365,8 +368,8 @@ static __device__ __forceinline__ void gqa_decode_split_impl(
 
     float m = -INFINITY;
     float l = 0.0f;
-    const T *k_base = k_cache + (kv_h * cap) * dk;
-    const T *v_base = v_cache + (kv_h * cap) * dv;
+    const T *k_base = k_cache + (b_kv_h * cap) * dk;
+    const T *v_base = v_cache + (b_kv_h * cap) * dv;
     const bool vec4 = ((dk & 3) == 0)
         && ((dv & 3) == 0)
         && ((((uintptr_t)k_base | (uintptr_t)v_base) & kv_vec4_align_mask<T>()) == 0u);
@@ -494,7 +497,7 @@ static __device__ __forceinline__ void gqa_decode_split_impl(
     }
 
     if (n_splits == 1) {
-        float *out_row = out + h * dv;
+        float *out_row = out + bh * dv;
         for (size_t d = (size_t)tid; d < dv; d += 128) {
             float val = 0.0f;
             #pragma unroll
@@ -506,7 +509,7 @@ static __device__ __forceinline__ void gqa_decode_split_impl(
             out_row[d] = (l_all > 0.0f) ? (val / l_all) : 0.0f;
         }
     } else {
-        const size_t slot = h * n_splits + split;
+        const size_t slot = bh * n_splits + split;
         if (tid == 0) {
             partial_ml[slot * 2 + 0] = m_all;
             partial_ml[slot * 2 + 1] = l_all;
@@ -525,8 +528,8 @@ static __device__ __forceinline__ void gqa_decode_split_impl(
     }
 }
 
-// Single-token (`b == 1, seq_len == 1, mask == None`) FlashDecoding split-K
-// GQA decode attention over `[1, n_kv, cap, dk/dv]` KV caches.
+// Single-token (`seq_len == 1, mask == None`, batch `b = gridDim.z`)
+// FlashDecoding split-K GQA decode attention over `[b, n_kv, cap, dk/dv]` KV caches.
 extern "C" __global__ void gqa_decode_split_f32(
     const float * __restrict__ q,
     const float * __restrict__ k_cache,
@@ -879,9 +882,10 @@ extern "C" __global__ void gqa_decode_reduce_f32(
     size_t dv) {
     const size_t h = blockIdx.x;
     if (h >= n_head) return;
-    const float *ml_base = partial_ml + h * n_splits * 2;
-    const float *pv_base = partial_v + h * n_splits * dv;
-    float *out_row = out + h * dv;
+    const size_t bh = (size_t)blockIdx.z * n_head + h;
+    const float *ml_base = partial_ml + bh * n_splits * 2;
+    const float *pv_base = partial_v + bh * n_splits * dv;
+    float *out_row = out + bh * dv;
 
     float m_all = -INFINITY;
     for (size_t s = 0; s < n_splits; ++s) {

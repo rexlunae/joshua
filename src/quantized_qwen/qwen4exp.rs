@@ -116,6 +116,17 @@ impl HyperMix {
     /// Mix the streams `res` (`[1, t, hc·n]`) into one block input
     /// `[1, t, n]`, plus the pre-scaled scatter logits `[1, t, hc]` (already
     /// divided by `hc`, matching llama.cpp `build_hc_mix`) for [`Self::combine`].
+    #[cfg(feature = "cuda")]
+    pub(super) fn is_cuda_resident(&self) -> bool {
+        let down_ok = match &self.down {
+            HyperDown::Merged { w, .. } => super::weight_is_cuda(w),
+            HyperDown::Split { down, inject } => {
+                super::weight_is_cuda(down) && inject.as_ref().is_none_or(super::weight_is_cuda)
+            }
+        };
+        self.norm.device().is_cuda() && down_ok && super::weight_is_cuda(&self.up)
+    }
+
     pub(super) fn mix(&self, res: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
         let _p = super::prof::Phase::start(super::prof::Slot::Mix);
         let (b, t, wide) = res.dims3()?;
@@ -990,6 +1001,49 @@ impl Qsa {
 #[cfg(test)]
 pub(super) fn tiny_qsa_for_test(dev: &Device) -> Result<Qsa> {
     tiny_qsa_with_rope(dev, 64)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+pub(super) fn tiny_hyper_mix_for_test(
+    dev: &Device,
+    hc: usize,
+    n: usize,
+    low_rank: usize,
+    mut seed: u64,
+    with_inject: bool,
+) -> Result<HyperMix> {
+    use candle_core::quantized::QMatMul;
+    let lcg = |seed: &mut u64| {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((*seed >> 33) as f32 - 8_388_608.0) / 8_388_608.0 * 0.15
+    };
+    let wide = hc * n;
+    let mat = |rows: usize, cols: usize, seed: &mut u64| -> Result<Tensor> {
+        let v: Vec<f32> = (0..rows * cols).map(|_| lcg(seed)).collect();
+        Tensor::from_vec(v, (rows, cols), &Device::Cpu)?.to_device(dev)
+    };
+    let norm_v: Vec<f32> = (0..wide).map(|_| 1.0 + lcg(&mut seed) * 0.2).collect();
+    let norm = Tensor::from_vec(norm_v, (hc, n), &Device::Cpu)?.to_device(dev)?;
+    let down = if with_inject {
+        HyperDown::Merged {
+            w: Weight::Candle(QMatMul::Tensor(mat(low_rank + hc, wide, &mut seed)?)),
+            low_rank,
+        }
+    } else {
+        HyperDown::Split {
+            down: Weight::Candle(QMatMul::Tensor(mat(low_rank, wide, &mut seed)?)),
+            inject: None,
+        }
+    };
+    Ok(HyperMix {
+        norm,
+        down,
+        up: Weight::Candle(QMatMul::Tensor(mat(wide, low_rank, &mut seed)?)),
+        hc,
+        eps: 1e-5,
+    })
 }
 
 #[cfg(test)]

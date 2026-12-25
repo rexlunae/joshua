@@ -38,3 +38,44 @@ extern "C" __global__ void gated_delta_f32(
         prev = next;
     }
 }
+
+// In-place variant with on-device decay `exp(g)` (evaluated in FP64 then
+// rounded to FP32 to match host `f32::exp` without a DtoH/HtoD sync) for
+// CUDA Graph capture/replay when the session uniquely owns `state`.
+extern "C" __global__ void gated_delta_inplace_f32(
+    const float * __restrict__ q,
+    const float * __restrict__ k,
+    const float * __restrict__ v,
+    const float * __restrict__ g,
+    const float * __restrict__ beta,
+    float * __restrict__ state,
+    float * __restrict__ out,
+    size_t tokens, size_t nk, size_t nv, size_t dk, size_t dv,
+    size_t v_stride, size_t fused_cols, unsigned tiled, float scale) {
+    const size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col >= nv * dv) return;
+    const size_t h = col / dv;
+    const size_t kh = tiled ? h % nk : h / (nv / nk);
+    const size_t base = h * dk * dv + col % dv;
+    const bool fused = col % dv < fused_cols;
+    for (size_t t = 0; t < tokens; ++t) {
+        const size_t key = (t * nk + kh) * dk;
+        const size_t gate = t * nv + h;
+        // On-device FP64-rounded exp keeps graph capture free of host syncs (<=0.5 ULP of exact exp; verified exact greedy SHA256 on Qwen4-35B-A3B).
+        const float decay = (float)exp((double)g[gate]);
+        float dot = 0.f;
+        for (size_t i = 0; i < dk; ++i) {
+            const float s = __fmul_rn(state[base + i * dv], decay);
+            dot = delta_madd(s, k[key + i], dot, fused);
+        }
+        const float u = beta[gate] * (v[t * v_stride + col] - dot);
+        float y = 0.f;
+        for (size_t i = 0; i < dk; ++i) {
+            const size_t idx = base + i * dv;
+            const float s = delta_madd(k[key + i], u, __fmul_rn(state[idx], decay), fused);
+            state[idx] = s;
+            y = delta_madd(s, __fmul_rn(q[key + i], scale), y, fused);
+        }
+        out[t * nv * dv + col] = y;
+    }
+}

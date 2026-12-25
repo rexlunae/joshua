@@ -84,6 +84,14 @@ mod hc_cuda;
 fn hc_cuda_ready(t: &Tensor) -> bool {
     t.device().is_cuda() && t.dtype() == DType::F32 && t.is_contiguous()
 }
+#[cfg(feature = "cuda")]
+fn weight_is_cuda(w: &Weight) -> bool {
+    match w {
+        Weight::Candle(QMatMul::QTensor(q)) => q.device().is_cuda(),
+        Weight::Candle(QMatMul::Tensor(t) | QMatMul::TensorF16(t)) => t.device().is_cuda(),
+        _ => false,
+    }
+}
 mod qwen4exp;
 use qwen4exp::{HyperMix, Ple, PleConfig, Qsa, QsaCache, QsaConfig};
 use crate::gguf_meta::Meta;
@@ -1046,6 +1054,27 @@ struct DeltaState {
     /// Per value head `h`, the `head_k_dim × head_v_dim` state `S[h][i][j]`
     /// (row-major f32).
     ssm: DeltaMatrix,
+    /// Copy-on-write ownership token: `Arc::strong_count(&owner) == 1` guarantees
+    /// no checkpoint, snapshot, or forked session shares `conv` or `ssm`, making
+    /// in-place CUDA Graph updates safe.
+    #[cfg(feature = "cuda")]
+    owner: Arc<()>,
+}
+
+impl DeltaState {
+    /// Detach `conv` and `ssm` into fresh CUDA buffers if any checkpoint,
+    /// snapshot, or forked session still shares them.
+    #[cfg(feature = "cuda")]
+    fn ensure_unique_cuda(&mut self) -> Result<()> {
+        if Arc::strong_count(&self.owner) > 1 {
+            self.conv = self.conv.copy()?;
+            if let DeltaMatrix::Cuda(s) = &mut self.ssm {
+                *s = s.copy()?;
+            }
+            self.owner = Arc::new(());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -1365,6 +1394,8 @@ impl GatedDeltaNet {
         Ok(DeltaState {
             conv: Tensor::zeros((c.conv_dim(), c.d_conv - 1), DType::F32, dev)?,
             ssm: DeltaMatrix::zeros(c.n_v_heads * c.head_k_dim * c.head_v_dim, dev)?,
+            #[cfg(feature = "cuda")]
+            owner: Arc::new(()),
         })
     }
 
@@ -1428,6 +1459,12 @@ impl GatedDeltaNet {
             let _p = prof::Phase::start(prof::Slot::Rule);
             inputs.run(c, &mut state.ssm, t)?
         };
+        // Both `conv` and `ssm` were replaced with fresh allocations above, so
+        // this session now uniquely owns them again.
+        #[cfg(feature = "cuda")]
+        {
+            state.owner = Arc::new(());
+        }
         if let (Some(pre), Some(cap)) = (pre, cap.as_mut()) {
             // Leave the preceding PLE block's capture intact.
             cap.pre = Some(pre);
@@ -2964,6 +3001,9 @@ pub struct Weights {
     /// CUDA Graph capture/replay for dense single-token decode.
     #[cfg(feature = "cuda")]
     cuda_graph: Option<cuda_graph::CudaDecodeGraph>,
+    /// Segment-level CUDA Graph capture/replay for hybrid/MoE/HC single-token decode.
+    #[cfg(feature = "cuda")]
+    hybrid_cuda_graph: Option<cuda_graph::HybridCudaGraph>,
 }
 
 /// Final norm of the MTP block before the shared `output` head.
@@ -3184,6 +3224,12 @@ impl crate::native_session::LayerStack for Weights {
         xs: &Tensor,
         input: &crate::native_session::LayerInput<'_>,
     ) -> Result<(Tensor, Vec<u32>)> {
+        #[cfg(feature = "cuda")]
+        if let Some(hg) = &self.hybrid_cuda_graph {
+            if let Some(res) = hg.decode_layer(self, l, &mut states[l], xs, input)? {
+                return Ok(res);
+            }
+        }
         let lora = input.lora.and_then(|set| set.layer(l));
         self.layers[l].forward(&mut states[l], xs, input, lora)
     }
@@ -3448,6 +3494,12 @@ impl crate::native_session::LayerStack for Weights {
             Some(d) => Some(DeltaState {
                 conv: tensor_on(&d.conv, device)?,
                 ssm: d.ssm.fork(device)?,
+                #[cfg(feature = "cuda")]
+                owner: if d.conv.device().same_device(device) {
+                    Arc::clone(&d.owner)
+                } else {
+                    Arc::new(())
+                },
             }),
             None => None,
         };
@@ -3757,6 +3809,9 @@ impl Weights {
         #[cfg(feature = "cuda")]
         {
             self.cuda_graph = cuda_graph::CudaDecodeGraph::try_new(&self);
+            if self.cuda_graph.is_none() {
+                self.hybrid_cuda_graph = cuda_graph::HybridCudaGraph::try_new(&self);
+            }
         }
         if !crate::megakernel::requested() {
             return self;
@@ -4168,6 +4223,8 @@ impl ModelWeights {
                 mega: None,
                 #[cfg(feature = "cuda")]
                 cuda_graph: None,
+                #[cfg(feature = "cuda")]
+                hybrid_cuda_graph: None,
             }
             .with_megakernel(),
         ))
@@ -6333,6 +6390,7 @@ mod tests {
             engram_residency: crate::placement::EngramResidency::ResolveFromMmap,
             mega: None,
             cuda_graph: None,
+            hybrid_cuda_graph: None,
         };
         weights.cuda_graph = cuda_graph::CudaDecodeGraph::try_new(&weights);
         assert!(weights.cuda_graph.is_some(), "expected CUDA graph to attach");
@@ -6441,6 +6499,7 @@ mod tests {
             engram_residency: crate::placement::EngramResidency::ResolveFromMmap,
             mega: None,
             cuda_graph: None,
+            hybrid_cuda_graph: None,
         };
         for l in &mut weights.layers {
             if let Mixer::Attention(a) = &mut l.mixer {
@@ -6578,6 +6637,7 @@ mod tests {
             engram_residency: crate::placement::EngramResidency::ResolveFromMmap,
             mega: None,
             cuda_graph: None,
+            hybrid_cuda_graph: None,
         };
         for l in &mut weights.layers {
             if let Mixer::Attention(a) = &mut l.mixer {
@@ -6713,6 +6773,7 @@ mod tests {
             engram_residency: crate::placement::EngramResidency::ResolveFromMmap,
             mega: None,
             cuda_graph: None,
+            hybrid_cuda_graph: None,
         };
         weights.cuda_graph = cuda_graph::CudaDecodeGraph::try_new(&weights);
         assert!(weights.cuda_graph.is_some(), "expected CUDA graph to attach");
@@ -6997,6 +7058,7 @@ mod tests {
             engram_residency: crate::placement::EngramResidency::ResolveFromMmap,
             mega: None,
             cuda_graph: None,
+            hybrid_cuda_graph: None,
         };
         weights.cuda_graph = cuda_graph::CudaDecodeGraph::try_new(&weights);
         assert!(weights.cuda_graph.is_some());
@@ -7060,6 +7122,385 @@ mod tests {
                 assert!(v.iter().any(|x| !x.is_finite()), "expected non-finite logits");
             }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn hybrid_cuda_graph_qwen4_deltanet_qsa_hc_moe_matches_eager() -> Result<()> {
+        let Ok(dev) = Device::new_cuda_with_stream(0) else {
+            return Ok(());
+        };
+        unsafe { dev.as_cuda_device()?.disable_event_tracking() };
+        let (h, inter, vocab, hc, n_expert, top_k) = (8usize, 16usize, 12usize, 4usize, 4usize, 2usize);
+        let mk_t = |rows: usize, cols: usize, seed: f32| -> Result<Tensor> {
+            let v: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as f32) * 0.173 + seed).sin() * 0.15)
+                .collect();
+            Tensor::from_vec(v, (rows, cols), &Device::Cpu)?.to_device(&dev)
+        };
+        let mk_w = |rows: usize, cols: usize, seed: f32| -> Result<Weight> {
+            Ok(Weight::Candle(QMatMul::Tensor(mk_t(rows, cols, seed)?)))
+        };
+        let mk_mlp = |seed: f32| -> Result<Mlp> {
+            Ok(Mlp {
+                gate: Some(mk_w(inter, h, 1.0 + seed)?),
+                up: mk_w(inter, h, 2.0 + seed)?,
+                down: mk_w(h, inter, 3.0 + seed)?,
+                prefetch: None,
+            })
+        };
+        let mk_moe = |layer_idx: u32, seed: f32| -> Result<Moe> {
+            let experts: Vec<Mlp> = (0..n_expert)
+                .map(|e| mk_mlp(seed + e as f32 * 0.7))
+                .collect::<Result<_>>()?;
+            let shared = Some(SharedExpert {
+                mlp: mk_mlp(seed + 10.0)?,
+                gate: Some(mk_t(h, 1, seed + 11.0)?),
+            });
+            Ok(Moe {
+                gate_t: mk_t(h, n_expert, seed + 12.0)?,
+                gate_bias: None,
+                gating: Gating::Softmax,
+                experts,
+                parallel_decode: false,
+                gate_up_cache: None,
+                shared,
+                n_expert_used: top_k,
+                weights_norm: true,
+                weights_scale: 1.0,
+                layer: layer_idx,
+                arch: "qwen4exp",
+                expert_device: dev.clone(),
+                device_cache: None,
+                overflow_cache: None,
+                cache_aware: Default::default(),
+            })
+        };
+
+        // Layer 0: Gated DeltaNet + Hyper-Connections (hc=4) + MoE with gated shared expert.
+        let ssm = SsmConfig {
+            d_conv: 4,
+            head_k_dim: 4,
+            head_v_dim: 4,
+            n_k_heads: 2,
+            n_v_heads: 4,
+            share: KeyHeadShare::Grouped,
+        };
+        let conv_dim = ssm.conv_dim();
+        let val_dim = ssm.value_dim();
+        let delta = GatedDeltaNet {
+            input: DeltaInput::Fused(mk_w(conv_dim + val_dim, h, 20.0)?),
+            ba: BetaAlpha::Cat(mk_w(2 * ssm.n_v_heads, h, 21.0)?),
+            conv_w: mk_t(conv_dim, ssm.d_conv, 22.0)?,
+            dt_bias: Tensor::from_vec(vec![0.1f32, -0.2, 0.05, 0.3], ssm.n_v_heads, &Device::Cpu)?
+                .to_device(&dev)?,
+            a: Tensor::from_vec(vec![-0.5f32, -0.8, -0.3, -0.6], ssm.n_v_heads, &Device::Cpu)?
+                .to_device(&dev)?,
+            norm: rms_from_f32(&[1.0; 4], ssm.head_v_dim, &dev)?,
+            out: mk_w(h, val_dim, 23.0)?,
+            ssm,
+            sigmoid_gate: true,
+            eps: 1e-5,
+        };
+        let layer0 = Layer {
+            residual: Residual::Hyper {
+                attn: qwen4exp::tiny_hyper_mix_for_test(&dev, hc, h, 6, 101, true)?,
+                ffn: qwen4exp::tiny_hyper_mix_for_test(&dev, hc, h, 6, 102, true)?,
+                ple: None,
+            },
+            mixer: Mixer::DeltaNet(delta),
+            ffn: FeedForward::Moe(mk_moe(0, 30.0)?),
+        };
+
+        // Layer 1: QSA Attention (ratio=4, top_k=2 => width=5; transitions dense->sparse at offset>=5)
+        // + Hyper-Connections (hc=4) + MoE with gated shared expert.
+        let mut attn = tiny_attention(&dev, true, true)?;
+        attn.qsa = Some(qwen4exp::tiny_qsa_for_test(&dev)?);
+        let layer1 = Layer {
+            residual: Residual::Hyper {
+                attn: qwen4exp::tiny_hyper_mix_for_test(&dev, hc, h, 6, 201, true)?,
+                ffn: qwen4exp::tiny_hyper_mix_for_test(&dev, hc, h, 6, 202, true)?,
+                ple: None,
+            },
+            mixer: Mixer::Attention(attn),
+            ffn: FeedForward::Moe(mk_moe(1, 50.0)?),
+        };
+
+        let tok_w = mk_t(vocab, h, 60.0)?;
+        let out_lin = Linear {
+            w: mk_w(vocab, h, 61.0)?,
+            b: None,
+        };
+        let mut weights_graph = Weights {
+            arch: "qwen4exp",
+            tok_embeddings: TokenEmbedding::Dense(tok_w.clone()),
+            layers: vec![layer0, layer1],
+            norm: HeadNorm::Hyper(qwen4exp::tiny_hyper_mix_for_test(&dev, hc, h, 6, 301, false)?),
+            output: out_lin,
+            streams: hc,
+            device: dev.clone(),
+            residency: Arc::new(crate::residency::CpuResidency::new(Vec::new())),
+            n_expert,
+            mtp: None,
+            engram_residency: crate::placement::EngramResidency::ResolveFromMmap,
+            mega: None,
+            cuda_graph: None,
+            hybrid_cuda_graph: None,
+        };
+        assert!(
+            cuda_graph::CudaDecodeGraph::try_new(&weights_graph).is_none(),
+            "dense graph must not attach to hybrid MoE model"
+        );
+        weights_graph.hybrid_cuda_graph = cuda_graph::HybridCudaGraph::try_new(&weights_graph);
+        assert!(
+            weights_graph.hybrid_cuda_graph.is_some(),
+            "expected hybrid CUDA graph to attach"
+        );
+
+        use crate::native_session::{LayerInput, LayerStack};
+        let wide = hc * h;
+        let prefill_x: Vec<f32> = (0..2 * wide)
+            .map(|i| ((i as f32) * 0.23).cos() * 0.3)
+            .collect();
+        let xs_pre = Tensor::from_vec(prefill_x, (1, 2, wide), &Device::Cpu)?.to_device(&dev)?;
+        let mask = crate::moe::causal_mask(2, 0, &dev)?;
+        let mut st_graph: Vec<LayerState> = (0..2).map(|_| LayerState::default()).collect();
+        let mut st_eager: Vec<LayerState> = (0..2).map(|_| LayerState::default()).collect();
+        let input_pre = LayerInput {
+            mask: Some(&mask),
+            offset: 0,
+            tokens: &[],
+            verify: false,
+            lora: None,
+        };
+        let mut xg_pre = xs_pre.clone();
+        let mut xe_pre = xs_pre.clone();
+        for l in 0..2 {
+            xg_pre = weights_graph.layer(l, &mut st_graph, &xg_pre, &input_pre)?.0;
+            xe_pre = weights_graph.layers[l].forward(&mut st_eager[l], &xe_pre, &input_pre, None)?.0;
+        }
+
+        // Run 24 single-token decode steps (offsets 2..26), exercising:
+        // - QsaDenseAttn (offsets 2..4, len <= 5) -> PostMixer (offsets 5..25, len > 5)
+        // - DeltaNet in-place conv + delta_rule recurrence across 24 steps
+        // - SeqKvCache::grow() reallocation on the QSA attention layer
+        // - Prefix checkpoint CoW safety at step 8
+        let mut saved_cp: Option<RunningState> = None;
+        let mut saved_conv_vals: Option<Vec<f32>> = None;
+        let mut saved_ssm_vals: Option<Vec<f32>> = None;
+        for step in 0..24usize {
+            let offset = 2 + step;
+            let row: Vec<f32> = (0..wide)
+                .map(|i| ((step * wide + i) as f32 * 0.31).sin() * 0.4)
+                .collect();
+            let xs = Tensor::from_vec(row, (1, 1, wide), &Device::Cpu)?.to_device(&dev)?;
+            let li = LayerInput {
+                mask: None,
+                offset,
+                tokens: &[],
+                verify: false,
+                lora: None,
+            };
+
+            if step == 8 {
+                let cp = Weights::checkpoint_state(&st_graph[0]).expect("delta checkpoint");
+                saved_conv_vals = Some(cp.delta.as_ref().unwrap().conv.flatten_all()?.to_vec1()?);
+                let DeltaMatrix::Cuda(ref s) = cp.delta.as_ref().unwrap().ssm else {
+                    panic!("expected CUDA delta state");
+                };
+                saved_ssm_vals = Some(s.flatten_all()?.to_vec1()?);
+                saved_cp = Some(cp);
+            }
+
+            let mut xg = xs.clone();
+            let mut xe = xs.clone();
+            for l in 0..2 {
+                let (og, rg) = weights_graph.layer(l, &mut st_graph, &xg, &li)?;
+                let (oe, re) = weights_graph.layers[l].forward(&mut st_eager[l], &xe, &li, None)?;
+                assert_eq!(rg, re, "step {step} layer {l}: routed expert IDs diverged");
+                xg = og;
+                xe = oe;
+            }
+            let got = weights_graph.head(&xg)?.squeeze(1)?;
+            let want = weights_graph.head(&xe)?.squeeze(1)?;
+            let diff: f32 = (got - want)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
+            assert!(diff < 1e-4, "step {step} (offset={offset}): logits max_abs_diff={diff}");
+        }
+
+        // Verify DeltaNet and KV states match tightly after 24 tokens.
+        let dg = st_graph[0].delta.as_ref().unwrap();
+        let de = st_eager[0].delta.as_ref().unwrap();
+        let conv_diff: f32 = (&dg.conv - &de.conv)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
+        assert!(conv_diff < 1e-4, "DeltaNet conv state diff={conv_diff}");
+        let (DeltaMatrix::Cuda(sg), DeltaMatrix::Cuda(se)) = (&dg.ssm, &de.ssm) else {
+            panic!("expected CUDA delta ssm");
+        };
+        let ssm_diff: f32 = (sg - se)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
+        assert!(ssm_diff < 1e-4, "DeltaNet ssm state diff={ssm_diff}");
+        assert_eq!(
+            st_graph[1].kv.as_ref().unwrap().len(),
+            st_eager[1].kv.as_ref().unwrap().len()
+        );
+
+        // Verify the mid-decode prefix checkpoint was NOT mutated by subsequent
+        // in-place CUDA Graph replays (CoW guard detached before replay).
+        let cp = saved_cp.unwrap();
+        let cp_conv: Vec<f32> = cp.delta.as_ref().unwrap().conv.flatten_all()?.to_vec1()?;
+        assert_eq!(cp_conv, saved_conv_vals.unwrap(), "checkpoint conv state was mutated!");
+        let DeltaMatrix::Cuda(ref cp_s) = cp.delta.as_ref().unwrap().ssm else {
+            panic!("expected CUDA checkpoint ssm");
+        };
+        let cp_ssm: Vec<f32> = cp_s.flatten_all()?.to_vec1()?;
+        assert_eq!(cp_ssm, saved_ssm_vals.unwrap(), "checkpoint ssm state was mutated!");
+
+        let replays = weights_graph.hybrid_cuda_graph.as_ref().unwrap().replays();
+        assert!(replays > 30, "expected >30 hybrid graph replays, got {replays}");
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn hybrid_cuda_graph_prenorm_f16_kv_and_deltanet_matches_eager() -> Result<()> {
+        let Ok(dev) = Device::new_cuda_with_stream(0) else {
+            return Ok(());
+        };
+        unsafe { dev.as_cuda_device()?.disable_event_tracking() };
+        let (h, inter, vocab, n_expert, top_k) = (8usize, 16usize, 12usize, 4usize, 2usize);
+        let mk_t = |rows: usize, cols: usize, seed: f32| -> Result<Tensor> {
+            let v: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as f32) * 0.137 + seed).sin() * 0.15)
+                .collect();
+            Tensor::from_vec(v, (rows, cols), &Device::Cpu)?.to_device(&dev)
+        };
+        let mk_w = |rows: usize, cols: usize, seed: f32| -> Result<Weight> {
+            Ok(Weight::Candle(QMatMul::Tensor(mk_t(rows, cols, seed)?)))
+        };
+        let mk_mlp = |seed: f32| -> Result<Mlp> {
+            Ok(Mlp {
+                gate: Some(mk_w(inter, h, 1.0 + seed)?),
+                up: mk_w(inter, h, 2.0 + seed)?,
+                down: mk_w(h, inter, 3.0 + seed)?,
+                prefetch: None,
+            })
+        };
+        let ssm = SsmConfig {
+            d_conv: 4,
+            head_k_dim: 4,
+            head_v_dim: 4,
+            n_k_heads: 2,
+            n_v_heads: 4,
+            share: KeyHeadShare::Grouped,
+        };
+        let delta = GatedDeltaNet {
+            input: DeltaInput::Split {
+                qkv: mk_w(ssm.conv_dim(), h, 10.0)?,
+                z: mk_w(ssm.value_dim(), h, 11.0)?,
+            },
+            ba: BetaAlpha::Split {
+                beta: mk_w(ssm.n_v_heads, h, 12.0)?,
+                alpha: mk_w(ssm.n_v_heads, h, 13.0)?,
+            },
+            conv_w: mk_t(ssm.conv_dim(), ssm.d_conv, 14.0)?,
+            dt_bias: Tensor::from_vec(vec![0.1f32, -0.2, 0.05, 0.3], ssm.n_v_heads, &Device::Cpu)?
+                .to_device(&dev)?,
+            a: Tensor::from_vec(vec![-0.4f32, -0.7, -0.2, -0.5], ssm.n_v_heads, &Device::Cpu)?
+                .to_device(&dev)?,
+            norm: rms_from_f32(&[1.0; 4], ssm.head_v_dim, &dev)?,
+            out: mk_w(h, ssm.value_dim(), 15.0)?,
+            ssm,
+            sigmoid_gate: false,
+            eps: 1e-5,
+        };
+        let layer0 = Layer {
+            residual: Residual::PreNorm {
+                attn_norm: rms_from_f32(&[1.0; 8], h, &dev)?,
+                ffn_norm: rms_from_f32(&[1.0; 8], h, &dev)?,
+            },
+            mixer: Mixer::DeltaNet(delta),
+            ffn: FeedForward::Dense(mk_mlp(20.0)?),
+        };
+        let mut attn = tiny_attention(&dev, true, true)?;
+        attn.kv_type = crate::kv_compress::KvCacheType::F16;
+        let layer1 = Layer {
+            residual: Residual::PreNorm {
+                attn_norm: rms_from_f32(&[1.0; 8], h, &dev)?,
+                ffn_norm: rms_from_f32(&[1.0; 8], h, &dev)?,
+            },
+            mixer: Mixer::Attention(attn),
+            ffn: FeedForward::Moe(Moe {
+                gate_t: mk_t(h, n_expert, 30.0)?,
+                gate_bias: Some(mk_t(1, n_expert, 31.0)?.squeeze(0)?),
+                gating: Gating::Sigmoid,
+                experts: (0..n_expert).map(|e| mk_mlp(32.0 + e as f32)).collect::<Result<_>>()?,
+                parallel_decode: false,
+                gate_up_cache: None,
+                shared: None,
+                n_expert_used: top_k,
+                weights_norm: true,
+                weights_scale: 1.5,
+                layer: 1,
+                arch: "qwen35moe",
+                expert_device: dev.clone(),
+                device_cache: None,
+                overflow_cache: None,
+                cache_aware: Default::default(),
+            }),
+        };
+        let mut weights = Weights {
+            arch: "qwen35moe",
+            tok_embeddings: TokenEmbedding::Dense(mk_t(vocab, h, 40.0)?),
+            layers: vec![layer0, layer1],
+            norm: HeadNorm::Rms(rms_from_f32(&[1.0; 8], h, &dev)?),
+            output: Linear { w: mk_w(vocab, h, 41.0)?, b: None },
+            streams: 1,
+            device: dev.clone(),
+            residency: Arc::new(crate::residency::CpuResidency::new(Vec::new())),
+            n_expert,
+            mtp: None,
+            engram_residency: crate::placement::EngramResidency::ResolveFromMmap,
+            mega: None,
+            cuda_graph: None,
+            hybrid_cuda_graph: None,
+        };
+        weights.hybrid_cuda_graph = cuda_graph::HybridCudaGraph::try_new(&weights);
+        assert!(weights.hybrid_cuda_graph.is_some());
+
+        use crate::native_session::{LayerInput, LayerStack};
+        let prefill_x: Vec<f32> = (0..4 * h).map(|i| ((i as f32) * 0.19).cos() * 0.3).collect();
+        let xs_pre = Tensor::from_vec(prefill_x, (1, 4, h), &Device::Cpu)?.to_device(&dev)?;
+        let mask = crate::moe::causal_mask(4, 0, &dev)?;
+        let mut st_g: Vec<LayerState> = (0..2).map(|_| LayerState::default()).collect();
+        let mut st_e: Vec<LayerState> = (0..2).map(|_| LayerState::default()).collect();
+        let li_pre = LayerInput { mask: Some(&mask), offset: 0, tokens: &[], verify: false, lora: None };
+        let (mut xg_p, mut xe_p) = (xs_pre.clone(), xs_pre.clone());
+        for l in 0..2 {
+            xg_p = weights.layer(l, &mut st_g, &xg_p, &li_pre)?.0;
+            xe_p = weights.layers[l].forward(&mut st_e[l], &xe_p, &li_pre, None)?.0;
+        }
+        assert_eq!(st_g[1].kv.as_ref().unwrap().cache_type(), crate::kv_compress::KvCacheType::F16);
+
+        for step in 0..20usize {
+            let offset = 4 + step;
+            let row: Vec<f32> = (0..h).map(|i| ((step * h + i) as f32 * 0.27).sin() * 0.4).collect();
+            let xs = Tensor::from_vec(row, (1, 1, h), &Device::Cpu)?.to_device(&dev)?;
+            let li = LayerInput { mask: None, offset, tokens: &[], verify: false, lora: None };
+            let (mut xg, mut xe) = (xs.clone(), xs.clone());
+            for l in 0..2 {
+                let (og, rg) = weights.layer(l, &mut st_g, &xg, &li)?;
+                let (oe, re) = weights.layers[l].forward(&mut st_e[l], &xe, &li, None)?;
+                assert_eq!(rg, re, "step {step} layer {l} routes");
+                xg = og;
+                xe = oe;
+            }
+            let diff: f32 = (weights.head(&xg.squeeze(1)?)? - weights.head(&xe.squeeze(1)?)?)?
+                .abs()?
+                .flatten_all()?
+                .max(0)?
+                .to_scalar()?;
+            assert!(diff < 1e-4, "step {step}: max_abs_diff={diff}");
+        }
+        assert!(weights.hybrid_cuda_graph.as_ref().unwrap().replays() > 25);
         Ok(())
     }
 }
