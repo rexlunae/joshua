@@ -22,21 +22,7 @@ use crate::mmap_tensor::MmapPrefetch;
 pub mod cache_aware;
 pub mod predict;
 #[cfg(feature = "cuda")]
-mod mlp_cuda;
-#[cfg(feature = "cuda")]
 mod route_cuda;
-
-/// Fused CUDA `silu(gate) * up` (see [`mlp_cuda::silu_mul`]).
-#[cfg(feature = "cuda")]
-pub(crate) fn mlp_cuda_silu_mul(gate: &Tensor, up: &Tensor) -> Result<Option<Tensor>> {
-    mlp_cuda::silu_mul(gate, up)
-}
-
-/// Fused CUDA `out * sigmoid(gate)` (see [`mlp_cuda::mul_sigmoid`]).
-#[cfg(feature = "cuda")]
-pub(crate) fn mlp_cuda_mul_sigmoid(out: &Tensor, gate: &Tensor) -> Result<Option<Tensor>> {
-    mlp_cuda::mul_sigmoid(out, gate)
-}
 
 // ─── Tensor naming ───────────────────────────────────────────────────────────
 
@@ -2440,16 +2426,16 @@ mod tests {
             let w1 = Tensor::randn(0f32, 1f32, (t, n), &dev)?;
             let w3 = Tensor::randn(0f32, 1f32, (t, n), &dev)?;
             let want = (candle_nn::ops::silu(&w1)? * &w3)?;
-            let got = super::mlp_cuda_silu_mul(&w1, &w3)?.expect("fused silu_mul");
+            let got = crate::cuda_fusions::swiglu(&w1, &w3)?.expect("fused swiglu");
             assert_eq!(
                 got.flatten_all()?.to_vec1::<f32>()?,
                 want.flatten_all()?.to_vec1::<f32>()?,
-                "silu_mul t={t} n={n}"
+                "swiglu t={t} n={n}"
             );
             let out = Tensor::randn(0f32, 1f32, (t, n), &dev)?;
             let logit = Tensor::randn(0f32, 1f32, (t, 1), &dev)?;
             let want = out.broadcast_mul(&candle_nn::ops::sigmoid(&logit)?)?;
-            let got = super::mlp_cuda_mul_sigmoid(&out, &logit)?.expect("fused mul_sigmoid");
+            let got = crate::cuda_fusions::mul_sigmoid(&out, &logit)?.expect("fused mul_sigmoid");
             assert_eq!(
                 got.flatten_all()?.to_vec1::<f32>()?,
                 want.flatten_all()?.to_vec1::<f32>()?,

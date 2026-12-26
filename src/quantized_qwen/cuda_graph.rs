@@ -561,7 +561,7 @@ impl CudaDecodeGraph {
                 &mut st.split_ml,
                 &mut st.split_v,
             )?;
-            let (xs_mid, ffn_in) = match cuda::residual_add_rms_norm(&xs, &h, ffn_norm)? {
+            let (xs_mid, ffn_in) = match crate::cuda_fusions::residual_add_rms_norm(&xs, &h, ffn_norm)? {
                 Some(pair) => pair,
                 None => {
                     let s = (xs + h)?;
@@ -582,7 +582,7 @@ impl CudaDecodeGraph {
                 }
             };
             let (xs_next, normed_next) =
-                match cuda::residual_add_rms_norm(&xs_mid, &ffn_out, next_norm_mod)? {
+                match crate::cuda_fusions::residual_add_rms_norm(&xs_mid, &ffn_out, next_norm_mod)? {
                     Some(pair) => pair,
                     None => {
                         let s = (xs_mid + ffn_out)?;
@@ -2339,7 +2339,8 @@ fn run_layer_segment(
             (res_mid, h_ffn, Some(inj.expect("layer mixers inject")))
         }
         Residual::PreNorm { ffn_norm, .. } => {
-            let (res_mid, h_ffn) = match cuda::residual_add_rms_norm(&st.res_in, &h_out, ffn_norm)? {
+            let (res_mid, h_ffn) =
+                match crate::cuda_fusions::residual_add_rms_norm(&st.res_in, &h_out, ffn_norm)? {
                 Some(pair) => pair,
                 None => {
                     let s = (&st.res_in + &h_out)?;

@@ -83,6 +83,7 @@ struct Backend {
 }
 
 fn backends() -> Vec<Backend> {
+    #[allow(unused_mut)]
     let mut v = vec![Backend { name: "cpu", device: Device::Cpu }];
     #[cfg(feature = "opencl")]
     if let Ok(d) = Device::opencl_if_available(0) {
@@ -217,7 +218,7 @@ fn backend_matrix_parity() {
             // argmax identity is too strong for MoE arches — near-tied router
             // scores flip expert selection on tiny numeric differences — but
             // KV/position drift shows up as large per-step divergence.)
-            let mut dev_last = got_long.clone();
+            let mut dev_last;
             for step in 0..6 {
                 let cpu_tok = ref_greedy[step];
                 dev_last = logits(&mut m, &[cpu_tok], ref_ids.len() + step, &backend.device);

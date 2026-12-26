@@ -174,13 +174,13 @@ impl HyperMix {
     pub(super) fn combine(&self, res: &Tensor, out: &Tensor, inject: &Tensor) -> Result<Tensor> {
         let _p = super::prof::Phase::start(super::prof::Slot::Mix);
         let (b, t, wide) = res.dims3()?;
-        let n = wide / self.hc;
         #[cfg(feature = "cuda")]
         if super::hc_cuda_ready(res)
             && super::hc_cuda_ready(out)
             && super::hc_cuda_ready(inject)
             && inject.dims() == [b, t, self.hc]
         {
+            let n = wide / self.hc;
             let res2 = res.reshape((b * t, self.hc, n))?;
             let out2 = out.reshape((b * t, n))?;
             let inj2 = inject.reshape((b * t, self.hc))?;

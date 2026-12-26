@@ -75,11 +75,10 @@ fn greedy(model: &mut QuantizedModel, tok: &tokenizers::Tokenizer, ids: &[u32], 
     tok.decode(&generated, true).unwrap_or_default()
 }
 
-/// One graded QA probe: raw prompt (no chat template), accepted answer
-/// substrings (case-insensitive), approximate prompt-token count.
+/// One graded QA probe: raw prompt (no chat template) and accepted answer
+/// substrings (case-insensitive).
 struct Probe {
     label: &'static str,
-    approx_tokens: usize,
     prompt: &'static str,
     expect: &'static [&'static str],
 }
@@ -88,25 +87,21 @@ fn probes() -> Vec<Probe> {
     vec![
         Probe {
             label: "continent",
-            approx_tokens: 31,
             prompt: "The Amazon rainforest covers most of the Amazon basin of South America. Question: which continent is the basin in? Answer concisely.".into(),
             expect: &["south america"],
         },
         Probe {
             label: "nations (medium)",
-            approx_tokens: 45,
             prompt: "The Amazon rainforest covers most of the Amazon basin of South America, encompassing seven million square kilometres, and includes territory belonging to nine nations. Question: how many nations share the basin? Answer concisely.".into(),
             expect: &["nine", "9"],
         },
         Probe {
             label: "nations (long)",
-            approx_tokens: 82,
             prompt: "Read this passage carefully and answer the question at the end. The Amazon rainforest, also known as Amazonia, is a moist broadleaf tropical rainforest in the Amazon biome that covers most of the Amazon basin of South America. This basin encompasses seven million square kilometres, of which five and a half million are covered by the rainforest. Question: how many nations share the basin? Answer concisely.".into(),
             expect: &["nine", "9"],
         },
         Probe {
             label: "nations (full)",
-            approx_tokens: 141,
             prompt: "Read this passage carefully and answer the question at the end. The Amazon rainforest, also known as Amazonia, is a moist broadleaf tropical rainforest in the Amazon biome that covers most of the Amazon basin of South America. This basin encompasses seven million square kilometres, of which five and a half million are covered by the rainforest. This region includes territory belonging to nine nations and three thousand three hundred formally recognised indigenous land holdings. The forest represents over half of the planet's remaining rainforests and comprises the largest and most biodiverse tract of tropical rainforest in the world. Question: how many nations share the basin? Answer concisely.".into(),
             expect: &["nine", "9"],
         },
