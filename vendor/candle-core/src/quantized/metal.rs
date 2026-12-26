@@ -520,6 +520,7 @@ impl QMetalStorage {
             0,
         )
         .map_err(MetalError::from)?;
+        drop(encoder);
         let dst_storage =
             crate::MetalStorage::new(dst, device, out_shape.elem_count(), DType::F32);
         Ok((dst_storage, out_shape))
