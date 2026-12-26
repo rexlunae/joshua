@@ -708,211 +708,63 @@ fn try_shared_mmvq<const N: usize>(
     xs: &Tensor,
     weights: [&Weight; N],
 ) -> Result<Option<[Tensor; N]>> {
-    use candle_core::op::BackpropOp;
-    use candle_core::quantized::{fast_mmq, fast_mmvq, QStorage};
-    use candle_core::{CudaStorage, Storage};
-
-    if !xs.device().is_cuda() || !xs.is_contiguous() {
-        return Ok(None);
-    }
-    let k = match xs.dims().last() {
-        Some(&k) if k > 0 => k,
-        _ => return Ok(None),
-    };
-    let mut qtensors = [const { None::<&candle_core::quantized::QTensor> }; N];
+    let mut qms = [None::<&QMatMul>; N];
     for (i, w) in weights.iter().enumerate() {
-        let Weight::Candle(QMatMul::QTensor(q)) = w else {
+        let Weight::Candle(qm) = w else {
             return Ok(None);
         };
-        let QStorage::Cuda(_) = q.storage() else {
-            return Ok(None);
-        };
-        let Ok((_, ncols)) = q.shape().dims2() else {
-            return Ok(None);
-        };
-        if ncols != k || !q.device().same_device(xs.device()) {
-            return Ok(None);
-        }
-        qtensors[i] = Some(q.as_ref());
+        qms[i] = Some(qm);
     }
-    let dev = xs.device().as_cuda_device()?;
-    let (s, l) = xs.storage_and_layout();
-    let Storage::Cuda(xs_cuda) = &*s else {
-        return Ok(None);
-    };
+    let qms = qms.map(|w| w.expect("populated above"));
+    crate::cuda_fusions::shared_mmvq_qmatmuls(xs, qms)
+}
 
-    // Small-batch path: fast_mmvq (fused 2-/3-output sibling launch when dtypes match).
-    let mmvq_supported = qtensors.iter().all(|q| {
-        matches!(q.expect("checked").storage(), QStorage::Cuda(qs) if fast_mmvq::supports_qstorage(qs))
-    });
-    if mmvq_supported {
-        if let Some(preq) = fast_mmvq::quantize_input_q8_1(dev, xs_cuda, l)? {
-            let mut outs: [Option<(CudaStorage, candle_core::Shape)>; N] = [const { None }; N];
-            let qs_at = |idx: usize| -> (&candle_core::quantized::cuda::QCudaStorage, &candle_core::Shape) {
-                let q = qtensors[idx].expect("checked above");
-                let QStorage::Cuda(qs) = q.storage() else { unreachable!() };
-                (qs, q.shape())
-            };
-            let mut done = false;
-            if N == 3 {
-                let (q0, s0) = qs_at(0);
-                let (q1, s1) = qs_at(1);
-                let (q2, s2) = qs_at(2);
-                if let Some([o0, o1, o2]) = preq.fwd_fused3(q0, s0, q1, s1, q2, s2)? {
-                    outs[0] = Some(o0);
-                    outs[1] = Some(o1);
-                    outs[2] = Some(o2);
-                    done = true;
-                } else if q0.dtype() == q1.dtype() {
-                    if let (Some([o0, o1]), Some(o2)) =
-                        (preq.fwd_fused2(q0, s0, q1, s1)?, preq.fwd(q2, s2)?)
-                    {
-                        outs[0] = Some(o0);
-                        outs[1] = Some(o1);
-                        outs[2] = Some(o2);
-                        done = true;
-                    }
-                } else if q1.dtype() == q2.dtype() {
-                    if let (Some(o0), Some([o1, o2])) =
-                        (preq.fwd(q0, s0)?, preq.fwd_fused2(q1, s1, q2, s2)?)
-                    {
-                        outs[0] = Some(o0);
-                        outs[1] = Some(o1);
-                        outs[2] = Some(o2);
-                        done = true;
-                    }
-                } else if q0.dtype() == q2.dtype() {
-                    if let (Some([o0, o2]), Some(o1)) =
-                        (preq.fwd_fused2(q0, s0, q2, s2)?, preq.fwd(q1, s1)?)
-                    {
-                        outs[0] = Some(o0);
-                        outs[1] = Some(o1);
-                        outs[2] = Some(o2);
-                        done = true;
-                    }
-                }
-            } else if N == 2 {
-                let (q0, s0) = qs_at(0);
-                let (q1, s1) = qs_at(1);
-                if let Some([o0, o1]) = preq.fwd_fused2(q0, s0, q1, s1)? {
-                    outs[0] = Some(o0);
-                    outs[1] = Some(o1);
-                    done = true;
-                }
-            }
-            if !done {
-                for i in 0..N {
-                    let (qs, sh) = qs_at(i);
-                    let Some(res) = preq.fwd(qs, sh)? else {
-                        return Ok(None);
-                    };
-                    outs[i] = Some(res);
-                }
-            }
-            // Release the MMVQ workspace mutex before wrapping or running LoRA/bias ops.
-            drop(preq);
-            drop(s);
-            let res = outs.map(|entry| {
-                let (st, sh) = entry.expect("populated above");
-                Tensor::from_storage(Storage::Cuda(st), sh, BackpropOp::none(), false)
-            });
-            return Ok(Some(res));
-        }
-    }
-
-    // Prefill path (batch > 8): fast_mmq with shared PreQuantizedQ8_1Mmq.
-    let mut layouts = [None::<fast_mmq::DsLayout>; N];
-    for i in 0..N {
-        let q = qtensors[i].expect("checked above");
-        let QStorage::Cuda(qs) = q.storage() else {
-            unreachable!()
-        };
-        if !fast_mmq::supports_qstorage(qs) {
-            return Ok(None);
-        }
-        let Some(dl) = fast_mmq::ds_layout_for(qs.dtype()) else {
-            return Ok(None);
-        };
-        layouts[i] = Some(dl);
-    }
-    let first_layout = layouts[0].expect("N > 0");
-    let all_same_layout = layouts.iter().all(|&dl| dl == Some(first_layout));
-    if all_same_layout {
-        let Some(preq) = fast_mmq::quantize_input_q8_1_mmq(dev, xs_cuda, l, first_layout)? else {
-            return Ok(None);
-        };
-        let mut outs: [Option<(CudaStorage, candle_core::Shape)>; N] = [const { None }; N];
-        for i in 0..N {
-            let q = qtensors[i].expect("checked above");
-            let QStorage::Cuda(qs) = q.storage() else {
-                unreachable!()
-            };
-            let Some(res) = preq.fwd(qs, q.shape())? else {
-                return Ok(None);
-            };
-            outs[i] = Some(res);
-        }
-        drop(preq);
-        drop(s);
-        let res = outs.map(|entry| {
-            let (st, sh) = entry.expect("populated above");
-            Tensor::from_storage(Storage::Cuda(st), sh, BackpropOp::none(), false)
-        });
-        return Ok(Some(res));
-    }
-
-    // Mixed DsLayout (e.g. Q4_K_M where Q/K are Q4_K [DS4] and V is Q6_K [D4]):
-    // cast BF16/F16 -> F32 once and quantize once per distinct DsLayout.
-    let orig_dtype = xs.dtype();
-    if !matches!(orig_dtype, DType::BF16 | DType::F16 | DType::F32) {
+/// Dispatch fused SwiGLU across enabled GPU backends, honoring
+/// `activation_trace::enabled()` so layer tracing sees the intermediate `silu`.
+fn fused_swiglu(gate: &Tensor, up: &Tensor) -> Result<Option<Tensor>> {
+    if crate::activation_trace::enabled() {
         return Ok(None);
     }
-    drop(s);
-    let xs_f32 = if orig_dtype != DType::F32 {
-        xs.to_dtype(DType::F32)?
-    } else {
-        xs.clone()
-    };
-    let (sf, lf) = xs_f32.storage_and_layout();
-    let Storage::Cuda(xf_cuda) = &*sf else {
+    #[cfg(feature = "cuda")]
+    if gate.device().is_cuda() {
+        return crate::cuda_fusions::swiglu(gate, up);
+    }
+    #[cfg(feature = "metal")]
+    if gate.device().is_metal() {
+        return metal::swiglu(gate, up);
+    }
+    #[cfg(feature = "vulkan")]
+    if gate.device().is_vulkan() {
+        return vulkan::swiglu(gate, up);
+    }
+    let _ = (gate, up);
+    Ok(None)
+}
+
+/// Dispatch fused `residual_add + rms_norm` across enabled GPU backends,
+/// honoring `activation_trace::enabled()`.
+fn fused_residual_add_rms_norm(
+    xs: &Tensor,
+    h: &Tensor,
+    norm: &RmsNorm,
+) -> Result<Option<(Tensor, Tensor)>> {
+    if crate::activation_trace::enabled() {
         return Ok(None);
-    };
-    let mut outs: [Option<(CudaStorage, candle_core::Shape)>; N] = [const { None }; N];
-    let mut done_mask = [false; N];
-    for start in 0..N {
-        if done_mask[start] {
-            continue;
-        }
-        let dl = layouts[start].expect("checked above");
-        let Some(preq) = fast_mmq::quantize_input_q8_1_mmq(dev, xf_cuda, lf, dl)? else {
-            return Ok(None);
-        };
-        for i in start..N {
-            if !done_mask[i] && layouts[i] == Some(dl) {
-                let q = qtensors[i].expect("checked above");
-                let QStorage::Cuda(qs) = q.storage() else {
-                    unreachable!()
-                };
-                let Some(res) = preq.fwd(qs, q.shape())? else {
-                    return Ok(None);
-                };
-                outs[i] = Some(res);
-                done_mask[i] = true;
-            }
-        }
-        drop(preq);
     }
-    drop(sf);
-    let mut tensors = outs.map(|entry| {
-        let (st, sh) = entry.expect("populated above");
-        Tensor::from_storage(Storage::Cuda(st), sh, BackpropOp::none(), false)
-    });
-    if orig_dtype != DType::F32 {
-        for t in &mut tensors {
-            *t = t.to_dtype(orig_dtype)?;
-        }
+    #[cfg(feature = "cuda")]
+    if xs.device().is_cuda() {
+        return crate::cuda_fusions::residual_add_rms_norm(xs, h, norm);
     }
-    Ok(Some(tensors))
+    #[cfg(feature = "metal")]
+    if xs.device().is_metal() {
+        return metal::residual_add_rms_norm(xs, h, norm);
+    }
+    #[cfg(feature = "vulkan")]
+    if xs.device().is_vulkan() {
+        return vulkan::residual_add_rms_norm(xs, h, norm);
+    }
+    let _ = (xs, h, norm);
+    Ok(None)
 }
 
 impl Qkv {
@@ -1100,10 +952,9 @@ impl Attention {
         crate::activation_trace::record("qwen-k-proj", &k)?;
         crate::activation_trace::record("qwen-v-proj", &v)?;
 
-        #[cfg(any(feature = "cuda", feature = "metal"))]
+        #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
         if b == 1
             && seq_len == 1
-            && (xs.device().is_cuda() || xs.device().is_metal())
             && matches!(
                 attn_mask,
                 crate::attention::AttentionMask::None | crate::attention::AttentionMask::Causal
@@ -1121,93 +972,7 @@ impl Attention {
             };
             let q_norm = self.q_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
             let k_norm = self.k_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
-            let fused_ctx = {
-                #[cfg(feature = "cuda")]
-                let cuda_res = if xs.device().is_cuda() {
-                    crate::attention::cached_attention_cuda_decode_qk_fused(
-                        kv_cache,
-                        self.kv_type,
-                        &q,
-                        &k,
-                        &v,
-                        q_norm,
-                        k_norm,
-                        &self.rope,
-                        offset,
-                        self.n_head,
-                        self.n_kv_head,
-                        hd,
-                        q_head_stride,
-                        self.scale,
-                    )?
-                } else {
-                    None
-                };
-                #[cfg(not(feature = "cuda"))]
-                let cuda_res: Option<Tensor> = None;
-                match cuda_res {
-                    Some(c) => Some(c),
-                    None => {
-                        #[cfg(feature = "metal")]
-                        {
-                            if xs.device().is_metal() {
-                                crate::attention::cached_attention_metal_decode_qk_fused(
-                                    kv_cache,
-                                    self.kv_type,
-                                    &q,
-                                    &k,
-                                    &v,
-                                    q_norm,
-                                    k_norm,
-                                    &self.rope,
-                                    offset,
-                                    self.n_head,
-                                    self.n_kv_head,
-                                    hd,
-                                    q_head_stride,
-                                    self.scale,
-                                )?
-                            } else {
-                                None
-                            }
-                        }
-                        #[cfg(not(feature = "metal"))]
-                        {
-                            None
-                        }
-                    }
-                }
-            };
-            if let Some(mut ctx) = fused_ctx {
-                if let Some(gate) = gate {
-                    ctx = (ctx * sigmoid(&gate)?)?;
-                }
-                let d = crate::lora::slot(lora, Proj::AttnOutput);
-                return self.o.forward_lora(&ctx, d);
-            }
-        }
-        #[cfg(feature = "vulkan")]
-        if b == 1
-            && seq_len == 1
-            && xs.device().is_vulkan()
-            && matches!(
-                attn_mask,
-                crate::attention::AttentionMask::None | crate::attention::AttentionMask::Causal
-            )
-            && !crate::activation_trace::enabled()
-        {
-            let (gate, q_head_stride) = if self.gated {
-                let g = q
-                    .reshape((b, seq_len, self.n_head, 2 * hd))?
-                    .narrow(3, hd, hd)?
-                    .reshape((b, seq_len, self.n_head * hd))?;
-                (Some(g), 2 * hd)
-            } else {
-                (None, hd)
-            };
-            let q_norm = self.q_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
-            let k_norm = self.k_norm.as_ref().map(|n| (n.weight(), n.eps() as f32));
-            if let Some(mut ctx) = crate::attention::cached_attention_vulkan_decode_qk_fused(
+            if let Some(mut ctx) = crate::attention::cached_attention_decode_qk_fused(
                 kv_cache,
                 self.kv_type,
                 &q,
@@ -2173,34 +1938,7 @@ impl Mlp {
                 None => (silu(&w1)? * w3)?,
             }
         } else {
-            let fused: Option<Tensor> = if crate::activation_trace::enabled() {
-                None
-            } else {
-                #[cfg(feature = "cuda")]
-                let res = cuda::swiglu(&w1, &w3)?;
-                #[cfg(not(feature = "cuda"))]
-                let res: Option<Tensor> = None;
-                match res {
-                    Some(t) => Some(t),
-                    None => {
-                        #[cfg(feature = "metal")]
-                        {
-                            metal::swiglu(&w1, &w3)?
-                        }
-                        #[cfg(not(feature = "metal"))]
-                        {
-                            None
-                        }
-                    }
-                }
-            };
-            #[cfg(feature = "vulkan")]
-            let fused = match fused {
-                Some(t) => Some(t),
-                None if !crate::activation_trace::enabled() => vulkan::swiglu(&w1, &w3)?,
-                None => None,
-            };
-            match fused {
+            match fused_swiglu(&w1, &w3)? {
                 Some(act) => act,
                 None => {
                     let act = silu(&w1)?;
@@ -2752,7 +2490,7 @@ impl SharedExpert {
             Some(g) => {
                 let logit = x2.matmul(g)?;
                 #[cfg(feature = "cuda")]
-                if let Some(y) = crate::moe::mlp_cuda_mul_sigmoid(&out, &logit)? {
+                if let Some(y) = crate::cuda_fusions::mul_sigmoid(&out, &logit)? {
                     return Ok(y);
                 }
                 out.broadcast_mul(&sigmoid(&logit)?)
@@ -3334,36 +3072,7 @@ impl Layer {
                     self.mixer_forward(state, &norm, mask, offset, lora)?
                 };
                 crate::activation_trace::record("qwen-attn-out", &h)?;
-                let fused_res_norm: Option<(Tensor, Tensor)> = if crate::activation_trace::enabled() {
-                    None
-                } else {
-                    #[cfg(feature = "cuda")]
-                    let res = cuda::residual_add_rms_norm(xs, &h, ffn_norm)?;
-                    #[cfg(not(feature = "cuda"))]
-                    let res: Option<(Tensor, Tensor)> = None;
-                    match res {
-                        Some(pair) => Some(pair),
-                        None => {
-                            #[cfg(feature = "metal")]
-                            {
-                                metal::residual_add_rms_norm(xs, &h, ffn_norm)?
-                            }
-                            #[cfg(not(feature = "metal"))]
-                            {
-                                None
-                            }
-                        }
-                    }
-                };
-                #[cfg(feature = "vulkan")]
-                let fused_res_norm = match fused_res_norm {
-                    Some(pair) => Some(pair),
-                    None if !crate::activation_trace::enabled() => {
-                        vulkan::residual_add_rms_norm(xs, &h, ffn_norm)?
-                    }
-                    None => None,
-                };
-                let (xs, norm) = match fused_res_norm {
+                let (xs, norm) = match fused_residual_add_rms_norm(xs, &h, ffn_norm)? {
                     Some(pair) => pair,
                     None => {
                         let xs = (xs + h)?;
@@ -3419,15 +3128,7 @@ impl Layer {
             Residual::PreNorm { attn_norm, ffn_norm } => {
                 let norm = attn_norm.forward(xs)?;
                 let h = a.forward_batch(states, &norm, offsets, lora)?;
-                #[cfg(feature = "cuda")]
-                let fused_res_norm = if crate::activation_trace::enabled() {
-                    None
-                } else {
-                    cuda::residual_add_rms_norm(xs, &h, ffn_norm)?
-                };
-                #[cfg(not(feature = "cuda"))]
-                let fused_res_norm: Option<(Tensor, Tensor)> = None;
-                let (xs, norm) = match fused_res_norm {
+                let (xs, norm) = match fused_residual_add_rms_norm(xs, &h, ffn_norm)? {
                     Some(pair) => pair,
                     None => {
                         let xs = (xs + h)?;
@@ -7435,8 +7136,8 @@ mod tests {
 
             let ref_sum = (&x + &h)?;
             let ref_norm = norm.forward(&ref_sum)?;
-            let (got_sum, got_norm) =
-                cuda::residual_add_rms_norm(&x, &h, &norm)?.expect("expected fused kernel");
+            let (got_sum, got_norm) = crate::cuda_fusions::residual_add_rms_norm(&x, &h, &norm)?
+                .expect("expected fused kernel");
             let d_sum: f32 = (got_sum - ref_sum)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
             let d_norm: f32 = (got_norm - ref_norm)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
             assert!(

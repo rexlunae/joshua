@@ -296,7 +296,7 @@ fn deepseek41_prefill_paths_agree() {
 fn deepseek41_batched_decode_matches_single_sequences() {
     let (dir, model) = fixture("deepseek41-batched");
     let (a, b) = ([1u32, 4, 2, 7], [9u32, 3, 6, 8]);
-    let mut single = |toks: &[u32]| {
+    let single = |toks: &[u32]| {
         let mut m = load_model(&model, true);
         toks.iter()
             .enumerate()

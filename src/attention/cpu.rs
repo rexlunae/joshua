@@ -1,0 +1,258 @@
+use candle_core::{CpuStorage, DType, Result, Storage, Tensor};
+use candle_nn::ops::softmax_last_dim;
+
+use crate::kv_compress::{q8_blocks, KvCacheType, KvRows};
+use super::kv_cache::SeqKvCache;
+use super::mask_for;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cached_attention_gemm(
+    cache: &SeqKvCache,
+    q: &Tensor,
+    b: usize,
+    n_head: usize,
+    n_kv: usize,
+    seq_len: usize,
+    dk: usize,
+    dv: usize,
+    mask: Option<&Tensor>,
+    softmax_scale: f64,
+) -> Result<Tensor> {
+    let rep = n_head / n_kv;
+    let seq_total = cache.len;
+    let q_dtype = q.dtype();
+    // On CUDA and Metal with F16 KV caches, keep K/V in their compact F16
+    // buffers and run the matmuls against narrowed F16 views (scaling Q in F32
+    // before casting to F16 so scores stay in normal range, and keeping
+    // masking + softmax in F32).  Other compressed caches expand transiently
+    // via `f32_rows()`.
+    let accel_f16_kv = (q.device().is_cuda() || q.device().is_metal())
+        && cache.k.dtype() == DType::F16
+        && cache.v.dtype() == DType::F16;
+    let (k_rows, v_rows) = if accel_f16_kv {
+        (cache.k.narrow(2, 0, seq_total)?, cache.v.narrow(2, 0, seq_total)?)
+    } else {
+        cache.f32_rows()?
+    };
+    let k_cache = k_rows.transpose(2, 3)?;
+
+    // Scaled dot-product attention over the whole cached context.
+    let q = q.contiguous()?.reshape((b, n_kv, rep * seq_len, dk))?;
+    let scores = if accel_f16_kv {
+        let q_scaled = (q * softmax_scale)?.to_dtype(DType::F16)?;
+        q_scaled.matmul(&k_cache)?.to_dtype(DType::F32)?
+    } else {
+        (q.matmul(&k_cache)? * softmax_scale)?
+    }
+    .reshape((b, n_head, seq_len, seq_total))?;
+    let device = scores.device().clone();
+    let scores = match mask_for(mask, seq_len, seq_total, &device)? {
+        Some(m) => scores.broadcast_add(&m)?,
+        None => scores,
+    };
+    crate::activation_trace::record("attn-scores", &scores)?;
+    let probs = softmax_last_dim(&scores)?.reshape((b, n_kv, rep * seq_len, seq_total))?;
+    crate::activation_trace::record("attn-probs", &probs)?;
+    if probs.device().is_cpu() {
+        // probs · v straight from the cached rows.  The context comes out
+        // with dv innermost, so there is no transposed copy of probs (a
+        // single-threaded strided gather the size of the scores, every layer
+        // and chunk) and the final permute moves whole dv rows.  gemm runs
+        // this and the vᵀ · probsᵀ form below as the same FMA chain over
+        // seq_total per output, so the context is bit-identical.
+        return probs
+            .matmul(&v_rows)? // [b, n_kv, rep*seq, dv]
+            .reshape((b, n_kv, rep, seq_len, dv))?
+            .permute((0, 3, 1, 2, 4))? // [b, seq, n_kv, rep, dv]
+            .contiguous()?
+            .reshape((b, seq_len, n_head * dv));
+    }
+    // Accelerators keep this form: their transposed copy is a device kernel
+    // rather than the CPU gather above, and other operand layouts could
+    // change their kernels' summation order.
+    let v_cache = v_rows.transpose(2, 3)?; // [b, n_kv, dv, seq_total]
+    let probs_t = probs.transpose(2, 3)?.contiguous()?;
+    let ctx = if accel_f16_kv {
+        v_cache
+            .matmul(&probs_t.to_dtype(DType::F16)?)?
+            .to_dtype(q_dtype)?
+    } else {
+        v_cache.matmul(&probs_t)?
+    };
+    ctx.reshape((b, n_kv, dv, rep, seq_len))?
+        .permute((0, 4, 1, 3, 2))? // [b, seq, n_kv, rep, dv]
+        .contiguous()?
+        .reshape((b, seq_len, n_head * dv))
+}
+
+/// Fused single-token (`b = 1, seq_len = 1`) CPU GQA decode attention.
+///
+/// Streams each cached `K` and `V` row once across all `rep = n_head / n_kv`
+/// query heads that share a KV head (cutting KV DRAM traffic by `rep`×),
+/// computes softmax in-register / L1 without allocating intermediate tensors
+/// or waking Candle's global rayon pool, and writes the `[1, 1, n_head * dv]`
+/// output directly in final head order.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cached_attention_cpu_decode(
+    q: &Tensor,
+    cache: &SeqKvCache,
+    n_head: usize,
+    n_kv: usize,
+    seq_total: usize,
+    dk: usize,
+    dv: usize,
+    scale: f32,
+) -> Option<Result<Tensor>> {
+    if n_kv == 0 || n_head == 0 || n_head % n_kv != 0 || seq_total == 0 {
+        return None;
+    }
+    let rep = n_head / n_kv;
+    let out = {
+        let (q_s, q_l) = q.storage_and_layout();
+        let Storage::Cpu(CpuStorage::F32(q_data)) = &*q_s else {
+            return None;
+        };
+        let (k_s, k_l) = cache.k.storage_and_layout();
+        let (v_s, v_l) = cache.v.storage_and_layout();
+        if !k_l.is_contiguous() || !v_l.is_contiguous() {
+            return None;
+        }
+        let k_sc = cache.k_scale.as_ref().map(|t| t.storage_and_layout());
+        let v_sc = cache.v_scale.as_ref().map(|t| t.storage_and_layout());
+        // The cache's rows from the start of its buffers (`start_offset` is 0
+        // for every buffer the cache allocates; anything else falls back).
+        if k_l.start_offset() != 0 || v_l.start_offset() != 0 {
+            return None;
+        }
+        let k_rows = kv_rows(cache.ty, &k_s, k_sc.as_ref().map(|(s, _)| &**s), dk)?;
+        let v_rows = kv_rows(cache.ty, &v_s, v_sc.as_ref().map(|(s, _)| &**s), dv)?;
+        // `q` is `[1, n_head, 1, dk]`. Accept contiguous or any head-strided
+        // layout whose innermost `dk` dimension is unit-stride.
+        let q_stride = q_l.stride();
+        if dk > 1 && q_stride[3] != 1 {
+            return None;
+        }
+        let q_off = q_l.start_offset();
+        let q_head_stride = q_stride[1];
+        if q_off + (n_head - 1) * q_head_stride + dk > q_data.len() {
+            return None;
+        }
+        let k_cap = k_l.dims()[2];
+        let v_cap = v_l.dims()[2];
+        if seq_total > k_cap || seq_total > v_cap {
+            return None;
+        }
+        if n_kv * k_cap * dk > k_rows.len(dk) || n_kv * v_cap * dv > v_rows.len(dv) {
+            return None;
+        }
+
+        let mut out = vec![0f32; n_head * dv];
+        let out_ptr = crate::simd::DstPtr::new(&mut out);
+        let dot = crate::simd::dot_fn();
+        let axpy = crate::simd::axpy_fn();
+        let parallel = n_kv > 1 && seq_total.saturating_mul(n_kv).saturating_mul(dk + dv) >= 65_536;
+
+        crate::simd::for_each_head(n_kv, parallel, |kv| {
+            // Row decode scratch for a compressed cache (f32 rows are
+            // borrowed in place and never touch it).
+            let mut k_buf = vec![0f32; if cache.ty.is_compressed() { dk } else { 0 }];
+            let mut v_buf = vec![0f32; if cache.ty.is_compressed() { dv } else { 0 }];
+            let k0 = kv * k_cap;
+            let v0 = kv * v_cap;
+
+            let needed = rep * seq_total;
+            const STACK_SCORES: usize = 4096;
+            let mut stack_buf = [0f32; STACK_SCORES];
+            let mut heap_buf = Vec::new();
+            let scores: &mut [f32] = if needed <= STACK_SCORES {
+                &mut stack_buf[..needed]
+            } else {
+                heap_buf.resize(needed, 0f32);
+                &mut heap_buf
+            };
+
+            // Pass 1: score each cached key row once against all `rep` query
+            // heads sharing this KV head.
+            let h0 = kv * rep;
+            if rep == 1 {
+                let q_row = &q_data[q_off + h0 * q_head_stride..q_off + h0 * q_head_stride + dk];
+                for t in 0..seq_total {
+                    let k_row = k_rows.row(k0 + t, dk, &mut k_buf);
+                    scores[t] = dot(q_row, k_row) * scale;
+                }
+            } else {
+                for t in 0..seq_total {
+                    let k_row = k_rows.row(k0 + t, dk, &mut k_buf);
+                    for r in 0..rep {
+                        let q_start = q_off + (h0 + r) * q_head_stride;
+                        let q_row = &q_data[q_start..q_start + dk];
+                        scores[r * seq_total + t] = dot(q_row, k_row) * scale;
+                    }
+                }
+            }
+
+            // Pass 2: max-shifted softmax per query head.
+            for r in 0..rep {
+                let s = &mut scores[r * seq_total..(r + 1) * seq_total];
+                let mut max_v = f32::NEG_INFINITY;
+                for &v in s.iter() {
+                    if v > max_v {
+                        max_v = v;
+                    }
+                }
+                let mut sum = 0f32;
+                for v in s.iter_mut() {
+                    let e = (*v - max_v).exp();
+                    *v = e;
+                    sum += e;
+                }
+                let inv = 1.0 / sum;
+                for v in s.iter_mut() {
+                    *v *= inv;
+                }
+            }
+
+            // Pass 3: stream each cached value row once across all `rep`
+            // output heads belonging to this KV head (disjoint across `kv`).
+            if rep == 1 {
+                let out_h = unsafe { std::slice::from_raw_parts_mut(out_ptr.ptr_at(h0 * dv), dv) };
+                for t in 0..seq_total {
+                    let p = scores[t];
+                    if p != 0.0 {
+                        let v_row = v_rows.row(v0 + t, dv, &mut v_buf);
+                        axpy(out_h, p, v_row);
+                    }
+                }
+            } else {
+                for t in 0..seq_total {
+                    let v_row = v_rows.row(v0 + t, dv, &mut v_buf);
+                    for r in 0..rep {
+                        let p = scores[r * seq_total + t];
+                        if p != 0.0 {
+                            let out_h = unsafe {
+                                std::slice::from_raw_parts_mut(out_ptr.ptr_at((h0 + r) * dv), dv)
+                            };
+                            axpy(out_h, p, v_row);
+                        }
+                    }
+                }
+            }
+        });
+        out
+    };
+    Some(Tensor::from_vec(out, (1, 1, n_head * dv), q.device()))
+}
+
+/// Borrow a CPU cache buffer (and its Q8 scales) as [`KvRows`] of width `d`;
+/// `None` when the storage does not match `ty`.
+pub(super) fn kv_rows<'a>(ty: KvCacheType, data: &'a Storage, scales: Option<&'a Storage>, d: usize) -> Option<KvRows<'a>> {
+    match (ty, data, scales) {
+        (KvCacheType::F32, Storage::Cpu(CpuStorage::F32(x)), None) => Some(KvRows::F32(x)),
+        (KvCacheType::F16, Storage::Cpu(CpuStorage::F16(x)), None) => Some(KvRows::F16(x)),
+        (KvCacheType::Q8, Storage::Cpu(CpuStorage::U8(codes)), Some(Storage::Cpu(CpuStorage::F32(scales)))) => {
+            Some(KvRows::Q8 { codes, scales, nb: q8_blocks(d) })
+        }
+        _ => None,
+    }
+}
+
