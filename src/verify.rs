@@ -454,9 +454,9 @@ fn run_inner(args: VerifyArgs) -> anyhow::Result<VerifyReport> {
     };
 
     // Optional internal mode-invariance checks on the target device.
-    let mode_checks = if args.check_modes {
+    let mut mode_checks = if args.check_modes {
         let raw_checks = engine.verify_mode_checks(&prompt_tokens, args.decode_tokens)?;
-        let mut out = Vec::with_capacity(raw_checks.len());
+        let mut out = Vec::with_capacity(raw_checks.len() + 1);
         for c in raw_checks {
             if c.status == "failed" {
                 let reason = if c.reasons.is_empty() {
@@ -478,9 +478,35 @@ fn run_inner(args: VerifyArgs) -> anyhow::Result<VerifyReport> {
         Vec::new()
     };
 
-    // Explicitly drop the device engine BEFORE loading CPU for --compare-cpu
-    // so two full model instances never coexist in memory.
+    // Explicitly drop the device engine BEFORE running fresh eager/graph loads
+    // for `cuda_graph_vs_eager` or loading CPU for `--compare-cpu`, so two full
+    // model instances never coexist in memory.
     drop(engine);
+
+    // `cuda_graph_vs_eager` must load fresh `Engine` instances sequentially so
+    // `Weights::with_megakernel()` runs under each `with_cuda_graph` override
+    // instead of reusing `self.weights_template` via `new_session()`.
+    if args.check_modes {
+        let graph_check = run_cuda_graph_vs_eager(
+            &args,
+            &backend_resolved,
+            effective_kv_type,
+            &prompt_tokens,
+        )?;
+        if graph_check.status == "failed" {
+            let reason = if graph_check.reasons.is_empty() {
+                "mode check 'cuda_graph_vs_eager' failed".to_string()
+            } else {
+                format!(
+                    "mode check 'cuda_graph_vs_eager' failed: {}",
+                    graph_check.reasons.join("; ")
+                )
+            };
+            fail_reasons.push(reason);
+        }
+        let insert_at = usize::from(!mode_checks.is_empty());
+        mode_checks.insert(insert_at, graph_check);
+    }
 
     // Save reference directory if requested.
     if let Some(save_dir) = &args.save_ref {
@@ -712,6 +738,84 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     } else {
         let frac = idx - lo as f64;
         sorted[lo] + (sorted[hi] - sorted[lo]) * frac
+    }
+}
+
+fn run_cuda_graph_vs_eager(
+    args: &VerifyArgs,
+    backend_resolved: &str,
+    effective_kv_type: KvCacheType,
+    prompt_tokens: &[u32],
+) -> anyhow::Result<ModeCheckResult> {
+    #[cfg(feature = "cuda")]
+    {
+        if backend_resolved != "cuda" {
+            return Ok(ModeCheckResult {
+                name: "cuda_graph_vs_eager".to_string(),
+                status: "unsupported".to_string(),
+                metrics: None,
+                reasons: vec!["active device is not CUDA".to_string()],
+            });
+        }
+        let same_backend_profile = if effective_kv_type != KvCacheType::F32 {
+            ProfileName::BatchedDecodeGpuCompressed
+        } else {
+            ProfileName::BatchedDecodeGpuF32
+        };
+        let (eager, steps) = crate::quantized_qwen::with_cuda_graph(false, || -> anyhow::Result<_> {
+            let eager_engine = load_engine(&args.model, &args.load)?;
+            let steps = args
+                .decode_tokens
+                .min(8)
+                .min((eager_engine.n_ctx() as usize).saturating_sub(prompt_tokens.len()));
+            let probe = eager_engine.verify_probe_run(prompt_tokens, steps, None, false)?;
+            drop(eager_engine);
+            Ok((probe, steps))
+        })?;
+        let graph = crate::quantized_qwen::with_cuda_graph(true, || -> anyhow::Result<_> {
+            let graph_engine = load_engine(&args.model, &args.load)?;
+            let probe = graph_engine.verify_probe_run(
+                prompt_tokens,
+                steps,
+                Some(&eager.greedy_tokens),
+                false,
+            )?;
+            drop(graph_engine);
+            Ok(probe)
+        })?;
+        let mut acc = LogitAccumulator::new();
+        let mut extra = Vec::new();
+        for (i, (r, c)) in eager.logits.iter().zip(graph.logits.iter()).enumerate() {
+            if let Err(e) = acc.push_row(r, c, eager.greedy_tokens.get(i).copied()) {
+                extra.push(e.to_string());
+            }
+        }
+        let metrics = acc.finish();
+        let (status, mut reasons) = match evaluate_logits(
+            &metrics,
+            &ToleranceProfile::for_name(same_backend_profile),
+        ) {
+            GateVerdict::Pass if extra.is_empty() => ("passed", Vec::new()),
+            GateVerdict::Pass => ("failed", Vec::new()),
+            GateVerdict::Fail { reasons } => ("failed", reasons),
+        };
+        reasons.extend(extra);
+        Ok(ModeCheckResult {
+            name: "cuda_graph_vs_eager".to_string(),
+            status: status.to_string(),
+            metrics: Some(metrics),
+            reasons,
+        })
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (args, backend_resolved, effective_kv_type, prompt_tokens);
+        Ok(ModeCheckResult {
+            name: "cuda_graph_vs_eager".to_string(),
+            status: "unsupported".to_string(),
+            metrics: None,
+            reasons: vec!["CUDA feature not compiled in".to_string()],
+        })
     }
 }
 

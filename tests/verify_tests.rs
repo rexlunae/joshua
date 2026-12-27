@@ -197,6 +197,17 @@ fn verify_compare_cpu_and_check_modes() {
         .expect("multi_chunk_prefill check present");
     assert_eq!(multi["status"], "passed", "mode check: {multi}");
 
+    let graph_checks: Vec<_> = mode_checks
+        .iter()
+        .filter(|m| m["name"] == "cuda_graph_vs_eager")
+        .collect();
+    assert_eq!(
+        graph_checks.len(),
+        1,
+        "expected exactly one cuda_graph_vs_eager entry: {mode_checks:?}"
+    );
+    assert_eq!(graph_checks[0]["status"], "unsupported");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

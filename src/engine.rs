@@ -3969,8 +3969,11 @@ impl Engine {
         result
     }
 
-    /// Run internal mode-invariance checks (`multi_chunk_prefill`,
-    /// `cuda_graph_vs_eager`, `batch_decode_b1_vs_b2`).
+    /// Run internal mode-invariance checks that share the active engine
+    /// (`multi_chunk_prefill`, `batch_decode_b1_vs_b2`).
+    ///
+    /// `cuda_graph_vs_eager` runs in `verify.rs` after dropping this engine
+    /// so eager and graph-enabled `Weights` are loaded fresh sequentially.
     pub(crate) fn verify_mode_checks(
         &self,
         prompt: &[u32],
@@ -4062,84 +4065,7 @@ impl Engine {
             });
         }
 
-        // 2. cuda_graph_vs_eager: CUDA only, comparing fresh eager vs graph-enabled model.
-        #[cfg(feature = "cuda")]
-        {
-            if device.is_cuda() {
-                let steps = decode_tokens
-                    .min(8)
-                    .min((self.n_ctx as usize).saturating_sub(prompt.len()));
-                let run_graph_mode = |enabled: bool, tf: Option<&[u32]>| -> Result<(Vec<Vec<f32>>, Vec<u32>)> {
-                    let mut model = crate::quantized_qwen::with_cuda_graph(enabled, || self.load_model())?;
-                    let mut last = Vec::new();
-                    let chunk = self.prefill_chunk.max(1);
-                    let mut pos = 0usize;
-                    for piece in prompt.chunks(chunk) {
-                        last = forward_candle_tokens(&mut model, piece, pos, device)?;
-                        pos += piece.len();
-                    }
-                    let mut rows = Vec::with_capacity(1 + steps);
-                    let mut greedy = Vec::with_capacity(steps);
-                    rows.push(last);
-                    for step in 0..steps {
-                        let pred = argmax(rows.last().unwrap());
-                        greedy.push(pred);
-                        let tok = tf.map_or(pred, |t| t[step]);
-                        rows.push(forward_candle_tokens(
-                            &mut model,
-                            std::slice::from_ref(&tok),
-                            prompt.len() + step,
-                            device,
-                        )?);
-                    }
-                    drop(model);
-                    Ok((rows, greedy))
-                };
-                let (eager_rows, eager_greedy) = run_graph_mode(false, None)?;
-                let (graph_rows, _) = run_graph_mode(true, Some(&eager_greedy))?;
-                let mut acc = LogitAccumulator::new();
-                let mut extra = Vec::new();
-                for (i, (r, c)) in eager_rows.iter().zip(graph_rows.iter()).enumerate() {
-                    if let Err(e) = acc.push_row(r, c, eager_greedy.get(i).copied()) {
-                        extra.push(e.to_string());
-                    }
-                }
-                let metrics = acc.finish();
-                let (status, mut reasons) = match evaluate_logits(
-                    &metrics,
-                    &ToleranceProfile::for_name(same_backend_profile),
-                ) {
-                    GateVerdict::Pass if extra.is_empty() => ("passed", Vec::new()),
-                    GateVerdict::Pass => ("failed", Vec::new()),
-                    GateVerdict::Fail { reasons } => ("failed", reasons),
-                };
-                reasons.extend(extra);
-                checks.push(VerifyModeCheck {
-                    name: "cuda_graph_vs_eager".to_string(),
-                    status: status.to_string(),
-                    metrics: Some(metrics),
-                    reasons,
-                });
-            } else {
-                checks.push(VerifyModeCheck {
-                    name: "cuda_graph_vs_eager".to_string(),
-                    status: "unsupported".to_string(),
-                    metrics: None,
-                    reasons: vec!["active device is not CUDA".to_string()],
-                });
-            }
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            checks.push(VerifyModeCheck {
-                name: "cuda_graph_vs_eager".to_string(),
-                status: "unsupported".to_string(),
-                metrics: None,
-                reasons: vec!["CUDA feature not compiled in".to_string()],
-            });
-        }
-
-        // 3. batch_decode_b1_vs_b2: serial b=1 vs ragged forward_batch_decode b=2 when supported.
+        // 2. batch_decode_b1_vs_b2: serial b=1 vs ragged forward_batch_decode b=2 when supported.
         let batch_check = (|| -> Result<VerifyModeCheck> {
             if prompt.len() < 2 || prompt.len() + 1 > self.n_ctx as usize {
                 return Ok(VerifyModeCheck {
