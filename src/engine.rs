@@ -1292,9 +1292,9 @@ impl GenSession {
         }
     }
 
-    /// CUDA graph attachment and replay count for this session's model, when
-    /// the loader exposes a graph path.
-    fn cuda_graph_status(&self) -> Option<(bool, usize)> {
+    /// CUDA graph attachment, replay, and capture-launch counts for this
+    /// session's model, when the loader exposes a graph path.
+    fn cuda_graph_status(&self) -> Option<(bool, usize, usize)> {
         match self {
             Self::Candle(model) => model.cuda_graph_status(),
             Self::Npu(_) => None,
@@ -3936,6 +3936,10 @@ impl Engine {
             let mut greedy_tokens = Vec::with_capacity(decode_tokens);
             logits.push(last_logits);
 
+            // Scope graph activity to the decode loop: sample before decode so
+            // prefill chunks (which can also launch graphs) cannot satisfy the
+            // decode-activity check.
+            let graph_before_decode = session.cuda_graph_status();
             let decode_start = Instant::now();
             for step in 0..decode_tokens {
                 let pred = argmax(logits.last().expect("at least prefill logits"));
@@ -3948,8 +3952,8 @@ impl Engine {
                 )?;
                 logits.push(row);
             }
-            let (cuda_graph_attached, cuda_graph_replays) =
-                session.cuda_graph_status().unwrap_or((false, 0));
+            let (cuda_graph_attached, cuda_graph_replays, cuda_graph_captures) =
+                cuda_graph_decode_activity(graph_before_decode, session.cuda_graph_status());
             let decode_ms = if decode_tokens > 0 {
                 decode_start.elapsed().as_secs_f64() * 1000.0
             } else {
@@ -3977,6 +3981,7 @@ impl Engine {
                 cpu_fallback_delta: fallback_delta,
                 cuda_graph_attached,
                 cuda_graph_replays,
+                cuda_graph_captures,
             })
         })();
 
@@ -4213,6 +4218,33 @@ pub(crate) struct VerifyProbeRun {
     pub cuda_graph_attached: bool,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub cuda_graph_replays: usize,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub cuda_graph_captures: usize,
+}
+
+/// Decode-scoped CUDA graph activity derived from session status snapshots
+/// taken after prefill and after the decode loop.
+///
+/// Returns `(attached, replays, captures)` where the counts are the deltas
+/// between the two snapshots, so graph launches during prefill never count as
+/// decode activity.
+pub fn cuda_graph_decode_activity(
+    before: Option<(bool, usize, usize)>,
+    after: Option<(bool, usize, usize)>,
+) -> (bool, usize, usize) {
+    match after {
+        Some((attached, replays_after, captures_after)) => {
+            let (replays_before, captures_before) = before
+                .map(|(_, replays, captures)| (replays, captures))
+                .unwrap_or((0, 0));
+            (
+                attached,
+                replays_after.saturating_sub(replays_before),
+                captures_after.saturating_sub(captures_before),
+            )
+        }
+        None => (false, 0, 0),
+    }
 }
 
 /// Run `f` inside a [`crate::moe::PromptScope`] so the passes it makes are

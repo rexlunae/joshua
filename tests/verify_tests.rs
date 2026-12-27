@@ -476,23 +476,76 @@ fn verify_saved_trace_prefers_teacher_forced_tokens() {
 }
 
 #[test]
-fn verify_graph_check_requires_attach_and_replay() {
+fn verify_graph_check_requires_attach_and_activity() {
     assert_eq!(
-        joshua::verify::graph_activity_failure(false, 0, 8).map(|(status, _)| status),
+        joshua::verify::graph_activity_failure(false, 0, 0, 8).map(|(status, _)| status),
         Some("unsupported"),
         "a model that ignores the CUDA graph toggle must be unsupported"
     );
     assert_eq!(
-        joshua::verify::graph_activity_failure(true, 0, 8).map(|(status, _)| status),
+        joshua::verify::graph_activity_failure(true, 0, 0, 8).map(|(status, _)| status),
         Some("failed"),
-        "an attached graph that never replays must fail"
+        "an attached graph that never launches must fail"
     );
     assert_eq!(
-        joshua::verify::graph_activity_failure(true, 0, 2).map(|(status, _)| status),
+        joshua::verify::graph_activity_failure(true, 0, 0, 2).map(|(status, _)| status),
         Some("unsupported"),
         "a probe too short to capture a graph must be unsupported"
     );
-    assert!(joshua::verify::graph_activity_failure(true, 6, 8).is_none());
+    assert!(joshua::verify::graph_activity_failure(true, 6, 0, 8).is_none());
+    assert!(
+        joshua::verify::graph_activity_failure(true, 0, 2, 3).is_none(),
+        "a recapture-only probe launches the graph and must not be a false failure"
+    );
+}
+
+#[test]
+fn verify_cuda_graph_probe_flags_non_finite_logits() {
+    let finite = vec![vec![0.0f32, 1.0]];
+    assert!(joshua::verify::graph_probe_non_finite_failure(&finite, &finite).is_none());
+    let graph_nan = vec![vec![0.0f32, f32::NAN]];
+    let reasons = joshua::verify::graph_probe_non_finite_failure(&finite, &graph_nan)
+        .expect("non-finite graph logits must fail before graph-activity classification");
+    assert!(
+        reasons.iter().any(|r| r.contains("graph")),
+        "reasons: {reasons:?}"
+    );
+    let eager_inf = vec![vec![f32::INFINITY, 0.0]];
+    let reasons = joshua::verify::graph_probe_non_finite_failure(&eager_inf, &finite)
+        .expect("non-finite eager logits must fail");
+    assert!(
+        reasons.iter().any(|r| r.contains("eager")),
+        "reasons: {reasons:?}"
+    );
+}
+
+#[test]
+fn verify_cuda_graph_activity_is_scoped_to_decode() {
+    // Prefill-only graph activity must not satisfy the decode requirement.
+    let prefill_only =
+        joshua::engine::cuda_graph_decode_activity(Some((true, 4, 1)), Some((true, 4, 1)));
+    assert_eq!(
+        prefill_only,
+        (true, 0, 0),
+        "prefill graph launches must be excluded from decode activity"
+    );
+    assert_eq!(
+        joshua::verify::graph_activity_failure(prefill_only.0, prefill_only.1, prefill_only.2, 0)
+            .map(|(status, _)| status),
+        Some("unsupported"),
+        "--decode-tokens 0 must not pass on prefill graph activity"
+    );
+
+    let decode_activity =
+        joshua::engine::cuda_graph_decode_activity(Some((true, 4, 1)), Some((true, 6, 1)));
+    assert_eq!(decode_activity, (true, 2, 0));
+
+    let recapture =
+        joshua::engine::cuda_graph_decode_activity(Some((true, 0, 0)), Some((true, 0, 2)));
+    assert_eq!(recapture, (true, 0, 2));
+    assert!(
+        joshua::verify::graph_activity_failure(recapture.0, recapture.1, recapture.2, 3).is_none()
+    );
 }
 
 #[test]

@@ -4087,22 +4087,25 @@ fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result
 }
 
 impl Weights {
-    /// CUDA graph attachment and replay count for this weight set.
+    /// CUDA graph attachment, replay, and capture-launch counts for this weight set.
     ///
-    /// `(attached, replays)`: `attached` is true when either the dense or the
-    /// hybrid CUDA graph captured its state; `replays` counts graph launches
-    /// (capture/launch-on-capture also increments the count for hybrid heads).
-    pub(crate) fn cuda_graph_status(&self) -> (bool, usize) {
+    /// `(attached, replays, captures)`: `attached` is true when either the dense
+    /// or the hybrid CUDA graph captured its state; `replays` counts launches of
+    /// an already-captured graph; `captures` counts successful graph launches
+    /// that happen directly after capture (for example when the key changes at
+    /// an attention split boundary).
+    pub(crate) fn cuda_graph_status(&self) -> (bool, usize, usize) {
         #[cfg(feature = "cuda")]
         {
             let dense = self.cuda_graph.as_ref();
             let hybrid = self.hybrid_cuda_graph.as_ref();
             let replays = dense.map_or(0, |g| g.replays()) + hybrid.map_or(0, |g| g.replays());
-            (dense.is_some() || hybrid.is_some(), replays)
+            let captures = dense.map_or(0, |g| g.captures()) + hybrid.map_or(0, |g| g.captures());
+            (dense.is_some() || hybrid.is_some(), replays, captures)
         }
         #[cfg(not(feature = "cuda"))]
         {
-            (false, 0)
+            (false, 0, 0)
         }
     }
 

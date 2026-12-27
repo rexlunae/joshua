@@ -405,6 +405,53 @@ class RegressionGateTests(unittest.TestCase):
         )
         self.assertEqual(run_cli(base, cand_delta), 1)
 
+    def test_ppl_corpus_mismatch_does_not_mask_unrelated_regressions(self):
+        base = make_report()
+
+        # PPL-only metadata mismatch with no other regression stays inconclusive,
+        # but logit checks and performance evaluation still run.
+        cand_ok = make_report()
+        cand_ok["metadata"]["ppl_sha256"] = "ppl-mismatch"
+        res_ok = regression_gate.evaluate_reports(base, cand_ok)
+        self.assertEqual(res_ok["exit_code"], 2)
+        self.assertEqual(res_ok["correctness"]["logit_status"], "pass")
+        self.assertEqual(res_ok["correctness"]["ppl_status"], "inconclusive")
+        self.assertIsNone(res_ok["correctness"]["delta_ppl_rel"])
+        self.assertEqual(res_ok["performance"]["status"], "evaluated")
+        self.assertTrue(
+            any("ppl_sha256" in reason for reason in res_ok["inconclusive_reasons"]),
+            res_ok["inconclusive_reasons"],
+        )
+
+        # Logit tolerance regression must still hard-fail despite PPL mismatch.
+        cand_logit = make_report()
+        cand_logit["metadata"]["ppl_sha256"] = "ppl-mismatch"
+        cand_logit["correctness"]["logit_metrics"]["kl_div_max"] = 1.0
+        res_logit = regression_gate.evaluate_reports(base, cand_logit)
+        self.assertEqual(res_logit["exit_code"], 1)
+        self.assertEqual(res_logit["correctness"]["logit_status"], "fail")
+        self.assertEqual(res_logit["performance"]["status"], "evaluated")
+
+        # Decode throughput regression must still hard-fail despite PPL mismatch.
+        cand_perf = make_report(decode_median=80.0, decode_iqr=0.8)
+        cand_perf["metadata"]["ppl_sha256"] = "ppl-mismatch"
+        res_perf = regression_gate.evaluate_reports(base, cand_perf)
+        self.assertEqual(res_perf["exit_code"], 1)
+        self.assertEqual(res_perf["correctness"]["logit_status"], "pass")
+        self.assertEqual(res_perf["performance"]["status"], "evaluated")
+        self.assertTrue(
+            any("decode_tps" in fail for fail in res_perf["hard_fails"]),
+            res_perf["hard_fails"],
+        )
+
+        # PPL token-count mismatch follows the same PPL-only path.
+        cand_tokens = make_report()
+        cand_tokens["metadata"]["ppl_tokens"] = 128
+        res_tokens = regression_gate.evaluate_reports(base, cand_tokens)
+        self.assertEqual(res_tokens["exit_code"], 2)
+        self.assertEqual(res_tokens["correctness"]["logit_status"], "pass")
+        self.assertEqual(res_tokens["performance"]["status"], "evaluated")
+
     def test_non_comparable_failure_attribution(self):
         base = make_report()
 

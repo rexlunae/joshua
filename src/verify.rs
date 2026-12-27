@@ -801,9 +801,20 @@ fn run_cuda_graph_vs_eager(
             drop(graph_engine);
             Ok(probe)
         })?;
-        if let Some((status, reason)) =
-            graph_activity_failure(graph.cuda_graph_attached, graph.cuda_graph_replays, steps)
-        {
+        if let Some(reasons) = graph_probe_non_finite_failure(&eager.logits, &graph.logits) {
+            return Ok(ModeCheckResult {
+                name: "cuda_graph_vs_eager".to_string(),
+                status: "failed".to_string(),
+                metrics: None,
+                reasons,
+            });
+        }
+        if let Some((status, reason)) = graph_activity_failure(
+            graph.cuda_graph_attached,
+            graph.cuda_graph_replays,
+            graph.cuda_graph_captures,
+            steps,
+        ) {
             return Ok(ModeCheckResult {
                 name: "cuda_graph_vs_eager".to_string(),
                 status: status.to_string(),
@@ -847,14 +858,37 @@ fn run_cuda_graph_vs_eager(
     }
 }
 
+/// Failure reasons when the eager or graph probe used by
+/// `cuda_graph_vs_eager` produced non-finite logits.
+///
+/// Checked before graph-activity classification so a probe that is too short
+/// or does not attach a graph cannot mask invalid output as `unsupported`.
+pub fn graph_probe_non_finite_failure(
+    eager_logits: &[Vec<f32>],
+    graph_logits: &[Vec<f32>],
+) -> Option<Vec<String>> {
+    let mut reasons = Vec::new();
+    for (label, logits) in [("eager", eager_logits), ("graph", graph_logits)] {
+        let rows = non_finite_logit_rows(logits);
+        if rows > 0 {
+            reasons.push(format!(
+                "{label} probe produced non_finite={rows} row(s) (must be 0)"
+            ));
+        }
+    }
+    (!reasons.is_empty()).then_some(reasons)
+}
+
 /// Decide whether the CUDA graph comparison actually exercised a graph.
 ///
 /// Returns `Some((status, reason))` when no graph attached (`unsupported`) or
-/// an attached graph never replayed during the probe (`failed`).  A probe too
-/// short to warm up, capture, and replay is `unsupported` rather than a failure.
+/// an attached graph neither replayed nor launched from a successful capture
+/// during the probe (`failed`). A probe too short to warm up, capture, and
+/// launch a graph is `unsupported` rather than a failure.
 pub fn graph_activity_failure(
     attached: bool,
     replays: usize,
+    captures: usize,
     decode_steps: usize,
 ) -> Option<(&'static str, String)> {
     if !attached {
@@ -863,19 +897,19 @@ pub fn graph_activity_failure(
             "CUDA graph did not attach for this model/configuration".to_string(),
         ));
     }
-    if replays == 0 {
+    if replays == 0 && captures == 0 {
         if decode_steps < 3 {
             return Some((
                 "unsupported",
                 format!(
-                    "decode probe too short ({decode_steps} step(s)) to warm up, capture, and replay a CUDA graph"
+                    "decode probe too short ({decode_steps} step(s)) to warm up, capture, and launch a CUDA graph"
                 ),
             ));
         }
         return Some((
             "failed",
             format!(
-                "CUDA graph attached but replayed 0 times across {decode_steps} decode step(s)"
+                "CUDA graph attached but launched 0 times across {decode_steps} decode step(s)"
             ),
         ));
     }
@@ -1297,8 +1331,8 @@ fn print_summary(report: &VerifyReport) {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{
-        graph_activity_failure, non_finite_logit_rows, parse_drm_resident_vram_bytes,
-        probe_non_finite_failure, reference_trace_tokens,
+        graph_activity_failure, graph_probe_non_finite_failure, non_finite_logit_rows,
+        parse_drm_resident_vram_bytes, probe_non_finite_failure, reference_trace_tokens,
     };
 
     #[test]
@@ -1341,20 +1375,42 @@ mod tests {
         // No graph attached (e.g. Llama ignores the toggle, or Qwen try_new
         // returned None): never report passed.
         assert_eq!(
-            graph_activity_failure(false, 0, 8).map(|(status, _)| status),
+            graph_activity_failure(false, 0, 0, 8).map(|(status, _)| status),
             Some("unsupported")
         );
-        // Attached but never replayed during a full probe: fail.
+        // Attached but never launched during a full probe: fail.
         assert_eq!(
-            graph_activity_failure(true, 0, 8).map(|(status, _)| status),
+            graph_activity_failure(true, 0, 0, 8).map(|(status, _)| status),
             Some("failed")
         );
-        // Too short to warm up, capture, and replay: unsupported.
+        // Too short to warm up, capture, and launch: unsupported.
         assert_eq!(
-            graph_activity_failure(true, 0, 2).map(|(status, _)| status),
+            graph_activity_failure(true, 0, 0, 2).map(|(status, _)| status),
             Some("unsupported")
         );
         // Active graph attached and replayed: proceed with parity check.
-        assert!(graph_activity_failure(true, 6, 8).is_none());
+        assert!(graph_activity_failure(true, 6, 0, 8).is_none());
+        // Recapture-only probe: graph launches on capture without replaying.
+        assert!(graph_activity_failure(true, 0, 2, 3).is_none());
+    }
+
+    #[test]
+    fn graph_comparison_flags_non_finite_in_either_probe() {
+        let finite = vec![vec![0.0f32, 1.0]];
+        assert!(graph_probe_non_finite_failure(&finite, &finite).is_none());
+        let graph_nan = vec![vec![0.0f32, f32::NAN]];
+        let reasons =
+            graph_probe_non_finite_failure(&finite, &graph_nan).expect("graph NaN must fail");
+        assert!(
+            reasons.iter().any(|r| r.contains("graph")),
+            "reasons: {reasons:?}"
+        );
+        let eager_inf = vec![vec![f32::INFINITY, 0.0]];
+        let reasons =
+            graph_probe_non_finite_failure(&eager_inf, &finite).expect("eager Inf must fail");
+        assert!(
+            reasons.iter().any(|r| r.contains("eager")),
+            "reasons: {reasons:?}"
+        );
     }
 }

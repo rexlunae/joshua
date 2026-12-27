@@ -158,8 +158,6 @@ def _check_comparability(
         "prompt_sha256",
         "prompt_tokens",
         "decode_tokens",
-        "ppl_sha256",
-        "ppl_tokens",
     ):
         if base_meta.get(key) != cand_meta.get(key):
             reasons.append(
@@ -182,6 +180,27 @@ def _check_comparability(
         )
 
     return reasons, is_cross_backend
+
+
+def _check_ppl_corpus_compatibility(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+) -> list[str]:
+    """Return reasons the PPL corpus cannot be compared.
+
+    The PPL corpus is scored independently from the prompt and decode probes,
+    so a corpus mismatch only skips PPL comparison; it does not make logit or
+    performance gates non-comparable.
+    """
+    reasons: list[str] = []
+    base_meta = baseline.get("metadata") or {}
+    cand_meta = candidate.get("metadata") or {}
+    for key in ("ppl_sha256", "ppl_tokens"):
+        if base_meta.get(key) != cand_meta.get(key):
+            reasons.append(
+                f"metadata.{key} mismatch (baseline={base_meta.get(key)!r}, candidate={cand_meta.get(key)!r})"
+            )
+    return reasons
 
 
 def _evaluate_logit_metrics(
@@ -267,6 +286,8 @@ def _evaluate_ppl(
     require_correctness: bool,
     hard_fails: list[str],
     inconclusive_reasons: list[str],
+    *,
+    compare_baseline: bool = True,
 ) -> tuple[str, float | None]:
     cand_ppl = cand_corr.get("ppl")
     base_ppl = base_corr.get("ppl")
@@ -298,8 +319,8 @@ def _evaluate_ppl(
         hard_fails.append("candidate ppl contains non-finite perplexity or nll_mean")
 
     delta_ppl_rel: float | None = None
-    ppl_inconclusive = False
-    if base_ppl is not None:
+    ppl_inconclusive = not compare_baseline
+    if compare_baseline and base_ppl is not None:
         base_nf = _as_int(base_ppl, "non_finite")
         base_val = base_ppl.get("perplexity")
         if base_nf is None or base_nf > 0 or not _is_finite(base_val) or base_val <= 0.0:
@@ -314,7 +335,7 @@ def _evaluate_ppl(
                 hard_fails.append(
                     f"delta_ppl_rel={delta_ppl_rel:.6f} > {limit:.6f}"
                 )
-    elif require_correctness and profile.get("delta_ppl_rel") is not None:
+    elif compare_baseline and require_correctness and profile.get("delta_ppl_rel") is not None:
         inconclusive_reasons.append(
             "baseline ppl missing for delta_ppl_rel (--require-correctness set)"
         )
@@ -557,6 +578,7 @@ def evaluate_reports(
     comparability_reasons, is_cross_backend = _check_comparability(
         baseline, candidate, allow_cross_backend
     )
+    ppl_corpus_reasons = _check_ppl_corpus_compatibility(baseline, candidate)
     inconclusive_reasons = list(comparability_reasons)
 
     cand_corr = candidate.get("correctness") or {}
@@ -634,6 +656,8 @@ def evaluate_reports(
             hard_fails,
             inconclusive_reasons,
         )
+        if ppl_corpus_reasons:
+            inconclusive_reasons.extend(ppl_corpus_reasons)
         ppl_status, delta_ppl_rel = _evaluate_ppl(
             cand_corr,
             base_corr,
@@ -641,6 +665,7 @@ def evaluate_reports(
             require_correctness,
             hard_fails,
             inconclusive_reasons,
+            compare_baseline=not ppl_corpus_reasons,
         )
         mode_checks = _evaluate_mode_checks(cand_corr, hard_fails)
 
