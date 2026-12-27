@@ -3983,13 +3983,7 @@ impl Engine {
 
         let mut checks = Vec::new();
         let device = &self.dense_device;
-        let same_backend_profile = if device.is_cpu() {
-            ProfileName::ExactSameBackend
-        } else if self.kv_cache_type != crate::kv_compress::KvCacheType::F32 {
-            ProfileName::BatchedDecodeGpuCompressed
-        } else {
-            ProfileName::BatchedDecodeGpuF32
-        };
+        let same_backend_profile = ProfileName::ExactSameBackend;
 
         // 1. multi_chunk_prefill: single-pass vs multi-chunk prefill + short decode.
         if prompt.len() < 2 {
@@ -4106,6 +4100,16 @@ impl Engine {
                     reasons: vec!["model cannot share weights across sessions".to_string()],
                 });
             };
+            let batch_profile = if device.is_cpu() {
+                ProfileName::ExactSameBackend
+            } else if matches!(
+                m1.effective_kv_cache_type(),
+                Some(ty) if ty != crate::kv_compress::KvCacheType::F32
+            ) {
+                ProfileName::BatchedDecodeGpuCompressed
+            } else {
+                ProfileName::BatchedDecodeGpuF32
+            };
             let p1 = prompt;
             let p2 = &prompt[..prompt.len() - 1];
             let last1 = forward_candle_tokens(&mut m1, p1, 0, device)?;
@@ -4159,7 +4163,7 @@ impl Engine {
             let metrics = acc.finish();
             let (status, mut reasons) = match evaluate_logits(
                 &metrics,
-                &ToleranceProfile::for_name(same_backend_profile),
+                &ToleranceProfile::for_name(batch_profile),
             ) {
                 GateVerdict::Pass if extra.is_empty() => ("passed", Vec::new()),
                 GateVerdict::Pass => ("failed", Vec::new()),

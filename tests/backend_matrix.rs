@@ -1058,7 +1058,18 @@ fn backend_matrix_parity() {
 
         for probe in &probes {
             let bname = probe.name();
-            if let Some((status, reason)) = probe.skip_status_and_reason() {
+            let arch_backend_unsupported = if arch == "nemotron" && matches!(bname, "cuda" | "metal")
+            {
+                Some((
+                    CellStatus::Unsupported,
+                    "conv1d has no CUDA/Metal kernel (src/conv1d.rs implements cpu/opencl/vulkan)",
+                ))
+            } else {
+                None
+            };
+            if let Some((status, reason)) =
+                probe.skip_status_and_reason().or(arch_backend_unsupported)
+            {
                 for mode in [
                     "short_prefill",
                     "long_prefill_single",
@@ -1158,8 +1169,8 @@ fn backend_matrix_parity() {
                     arch,
                     bname,
                     "long_prefill_chunked",
-                    x_profile,
-                    &ref_long,
+                    ProfileName::ExactSameBackend,
+                    &got_single,
                     &got_chunk,
                 ));
                 got_single

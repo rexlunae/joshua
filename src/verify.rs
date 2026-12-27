@@ -490,7 +490,6 @@ fn run_inner(args: VerifyArgs) -> anyhow::Result<VerifyReport> {
         let graph_check = run_cuda_graph_vs_eager(
             &args,
             &backend_resolved,
-            effective_kv_type,
             &prompt_tokens,
         )?;
         if graph_check.status == "failed" {
@@ -545,6 +544,11 @@ fn run_inner(args: VerifyArgs) -> anyhow::Result<VerifyReport> {
             let mut cpu_load = args.load.clone();
             cpu_load.device = DeviceArg::Cpu;
             cpu_load.kv_cache_type = KvCacheType::F32;
+            cpu_load.expert_cache_device = None;
+            cpu_load.overflow_expert_cache_device = None;
+            cpu_load.vram_expert_cache = ExpertCacheSizeArg::MiB(0);
+            cpu_load.overflow_vram_expert_cache = ExpertCacheSizeArg::MiB(0);
+            cpu_load.expert_placement = ExpertPlacement::Auto;
             let cpu_engine = load_engine(&args.model, &cpu_load)?;
             let cpu_probe = cpu_engine.verify_probe_run(
                 &prompt_tokens,
@@ -744,7 +748,6 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 fn run_cuda_graph_vs_eager(
     args: &VerifyArgs,
     backend_resolved: &str,
-    effective_kv_type: KvCacheType,
     prompt_tokens: &[u32],
 ) -> anyhow::Result<ModeCheckResult> {
     #[cfg(feature = "cuda")]
@@ -757,11 +760,7 @@ fn run_cuda_graph_vs_eager(
                 reasons: vec!["active device is not CUDA".to_string()],
             });
         }
-        let same_backend_profile = if effective_kv_type != KvCacheType::F32 {
-            ProfileName::BatchedDecodeGpuCompressed
-        } else {
-            ProfileName::BatchedDecodeGpuF32
-        };
+        let same_backend_profile = ProfileName::ExactSameBackend;
         let (eager, steps) = crate::quantized_qwen::with_cuda_graph(false, || -> anyhow::Result<_> {
             let eager_engine = load_engine(&args.model, &args.load)?;
             let steps = args
@@ -809,7 +808,7 @@ fn run_cuda_graph_vs_eager(
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (args, backend_resolved, effective_kv_type, prompt_tokens);
+        let _ = (args, backend_resolved, prompt_tokens);
         Ok(ModeCheckResult {
             name: "cuda_graph_vs_eager".to_string(),
             status: "unsupported".to_string(),
@@ -1072,38 +1071,65 @@ fn sample_device_memory_bytes(device: &Device) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn sample_drm_resident_vram_bytes() -> Option<u64> {
+fn parse_drm_vram_value(rest: &str) -> Option<u64> {
+    let mut parts = rest.split_whitespace();
+    let num = parts.next()?.parse::<u64>().ok()?;
+    let mult = match parts.next() {
+        Some("KiB") => 1024u64,
+        Some("MiB") => 1024 * 1024,
+        Some("GiB") => 1024 * 1024 * 1024,
+        _ => 1,
+    };
+    Some(num.saturating_mul(mult))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_drm_resident_vram_bytes<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option<u64> {
     use std::collections::HashMap;
-    let entries = fs::read_dir("/proc/self/fdinfo").ok()?;
-    let mut by_client: HashMap<String, u64> = HashMap::new();
-    for entry in entries.flatten() {
-        let Ok(text) = fs::read_to_string(entry.path()) else {
-            continue;
-        };
+    // Per client: (max from drm-resident-vram:, max from drm-resident-vram0:).
+    // Prefer drm-resident-vram: whenever present for a client to avoid double counting.
+    let mut by_client: HashMap<String, (Option<u64>, Option<u64>)> = HashMap::new();
+    for text in texts {
         let mut client_id: Option<String> = None;
         let mut vram_bytes: Option<u64> = None;
+        let mut vram0_bytes: Option<u64> = None;
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("drm-client-id:") {
                 client_id = Some(rest.trim().to_string());
             } else if let Some(rest) = line.strip_prefix("drm-resident-vram:") {
-                let mut parts = rest.split_whitespace();
-                if let Some(num) = parts.next().and_then(|s| s.parse::<u64>().ok()) {
-                    let mult = match parts.next() {
-                        Some("KiB") => 1024u64,
-                        Some("MiB") => 1024 * 1024,
-                        Some("GiB") => 1024 * 1024 * 1024,
-                        _ => 1,
-                    };
-                    vram_bytes = Some(num.saturating_mul(mult));
+                vram_bytes = parse_drm_vram_value(rest);
+            } else if let Some(rest) = line.strip_prefix("drm-resident-vram0:") {
+                vram0_bytes = parse_drm_vram_value(rest);
+            }
+        }
+        if let Some(id) = client_id {
+            if vram_bytes.is_some() || vram0_bytes.is_some() {
+                let slot = by_client.entry(id).or_insert((None, None));
+                if let Some(b) = vram_bytes {
+                    slot.0 = Some(slot.0.map_or(b, |prev| prev.max(b)));
+                }
+                if let Some(b) = vram0_bytes {
+                    slot.1 = Some(slot.1.map_or(b, |prev| prev.max(b)));
                 }
             }
         }
-        if let (Some(id), Some(bytes)) = (client_id, vram_bytes) {
-            let slot = by_client.entry(id).or_insert(0);
-            *slot = (*slot).max(bytes);
-        }
     }
-    (!by_client.is_empty()).then(|| by_client.values().sum())
+    (!by_client.is_empty()).then(|| {
+        by_client
+            .values()
+            .filter_map(|(vram, vram0)| vram.or(*vram0))
+            .sum()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn sample_drm_resident_vram_bytes() -> Option<u64> {
+    let entries = fs::read_dir("/proc/self/fdinfo").ok()?;
+    let texts: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+        .collect();
+    parse_drm_resident_vram_bytes(texts.iter().map(String::as_str))
 }
 
 fn print_summary(report: &VerifyReport) {
@@ -1145,5 +1171,23 @@ fn print_summary(report: &VerifyReport) {
         for r in &report.correctness.fail_reasons {
             eprintln!("fail: {r}");
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::parse_drm_resident_vram_bytes;
+
+    #[test]
+    fn drm_fdinfo_matches_vram_and_vram0_without_double_counting() {
+        let texts = [
+            "drm-client-id:\t1\ndrm-resident-vram:\t10 MiB\ndrm-resident-vram0:\t4 MiB\n",
+            "drm-client-id:\t2\ndrm-resident-vram0:\t2048 KiB\n",
+            "drm-client-id:\t2\ndrm-resident-vram:\t3 MiB\n",
+            "drm-client-id:\t3\ndrm-resident-vram0:\t512 KiB\n",
+        ];
+        let got = parse_drm_resident_vram_bytes(texts).unwrap();
+        let expected = 10 * 1024 * 1024 + 3 * 1024 * 1024 + 512 * 1024;
+        assert_eq!(got, expected);
     }
 }

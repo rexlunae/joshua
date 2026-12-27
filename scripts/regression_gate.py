@@ -119,6 +119,21 @@ def _is_finite(value: Any) -> bool:
     )
 
 
+def _as_int(mapping: dict[str, Any], key: str, default: int = 0) -> int | None:
+    """Read an integer field; missing returns `default`, explicit null/non-int returns None."""
+    if key not in mapping:
+        return default
+    val = mapping[key]
+    if val is None or isinstance(val, bool) or not isinstance(val, int):
+        return None
+    return val
+
+
+def _is_non_logit_reason(reason: str) -> bool:
+    low = reason.strip().lower()
+    return low.startswith("ppl ") or low.startswith("ppl.") or low.startswith("mode check ")
+
+
 def _check_comparability(
     baseline: dict[str, Any],
     candidate: dict[str, Any],
@@ -175,9 +190,15 @@ def _evaluate_logit_metrics(
 
     if cand_logits is None:
         if cand_corr.get("verdict") == "fail":
-            for reason in cand_corr.get("fail_reasons") or ["candidate correctness verdict=fail"]:
-                hard_fails.append(str(reason))
-            return "fail"
+            reasons = cand_corr.get("fail_reasons") or ["candidate correctness verdict=fail"]
+            logit_failed = False
+            for reason in reasons:
+                text = str(reason)
+                hard_fails.append(text)
+                if not _is_non_logit_reason(text):
+                    logit_failed = True
+            if logit_failed:
+                return "fail"
         if base_logits is not None:
             inconclusive_reasons.append(
                 "candidate logit_metrics missing while present in baseline"
@@ -191,14 +212,26 @@ def _evaluate_logit_metrics(
         return "skipped"
 
     before_fails = len(hard_fails)
-    non_finite_cand = cand_logits.get("non_finite_candidate", 0)
-    non_finite_ref = cand_logits.get("non_finite_reference", 0)
-    rows_scored = cand_logits.get("rows_scored", 0)
-    if non_finite_cand > 0:
+    non_finite_cand = _as_int(cand_logits, "non_finite_candidate")
+    non_finite_ref = _as_int(cand_logits, "non_finite_reference")
+    rows_scored = _as_int(cand_logits, "rows_scored")
+    if non_finite_cand is None:
+        hard_fails.append(
+            f"non_finite_candidate={cand_logits.get('non_finite_candidate')!r} (expected integer)"
+        )
+    elif non_finite_cand > 0:
         hard_fails.append(f"non_finite_candidate={non_finite_cand} (must be 0)")
-    if non_finite_ref > 0:
+    if non_finite_ref is None:
+        hard_fails.append(
+            f"non_finite_reference={cand_logits.get('non_finite_reference')!r} (expected integer)"
+        )
+    elif non_finite_ref > 0:
         hard_fails.append(f"non_finite_reference={non_finite_ref} (must be 0)")
-    if rows_scored == 0:
+    if rows_scored is None:
+        hard_fails.append(
+            f"rows_scored={cand_logits.get('rows_scored')!r} (expected integer)"
+        )
+    elif rows_scored == 0:
         hard_fails.append("rows_scored=0 (no finite rows scored)")
 
     for field in _UPPER_BOUND_LOGIT_FIELDS:
@@ -245,10 +278,14 @@ def _evaluate_ppl(
         return "skipped", None
 
     before_fails = len(hard_fails)
-    cand_nf = cand_ppl.get("non_finite", 0)
+    cand_nf = _as_int(cand_ppl, "non_finite")
     cand_val = cand_ppl.get("perplexity")
     cand_nll = cand_ppl.get("nll_mean")
-    if cand_nf > 0:
+    if cand_nf is None:
+        hard_fails.append(
+            f"ppl.non_finite={cand_ppl.get('non_finite')!r} (expected integer)"
+        )
+    elif cand_nf > 0:
         hard_fails.append(f"ppl.non_finite={cand_nf} (must be 0)")
     if not _is_finite(cand_val) or not _is_finite(cand_nll):
         hard_fails.append("candidate ppl contains non-finite perplexity or nll_mean")
@@ -256,11 +293,11 @@ def _evaluate_ppl(
     delta_ppl_rel: float | None = None
     ppl_inconclusive = False
     if base_ppl is not None:
-        base_nf = base_ppl.get("non_finite", 0)
+        base_nf = _as_int(base_ppl, "non_finite")
         base_val = base_ppl.get("perplexity")
-        if base_nf > 0 or not _is_finite(base_val) or base_val <= 0.0:
+        if base_nf is None or base_nf > 0 or not _is_finite(base_val) or base_val <= 0.0:
             inconclusive_reasons.append(
-                f"baseline ppl is invalid or non-finite (non_finite={base_nf}, perplexity={base_val!r})"
+                f"baseline ppl is invalid or non-finite (non_finite={base_ppl.get('non_finite')!r}, perplexity={base_val!r})"
             )
             ppl_inconclusive = True
         elif _is_finite(cand_val):
@@ -294,13 +331,23 @@ def _evaluate_mode_checks(
         reasons = list(check.get("reasons") or [])
         metrics = check.get("metrics")
         if isinstance(metrics, dict):
-            if metrics.get("non_finite_candidate", 0) > 0:
+            nf_cand = _as_int(metrics, "non_finite_candidate")
+            nf_ref = _as_int(metrics, "non_finite_reference")
+            if nf_cand is None:
                 hard_fails.append(
-                    f"mode check '{name}' non_finite_candidate={metrics['non_finite_candidate']}"
+                    f"mode check '{name}' non_finite_candidate={metrics.get('non_finite_candidate')!r} (expected integer)"
                 )
-            if metrics.get("non_finite_reference", 0) > 0:
+            elif nf_cand > 0:
                 hard_fails.append(
-                    f"mode check '{name}' non_finite_reference={metrics['non_finite_reference']}"
+                    f"mode check '{name}' non_finite_candidate={nf_cand}"
+                )
+            if nf_ref is None:
+                hard_fails.append(
+                    f"mode check '{name}' non_finite_reference={metrics.get('non_finite_reference')!r} (expected integer)"
+                )
+            elif nf_ref > 0:
+                hard_fails.append(
+                    f"mode check '{name}' non_finite_reference={nf_ref}"
                 )
         if status == "failed":
             detail = f": {'; '.join(reasons)}" if reasons else ""
@@ -387,11 +434,11 @@ def _evaluate_performance(
     base_perf = baseline.get("performance") or {}
     cand_perf = candidate.get("performance") or {}
 
-    base_runs = base_perf.get("measured_runs", 0)
-    cand_runs = cand_perf.get("measured_runs", 0)
-    if base_runs < 2 or cand_runs < 2:
+    base_runs = _as_int(base_perf, "measured_runs")
+    cand_runs = _as_int(cand_perf, "measured_runs")
+    if base_runs is None or cand_runs is None or base_runs < 2 or cand_runs < 2:
         inconclusive_reasons.append(
-            f"fewer than 2 measured runs (baseline={base_runs}, candidate={cand_runs})"
+            f"fewer than 2 measured runs (baseline={base_perf.get('measured_runs')!r}, candidate={cand_perf.get('measured_runs')!r})"
         )
 
     metrics: dict[str, Any] = {}
@@ -424,18 +471,30 @@ def _evaluate_performance(
     }
 
     # Host RSS growth.
-    rss_growth = (cand_perf.get("host_memory_kib") or {}).get("private_rss_growth_kib")
-    if rss_growth is not None and rss_growth > max_rss_growth_kib:
-        hard_fails.append(
-            f"private_rss_growth_kib={rss_growth} > {max_rss_growth_kib}"
-        )
+    host_mem = cand_perf.get("host_memory_kib") or {}
+    if "private_rss_growth_kib" in host_mem:
+        rss_growth = _as_int(host_mem, "private_rss_growth_kib")
+        if rss_growth is None:
+            inconclusive_reasons.append(
+                f"private_rss_growth_kib={host_mem.get('private_rss_growth_kib')!r} (expected integer)"
+            )
+        elif rss_growth > max_rss_growth_kib:
+            hard_fails.append(
+                f"private_rss_growth_kib={rss_growth} > {max_rss_growth_kib}"
+            )
+    else:
+        rss_growth = None
 
     # Device VRAM monotonic growth.
     dev_mem = cand_perf.get("device_memory_bytes")
     vram_growth: int | None = None
     if dev_mem is not None:
-        vram_growth = dev_mem.get("monotonic_growth_bytes", 0)
-        if vram_growth > max_vram_growth_bytes:
+        vram_growth = _as_int(dev_mem, "monotonic_growth_bytes")
+        if vram_growth is None:
+            inconclusive_reasons.append(
+                f"device_memory_bytes.monotonic_growth_bytes={dev_mem.get('monotonic_growth_bytes')!r} (expected integer)"
+            )
+        elif vram_growth > max_vram_growth_bytes:
             hard_fails.append(
                 f"device_memory_bytes.monotonic_growth_bytes={vram_growth} > {max_vram_growth_bytes}"
             )
@@ -443,10 +502,20 @@ def _evaluate_performance(
     # Single-run CPU fallback count delta.
     base_fb = base_perf.get("cpu_fallback_count")
     cand_fb = cand_perf.get("cpu_fallback_count")
-    if base_fb is not None and cand_fb is not None and cand_fb > base_fb:
-        hard_fails.append(
-            f"cpu_fallback_count increased from {base_fb} to {cand_fb}"
-        )
+    if base_fb is not None and cand_fb is not None:
+        if (
+            isinstance(base_fb, bool)
+            or not isinstance(base_fb, int)
+            or isinstance(cand_fb, bool)
+            or not isinstance(cand_fb, int)
+        ):
+            inconclusive_reasons.append(
+                f"cpu_fallback_count invalid (baseline={base_fb!r}, candidate={cand_fb!r})"
+            )
+        elif cand_fb > base_fb:
+            hard_fails.append(
+                f"cpu_fallback_count increased from {base_fb} to {cand_fb}"
+            )
 
     return {
         "status": "evaluated",
@@ -499,29 +568,55 @@ def evaluate_reports(
     elif comparability_reasons:
         # Still detect candidate NaN/Inf or failed mode checks so crashes never downgrade to INCONCLUSIVE.
         mode_checks = _evaluate_mode_checks(cand_corr, hard_fails)
+        logit_failed = False
+        ppl_failed = False
         cand_logits = cand_corr.get("logit_metrics")
         if isinstance(cand_logits, dict):
-            if cand_logits.get("non_finite_candidate", 0) > 0:
+            nf_cand = _as_int(cand_logits, "non_finite_candidate")
+            nf_ref = _as_int(cand_logits, "non_finite_reference")
+            if nf_cand is None:
                 hard_fails.append(
-                    f"non_finite_candidate={cand_logits['non_finite_candidate']} (must be 0)"
+                    f"non_finite_candidate={cand_logits.get('non_finite_candidate')!r} (expected integer)"
                 )
-            if cand_logits.get("non_finite_reference", 0) > 0:
+                logit_failed = True
+            elif nf_cand > 0:
+                hard_fails.append(f"non_finite_candidate={nf_cand} (must be 0)")
+                logit_failed = True
+            if nf_ref is None:
                 hard_fails.append(
-                    f"non_finite_reference={cand_logits['non_finite_reference']} (must be 0)"
+                    f"non_finite_reference={cand_logits.get('non_finite_reference')!r} (expected integer)"
                 )
+                logit_failed = True
+            elif nf_ref > 0:
+                hard_fails.append(f"non_finite_reference={nf_ref} (must be 0)")
+                logit_failed = True
         elif cand_corr.get("verdict") == "fail":
             for reason in cand_corr.get("fail_reasons") or []:
-                if "non_finite" in str(reason).lower() or "non-finite" in str(reason).lower():
-                    hard_fails.append(str(reason))
+                text = str(reason)
+                low = text.strip().lower()
+                if "non_finite" in low or "non-finite" in low:
+                    hard_fails.append(text)
+                    if low.startswith("ppl ") or low.startswith("ppl."):
+                        ppl_failed = True
+                    elif not low.startswith("mode check "):
+                        logit_failed = True
         cand_ppl = cand_corr.get("ppl")
-        if isinstance(cand_ppl, dict) and (
-            cand_ppl.get("non_finite", 0) > 0
-            or not _is_finite(cand_ppl.get("perplexity"))
-            or not _is_finite(cand_ppl.get("nll_mean"))
-        ):
-            hard_fails.append("candidate ppl contains non-finite values")
-        logit_status = "fail" if hard_fails else "inconclusive"
-        ppl_status = "inconclusive"
+        if isinstance(cand_ppl, dict):
+            cand_ppl_nf = _as_int(cand_ppl, "non_finite")
+            if cand_ppl_nf is None:
+                hard_fails.append(
+                    f"ppl.non_finite={cand_ppl.get('non_finite')!r} (expected integer)"
+                )
+                ppl_failed = True
+            elif (
+                cand_ppl_nf > 0
+                or not _is_finite(cand_ppl.get("perplexity"))
+                or not _is_finite(cand_ppl.get("nll_mean"))
+            ):
+                hard_fails.append("candidate ppl contains non-finite values")
+                ppl_failed = True
+        logit_status = "fail" if logit_failed else "inconclusive"
+        ppl_status = "fail" if ppl_failed else "inconclusive"
         delta_ppl_rel = None
     else:
         logit_status = _evaluate_logit_metrics(

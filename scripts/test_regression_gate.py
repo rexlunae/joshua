@@ -378,6 +378,114 @@ class RegressionGateTests(unittest.TestCase):
             mutator(cand)
             self.assertEqual(run_cli(base, cand), 2)
 
+    def test_non_comparable_failure_attribution(self):
+        base = make_report()
+
+        # Mode check failure on a non-comparable run must not blame logits or ppl.
+        cand_mode = make_report(
+            mode_checks=[
+                {
+                    "name": "multi_chunk_prefill",
+                    "status": "failed",
+                    "metrics": None,
+                    "reasons": ["max_abs_diff > 1e-4"],
+                }
+            ]
+        )
+        cand_mode["metadata"]["prompt_tokens"] = 128
+        res_mode = regression_gate.evaluate_reports(base, cand_mode)
+        self.assertEqual(res_mode["exit_code"], 1)
+        self.assertEqual(res_mode["correctness"]["logit_status"], "inconclusive")
+        self.assertEqual(res_mode["correctness"]["ppl_status"], "inconclusive")
+
+        # PPL non-finite failure on a non-comparable run sets ppl_status='fail', not logit_status.
+        cand_ppl = make_report()
+        cand_ppl["metadata"]["prompt_tokens"] = 128
+        cand_ppl["correctness"]["ppl"]["non_finite"] = 2
+        res_ppl = regression_gate.evaluate_reports(base, cand_ppl)
+        self.assertEqual(res_ppl["exit_code"], 1)
+        self.assertEqual(res_ppl["correctness"]["logit_status"], "inconclusive")
+        self.assertEqual(res_ppl["correctness"]["ppl_status"], "fail")
+
+        # Comparable run with cand_logits=None and only non-logit fail_reasons must not set logit_status='fail'.
+        base_no_logits = make_report()
+        base_no_logits["correctness"]["logit_metrics"] = None
+        cand_no_logits = make_report(
+            verdict="fail",
+            fail_reasons=["ppl non_finite=1 (must be 0)"],
+        )
+        cand_no_logits["correctness"]["logit_metrics"] = None
+        res_no_logits = regression_gate.evaluate_reports(base_no_logits, cand_no_logits)
+        self.assertEqual(res_no_logits["exit_code"], 1)
+        self.assertEqual(res_no_logits["correctness"]["logit_status"], "skipped")
+
+        # Same with logit-related fail_reason when cand_logits=None DOES mark logit_status='fail'.
+        cand_logit_reason = make_report(
+            verdict="fail",
+            fail_reasons=["non_finite_candidate=3 (must be 0)"],
+        )
+        cand_logit_reason["correctness"]["logit_metrics"] = None
+        res_logit_reason = regression_gate.evaluate_reports(base_no_logits, cand_logit_reason)
+        self.assertEqual(res_logit_reason["exit_code"], 1)
+        self.assertEqual(res_logit_reason["correctness"]["logit_status"], "fail")
+
+    def test_explicit_null_integer_count_fields_never_raise(self):
+        base = make_report()
+
+        for field in ("non_finite_candidate", "non_finite_reference", "rows_scored"):
+            cand = make_report()
+            cand["correctness"]["logit_metrics"][field] = None
+            res = regression_gate.evaluate_reports(base, cand)
+            self.assertEqual(res["exit_code"], 1, f"expected fail for logit_metrics.{field}=None")
+            self.assertEqual(res["correctness"]["logit_status"], "fail")
+
+        cand_ppl_nf = make_report()
+        cand_ppl_nf["correctness"]["ppl"]["non_finite"] = None
+        res_ppl_nf = regression_gate.evaluate_reports(base, cand_ppl_nf)
+        self.assertEqual(res_ppl_nf["exit_code"], 1)
+        self.assertEqual(res_ppl_nf["correctness"]["ppl_status"], "fail")
+
+        cand_mode_nf = make_report(
+            mode_checks=[
+                {
+                    "name": "multi_chunk_prefill",
+                    "status": "passed",
+                    "metrics": {
+                        "non_finite_candidate": None,
+                        "non_finite_reference": 0,
+                    },
+                    "reasons": [],
+                }
+            ]
+        )
+        res_mode_nf = regression_gate.evaluate_reports(base, cand_mode_nf)
+        self.assertEqual(res_mode_nf["exit_code"], 1)
+
+        cand_runs = make_report()
+        cand_runs["performance"]["measured_runs"] = None
+        res_runs = regression_gate.evaluate_reports(base, cand_runs)
+        self.assertEqual(res_runs["exit_code"], 2)
+
+        cand_vram = make_report()
+        cand_vram["performance"]["device_memory_bytes"]["monotonic_growth_bytes"] = None
+        res_vram = regression_gate.evaluate_reports(base, cand_vram)
+        self.assertEqual(res_vram["exit_code"], 2)
+
+        cand_rss = make_report()
+        cand_rss["performance"]["host_memory_kib"]["private_rss_growth_kib"] = None
+        res_rss = regression_gate.evaluate_reports(base, cand_rss)
+        self.assertEqual(res_rss["exit_code"], 2)
+
+        # Non-comparable run with explicit null non_finite counts also must not raise.
+        cand_nc = make_report()
+        cand_nc["metadata"]["prompt_tokens"] = 128
+        cand_nc["correctness"]["logit_metrics"]["non_finite_candidate"] = None
+        cand_nc["correctness"]["ppl"]["non_finite"] = None
+        res_nc = regression_gate.evaluate_reports(base, cand_nc)
+        self.assertEqual(res_nc["exit_code"], 1)
+        self.assertEqual(res_nc["correctness"]["logit_status"], "fail")
+        self.assertEqual(res_nc["correctness"]["ppl_status"], "fail")
+
     def test_tolerance_profiles_match_rust_correctness_rs(self):
         """Ensure embedded TOLERANCE_PROFILES matches src/correctness.rs 100%."""
         correctness_rs = Path(__file__).resolve().parent.parent / "src" / "correctness.rs"

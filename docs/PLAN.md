@@ -118,6 +118,7 @@ Start only after Tracks A–C are triaged or when explicitly requested by a main
 | **D2** | `P2` | `backlog` | `src/quantized_qwen.rs`, `src/quantized_deepseek2.rs`, `src/residency.rs` | Unify `qwen3moe` and `deepseek2` device expert caches onto the model-wide host-source/device-destination pattern used by `deepseek4` (audit in `docs/device-expert-cache.md`). Verify exact slot accounting and real CUDA cache hits/parity. |
 | **D3** | `P2` | `backlog` | `src/batch_decode.rs`, `src/attention/`, `src/quantized_qwen/cuda_graph.rs` | Evaluate extending iteration-level continuous batching decode (`b > 1`) to Metal and Vulkan where beneficial, and evaluate batched `b > 1` CUDA Graph capture with parity checks vs. serial `b == 1`. |
 | **D4** | `P3` | `backlog` | `src/residency.rs`, `src/engine/cache_plan.rs` | Implement Phase 5 runtime adaptive VRAM cache budget feedback loop (feeding live hit-ratio and bus-bytes metrics into `adaptive_budget`, as sketched in `docs/device-expert-cache.md`). |
+| **D5** | `P3` | `backlog` | `src/conv1d.rs` | Implement CUDA and Metal `conv1d` kernels (`cuda_fwd`, `metal_fwd`) so `nemotron` runs on CUDA/Metal instead of being marked unsupported in `tests/backend_matrix.rs` (currently only `cpu_fwd`, `opencl_fwd`, and `vulkan_fwd` exist). |
 
 ### Track E — Correctness Metrics & Performance Regression Gates
 
