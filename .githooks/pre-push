@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Git pre-push hook: run the local quality gate before every push.
+#
+# Enable with:
+#   git config core.hooksPath .githooks
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+exec "$ROOT/scripts/pre-push-check.sh"
