@@ -105,6 +105,20 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Error `(code/type, message)` emitted on a streaming endpoint when a
+/// blocking generation fails after SSE headers were sent.
+///
+/// Model-load failures carry actionable GGUF/device diagnostics (never user
+/// prompts or credentials) and get their own machine code `model_load_failed`
+/// so clients can distinguish them from generic runtime failures.
+pub(crate) fn stream_error_parts(err: &JoshuaError) -> (&'static str, String) {
+    match err {
+        JoshuaError::ModelLoad(detail) => ("model_load_failed", format!("model load failed: {detail}")),
+        JoshuaError::Overloaded(detail) => ("overloaded", detail.clone()),
+        _ => ("server_error", "generation failed".to_string()),
+    }
+}
+
 /// OpenAI in-stream error payload: `{"error":{"message":...,"type":...}}`.
 pub(crate) fn openai_error_value(message: &str, error_type: &str) -> Value {
     json!({
@@ -165,4 +179,29 @@ pub(crate) fn anthropic_error_response(error: ApiError) -> Response {
     let status = error.status();
     let body = anthropic_error_value(anthropic_error_type(status), error.message());
     (status, Json(body)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_error_parts_distinguishes_model_load_failures() {
+        let load_err = JoshuaError::ModelLoad("missing output_hc_down.weight".into());
+        let (code, msg) = stream_error_parts(&load_err);
+        assert_eq!(code, "model_load_failed");
+        assert!(msg.contains("missing output_hc_down.weight"), "{msg}");
+
+        let overloaded = JoshuaError::Overloaded("busy".into());
+        assert_eq!(
+            stream_error_parts(&overloaded),
+            ("overloaded", "busy".to_string())
+        );
+
+        let generic = JoshuaError::Inference("internal".into());
+        assert_eq!(
+            stream_error_parts(&generic),
+            ("server_error", "generation failed".to_string())
+        );
+    }
 }

@@ -55,6 +55,9 @@ pub struct GgufFacts {
     pub expert_bytes: u64,
     /// The file's size in bytes.
     pub file_size: u64,
+    /// Zero-based part index of a multi-part split GGUF (`split.no` when
+    /// `split.count > 1`); `None` for single-file GGUFs.
+    pub split_no: Option<u32>,
 }
 
 impl GgufFacts {
@@ -106,6 +109,7 @@ impl GgufFacts {
             file_size,
             architecture,
             kind,
+            split_no: header.split_info().map(|s| s.no),
         }
     }
 
@@ -149,12 +153,14 @@ impl GgufFacts {
     }
 
     /// Whether the file is a model on its own, rather than one a model
-    /// uses (a LoRA adapter, a multimodal projector, an importance matrix):
-    /// its `general.type` is `model` or absent, and its architecture is not
-    /// `clip` (projectors written before `general.type`).
+    /// uses (a LoRA adapter, a multimodal projector, an importance matrix, or
+    /// a non-primary shard of a split GGUF): its `general.type` is `model` or
+    /// absent, its architecture is not `clip` (projectors written before
+    /// `general.type`), and it is either unsplit or part 1 (`split.no == 0`).
     pub fn is_model(&self) -> bool {
         self.kind.as_deref().is_none_or(|kind| kind == "model")
             && self.architecture.as_deref() != Some("clip")
+            && self.split_no.is_none_or(|no| no == 0)
     }
 
     /// The quantization as Ollama names it (`"Q4_K_M"`).
@@ -647,6 +653,7 @@ mod tests {
                 tensor_bytes: 32 * 4 + 2 * 144,
                 expert_bytes: 2 * 144,
                 file_size: 5000,
+                split_no: None,
             }
         );
         assert_eq!(facts.quantization(), Some("Q4_K_M"));
@@ -670,6 +677,14 @@ mod tests {
         assert!(!facts("qwen3", Some("imatrix")).is_model());
         // A projector written before `general.type`.
         assert!(!facts("clip", None).is_model());
+        // Split GGUFs list only part 1 (split.no == 0), never trailing shards
+        // or standalone --ple sidecars (split.no >= 1).
+        let mut part1 = facts("qwen4exp", Some("model"));
+        part1.split_no = Some(0);
+        assert!(part1.is_model());
+        let mut part2 = facts("qwen4exp", Some("model"));
+        part2.split_no = Some(1);
+        assert!(!part2.is_model());
     }
 
     #[test]

@@ -84,7 +84,7 @@ mod streaming;
 pub use error::ApiError;
 pub(crate) use error::{
     anthropic_error_response, anthropic_error_value, llama_error_value, ollama_error_value,
-    openai_error_value,
+    openai_error_value, stream_error_parts,
 };
 pub use models::{LoadModelRequest, LoadedModel, ModelManager, ModelRegistry, UnloadModelRequest};
 pub(crate) use models::{
@@ -847,8 +847,8 @@ impl<'e> ChatStreamEmitter<'e> {
         let _ = self.tx.send("[DONE]".to_string());
     }
 
-    fn error(&mut self, message: &str) {
-        let payload = openai_error_value(message, "server_error");
+    fn error_typed(&mut self, error_type: &str, message: &str) {
+        let payload = openai_error_value(message, error_type);
         let _ = self.tx.send(payload.to_string());
         let _ = self.tx.send("[DONE]".to_string());
     }
@@ -940,7 +940,8 @@ fn stream_chat_completion(
         }
         Err(error) => {
             tracing::error!("streaming completion failed: {error}");
-            emitter.error("generation failed");
+            let (error_type, message) = stream_error_parts(&error);
+            emitter.error_typed(error_type, &message);
         }
     }
 }
@@ -1329,7 +1330,11 @@ impl AnthropicStreamEmitter {
     }
 
     fn error(&mut self, message: &str) {
-        self.send("error", anthropic_error_value("api_error", message));
+        self.error_typed("api_error", message);
+    }
+
+    fn error_typed(&mut self, error_type: &str, message: &str) {
+        self.send("error", anthropic_error_value(error_type, message));
     }
 }
 
@@ -1365,7 +1370,9 @@ fn stream_messages(
         }
         Err(error) => {
             tracing::error!("streaming Anthropic message failed: {error}");
-            emitter.error("generation failed");
+            let (code, message) = stream_error_parts(&error);
+            let error_type = if code == "server_error" { "api_error" } else { code };
+            emitter.error_typed(error_type, &message);
         }
     }
 }

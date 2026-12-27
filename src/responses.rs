@@ -989,7 +989,8 @@ impl StreamRun<'_> {
             }
             Err(error) => {
                 tracing::error!("streaming response failed: {error}");
-                emitter.failed("generation failed");
+                let (code, message) = crate::server::stream_error_parts(&error);
+                emitter.failed_typed(code, &message);
             }
         }
     }
@@ -1277,11 +1278,11 @@ impl Emitter {
         self.meta.finished(completion, output)
     }
 
-    fn failed(&mut self, message: &str) {
+    fn failed_typed(&mut self, code: &str, message: &str) {
         let mut response = self
             .meta
             .response("failed", std::mem::take(&mut self.output));
-        response["error"] = json!({"code": "server_error", "message": message});
+        response["error"] = json!({"code": code, "message": message});
         self.send("response.failed", json!({"response": response}));
     }
 }

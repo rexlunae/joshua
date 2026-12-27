@@ -99,8 +99,38 @@ impl HyperMix {
             } else {
                 None
             };
+            let down_name = format!("{prefix}_down.weight");
+            if !rd.has(&down_name) {
+                let mut related: Vec<String> = rd
+                    .src
+                    .ct
+                    .tensor_infos
+                    .keys()
+                    .chain(rd.src.raw.iter().flat_map(|r| r.tensors.keys()))
+                    .chain(rd.src.extra.iter().flat_map(|s| {
+                        s.ct.tensor_infos
+                            .keys()
+                            .chain(s.raw.iter().flat_map(|r| r.tensors.keys()))
+                    }))
+                    .filter(|name| name.starts_with(prefix) || name.starts_with("output"))
+                    .cloned()
+                    .collect();
+                related.sort();
+                related.dedup();
+                related.truncate(12);
+                let found = if related.is_empty() {
+                    "none".to_string()
+                } else {
+                    related.join(", ")
+                };
+                candle_core::bail!(
+                    "qwen4exp: missing `{down_name}` (and merged `{merged}`); \
+                     ensure this GGUF is a complete qwen4exp model and not a partial, \
+                     sidecar, or draft file (related tensors present: {found})"
+                );
+            }
             HyperDown::Split {
-                down: rd.qmatmul(&format!("{prefix}_down.weight"))?,
+                down: rd.qmatmul(&down_name)?,
                 inject,
             }
         };
