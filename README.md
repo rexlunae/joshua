@@ -2119,7 +2119,8 @@ just check-full            # or: scripts/pre-push-check.sh --full
 1. `cargo fmt --check`, reported informationally per the `docs/SPEC.md`
    non-blocking lint policy because `origin/main` has pre-existing rustfmt
    drift across the tree, then `rustfmt --check` on only the Rust files
-   changed since `origin/main` (strict; do not reformat unrelated files)
+   changed since the merge base with `origin/main`, using the edition from
+   each file's owning `Cargo.toml` (strict; do not reformat unrelated files)
 2. `cargo clippy --all-targets --no-deps` (scoped variant: `-D warnings` is
    blocked by pre-existing findings on `origin/main`, so warnings are reported
    and errors still fail)
@@ -2128,7 +2129,8 @@ just check-full            # or: scripts/pre-push-check.sh --full
 4. `python3 -m unittest discover -s scripts -p 'test_regression_gate.py' -v`
    when `scripts/test_regression_gate.py` is present (skipped otherwise, since
    unittest exits 5 when it matches zero tests)
-5. `cargo audit` when `cargo-audit` is on `PATH`, otherwise a non-fatal SKIP
+5. `scripts/test_pre_push_check.sh` (focused gate and hook tests)
+6. `cargo audit` when `cargo-audit` is on `PATH`, otherwise a non-fatal SKIP
    (`cargo install cargo-audit` to enable it)
 
 Enable the pre-push hook with:
@@ -2136,6 +2138,10 @@ Enable the pre-push hook with:
 ```bash
 git config core.hooksPath .githooks
 ```
+
+The hook reads git's pre-push stdin and refuses pushes whose local SHA is not
+the checked-out `HEAD` or that come from a dirty working tree, so the gate
+validates the exact pushed commit. Deletion-only pushes skip the gate.
 
 ## CPU kernel checks
 

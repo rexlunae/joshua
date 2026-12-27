@@ -85,12 +85,14 @@ changes out of the patch.
 - Run `just check` (or `scripts/pre-push-check.sh`) before pushing. It runs,
   in order: `cargo fmt --check` (informational per the `docs/SPEC.md`
   non-blocking lint policy while `origin/main` carries pre-existing rustfmt
-  drift) and a strict `rustfmt --check` on Rust files changed since
-  `origin/main`; `cargo clippy --all-targets --no-deps`; the focused library
+  drift) and a strict `rustfmt --check` on Rust files changed since the merge
+  base with `origin/main`, using the edition in each file's owning
+  `Cargo.toml`; `cargo clippy --all-targets --no-deps`; the focused library
   test subset `cargo test --lib`; the Python regression-gate tests
   (`python3 -m unittest discover -s scripts -p 'test_regression_gate.py' -v`)
-  when `scripts/test_regression_gate.py` is present; and `cargo audit` when
-  `cargo-audit` is installed (non-fatal SKIP otherwise).
+  when `scripts/test_regression_gate.py` is present;
+  `scripts/test_pre_push_check.sh` (gate and hook regression tests); and
+  `cargo audit` when `cargo-audit` is installed (non-fatal SKIP otherwise).
 - `just check-full` (or `scripts/pre-push-check.sh --full`) replaces
   `cargo test --lib` with all test targets (`cargo test --tests`).
 - Do not reformat unrelated files to satisfy `cargo fmt --check`: the base
@@ -100,5 +102,6 @@ changes out of the patch.
   warnings under newer toolchains, and the known `src/distributed/shard.rs`
   error in `docs/SPEC.md`), so the gate runs the scoped `--no-deps` variant:
   warnings are reported, errors fail; do not add new warnings.
-- Enable the hook with `git config core.hooksPath .githooks`; it runs
-  `scripts/pre-push-check.sh` before every push.
+- Enable the hook with `git config core.hooksPath .githooks`; it reads git's
+  pre-push stdin, rejects pushes whose local SHA is not `HEAD` or that come
+  from a dirty worktree, then runs `scripts/pre-push-check.sh`.
