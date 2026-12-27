@@ -32,6 +32,7 @@ pub mod completions;
 pub mod llama_server;
 pub(crate) mod logprobs;
 pub mod coordinator;
+pub mod correctness;
 pub mod cpu_pinning;
 pub mod numa;
 pub mod profile;
