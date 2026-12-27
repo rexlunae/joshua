@@ -91,7 +91,8 @@ pub fn slices(start: usize, end: usize, max_rows: usize) -> Vec<Slice> {
 /// Negative log-likelihood of `target` under `logits`, in nats.
 ///
 /// `None` when the row cannot produce a finite value: an empty/one-class
-/// distribution, a masked (`-inf`) target, or a NaN anywhere in the row. A
+/// distribution, a non-finite logit anywhere in the row (including a masked
+/// `-inf` target or a `-inf` non-target), or a NaN anywhere in the row. A
 /// caller that silently substituted a number for those would report a
 /// flattering perplexity, so the accumulator counts them separately instead.
 pub fn nll(logits: &[f32], target: u32) -> Option<f64> {
@@ -102,7 +103,7 @@ pub fn nll(logits: &[f32], target: u32) -> Option<f64> {
     let mut max = f64::NEG_INFINITY;
     for &v in logits {
         let v = v as f64;
-        if v.is_nan() {
+        if !v.is_finite() {
             return None;
         }
         if v > max {
@@ -305,8 +306,25 @@ mod tests {
         assert!(nll(&[0.0, f32::NEG_INFINITY], 1).is_none());
         // Non-finite elsewhere in the row poisons the normaliser too.
         assert!(nll(&[f32::NAN, 0.0], 0).is_none());
+        // A non-target -inf is still a non-finite row, even though the target
+        // logit alone would score it.
+        assert!(nll(&[1.0, f32::NEG_INFINITY, 0.0], 0).is_none());
+        assert!(nll(&[1.0, f32::INFINITY, 0.0], 0).is_none());
         // Out-of-range target.
         assert!(nll(&[0.0, 0.0], 5).is_none());
+    }
+
+    #[test]
+    fn accumulator_counts_a_non_target_neg_inf_row_as_skipped() {
+        let mut acc = Accumulator::new();
+        // Row 0 predicts token 0, and has a -inf in a non-target column.
+        assert_eq!(
+            acc.push_window(&[1u32, 0], &[vec![1.0, f32::NEG_INFINITY, 0.0]]),
+            0
+        );
+        assert_eq!(acc.scored(), 0);
+        assert_eq!(acc.skipped(), 1);
+        assert!(acc.perplexity().is_none());
     }
 
     #[test]

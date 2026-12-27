@@ -1292,6 +1292,15 @@ impl GenSession {
         }
     }
 
+    /// CUDA graph attachment and replay count for this session's model, when
+    /// the loader exposes a graph path.
+    fn cuda_graph_status(&self) -> Option<(bool, usize)> {
+        match self {
+            Self::Candle(model) => model.cuda_graph_status(),
+            Self::Npu(_) => None,
+        }
+    }
+
     /// Feed a single decode token on the unconstrained greedy path, taking the
     /// on-device GPU `argmax_f32` fast path (4-byte D2H) when available on
     /// CUDA, Vulkan, or Metal and all logits are finite.
@@ -3906,15 +3915,17 @@ impl Engine {
         };
 
         let result = (|| -> Result<VerifyProbeRun> {
-            let _prompt = crate::moe::PromptScope::enter();
             let chunk = self.prefill_chunk.max(1);
             let prefill_start = Instant::now();
-            let mut last_logits = Vec::new();
-            let mut pos = 0usize;
-            for piece in prompt.chunks(chunk) {
-                last_logits = session.forward_tokens(piece, pos, device)?;
-                pos += piece.len();
-            }
+            let last_logits = with_prompt_scope(|| {
+                let mut last_logits = Vec::new();
+                let mut pos = 0usize;
+                for piece in prompt.chunks(chunk) {
+                    last_logits = session.forward_tokens(piece, pos, device)?;
+                    pos += piece.len();
+                }
+                Ok(last_logits)
+            })?;
             let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
             let effective_kv_cache_type = match &session {
                 GenSession::Candle(m) => m.effective_kv_cache_type(),
@@ -3937,6 +3948,8 @@ impl Engine {
                 )?;
                 logits.push(row);
             }
+            let (cuda_graph_attached, cuda_graph_replays) =
+                session.cuda_graph_status().unwrap_or((false, 0));
             let decode_ms = if decode_tokens > 0 {
                 decode_start.elapsed().as_secs_f64() * 1000.0
             } else {
@@ -3962,6 +3975,8 @@ impl Engine {
                 total_ms: prefill_ms + decode_ms,
                 effective_kv_cache_type,
                 cpu_fallback_delta: fallback_delta,
+                cuda_graph_attached,
+                cuda_graph_replays,
             })
         })();
 
@@ -4005,13 +4020,15 @@ impl Engine {
             let run_with_chunk = |chunk: usize, tf: Option<&[u32]>| -> Result<(Vec<Vec<f32>>, Vec<u32>)> {
                 let (mut session, _) = self.acquire_session(&[], false, None, None)?;
                 let out = (|| -> Result<(Vec<Vec<f32>>, Vec<u32>)> {
-                    let _prompt = crate::moe::PromptScope::enter();
                     let mut last = Vec::new();
                     let mut pos = 0usize;
-                    for piece in prompt.chunks(chunk) {
-                        last = session.forward_tokens(piece, pos, device)?;
-                        pos += piece.len();
-                    }
+                    with_prompt_scope(|| {
+                        for piece in prompt.chunks(chunk) {
+                            last = session.forward_tokens(piece, pos, device)?;
+                            pos += piece.len();
+                        }
+                        Ok(())
+                    })?;
                     let mut rows = Vec::with_capacity(1 + decode_steps);
                     let mut greedy = Vec::with_capacity(decode_steps);
                     rows.push(last);
@@ -4192,6 +4209,18 @@ pub(crate) struct VerifyProbeRun {
     pub total_ms: f64,
     pub effective_kv_cache_type: Option<crate::kv_compress::KvCacheType>,
     pub cpu_fallback_delta: Option<usize>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub cuda_graph_attached: bool,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub cuda_graph_replays: usize,
+}
+
+/// Run `f` inside a [`crate::moe::PromptScope`] so the passes it makes are
+/// treated as prompt work.  Callers wrap only prefill loops: decode steps run
+/// after the scope drops so cache-aware routing and device dispatch stay on.
+pub fn with_prompt_scope<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _prompt = crate::moe::PromptScope::enter();
+    f()
 }
 
 pub(crate) struct VerifyModeCheck {
@@ -9360,6 +9389,24 @@ mod tests {
         assert_eq!(ppl_window_action(true, true), PplWindowAction::UseFresh);
         assert_eq!(ppl_window_action(false, true), PplWindowAction::Reset);
         assert_eq!(ppl_window_action(false, false), PplWindowAction::Reload);
+    }
+
+    #[test]
+    fn prompt_scope_wraps_only_prefill_not_decode() {
+        // Verification probes and mode checks wrap their prefill loops with
+        // `with_prompt_scope`; decode steps run after it returns and must stay
+        // cache-aware/device-dispatched like any other decode.
+        let prefill_is_prompt =
+            with_prompt_scope(|| Ok(crate::moe::prompt_pass(1, false))).unwrap();
+        assert!(prefill_is_prompt, "prefill must be inside the prompt scope");
+        assert!(
+            !crate::moe::prompt_pass(1, false),
+            "single-token decode must run outside the prompt scope"
+        );
+        assert!(
+            !crate::moe::prompt_pass(4, true),
+            "verification decode must run outside the prompt scope"
+        );
     }
 
     #[test]

@@ -109,6 +109,16 @@ fn verify_save_and_compare_ref_roundtrip() {
     // Reference directory layout: meta.json, trace.json, logits.f32
     assert!(ref_dir.join("meta.json").is_file());
     assert!(ref_dir.join("trace.json").is_file());
+    let mut entries: Vec<String> = std::fs::read_dir(&ref_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec!["logits.f32", "meta.json", "trace.json"],
+        "atomic save must not leave temporary files"
+    );
     let logits_bytes = std::fs::read(ref_dir.join("logits.f32")).unwrap();
     // tiny qwen3 fixture has vocab = 16, decode_tokens = 8 => (1 + 8) * 16 * 4 = 576 bytes
     assert_eq!(logits_bytes.len(), (1 + 8) * 16 * std::mem::size_of::<f32>());
@@ -310,6 +320,217 @@ fn verify_detects_injected_divergence_and_nan() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verify_same_dir_save_ref_preserves_baseline_on_failure() {
+    let (dir, model) = setup_tiny_qwen_model("verify-same-dir-save-ref");
+    let ref_dir = dir.join("ref");
+    let model_s = model.to_string_lossy().to_string();
+    let ref_s = ref_dir.to_string_lossy().to_string();
+
+    let save_out = run_verify(&[
+        "--model",
+        &model_s,
+        "--device",
+        "cpu",
+        "--n-ctx",
+        "128",
+        "--decode-tokens",
+        "8",
+        "--save-ref",
+        &ref_s,
+        "--runs",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(
+        save_out.status.code(),
+        Some(0),
+        "initial save-ref failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&save_out.stdout),
+        String::from_utf8_lossy(&save_out.stderr)
+    );
+
+    // Corrupt the baseline so the same-dir comparison must fail.
+    let logits_path = ref_dir.join("logits.f32");
+    mutate_first_f32(&logits_path, |v| v + 10.0);
+    let mutated = std::fs::read(&logits_path).unwrap();
+
+    let out = run_verify(&[
+        "--model",
+        &model_s,
+        "--device",
+        "cpu",
+        "--n-ctx",
+        "128",
+        "--decode-tokens",
+        "8",
+        "--ref",
+        &ref_s,
+        "--save-ref",
+        &ref_s,
+        "--runs",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected comparison failure:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&logits_path).unwrap(),
+        mutated,
+        "failing same-dir --save-ref must not clobber the baseline"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verify_scores_full_ppl_corpus_beyond_score_rows() {
+    let (dir, model) = setup_tiny_qwen_model("verify-full-ppl");
+    let model_s = model.to_string_lossy().to_string();
+    let ppl_path = dir.join("ppl.txt");
+    let mut corpus = String::new();
+    for _ in 0..200 {
+        corpus.push_str("hello world ");
+    }
+    std::fs::write(&ppl_path, &corpus).unwrap();
+    let ppl_s = ppl_path.to_string_lossy().to_string();
+
+    let out = run_verify(&[
+        "--model",
+        &model_s,
+        "--device",
+        "cpu",
+        "--n-ctx",
+        "128",
+        "--decode-tokens",
+        "8",
+        "--ppl-file",
+        &ppl_s,
+        "--runs",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "full-corpus PPL verify failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = parse_stdout_json(&out);
+    let scored = report["correctness"]["ppl"]["tokens_scored"]
+        .as_u64()
+        .expect("tokens_scored");
+    // 400 corpus tokens scored in n_ctx=128 windows: 3*127 + 15 = 396.
+    assert_eq!(report["metadata"]["ppl_tokens"], 400);
+    assert!(
+        report["metadata"]["ppl_sha256"].is_string(),
+        "PPL corpus hash must be recorded"
+    );
+    assert_eq!(
+        scored, 396,
+        "expected the full 400-token corpus to be scored, got {scored}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verify_prompt_scope_wraps_only_prefill() {
+    let prefill_is_prompt =
+        joshua::engine::with_prompt_scope(|| Ok(joshua::moe::prompt_pass(1, false)))
+            .expect("prompt scope closure should succeed");
+    assert!(
+        prefill_is_prompt,
+        "prefill must run inside the prompt scope"
+    );
+    assert!(
+        !joshua::moe::prompt_pass(1, false),
+        "single-token decode must stay outside the prompt scope"
+    );
+    assert!(
+        !joshua::moe::prompt_pass(4, true),
+        "verification decode must stay outside the prompt scope"
+    );
+}
+
+#[test]
+fn verify_saved_trace_prefers_teacher_forced_tokens() {
+    let greedy = [1u32, 2, 3];
+    let teacher_forced = [9u32, 8, 7];
+    assert_eq!(
+        joshua::verify::reference_trace_tokens(Some(&teacher_forced), &greedy),
+        &teacher_forced
+    );
+    assert_eq!(
+        joshua::verify::reference_trace_tokens(None, &greedy),
+        &greedy
+    );
+}
+
+#[test]
+fn verify_graph_check_requires_attach_and_replay() {
+    assert_eq!(
+        joshua::verify::graph_activity_failure(false, 0, 8).map(|(status, _)| status),
+        Some("unsupported"),
+        "a model that ignores the CUDA graph toggle must be unsupported"
+    );
+    assert_eq!(
+        joshua::verify::graph_activity_failure(true, 0, 8).map(|(status, _)| status),
+        Some("failed"),
+        "an attached graph that never replays must fail"
+    );
+    assert_eq!(
+        joshua::verify::graph_activity_failure(true, 0, 2).map(|(status, _)| status),
+        Some("unsupported"),
+        "a probe too short to capture a graph must be unsupported"
+    );
+    assert!(joshua::verify::graph_activity_failure(true, 6, 8).is_none());
+}
+
+#[test]
+fn verify_probe_validates_non_finite_logits_in_every_run() {
+    assert!(
+        joshua::verify::probe_non_finite_failure(0, false, &[vec![0.0, 1.0]]).is_none(),
+        "finite logits must not fail"
+    );
+    let warmup_nan = vec![vec![0.0f32, f32::NAN]];
+    let reason = joshua::verify::probe_non_finite_failure(0, true, &warmup_nan)
+        .expect("warmup NaN must be flagged");
+    assert!(reason.contains("warmup"), "reason: {reason}");
+    assert!(reason.contains("=1"), "reason: {reason}");
+
+    let measured_inf = vec![vec![0.0f32, f32::INFINITY]];
+    let reason = joshua::verify::probe_non_finite_failure(2, false, &measured_inf)
+        .expect("measured Inf must be flagged");
+    assert!(reason.contains("run 2"), "reason: {reason}");
+    assert!(reason.contains("measured"), "reason: {reason}");
+}
+
+#[test]
+fn verify_ppl_scores_strictly_reject_non_finite_rows() {
+    use joshua::ppl::{nll, Accumulator};
+    assert!(
+        nll(&[1.0, f32::NEG_INFINITY, 0.0], 0).is_none(),
+        "a -inf in a non-target column must poison the row"
+    );
+    assert!(nll(&[1.0, f32::INFINITY, 0.0], 0).is_none());
+    assert!(nll(&[0.0, 0.0], 0).is_some());
+    let mut acc = Accumulator::new();
+    assert_eq!(
+        acc.push_window(&[1u32, 0], &[vec![1.0, f32::NEG_INFINITY, 0.0]]),
+        0
+    );
+    assert_eq!(acc.scored(), 0);
+    assert_eq!(acc.skipped(), 1);
+    assert!(acc.perplexity().is_none());
 }
 
 #[test]

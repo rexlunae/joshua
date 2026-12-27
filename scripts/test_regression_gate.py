@@ -86,6 +86,8 @@ def make_report(
             "prompt_sha256": "prompt0001",
             "prompt_tokens": 64,
             "decode_tokens": 32,
+            "ppl_sha256": "ppl0001",
+            "ppl_tokens": 64,
         },
         "correctness": {
             "reference_kind": "saved_ref",
@@ -372,11 +374,36 @@ class RegressionGateTests(unittest.TestCase):
             lambda r: r["metadata"].__setitem__("prompt_sha256", "other"),
             lambda r: r["metadata"].__setitem__("prompt_tokens", 128),
             lambda r: r["metadata"].__setitem__("decode_tokens", 16),
+            lambda r: r["metadata"].__setitem__("ppl_sha256", "ppl9999"),
+            lambda r: r["metadata"].__setitem__("ppl_tokens", 128),
             lambda r: r["metadata"]["load_options"].__setitem__("n_ctx", 1024),
         ):
             cand = copy.deepcopy(base)
             mutator(cand)
             self.assertEqual(run_cli(base, cand), 2)
+
+    def test_different_ppl_corpus_hash_is_inconclusive(self):
+        base = make_report()
+        cand = make_report()
+        cand["metadata"]["ppl_sha256"] = "ppl9999"
+        res = regression_gate.evaluate_reports(base, cand)
+        self.assertEqual(res["exit_code"], 2)
+        self.assertIsNone(res["correctness"]["delta_ppl_rel"])
+        self.assertTrue(
+            any("ppl_sha256" in reason for reason in res["inconclusive_reasons"]),
+            res["inconclusive_reasons"],
+        )
+
+        # Matching corpus hash still computes and gates delta_ppl_rel.
+        cand_delta = make_report(
+            ppl={
+                "tokens_scored": 64,
+                "nll_mean": 2.0,
+                "perplexity": 7.5,
+                "non_finite": 0,
+            }
+        )
+        self.assertEqual(run_cli(base, cand_delta), 1)
 
     def test_non_comparable_failure_attribution(self):
         base = make_report()

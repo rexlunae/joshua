@@ -136,6 +136,12 @@ pub struct VerifyMetadata {
     pub prompt_sha256: String,
     pub prompt_tokens: usize,
     pub decode_tokens: usize,
+    /// SHA-256 of the tokenized PPL corpus (`None` when `--no-ppl`).
+    #[serde(default)]
+    pub ppl_sha256: Option<String>,
+    /// Number of tokens in the PPL corpus (`None` when `--no-ppl`).
+    #[serde(default)]
+    pub ppl_tokens: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -368,6 +374,8 @@ fn run_inner(args: VerifyArgs) -> anyhow::Result<VerifyReport> {
     let mut captured_logits: Option<Vec<Vec<f32>>> = None;
     let mut captured_greedy: Option<Vec<u32>> = None;
     let mut effective_kv: Option<KvCacheType> = None;
+    let mut fail_reasons = Vec::new();
+    let mut probe_non_finite_rows = 0usize;
 
     for run_idx in 0..runs {
         let is_warmup = warmup_runs > 0 && run_idx == 0;
@@ -378,6 +386,10 @@ fn run_inner(args: VerifyArgs) -> anyhow::Result<VerifyReport> {
             teacher_forced,
             is_first_measured,
         )?;
+        probe_non_finite_rows += non_finite_logit_rows(&probe.logits);
+        if let Some(reason) = probe_non_finite_failure(run_idx, is_warmup, &probe.logits) {
+            fail_reasons.push(reason);
+        }
         if is_first_measured {
             cpu_fallback_count = probe.cpu_fallback_delta;
         }
@@ -409,12 +421,16 @@ fn run_inner(args: VerifyArgs) -> anyhow::Result<VerifyReport> {
     let candidate_logits = captured_logits.expect("at least one probe run");
     let greedy_tokens = captured_greedy.expect("at least one probe run");
     let greedy_sha256 = sha256_u32_le(&greedy_tokens);
+    // What the probe actually fed during decode: teacher-forced reference
+    // tokens when `--ref` is active, otherwise the greedy trace.
+    let trace_decode_tokens = reference_trace_tokens(teacher_forced, &greedy_tokens).to_vec();
 
     let effective_kv_type = effective_kv.unwrap_or(args.load.kv_cache_type);
     let kv_cache_type_str = kv_cache_type_label(effective_kv_type).to_string();
 
     // Optional PPL scoring on the target device before dropping the device engine.
-    let mut fail_reasons = Vec::new();
+    let mut ppl_corpus_sha256: Option<String> = None;
+    let mut ppl_corpus_tokens: Option<usize> = None;
     let ppl = if args.no_ppl {
         None
     } else {
@@ -423,17 +439,17 @@ fn run_inner(args: VerifyArgs) -> anyhow::Result<VerifyReport> {
                 .map_err(|e| anyhow::anyhow!("reading ppl file {}: {e}", p.display()))?,
             None => DEFAULT_PPL_CORPUS.to_string(),
         };
-        let mut ppl_tokens = engine.tokenize(&ppl_text, false)?;
-        let ppl_cap = n_ctx.min(crate::ppl::SCORE_ROWS_PER_PASS);
-        if ppl_tokens.len() > ppl_cap {
-            ppl_tokens.truncate(ppl_cap);
-        }
+        let ppl_tokens = engine.tokenize(&ppl_text, false)?;
         if ppl_tokens.len() < 2 {
             anyhow::bail!(
                 "PPL corpus produced fewer than 2 tokens ({})",
                 ppl_tokens.len()
             );
         }
+        // `Engine::perplexity` bounds the rows materialised per pass through
+        // `SCORE_ROWS_PER_PASS`; score the whole corpus in n_ctx-wide windows.
+        ppl_corpus_sha256 = Some(sha256_u32_le(&ppl_tokens));
+        ppl_corpus_tokens = Some(ppl_tokens.len());
         let window = ppl_tokens.len().clamp(2, n_ctx.max(2));
         let acc = engine.perplexity(&ppl_tokens, window)?;
         let non_finite = acc.skipped();
@@ -507,30 +523,6 @@ fn run_inner(args: VerifyArgs) -> anyhow::Result<VerifyReport> {
         mode_checks.insert(insert_at, graph_check);
     }
 
-    // Save reference directory if requested.
-    if let Some(save_dir) = &args.save_ref {
-        save_reference(
-            save_dir,
-            &RefMeta {
-                schema_version: SCHEMA_VERSION,
-                backend_resolved: backend_resolved.clone(),
-                device_name: device_name.clone(),
-                model_name: model_name.clone(),
-                model_bytes,
-                vocab_size,
-                prompt_sha256: prompt_sha256.clone(),
-                prompt_token_count: prompt_tokens.len(),
-                decode_token_count: greedy_tokens.len(),
-                kv_cache_type: kv_cache_type_str.clone(),
-            },
-            &RefTrace {
-                prompt_tokens: prompt_tokens.clone(),
-                decode_tokens: greedy_tokens.clone(),
-            },
-            &candidate_logits,
-        )?;
-    }
-
     // Obtain reference logits (saved ref or in-process CPU pass).
     let (reference_kind, ref_backend, ref_logits_opt, ref_targets_opt) =
         if let Some(ref_data) = loaded_ref {
@@ -593,7 +585,12 @@ fn run_inner(args: VerifyArgs) -> anyhow::Result<VerifyReport> {
                     fail_reasons.push(format!("row {i}: {e}"));
                 }
             }
-            let metrics = acc.finish();
+            let mut metrics = acc.finish();
+            // Preserve non-finite rows observed in any probe run (including
+            // warmup) so downstream gates cannot miss them.
+            if probe_non_finite_rows > metrics.non_finite_candidate {
+                metrics.non_finite_candidate = probe_non_finite_rows;
+            }
             if let GateVerdict::Fail { mut reasons } =
                 evaluate_logits(&metrics, &ToleranceProfile::for_name(profile_name))
             {
@@ -602,18 +599,38 @@ fn run_inner(args: VerifyArgs) -> anyhow::Result<VerifyReport> {
             Some(metrics)
         }
     } else {
-        // Still fail on any non-finite candidate logit even without a reference.
-        let non_finite = candidate_logits
-            .iter()
-            .filter(|row| !row.iter().all(|v| v.is_finite()))
-            .count();
-        if non_finite > 0 {
-            fail_reasons.push(format!(
-                "non_finite_candidate={non_finite} (must be 0)"
-            ));
-        }
+        // Non-finite logits were validated for every probe run above.
         None
     };
+
+    // Save the reference directory only after the comparison has run, and only
+    // for a passing candidate, so `--ref`/`--save-ref` on the same directory
+    // cannot overwrite a baseline with a failing run.  `save_reference` writes
+    // each file atomically.
+    if fail_reasons.is_empty() {
+        if let Some(save_dir) = &args.save_ref {
+            save_reference(
+                save_dir,
+                &RefMeta {
+                    schema_version: SCHEMA_VERSION,
+                    backend_resolved: backend_resolved.clone(),
+                    device_name: device_name.clone(),
+                    model_name: model_name.clone(),
+                    model_bytes,
+                    vocab_size,
+                    prompt_sha256: prompt_sha256.clone(),
+                    prompt_token_count: prompt_tokens.len(),
+                    decode_token_count: trace_decode_tokens.len(),
+                    kv_cache_type: kv_cache_type_str.clone(),
+                },
+                &RefTrace {
+                    prompt_tokens: prompt_tokens.clone(),
+                    decode_tokens: trace_decode_tokens.clone(),
+                },
+                &candidate_logits,
+            )?;
+        }
+    }
 
     let verdict = if fail_reasons.is_empty() {
         "pass".to_string()
@@ -654,6 +671,8 @@ fn run_inner(args: VerifyArgs) -> anyhow::Result<VerifyReport> {
             prompt_sha256,
             prompt_tokens: prompt_tokens.len(),
             decode_tokens: args.decode_tokens,
+            ppl_sha256: ppl_corpus_sha256,
+            ppl_tokens: ppl_corpus_tokens,
         },
         correctness: VerifyCorrectness {
             reference_kind,
@@ -782,6 +801,16 @@ fn run_cuda_graph_vs_eager(
             drop(graph_engine);
             Ok(probe)
         })?;
+        if let Some((status, reason)) =
+            graph_activity_failure(graph.cuda_graph_attached, graph.cuda_graph_replays, steps)
+        {
+            return Ok(ModeCheckResult {
+                name: "cuda_graph_vs_eager".to_string(),
+                status: status.to_string(),
+                metrics: None,
+                reasons: vec![reason],
+            });
+        }
         let mut acc = LogitAccumulator::new();
         let mut extra = Vec::new();
         for (i, (r, c)) in eager.logits.iter().zip(graph.logits.iter()).enumerate() {
@@ -816,6 +845,41 @@ fn run_cuda_graph_vs_eager(
             reasons: vec!["CUDA feature not compiled in".to_string()],
         })
     }
+}
+
+/// Decide whether the CUDA graph comparison actually exercised a graph.
+///
+/// Returns `Some((status, reason))` when no graph attached (`unsupported`) or
+/// an attached graph never replayed during the probe (`failed`).  A probe too
+/// short to warm up, capture, and replay is `unsupported` rather than a failure.
+pub fn graph_activity_failure(
+    attached: bool,
+    replays: usize,
+    decode_steps: usize,
+) -> Option<(&'static str, String)> {
+    if !attached {
+        return Some((
+            "unsupported",
+            "CUDA graph did not attach for this model/configuration".to_string(),
+        ));
+    }
+    if replays == 0 {
+        if decode_steps < 3 {
+            return Some((
+                "unsupported",
+                format!(
+                    "decode probe too short ({decode_steps} step(s)) to warm up, capture, and replay a CUDA graph"
+                ),
+            ));
+        }
+        return Some((
+            "failed",
+            format!(
+                "CUDA graph attached but replayed 0 times across {decode_steps} decode step(s)"
+            ),
+        ));
+    }
+    None
 }
 
 fn infer_profile(
@@ -911,6 +975,41 @@ fn sha256_u32_le(ids: &[u32]) -> String {
     format!("{:x}", h.finalize())
 }
 
+/// Tokens to record in a saved reference trace: the teacher-forced tokens the
+/// probe actually fed when `--ref` supplied them, otherwise the greedy trace.
+pub fn reference_trace_tokens<'a>(
+    teacher_forced: Option<&'a [u32]>,
+    greedy: &'a [u32],
+) -> &'a [u32] {
+    teacher_forced.unwrap_or(greedy)
+}
+
+/// Number of logit rows containing a non-finite value.
+fn non_finite_logit_rows(logits: &[Vec<f32>]) -> usize {
+    logits
+        .iter()
+        .filter(|row| !row.iter().all(|v| v.is_finite()))
+        .count()
+}
+
+/// Failure reason when a probe run (warmup or measured) produced non-finite
+/// logits.  Every run is validated so a warmup NaN cannot be masked by a clean
+/// final run.
+pub fn probe_non_finite_failure(
+    run_idx: usize,
+    is_warmup: bool,
+    logits: &[Vec<f32>],
+) -> Option<String> {
+    let rows = non_finite_logit_rows(logits);
+    if rows == 0 {
+        return None;
+    }
+    let kind = if is_warmup { "warmup" } else { "measured" };
+    Some(format!(
+        "non_finite_candidate={rows} in run {run_idx} ({kind}) (must be 0)"
+    ))
+}
+
 fn current_exe_sha256() -> String {
     let Ok(exe) = std::env::current_exe() else {
         return String::new();
@@ -938,15 +1037,36 @@ fn save_reference(
     logits: &[Vec<f32>],
 ) -> anyhow::Result<()> {
     fs::create_dir_all(dir)?;
-    fs::write(dir.join("meta.json"), serde_json::to_string_pretty(meta)?)?;
-    fs::write(dir.join("trace.json"), serde_json::to_string_pretty(trace)?)?;
-    let mut file = File::create(dir.join("logits.f32"))?;
-    for row in logits {
-        for &val in row {
-            file.write_all(&val.to_le_bytes())?;
+    let pid = std::process::id();
+    let meta_tmp = dir.join(format!(".meta.json.tmp-{pid}"));
+    let trace_tmp = dir.join(format!(".trace.json.tmp-{pid}"));
+    let logits_tmp = dir.join(format!(".logits.f32.tmp-{pid}"));
+    let result = (|| -> anyhow::Result<()> {
+        fs::write(&meta_tmp, serde_json::to_vec_pretty(meta)?)?;
+        fs::write(&trace_tmp, serde_json::to_vec_pretty(trace)?)?;
+        {
+            let mut file = File::create(&logits_tmp)?;
+            for row in logits {
+                for &val in row {
+                    file.write_all(&val.to_le_bytes())?;
+                }
+            }
+            file.sync_all()?;
         }
+        // Rename into place only after every file is fully written; meta.json
+        // is renamed last as the commit marker.  Each rename is atomic on the
+        // same filesystem.
+        fs::rename(&logits_tmp, dir.join("logits.f32"))?;
+        fs::rename(&trace_tmp, dir.join("trace.json"))?;
+        fs::rename(&meta_tmp, dir.join("meta.json"))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&meta_tmp);
+        let _ = fs::remove_file(&trace_tmp);
+        let _ = fs::remove_file(&logits_tmp);
     }
-    Ok(())
+    result
 }
 
 fn load_reference(dir: &Path, expected_decode_tokens: usize) -> anyhow::Result<LoadedRef> {
@@ -1176,7 +1296,10 @@ fn print_summary(report: &VerifyReport) {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::parse_drm_resident_vram_bytes;
+    use super::{
+        graph_activity_failure, non_finite_logit_rows, parse_drm_resident_vram_bytes,
+        probe_non_finite_failure, reference_trace_tokens,
+    };
 
     #[test]
     fn drm_fdinfo_matches_vram_and_vram0_without_double_counting() {
@@ -1189,5 +1312,49 @@ mod tests {
         let got = parse_drm_resident_vram_bytes(texts).unwrap();
         let expected = 10 * 1024 * 1024 + 3 * 1024 * 1024 + 512 * 1024;
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn saved_reference_trace_prefers_teacher_forced_tokens() {
+        let greedy = [1u32, 2, 3];
+        let teacher = [9u32, 8, 7];
+        assert_eq!(reference_trace_tokens(Some(&teacher), &greedy), &teacher);
+        assert_eq!(reference_trace_tokens(None, &greedy), &greedy);
+    }
+
+    #[test]
+    fn probe_validation_flags_non_finite_in_warmup_and_measured_runs() {
+        assert_eq!(non_finite_logit_rows(&[vec![0.0, 1.0]]), 0);
+        let warmup_nan = vec![vec![0.0f32, f32::NAN]];
+        let reason =
+            probe_non_finite_failure(0, true, &warmup_nan).expect("warmup NaN must be flagged");
+        assert!(reason.contains("warmup"), "reason: {reason}");
+        let measured_inf = vec![vec![0.0f32, f32::INFINITY]];
+        let reason = probe_non_finite_failure(1, false, &measured_inf)
+            .expect("measured Inf must be flagged");
+        assert!(reason.contains("measured"), "reason: {reason}");
+        assert!(probe_non_finite_failure(1, false, &[vec![0.0, 1.0]]).is_none());
+    }
+
+    #[test]
+    fn graph_check_requires_attach_and_replay() {
+        // No graph attached (e.g. Llama ignores the toggle, or Qwen try_new
+        // returned None): never report passed.
+        assert_eq!(
+            graph_activity_failure(false, 0, 8).map(|(status, _)| status),
+            Some("unsupported")
+        );
+        // Attached but never replayed during a full probe: fail.
+        assert_eq!(
+            graph_activity_failure(true, 0, 8).map(|(status, _)| status),
+            Some("failed")
+        );
+        // Too short to warm up, capture, and replay: unsupported.
+        assert_eq!(
+            graph_activity_failure(true, 0, 2).map(|(status, _)| status),
+            Some("unsupported")
+        );
+        // Active graph attached and replayed: proceed with parity check.
+        assert!(graph_activity_failure(true, 6, 8).is_none());
     }
 }

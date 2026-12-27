@@ -4087,6 +4087,25 @@ fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result
 }
 
 impl Weights {
+    /// CUDA graph attachment and replay count for this weight set.
+    ///
+    /// `(attached, replays)`: `attached` is true when either the dense or the
+    /// hybrid CUDA graph captured its state; `replays` counts graph launches
+    /// (capture/launch-on-capture also increments the count for hybrid heads).
+    pub(crate) fn cuda_graph_status(&self) -> (bool, usize) {
+        #[cfg(feature = "cuda")]
+        {
+            let dense = self.cuda_graph.as_ref();
+            let hybrid = self.hybrid_cuda_graph.as_ref();
+            let replays = dense.map_or(0, |g| g.replays()) + hybrid.map_or(0, |g| g.replays());
+            (dense.is_some() || hybrid.is_some(), replays)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            (false, 0)
+        }
+    }
+
     /// Attach the decode megakernel when `JOSHUA_MEGAKERNEL` asks for it and
     /// the model fits it; otherwise say why and keep the layer-by-layer path.
     #[cfg_attr(not(feature = "sycl"), allow(unused_mut))]

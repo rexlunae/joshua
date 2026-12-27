@@ -153,7 +153,14 @@ def _check_comparability(
     base_meta = baseline.get("metadata") or {}
     cand_meta = candidate.get("metadata") or {}
 
-    for key in ("model_bytes", "prompt_sha256", "prompt_tokens", "decode_tokens"):
+    for key in (
+        "model_bytes",
+        "prompt_sha256",
+        "prompt_tokens",
+        "decode_tokens",
+        "ppl_sha256",
+        "ppl_tokens",
+    ):
         if base_meta.get(key) != cand_meta.get(key):
             reasons.append(
                 f"metadata.{key} mismatch (baseline={base_meta.get(key)!r}, candidate={cand_meta.get(key)!r})"

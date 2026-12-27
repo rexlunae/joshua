@@ -1240,6 +1240,15 @@ impl QuantizedModel {
         session!(self, m => m.effective_kv_cache_type(), _ => None)
     }
 
+    /// CUDA graph attachment and replay count for loaders that host a graph.
+    /// `None` for architectures that ignore the CUDA graph toggle.
+    pub fn cuda_graph_status(&self) -> Option<(bool, usize)> {
+        match self {
+            Self::Qwen(m) => Some(m.weights().cuda_graph_status()),
+            _ => None,
+        }
+    }
+
     /// Whether [`QuantizedModel::truncate_kv_cache`] can shorten this
     /// instance's KV cache to an arbitrary prefix length.
     ///

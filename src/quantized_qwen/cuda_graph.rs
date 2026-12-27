@@ -262,7 +262,6 @@ impl CudaDecodeGraph {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn replays(&self) -> usize {
         self.replays.load(Ordering::Relaxed)
     }
@@ -1219,7 +1218,6 @@ impl HybridCudaGraph {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn replays(&self) -> usize {
         self.replays.load(Ordering::Relaxed)
     }
