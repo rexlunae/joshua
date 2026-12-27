@@ -43,7 +43,6 @@
 //! Candle mel/encoder calls are non-preemptible, with cancellation checks on
 //! either side. The blocking job owns its permit until it actually exits.
 
-
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -67,13 +66,13 @@ use crate::error::JoshuaError;
 use crate::model_info::{GgufFacts, ModelInfo, Placement};
 use crate::reasoning::ReasoningOutput;
 use crate::sampling::SamplingProfile;
-use crate::whisper::WhisperEngine;
 use crate::types::{
     unix_time, AssistantMessage, ChatChoice, ChatCompletionChunk, ChatCompletionRequest,
     ChatCompletionResponse, ChatMessage, DeltaContent, EmbeddingData, EmbeddingRequest,
     EmbeddingResponse, EmbeddingVector, FunctionCallResult, GenerationOptions, Tool, ToolCall,
     UsageInfo,
 };
+use crate::whisper::WhisperEngine;
 
 mod error;
 mod models;
@@ -86,16 +85,16 @@ pub(crate) use error::{
     anthropic_error_response, anthropic_error_value, anthropic_stream_error_parts,
     llama_error_value, ollama_error_value, openai_error_value, stream_error_parts,
 };
-pub use models::{LoadModelRequest, LoadedModel, ModelManager, ModelRegistry, UnloadModelRequest};
 pub(crate) use models::{
     inventory, is_sllm_manifest, is_sllm_model, names_a_model, select_generation, select_model,
     unload, Selected,
 };
 use models::{list_models, load_model, retrieve_model, unload_model};
+pub use models::{LoadModelRequest, LoadedModel, ModelManager, ModelRegistry, UnloadModelRequest};
 pub use ops::ServerMetrics;
-pub(crate) use ops::{check_api_key, presented_api_key};
 #[cfg(test)]
 use ops::{api_keys_match, ApiKeyRejection};
+pub(crate) use ops::{check_api_key, presented_api_key};
 use ops::{
     cors_layer, count_requests, detokenize, health, metrics_json, metrics_prometheus, ping, props,
     require_api_key, server_load, server_status, slots, tokenize, version, worker_info,
@@ -104,14 +103,12 @@ pub(crate) use request::{
     complete_chat_blocking, finalize_generation_options, prepare_generation_options,
     resolve_tool_call_format, response_model_name, sampling_defaults, validate_sllm_chat,
 };
-pub(crate) use streaming::{
-    chat_answer, ndjson_response, sse_named_response, sse_response, stream_chat_output,
-    take_answer_logprobs, CancelOnDrop, ChatAnswer, ChatPiece, ANTHROPIC_CALL_IDS,
-    OPENAI_CALL_IDS,
-};
 #[cfg(test)]
 use streaming::ChatOutput;
-
+pub(crate) use streaming::{
+    chat_answer, ndjson_response, sse_named_response, sse_response, stream_chat_output,
+    take_answer_logprobs, CancelOnDrop, ChatAnswer, ChatPiece, ANTHROPIC_CALL_IDS, OPENAI_CALL_IDS,
+};
 
 /// Shared application state.
 pub struct ServerState {
@@ -199,12 +196,15 @@ impl ServerState {
             .iter()
             .flat_map(|m| {
                 let base = m.info();
-                m.engine.lora_adapters().into_iter().map(move |a| ModelInfo {
-                    id: a.name,
-                    path: Some(a.path),
-                    parent: Some(base.id.clone()),
-                    ..base.clone()
-                })
+                m.engine
+                    .lora_adapters()
+                    .into_iter()
+                    .map(move |a| ModelInfo {
+                        id: a.name,
+                        path: Some(a.path),
+                        parent: Some(base.id.clone()),
+                        ..base.clone()
+                    })
             })
             .collect();
         if let Some(manager) = &self.manager {
@@ -272,7 +272,9 @@ impl ServerState {
 /// A group of routes [`create_router_with`] can mount, by the API it
 /// belongs to.  A program that serves Joshua's API to other tools can mount
 /// the compatible APIs and leave model management out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiFamily {
     /// OpenAI: `/v1/models`, `/v1/chat/completions`, `/v1/completions`,
@@ -345,7 +347,10 @@ pub fn create_router_with(state: AppState, families: &[ApiFamily]) -> Router {
                 "/v1/responses/{id}",
                 get(crate::responses::retrieve).delete(crate::responses::delete),
             )
-            .route("/v1/responses/{id}/input_items", get(crate::responses::input_items))
+            .route(
+                "/v1/responses/{id}/input_items",
+                get(crate::responses::input_items),
+            )
             .route("/v1/responses/{id}/cancel", post(crate::responses::cancel))
             .route("/v1/completions", post(crate::completions::completions))
             .route("/v1/embeddings", post(embeddings));
@@ -469,7 +474,10 @@ pub fn create_router_with(state: AppState, families: &[ApiFamily]) -> Router {
                 get(crate::lora_api::list).post(crate::lora_api::set),
             )
             .route("/v1/load_lora_adapter", post(crate::lora_api::vllm_load))
-            .route("/v1/unload_lora_adapter", post(crate::lora_api::vllm_unload));
+            .route(
+                "/v1/unload_lora_adapter",
+                post(crate::lora_api::vllm_unload),
+            );
     }
     let lora = lora
         .layer(middleware::from_fn(crate::msgpack::decode_request))
@@ -499,7 +507,6 @@ pub fn create_router_with(state: AppState, families: &[ApiFamily]) -> Router {
         ))
         .with_state(state)
 }
-
 
 /// Start the server on `addr` (e.g. `"0.0.0.0:8080"`) with just a chat
 /// engine.  Use [`serve_with_state`] to also mount a Whisper model.
@@ -543,7 +550,6 @@ pub async fn serve_with_state_tls(
         .serve(app.into_make_service())
         .await
 }
-
 
 /// Embed `prompts` off the async runtime, stopping once the requester is
 /// gone, and count the prompt tokens in the metrics.  `lease` (an admitted
@@ -723,8 +729,13 @@ async fn chat_completions(
                 tool_calls,
             },
             finish_reason: finish_reason.to_string(),
-            logprobs: wants_logprobs
-                .then(|| crate::logprobs::chat(&engine, &completion.logprobs, reasoning_output.splits(false))),
+            logprobs: wants_logprobs.then(|| {
+                crate::logprobs::chat(
+                    &engine,
+                    &completion.logprobs,
+                    reasoning_output.splits(false),
+                )
+            }),
         }],
         completion.usage.clone(),
     );
@@ -748,11 +759,7 @@ struct ChatStreamEmitter<'e> {
 }
 
 impl<'e> ChatStreamEmitter<'e> {
-    fn new(
-        id: String,
-        model: String,
-        tx: tokio::sync::mpsc::UnboundedSender<String>,
-    ) -> Self {
+    fn new(id: String, model: String, tx: tokio::sync::mpsc::UnboundedSender<String>) -> Self {
         Self {
             id,
             model,
@@ -946,7 +953,6 @@ fn stream_chat_completion(
     }
 }
 
-
 /// `POST /v1/messages` — Anthropic Messages API.
 /// `POST /v1/messages/count_tokens` — Anthropic's token-count endpoint.
 ///
@@ -1021,12 +1027,9 @@ async fn messages(
                 let model = model.clone();
                 move || {
                     let mut emitter = AnthropicStreamEmitter::new(id, model, tx);
-                    match engine.complete_chat_cancellable_detailed(
-                        &messages,
-                        None,
-                        &options,
-                        &flag,
-                    ) {
+                    match engine
+                        .complete_chat_cancellable_detailed(&messages, None, &options, &flag)
+                    {
                         Ok(completion) => {
                             metrics.record_generation(&completion.usage);
                             emitter.message_start(completion.usage.prompt_tokens);
@@ -1376,7 +1379,6 @@ fn stream_messages(
     }
 }
 
-
 /// `POST /v1/embeddings` — dense text embeddings.
 async fn embeddings(
     State(state): State<AppState>,
@@ -1391,7 +1393,11 @@ async fn embeddings(
                 && owner.as_bytes() == loaded.embedding_job.owner.as_bytes()
         });
         if !matches {
-            return Err(ApiError::new(StatusCode::CONFLICT, "job model ownership changed", "job_owner_changed"));
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "job model ownership changed",
+                "job_owner_changed",
+            ));
         }
     }
     if req.normalize == Some(false) {
@@ -1416,7 +1422,11 @@ async fn embeddings(
     .collect();
     check_embedding_inputs(prompts.len())?;
     if headers.contains_key(JOB_OWNER_HEADER) && prompts.len() > 32 {
-        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too many inputs in embedding subbatch", "job_input_limit"));
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too many inputs in embedding subbatch",
+            "job_input_limit",
+        ));
     }
 
     let (vectors, prompt_tokens) = embed_prompts(&state, &engine, prompts, Some(lease)).await?;
@@ -1449,7 +1459,11 @@ async fn embeddings(
             ..Default::default()
         },
     };
-    let limit = if headers.contains_key(JOB_OWNER_HEADER) { 2 << 20 } else { EMBEDDING_RESPONSE_LIMIT };
+    let limit = if headers.contains_key(JOB_OWNER_HEADER) {
+        2 << 20
+    } else {
+        EMBEDDING_RESPONSE_LIMIT
+    };
     embedding_response(&response, limit)
 }
 
@@ -1480,7 +1494,11 @@ pub(crate) const EMBEDDING_RESPONSE_LIMIT: usize = 8 << 20;
 /// inputs.
 pub(crate) fn check_embedding_inputs(count: usize) -> Result<(), ApiError> {
     if count > EMBEDDING_INPUT_LIMIT {
-        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too many embedding inputs", "job_input_limit"));
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too many embedding inputs",
+            "job_input_limit",
+        ));
     }
     Ok(())
 }
@@ -1491,7 +1509,11 @@ pub(crate) fn embedding_response(
     limit: usize,
 ) -> Result<Response, ApiError> {
     crate::job_admission::json_response(value, limit).map_err(|_| {
-        ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "embedding response exceeds job buffer limit", "job_response_limit")
+        ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "embedding response exceeds job buffer limit",
+            "job_response_limit",
+        )
     })
 }
 
@@ -1537,35 +1559,65 @@ async fn speech_to_text(
             "no whisper model is loaded — start the server with --whisper-model",
         ));
     };
-    if headers.get(JOB_OWNER_HEADER).is_some_and(|owner| owner.as_bytes() != whisper.job_owner.as_bytes()) {
-        return Err(ApiError::new(StatusCode::CONFLICT, "job model ownership changed", "job_owner_changed"));
+    if headers
+        .get(JOB_OWNER_HEADER)
+        .is_some_and(|owner| owner.as_bytes() != whisper.job_owner.as_bytes())
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "job model ownership changed",
+            "job_owner_changed",
+        ));
     }
 
     let mut file: Option<axum::body::Bytes> = None;
     let mut language: Option<String> = None;
     let mut response_format = "json".to_string();
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| ApiError::new(e.status(), format!("invalid multipart body: {e}"), "invalid_request_error"))?
-    {
+    while let Some(field) = multipart.next_field().await.map_err(|e| {
+        ApiError::new(
+            e.status(),
+            format!("invalid multipart body: {e}"),
+            "invalid_request_error",
+        )
+    })? {
         match field.name().unwrap_or_default() {
             "file" => {
-                let bytes = field
-                    .bytes()
-                    .await
-                    .map_err(|e| ApiError::new(e.status(), format!("file upload failed: {e}"), "invalid_request_error"))?;
+                let bytes = field.bytes().await.map_err(|e| {
+                    ApiError::new(
+                        e.status(),
+                        format!("file upload failed: {e}"),
+                        "invalid_request_error",
+                    )
+                })?;
                 file = Some(bytes);
             }
             "language" => {
-                language = Some(field.text().await.map_err(|e| ApiError::new(e.status(), format!("invalid language field: {e}"), "invalid_request_error"))?);
+                language = Some(field.text().await.map_err(|e| {
+                    ApiError::new(
+                        e.status(),
+                        format!("invalid language field: {e}"),
+                        "invalid_request_error",
+                    )
+                })?);
             }
             "response_format" => {
-                response_format = field.text().await.map_err(|e| ApiError::new(e.status(), format!("invalid response_format field: {e}"), "invalid_request_error"))?;
+                response_format = field.text().await.map_err(|e| {
+                    ApiError::new(
+                        e.status(),
+                        format!("invalid response_format field: {e}"),
+                        "invalid_request_error",
+                    )
+                })?;
             }
             // `model`, `prompt`, `temperature`, … accepted and ignored.
             _ => {
-                field.bytes().await.map_err(|e| ApiError::new(e.status(), format!("invalid multipart field: {e}"), "invalid_request_error"))?;
+                field.bytes().await.map_err(|e| {
+                    ApiError::new(
+                        e.status(),
+                        format!("invalid multipart field: {e}"),
+                        "invalid_request_error",
+                    )
+                })?;
             }
         }
     }
@@ -1579,16 +1631,28 @@ async fn speech_to_text(
 
     if response_format == "text" {
         if transcription.text.len() > 2 << 20 {
-            return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "transcription response exceeds job buffer limit", "job_response_limit"));
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "transcription response exceeds job buffer limit",
+                "job_response_limit",
+            ));
         }
         return Ok(transcription.text.into_response());
     }
-    crate::job_admission::json_response(&json!({
-        "text": transcription.text,
-        "duration": transcription.duration,
-        "language": transcription.language,
-    }), 2 << 20).map_err(|_| {
-        ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "transcription response exceeds job buffer limit", "job_response_limit")
+    crate::job_admission::json_response(
+        &json!({
+            "text": transcription.text,
+            "duration": transcription.duration,
+            "language": transcription.language,
+        }),
+        2 << 20,
+    )
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "transcription response exceeds job buffer limit",
+            "job_response_limit",
+        )
     })
 }
 
@@ -1901,6 +1965,89 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn load_model_rejects_standalone_mtp_sidecar_gguf() {
+        fn write_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        // Minimal valid GGUF v3 file representing a standalone MTP draft head:
+        // general.type = "model", qwen4exp.block_count = 49, but only a
+        // blk.48.nextn tensor and no blk.0.* base blocks.
+        let mut gguf = Vec::new();
+        gguf.extend_from_slice(b"GGUF");
+        gguf.extend_from_slice(&3u32.to_le_bytes()); // version
+        gguf.extend_from_slice(&1u64.to_le_bytes()); // tensor_count
+        gguf.extend_from_slice(&3u64.to_le_bytes()); // kv_count
+                                                     // KV 1: general.architecture = "qwen4exp" (type 8 = string)
+        write_str(&mut gguf, "general.architecture");
+        gguf.extend_from_slice(&8u32.to_le_bytes());
+        write_str(&mut gguf, "qwen4exp");
+        // KV 2: general.type = "model"
+        write_str(&mut gguf, "general.type");
+        gguf.extend_from_slice(&8u32.to_le_bytes());
+        write_str(&mut gguf, "model");
+        // KV 3: qwen4exp.block_count = 49 (type 4 = u32)
+        write_str(&mut gguf, "qwen4exp.block_count");
+        gguf.extend_from_slice(&4u32.to_le_bytes());
+        gguf.extend_from_slice(&49u32.to_le_bytes());
+        // Tensor 1: blk.48.nextn.eh_proj.weight (1D [4], F32=0, offset=0)
+        write_str(&mut gguf, "blk.48.nextn.eh_proj.weight");
+        gguf.extend_from_slice(&1u32.to_le_bytes());
+        gguf.extend_from_slice(&4u64.to_le_bytes());
+        gguf.extend_from_slice(&0u32.to_le_bytes());
+        gguf.extend_from_slice(&0u64.to_le_bytes());
+        // Pad to 32-byte alignment + 16 bytes of tensor payload.
+        while gguf.len() % 32 != 0 {
+            gguf.push(0);
+        }
+        gguf.extend_from_slice(&[0u8; 16]);
+
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!(".joshua-mtp-load-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mtp-draft.gguf"), &gguf).unwrap();
+
+        let state = Arc::new(ServerState {
+            models: ModelRegistry::default(),
+            manager: Some(ModelManager {
+                model_dir: dir.clone(),
+                engine_options: Arc::new(|_| EngineOptions::default()),
+                npu_backend: None,
+                max_concurrency: None,
+                max_output_tokens: None,
+                allow_private_pull: false,
+                #[cfg(feature = "distributed")]
+                workers: Vec::new(),
+                #[cfg(feature = "distributed")]
+                cluster_key: None,
+            }),
+            whisper: None,
+            api_key: None,
+            cors_origins: Vec::new(),
+            metrics: Arc::new(ServerMetrics::default()),
+            reasoning_format: Default::default(),
+            responses: Default::default(),
+            allow_runtime_lora: false,
+        });
+
+        let err = super::models::load_model(
+            axum::extract::State(Arc::clone(&state)),
+            axum::Json(super::LoadModelRequest {
+                model: "mtp-draft.gguf".to_string(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect_err("MTP draft sidecar must be rejected by POST /v1/models/load");
+        assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(err.message().contains("MTP"), "{}", err.message());
+        assert!(state.models.list().is_empty());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn check_api_key_takes_either_header_and_any_rotated_key() {
         use super::{check_api_key, ApiKeyRejection};
@@ -1912,9 +2059,18 @@ mod tests {
         };
         let x_api_key = header::HeaderName::from_static("x-api-key");
         for configured in ["old,new", " new ,", "new"] {
-            assert_eq!(check_api_key(configured, &with(header::AUTHORIZATION, "Bearer new")), Ok(()));
-            assert_eq!(check_api_key(configured, &with(header::AUTHORIZATION, "bearer new")), Ok(()));
-            assert_eq!(check_api_key(configured, &with(x_api_key.clone(), "new")), Ok(()));
+            assert_eq!(
+                check_api_key(configured, &with(header::AUTHORIZATION, "Bearer new")),
+                Ok(())
+            );
+            assert_eq!(
+                check_api_key(configured, &with(header::AUTHORIZATION, "bearer new")),
+                Ok(())
+            );
+            assert_eq!(
+                check_api_key(configured, &with(x_api_key.clone(), "new")),
+                Ok(())
+            );
             assert_eq!(
                 check_api_key(configured, &with(header::AUTHORIZATION, "Bearer wrong")),
                 Err(ApiKeyRejection::Invalid)
@@ -1923,7 +2079,10 @@ mod tests {
                 check_api_key(configured, &with(header::AUTHORIZATION, "Basic new")),
                 Err(ApiKeyRejection::Invalid)
             );
-            assert_eq!(check_api_key(configured, &HeaderMap::new()), Err(ApiKeyRejection::Invalid));
+            assert_eq!(
+                check_api_key(configured, &HeaderMap::new()),
+                Err(ApiKeyRejection::Invalid)
+            );
         }
         assert_eq!(check_api_key("old,new", &with(x_api_key, "old")), Ok(()));
         assert_eq!(
@@ -2108,11 +2267,16 @@ mod tests {
         assert_ne!(calls[0].0, calls[1].0);
         // The calls the stream returns carry the ids it sent.
         let mut sent = Vec::new();
-        let returned = feed(ToolCallFormat::Mistral, ANTHROPIC_CALL_IDS, &[text], &mut |piece| {
-            if let ChatPiece::CallStart { id, .. } = piece {
-                sent.push(id.to_string());
-            }
-        });
+        let returned = feed(
+            ToolCallFormat::Mistral,
+            ANTHROPIC_CALL_IDS,
+            &[text],
+            &mut |piece| {
+                if let ChatPiece::CallStart { id, .. } = piece {
+                    sent.push(id.to_string());
+                }
+            },
+        );
         let returned: Vec<String> = returned.into_iter().map(|c| c.id.unwrap()).collect();
         assert_eq!(returned, sent);
         assert!(sent.iter().all(|id| id.len() == 9));
@@ -2161,10 +2325,7 @@ mod tests {
         drop(emitter);
         let mut events = Vec::new();
         while let Ok((event, data)) = rx.try_recv() {
-            events.push((
-                event.to_string(),
-                serde_json::from_str(&data).unwrap(),
-            ));
+            events.push((event.to_string(), serde_json::from_str(&data).unwrap()));
         }
         events
     }
@@ -2313,11 +2474,10 @@ mod tests {
         assert_eq!(body["error"]["type"], "overloaded_error");
         assert_eq!(body["error"]["message"], "server busy");
 
-        let (error_type, message) = super::anthropic_stream_error_parts(
-            &crate::JoshuaError::ModelLoad(
+        let (error_type, message) =
+            super::anthropic_stream_error_parts(&crate::JoshuaError::ModelLoad(
                 "cannot start SLLM runner /opt/secret/runner: permission denied".into(),
-            ),
-        );
+            ));
         emitter.error_typed(error_type, &message);
         let (event, payload) = rx.try_recv().unwrap();
         assert_eq!(event, "error");
