@@ -150,18 +150,15 @@ impl LlamaSession {
         // SAFETY: `context` borrows `*model`, which is heap-allocated and
         // owned by the same struct; field order guarantees the context is
         // dropped first, and the model box is never moved out.
-        let context = unsafe {
-            std::mem::transmute::<LlamaContext<'_>, LlamaContext<'static>>(context)
-        };
+        let context =
+            unsafe { std::mem::transmute::<LlamaContext<'_>, LlamaContext<'static>>(context) };
 
         // Optional multimodal projector (vision/audio) via llama.cpp's mtmd.
         let mtmd = match std::env::var("JOSHUA_LLAMA_MMPROJ") {
             Ok(mmproj) if !mmproj.is_empty() => {
                 let params = MtmdContextParams {
-                    media_marker: std::ffi::CString::new(
-                        llama_cpp_2::mtmd::mtmd_default_marker(),
-                    )
-                    .expect("marker has no NUL"),
+                    media_marker: std::ffi::CString::new(llama_cpp_2::mtmd::mtmd_default_marker())
+                        .expect("marker has no NUL"),
                     ..MtmdContextParams::default()
                 };
                 let ctx = MtmdContext::init_from_file(&mmproj, &model, &params)
@@ -237,7 +234,12 @@ impl LlamaSession {
         let last = tokens.len() - 1;
         for (i, &token) in tokens.iter().enumerate() {
             batch
-                .add(LlamaToken(token as i32), (pos as usize + i) as i32, &[0], i == last)
+                .add(
+                    LlamaToken(token as i32),
+                    (pos as usize + i) as i32,
+                    &[0],
+                    i == last,
+                )
                 .map_err(|e| format!("llama.cpp batch add failed: {e}"))?;
         }
         self.context
@@ -303,8 +305,9 @@ pub unsafe extern "C" fn joshua_npu_forward(
     }
     let session = &mut *(handle as *mut LlamaSession);
     let tokens = std::slice::from_raw_parts(tokens, n_tokens as usize);
-    let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.forward(tokens, pos)));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        session.forward(tokens, pos)
+    }));
     match result {
         Ok(Ok(logits)) => {
             let out = std::slice::from_raw_parts_mut(out_logits, session.vocab as usize);

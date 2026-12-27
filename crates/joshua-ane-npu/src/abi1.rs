@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 
 use crate::drm::{AneTransport, MappedRegion};
-use crate::uapi::{ANE_FIFO_NID, ANE_TILE_COUNT, DrmAneSubmit};
+use crate::uapi::{DrmAneSubmit, ANE_FIFO_NID, ANE_TILE_COUNT};
 
 pub const TILE_COUNT: usize = ANE_TILE_COUNT;
 pub const ANEC_STRUCT_SIZE: usize = 1704;
@@ -22,9 +22,9 @@ pub const ANE_BIND_SELECTOR_MASK: u32 = 0x1f;
 pub const ANE_BIND_MIN_TASK_BYTES: usize = 40;
 
 const ANE_BIND_SELECTORS: [[u32; 4]; 3] = [
-    [0x13800, 0, 0x13814, 0x13818],                  // source 1
-    [0x13804, 6, 0, 0],                              // source 2
-    [ANE_BIND_DST_REGISTER, 12, 0x17810, 0x17814],   // destination
+    [0x13800, 0, 0x13814, 0x13818],                // source 1
+    [0x13804, 6, 0, 0],                            // source 2
+    [ANE_BIND_DST_REGISTER, 12, 0x17810, 0x17814], // destination
 ];
 
 const MAX_TILE_SHIFT: u32 = 20;
@@ -119,7 +119,9 @@ fn positional_bind(anec: &AnecHeader) -> AneBind {
     let mut src = [0u8; TILE_COUNT];
     let dst_count = anec.dst_count as usize;
     for idx in 0..TILE_COUNT {
-        dst[idx] = ANE_BIND_FIRST_SURFACE.saturating_add(idx).min(u8::MAX as usize) as u8;
+        dst[idx] = ANE_BIND_FIRST_SURFACE
+            .saturating_add(idx)
+            .min(u8::MAX as usize) as u8;
         src[idx] = ANE_BIND_FIRST_SURFACE
             .saturating_add(dst_count)
             .saturating_add(idx)
@@ -428,10 +430,9 @@ impl BoTable {
         if size == 0 {
             return Err("cannot allocate zero-sized GEM BO".into());
         }
-        let len = usize::try_from(size)
-            .map_err(|_| format!("GEM BO size {size} overflows usize"))?;
-        isize::try_from(len)
-            .map_err(|_| format!("GEM BO size {size} exceeds isize::MAX"))?;
+        let len =
+            usize::try_from(size).map_err(|_| format!("GEM BO size {size} overflows usize"))?;
+        isize::try_from(len).map_err(|_| format!("GEM BO size {size} exceeds isize::MAX"))?;
 
         let init = self.transport.bo_init(size)?;
         let mut region = match self.transport.mmap_region(init.offset, len, true) {
@@ -905,7 +906,10 @@ mod tests {
         t1_recs.extend(encode_h13_reg_record(0x13800, &[0x0000_00c1]));
         t1_recs.extend(encode_h13_reg_record(0x13804, &[0x0000_00c0]));
         t1_recs.extend(encode_h13_reg_record(0x17800, &[0x0400_00c1]));
-        t1_recs.extend(encode_h13_reg_record(0x17810, &[dst_extent, dst_extent / 2]));
+        t1_recs.extend(encode_h13_reg_record(
+            0x17810,
+            &[dst_extent, dst_extent / 2],
+        ));
 
         let t1_len = (10 + t1_recs.len()) * 4;
         // Align task 2 at offset `t1_len` (already 4-byte aligned).
@@ -979,7 +983,10 @@ mod tests {
             let mut st = self.state.lock().unwrap();
             st.bo_init_calls += 1;
             if st.fail_bo_init_on_call == Some(st.bo_init_calls) {
-                return Err(format!("injected bo_init failure on call {}", st.bo_init_calls));
+                return Err(format!(
+                    "injected bo_init failure on call {}",
+                    st.bo_init_calls
+                ));
             }
             st.next_handle += 1;
             let handle = st.next_handle;
@@ -1063,7 +1070,10 @@ mod tests {
             st.mmap_call_count += 1;
             st.mmap_calls.push((offset, len, writable));
             if st.fail_mmap_on_call == Some(st.mmap_call_count) {
-                return Err(format!("injected mmap failure on call {}", st.mmap_call_count));
+                return Err(format!(
+                    "injected mmap failure on call {}",
+                    st.mmap_call_count
+                ));
             }
             Ok(MappedRegion::Owned(vec![0u8; len]))
         }
@@ -1246,8 +1256,8 @@ mod tests {
         let (mut header, mut stream, _) = synthetic_h13_container(64, 64, 1);
         put_u32(&mut stream, 7 * 4, 0);
         header.td_count = u32::MAX;
-        let err = bind_channels(&header, &stream)
-            .expect_err("cyclic H13 task stream must be rejected");
+        let err =
+            bind_channels(&header, &stream).expect_err("cyclic H13 task stream must be rejected");
         assert!(
             err.contains("cycle"),
             "expected cycle error message, got: {err}"
@@ -1278,7 +1288,10 @@ mod tests {
         // Verify src_mut / dst_slice bounds and read/write
         prog.src_mut(0).expect("src 0 writable")[..4].copy_from_slice(&[1, 2, 3, 4]);
         assert!(prog.src_mut(2).is_none());
-        assert_eq!(prog.dst_slice(0).expect("dst 0 readable").len(), expected_tile as usize);
+        assert_eq!(
+            prog.dst_slice(0).expect("dst 0 readable").len(),
+            expected_tile as usize
+        );
         assert!(prog.dst_slice(1).is_none());
 
         // Verify bootstrap channel allocation size (aligned to 0x4000) and NID patch
@@ -1288,7 +1301,9 @@ mod tests {
                 .bos_chan0_bytes_for_test()
                 .expect("chan0 mapped for verification");
             assert_eq!(&chan0[..stream.len()], stream.as_slice());
-            assert!(chan0[stream.len()..header.size as usize].iter().all(|&b| b == 0));
+            assert!(chan0[stream.len()..header.size as usize]
+                .iter()
+                .all(|&b| b == 0));
 
             let btsp_slice = prog
                 .bos_btsp_bytes_for_test()
@@ -1298,8 +1313,13 @@ mod tests {
                 u32::from_le_bytes(btsp_slice[..4].try_into().unwrap()),
                 expected_hdr0
             );
-            assert_eq!(&btsp_slice[4..header.td_size as usize], &stream[4..header.td_size as usize]);
-            assert!(btsp_slice[header.td_size as usize..].iter().all(|&b| b == 0));
+            assert_eq!(
+                &btsp_slice[4..header.td_size as usize],
+                &stream[4..header.td_size as usize]
+            );
+            assert!(btsp_slice[header.td_size as usize..]
+                .iter()
+                .all(|&b| b == 0));
         }
 
         prog.exec().expect("exec should succeed");
@@ -1335,7 +1355,9 @@ mod tests {
         // tile_shift 0 and 21 are out of range (1..=20)
         for bad_shift in [0u32, 21u32] {
             let st = Arc::new(Mutex::new(MockState::default()));
-            let t = Box::new(MockTransport { state: Arc::clone(&st) });
+            let t = Box::new(MockTransport {
+                state: Arc::clone(&st),
+            });
             assert!(Abi1Program::open(t, &file, bad_shift).is_err());
             assert!(st.lock().unwrap().allocated.is_empty());
         }
@@ -1343,7 +1365,9 @@ mod tests {
         // size > tile_size(0, tile_shift): tiles[0] == 1, shift 1 -> 2 bytes
         {
             let st = Arc::new(Mutex::new(MockState::default()));
-            let t = Box::new(MockTransport { state: Arc::clone(&st) });
+            let t = Box::new(MockTransport {
+                state: Arc::clone(&st),
+            });
             assert!(Abi1Program::open(t, &file, 1).is_err());
             assert!(st.lock().unwrap().allocated.is_empty());
         }
@@ -1352,7 +1376,9 @@ mod tests {
         {
             let (_, _, overrun_file) = synthetic_h13_container(256, 1024, 1);
             let st = Arc::new(Mutex::new(MockState::default()));
-            let t = Box::new(MockTransport { state: Arc::clone(&st) });
+            let t = Box::new(MockTransport {
+                state: Arc::clone(&st),
+            });
             assert!(Abi1Program::open(t, &overrun_file, 0x09).is_err());
             assert!(st.lock().unwrap().allocated.is_empty());
         }
@@ -1360,15 +1386,21 @@ mod tests {
         // Truncated file missing payload past 0x1000
         {
             let st = Arc::new(Mutex::new(MockState::default()));
-            let t = Box::new(MockTransport { state: Arc::clone(&st) });
+            let t = Box::new(MockTransport {
+                state: Arc::clone(&st),
+            });
             assert!(Abi1Program::open(t, &file[..ANEC_HEADER_SIZE], TILE_SHIFT_DEFAULT).is_err());
         }
 
         // Payload shorter than td_size
         {
             let st = Arc::new(Mutex::new(MockState::default()));
-            let t = Box::new(MockTransport { state: Arc::clone(&st) });
-            assert!(Abi1Program::open(t, &file[..ANEC_HEADER_SIZE + 8], TILE_SHIFT_DEFAULT).is_err());
+            let t = Box::new(MockTransport {
+                state: Arc::clone(&st),
+            });
+            assert!(
+                Abi1Program::open(t, &file[..ANEC_HEADER_SIZE + 8], TILE_SHIFT_DEFAULT).is_err()
+            );
         }
     }
 
@@ -1382,7 +1414,9 @@ mod tests {
                 fail_bo_init_on_call: Some(3),
                 ..Default::default()
             }));
-            let t = Box::new(MockTransport { state: Arc::clone(&st) });
+            let t = Box::new(MockTransport {
+                state: Arc::clone(&st),
+            });
             assert!(Abi1Program::open(t, &file, TILE_SHIFT_DEFAULT).is_err());
             let guard = st.lock().unwrap();
             assert_eq!(guard.allocated.len(), 2);
@@ -1395,7 +1429,9 @@ mod tests {
                 fail_mmap_on_call: Some(3),
                 ..Default::default()
             }));
-            let t = Box::new(MockTransport { state: Arc::clone(&st) });
+            let t = Box::new(MockTransport {
+                state: Arc::clone(&st),
+            });
             assert!(Abi1Program::open(t, &file, TILE_SHIFT_DEFAULT).is_err());
             let guard = st.lock().unwrap();
             assert_eq!(guard.allocated.len(), 3);
@@ -1411,7 +1447,9 @@ mod tests {
                 fail_mmap_on_call: Some(5),
                 ..Default::default()
             }));
-            let t = Box::new(MockTransport { state: Arc::clone(&st) });
+            let t = Box::new(MockTransport {
+                state: Arc::clone(&st),
+            });
             assert!(Abi1Program::open(t, &file, TILE_SHIFT_DEFAULT).is_err());
             let guard = st.lock().unwrap();
             assert_eq!(guard.allocated.len(), 5);
@@ -1499,8 +1537,11 @@ mod tests {
         let (two_hdr, _, two_file) = synthetic_h13_container(256, 512, 2);
         let cut_path = dir.join(format!("joshua-abi1-cut2-{pid}.anec"));
         let _cut_guard = RemoveOnDrop(cut_path.clone());
-        std::fs::write(&cut_path, &two_file[..ANEC_HEADER_SIZE + two_hdr.td_size as usize])
-            .unwrap();
+        std::fs::write(
+            &cut_path,
+            &two_file[..ANEC_HEADER_SIZE + two_hdr.td_size as usize],
+        )
+        .unwrap();
         let st_cut = Arc::new(Mutex::new(MockState::default()));
         let t_cut = Box::new(MockTransport {
             state: Arc::clone(&st_cut),

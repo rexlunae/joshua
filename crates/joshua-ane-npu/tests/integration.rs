@@ -153,7 +153,12 @@ fn encode_f32_logits(logits: &[f32], dst: &mut [u8]) {
     }
 }
 
-fn write_model_bundle(dir: &Path, artifact_name: &str, bytes: &[u8], manifest_json: &str) -> PathBuf {
+fn write_model_bundle(
+    dir: &Path,
+    artifact_name: &str,
+    bytes: &[u8],
+    manifest_json: &str,
+) -> PathBuf {
     fs::write(dir.join(artifact_name), bytes).expect("write artifact");
     let model_path = dir.join("model.gguf");
     fs::write(dir.join("model.gguf.anec.json"), manifest_json).expect("write manifest");
@@ -167,11 +172,11 @@ fn write_model_bundle(dir: &Path, artifact_name: &str, bytes: &[u8], manifest_js
 fn build_synthetic_anep(logits_bytes: u64) -> Vec<u8> {
     let secs = [(3u32, 0x100u64)];
     let ios = [
-        (0u32, 0u32, 4u64),           // src 0: token
-        (1u32, 0u32, 4u64),           // src 1: pos
-        (2u32, 0u32, 16u64),          // src 2: kv_in
-        (3u32, 1u32, logits_bytes),   // dst 0: logits
-        (4u32, 1u32, 16u64),          // dst 1: kv_out
+        (0u32, 0u32, 4u64),         // src 0: token
+        (1u32, 0u32, 4u64),         // src 1: pos
+        (2u32, 0u32, 16u64),        // src 2: kv_in
+        (3u32, 1u32, logits_bytes), // dst 0: logits
+        (4u32, 1u32, 16u64),        // dst 1: kv_out
     ];
     let total = ANEP_HEADER_SIZE + (secs.len() + ios.len()) * ANEP_REC_SIZE;
     let mut buf = vec![0u8; total];
@@ -479,7 +484,11 @@ fn step_shared_files(
     f32_logits: bool,
 ) -> Result<(), String> {
     let token = read_u32_at(token_file, 0)?;
-    let pos = if use_pos { read_u32_at(pos_file, 0)? } else { 0 };
+    let pos = if use_pos {
+        read_u32_at(pos_file, 0)?
+    } else {
+        0
+    };
     let sum = read_u64_at(kv_in_file, kv_in_off)?
         .wrapping_add(token as u64)
         .wrapping_add((pos as u64) * 100);
@@ -578,11 +587,26 @@ impl AneTransport for MockDrmTransport {
             return Err(err);
         }
         // Synthetic H13 channel binding: dst=[4(logits), 5(kv_out)], src=[6(tok), 7(pos), 8(kv_in)].
-        let tok_file = st.bo_files.get(&req.handles[6]).ok_or("missing H13 src 0 BO")?;
-        let pos_file = st.bo_files.get(&req.handles[7]).ok_or("missing H13 src 1 BO")?;
-        let kv_in_file = st.bo_files.get(&req.handles[8]).ok_or("missing H13 src 2 BO")?;
-        let logits_file = st.bo_files.get(&req.handles[4]).ok_or("missing H13 dst 0 BO")?;
-        let kv_out_file = st.bo_files.get(&req.handles[5]).ok_or("missing H13 dst 1 BO")?;
+        let tok_file = st
+            .bo_files
+            .get(&req.handles[6])
+            .ok_or("missing H13 src 0 BO")?;
+        let pos_file = st
+            .bo_files
+            .get(&req.handles[7])
+            .ok_or("missing H13 src 1 BO")?;
+        let kv_in_file = st
+            .bo_files
+            .get(&req.handles[8])
+            .ok_or("missing H13 src 2 BO")?;
+        let logits_file = st
+            .bo_files
+            .get(&req.handles[4])
+            .ok_or("missing H13 dst 0 BO")?;
+        let kv_out_file = st
+            .bo_files
+            .get(&req.handles[5])
+            .ok_or("missing H13 dst 1 BO")?;
         step_shared_files(
             tok_file,
             pos_file,
@@ -694,8 +718,10 @@ impl AneTransport for MockDrmTransport {
                 st.f32_logits,
             )?;
         } else {
-            let bufs =
-                std::slice::from_raw_parts(req.buffers_ptr as *const DrmAneH16Buffer, req.count as usize);
+            let bufs = std::slice::from_raw_parts(
+                req.buffers_ptr as *const DrmAneH16Buffer,
+                req.count as usize,
+            );
             let src0 = std::slice::from_raw_parts(bufs[0].ptr as *const u8, bufs[0].size as usize);
             let src1 = std::slice::from_raw_parts(bufs[1].ptr as *const u8, bufs[1].size as usize);
             let src2 = std::slice::from_raw_parts(bufs[2].ptr as *const u8, bufs[2].size as usize);
@@ -736,9 +762,12 @@ impl AneTransport for MockDrmTransport {
             return Err(err);
         }
         st.h18_calls += 1;
-        let in0 = std::slice::from_raw_parts(req.inputs[0].ptr as *const u8, req.inputs[0].len as usize);
-        let in1 = std::slice::from_raw_parts(req.inputs[1].ptr as *const u8, req.inputs[1].len as usize);
-        let in2 = std::slice::from_raw_parts(req.inputs[2].ptr as *const u8, req.inputs[2].len as usize);
+        let in0 =
+            std::slice::from_raw_parts(req.inputs[0].ptr as *const u8, req.inputs[0].len as usize);
+        let in1 =
+            std::slice::from_raw_parts(req.inputs[1].ptr as *const u8, req.inputs[1].len as usize);
+        let in2 =
+            std::slice::from_raw_parts(req.inputs[2].ptr as *const u8, req.inputs[2].len as usize);
         let token = rd_u32(in0, 0);
         let pos = if st.use_pos { rd_u32(in1, 0) } else { 0 };
         let sum = rd_u64(in2, 0)
@@ -746,10 +775,14 @@ impl AneTransport for MockDrmTransport {
             .wrapping_add((pos as u64) * 100);
         let count = rd_u64(in2, 8) + 1;
 
-        let out0 =
-            std::slice::from_raw_parts_mut(req.outputs[0].ptr as *mut u8, req.outputs[0].len as usize);
-        let out1 =
-            std::slice::from_raw_parts_mut(req.outputs[1].ptr as *mut u8, req.outputs[1].len as usize);
+        let out0 = std::slice::from_raw_parts_mut(
+            req.outputs[0].ptr as *mut u8,
+            req.outputs[0].len as usize,
+        );
+        let out1 = std::slice::from_raw_parts_mut(
+            req.outputs[1].ptr as *mut u8,
+            req.outputs[1].len as usize,
+        );
         let logits = expected_logits_from_state(VOCAB, sum, count);
         if st.f32_logits {
             encode_f32_logits(&logits, out0);
@@ -870,7 +903,12 @@ fn ane_session_all_four_abis_end_to_end() {
             { "src_idx": 2, "dst_idx": 1 }
         ]
     }"#;
-    let abi0_model = write_model_bundle(&abi0_dir, "model.anep", &build_synthetic_anep(32), abi0_manifest);
+    let abi0_model = write_model_bundle(
+        &abi0_dir,
+        "model.anep",
+        &build_synthetic_anep(32),
+        abi0_manifest,
+    );
     let abi0_state = Arc::new(Mutex::new(MockState {
         use_pos: true,
         ..Default::default()
@@ -918,7 +956,12 @@ fn ane_session_all_four_abis_end_to_end() {
             { "src_idx": 2, "dst_idx": 1 }
         ]
     }"#;
-    let abi1_model = write_model_bundle(&abi1_dir, "model.anec", &build_synthetic_h13_anec(), abi1_manifest);
+    let abi1_model = write_model_bundle(
+        &abi1_dir,
+        "model.anec",
+        &build_synthetic_h13_anec(),
+        abi1_manifest,
+    );
     let abi1_state = Arc::new(Mutex::new(MockState {
         use_pos: true,
         backing_dir: Some(abi1_bo_dir),
@@ -966,7 +1009,12 @@ fn ane_session_all_four_abis_end_to_end() {
             { "src_idx": 2, "dst_idx": 0 }
         ]
     }"#;
-    let abi2_model = write_model_bundle(&abi2_dir, "model.anec", &build_synthetic_h14_anec(), abi2_manifest);
+    let abi2_model = write_model_bundle(
+        &abi2_dir,
+        "model.anec",
+        &build_synthetic_h14_anec(),
+        abi2_manifest,
+    );
     let abi2_state = Arc::new(Mutex::new(MockState {
         use_pos: true,
         backing_dir: Some(abi2_bo_dir),
@@ -1018,7 +1066,12 @@ fn ane_session_all_four_abis_end_to_end() {
             { "src_idx": 2, "dst_idx": 0 }
         ]
     }"#;
-    let abi3_model = write_model_bundle(&abi3_dir, "model.hwx", &build_synthetic_h17_hwx(), abi3_manifest);
+    let abi3_model = write_model_bundle(
+        &abi3_dir,
+        "model.hwx",
+        &build_synthetic_h17_hwx(),
+        abi3_manifest,
+    );
     let abi3_mmap_state = Arc::new(Mutex::new(MockState {
         abi3_surfaces: vec![(64, 1), (64, 1), (64, 1), (64, 2)],
         use_pos: true,
@@ -1086,7 +1139,11 @@ fn ane_session_all_four_abis_end_to_end() {
     let bad_abi = AneSession::open_with_transport(
         &abi0_model,
         32,
-        Box::new(MockDrmTransport::new(4, 0, Arc::new(Mutex::new(MockState::default())))),
+        Box::new(MockDrmTransport::new(
+            4,
+            0,
+            Arc::new(Mutex::new(MockState::default())),
+        )),
         DeviceInfo {
             abi_major: 4,
             abi_minor: 0,
@@ -1139,7 +1196,9 @@ fn ane_session_all_four_abis_end_to_end() {
     assert!(direct_session.forward(&[1], 1, &mut out).is_err());
     assert!(direct_session.forward(&[1, 2], 0, &mut out).is_ok());
     assert!(direct_session.forward(&[3], 5, &mut out).is_err());
-    assert!(direct_session.forward(&[3, 4, 5, 6, 7, 8, 9], 2, &mut out).is_err());
+    assert!(direct_session
+        .forward(&[3, 4, 5, 6, 7, 8, 9], 2, &mut out)
+        .is_err());
     direct_state.lock().unwrap().exec_err = Some("injected exec failure".into());
     assert!(direct_session.forward(&[3], 2, &mut out).is_err());
 
@@ -1170,7 +1229,12 @@ fn in_process_and_shim_clean_errors_without_ane_hardware() {
         "logits_dtype": "f16",
         "kv_state_pairs": []
     }"#;
-    let model = write_model_bundle(&dir, "model.hwx", &build_synthetic_h17_hwx(), valid_manifest);
+    let model = write_model_bundle(
+        &dir,
+        "model.hwx",
+        &build_synthetic_h17_hwx(),
+        valid_manifest,
+    );
 
     // On Kleya (no /dev/accel/accel* ANE node), init returns a clean Err with zero panics.
     assert!(

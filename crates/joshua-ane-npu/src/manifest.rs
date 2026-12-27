@@ -262,8 +262,8 @@ impl AneManifest {
 
         let pos_src = if let Some(pos_idx) = self.pos_input_idx {
             let sz_u64 = src_size(pos_idx);
-            let sz =
-                usize::try_from(sz_u64).map_err(|_| "pos_input_idx size overflows usize".to_string())?;
+            let sz = usize::try_from(sz_u64)
+                .map_err(|_| "pos_input_idx size overflows usize".to_string())?;
             let need = self.pos_dtype.byte_size();
             if sz < need {
                 return Err(format!(
@@ -350,9 +350,11 @@ mod tests {
 
     #[test]
     fn relative_anec_path_resolves_against_manifest_parent() {
-        let resolved =
-            resolve_and_validate(Path::new("/models/llm/model.gguf.anec.json"), sample_manifest())
-                .unwrap();
+        let resolved = resolve_and_validate(
+            Path::new("/models/llm/model.gguf.anec.json"),
+            sample_manifest(),
+        )
+        .unwrap();
         assert_eq!(resolved.anec_path, PathBuf::from("/models/llm/model.anec"));
     }
 
