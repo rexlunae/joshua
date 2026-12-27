@@ -1,7 +1,7 @@
 # Cross-Backend Correctness Metrics & Performance Regression Gates Design (Approach C)
 
 **Date:** 2026-12-26
-**Status:** Approved — implementation planned ([2026-12-26-correctness-and-perf-gates.md](../plans/2026-12-26-correctness-and-perf-gates.md))
+**Status:** Implemented (on `feat/correctness-and-perf-gates`; pending merge) — ([2026-12-26-correctness-and-perf-gates.md](../plans/2026-12-26-correctness-and-perf-gates.md))
 **Companion documents:**
 - [docs/SPEC.md](../../SPEC.md) — current architecture, capability matrix, and CI/hardware-gate boundaries
 - [docs/PLAN.md](../../PLAN.md) — completed-work ledger, active backlog, and automated project manager guardrails

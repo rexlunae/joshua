@@ -1,6 +1,6 @@
 # Joshua Engine Specification & Architecture Reference
 
-**Repository state:** `main` @ `fb0599b` (2026-12-26)
+**Repository state:** `main` @ `fb0599b` (2026-12-26); correctness & perf gates implemented on `feat/correctness-and-perf-gates` (pending merge)
 **Companion documents:**
 - [PLAN.md](PLAN.md) — completed-work ledger, active backlog, and automated project manager operating protocol
 - [AGENTS.md](../AGENTS.md) — standing engineering rules (performance, memory, DRY, verification)
@@ -19,8 +19,8 @@ Joshua is a Rust LLM inference engine designed for local and edge execution acro
 3. **Numerical parity & accumulation stability.** Optimizations, fusions, KV compression, CUDA Graph capture, and batched decode must preserve tensor shapes, dtypes, device placement, expert order, and accumulation order where possible. Any rounding change requires explicit parity verification on the tiny GGUF fixtures in `tests/common` (plus an accelerator test when device code changes) before tolerances are ever adjusted.
 4. **Shared abstractions over duplicated glue.**
    - HTTP API layers (OpenAI, Anthropic, Ollama, llama.cpp-native, Responses) share one request-to-`GenerationOptions` mapping, one model-name resolver, one streaming framer per wire format, and one error-envelope builder per wire format.
-   - Binaries and subcommands share one model-load flag definition (`src/serve_cli.rs`).
-   - Loaders reuse shared modules: `src/attention/`, `src/cuda_fusions.rs`, `src/moe/`, `src/mhc.rs`, `src/token_embedding.rs`, `src/raw_block.rs`, `src/stream_prefill.rs`, `src/batch_decode.rs`, `src/kv_compress.rs`, and `src/native_session.rs`.
+   - Binaries and subcommands share one model-load flag definition (`src/serve_cli.rs`, incl. `joshua verify`).
+   - Loaders and verification reuse shared modules: `src/attention/`, `src/correctness.rs`, `src/cuda_fusions.rs`, `src/moe/`, `src/mhc.rs`, `src/token_embedding.rs`, `src/raw_block.rs`, `src/stream_prefill.rs`, `src/batch_decode.rs`, `src/kv_compress.rs`, and `src/native_session.rs`.
 
 ### Non-Goals
 
@@ -106,6 +106,7 @@ src/
 │   ├── rope.rs                 # Rope, RopeStyle, inv_freq, mrope_text_mask
 │   └── tests.rs                # Shared attention parity tests
 ├── batch_decode.rs             # Iteration-level continuous batching decode coordinator (b <= 8)
+├── correctness.rs              # Shared LogitMetrics, ToleranceProfile presets, and evaluate_logits gate
 ├── cuda_argmax.rs              # CUDA single-block / in-graph argmax_f32
 ├── cuda_fusions.rs             # Shared CUDA launchers: swiglu, mul_sigmoid, residual+rmsnorm, shared_mmvq_qmatmuls
 ├── engine.rs & src/engine/     # Engine lifecycle, admission, cache_plan, device, external_draft, footprint, metadata, mmap
@@ -127,6 +128,7 @@ src/
 ├── quantized_nemotron.rs       # Nemotron
 ├── serve_cli.rs                # Shared CLI model-load flags
 ├── speculative.rs              # O(1) NgramDrafter & speculative verification helpers
+├── verify.rs                   # Tier 2 `joshua verify` subcommand (schema_version: 1 JSON, exit 0/1/2)
 └── distributed/                # --features distributed (discovery, multicast, shard.rs, collective.rs)
 
 crates/
@@ -167,7 +169,7 @@ This section summarizes what was delivered on `main` between `2026-12-09` and `2
 | Job Name | Gating? | What It Verifies |
 |---|---|---|
 | `GGUF source parity diagnostic` | Yes | Python unit tests for `scripts/test_gguf_source_parity.py` |
-| `benchmark evaluation gates` | Yes | Python unit tests for `kernels-cubecl/benchmarks/test_*.py` and `scripts/test_prefix_locality.py` |
+| `benchmark evaluation gates` | Yes | Python unit tests for `kernels-cubecl/benchmarks/test_*.py`, `scripts/test_prefix_locality.py`, and `scripts/test_regression_gate.py` |
 | `test (default features)` | Yes | `cargo check --release` and `cargo test --release --tests` (pure-Rust build, Rust `1.89.0`) |
 | `real-client tests (openai, ollama)` | Yes | `scripts/client-tests.sh` (Python & Node OpenAI/Ollama SDKs against live `joshua serve`) |
 | `joshua-ui (host + wasm32)` | Yes | `fmt`, `check`, `test`, and `clippy -D warnings` on host and `wasm32-unknown-unknown` |
@@ -175,6 +177,13 @@ This section summarizes what was delivered on `main` between `2026-12-09` and `2
 | `test (--features distributed)` | Yes | `cargo check/test --release --features distributed` (loopback tests + `cluster_linear` example) |
 | `multicast loopback (needs IPv4 multicast permission)` | No | `--ignored multicast` loopback test (`continue-on-error: true`) |
 | `lint (non-blocking)` | No | `cargo fmt --all -- --check` and `cargo clippy --release --all-targets --features distributed` (pre-existing drift + `src/distributed/shard.rs` clippy error) |
+
+### Correctness Metrics & Performance Regression Gates
+
+1. **Shared correctness core (`src/correctness.rs`).** Pure-Rust math module reused by both Tier 1 and Tier 2. Computes row-wise `f64` `log_softmax` metrics (`LogitMetrics`: forward `kl_div_mean`/`kl_div_max`, symmetric `js_div_mean`/`js_div_max`, `cosine_sim_min`/`cosine_sim_mean`, `max_abs_diff`, `rms_diff_max`, `top1_agree_rate`, `top5_overlap_rate`, optional `delta_nll_mean`/`delta_nll_max`, `greedy_sha256`, and unconditional non-finite counts) and checks them via `evaluate_logits` against eight `ToleranceProfile` presets (`exact-same-backend`, `batched-decode-gpu-f32`, `batched-decode-gpu-compressed`, `cross-backend-f32`, `compressed-kv-f16`, `compressed-kv-q8`, `moe-cross-backend`, and `synthetic-moe-cross-backend`).
+2. **Tier 1 cross-backend parity matrix (`tests/backend_matrix.rs`).** Exercises all six backends (`cpu`, `cuda`, `metal`, `vulkan`, `opencl`, `sycl`) across nine tiny GGUF fixtures (`llama`, `qwen3`, `qwen3_q4k`, `qwen3moe`, `qwen4exp`, `qwen4exp_dense`, `deepseek2`, `deepseek4`, `nemotron`) and eight operational modes: (1) short prefill, (2) long multi-chunk prefill (`chunk=64` vs. single-pass), (3) teacher-forced decode continuation (`8` steps), (4) KV cache compression (`f32`/`f16`/`q8` via `with_kv_cache_type` and `effective_kv_cache_type()`), (5) prefix rewind / KV truncation, (6) batched decode (`forward_sequences` / `forward_batch_decode` `b=2,4` vs. `b=1`), (7) CUDA Graph vs. eager parity via scoped `with_cuda_graph`, and (8) MTP draft rollback & LoRA device isolation. Every cell emits an explicit status (`passed`, `failed`, `skipped_no_device`, `skipped_not_compiled`, `unsupported`); setting `JOSHUA_MATRIX_JSON=<path>` writes the full report and counts as JSON.
+3. **Tier 2 CLI verification (`joshua verify` in `src/verify.rs`).** Flattens `ModelLoadArgs` (`src/serve_cli.rs`), runs warmup + measured prefill/decode probes, optional `Engine::perplexity` scoring, optional `--check-modes`, and `--save-ref` / `--ref` / `--compare-cpu` reference comparisons, emitting a `schema_version: 1` JSON artifact with host RSS (`host_memory_kib`), device VRAM (`device_memory_bytes`), and single-run `cpu_fallback_count` delta. Exits `0` on pass, `1` on correctness/NaN/runtime failure, and `2` when an explicitly requested backend is unavailable or not compiled in. See [cli-reference.md](cli-reference.md#joshua-verify).
+4. **Baseline regression gate (`scripts/regression_gate.py`).** Python 3 stdlib-only comparator consuming baseline and candidate `VerifyReport` (`schema_version: 1`) JSON artifacts. Enforces metadata comparability (`backend_resolved` unless `--allow-cross-backend`, `model_bytes`, `prompt_sha256`, `prompt_tokens`, `decode_tokens`, `n_ctx`), `ToleranceProfile` + `delta_ppl_rel` checks, zero non-finite tolerance, RSS/VRAM/fallback growth caps, and IQR-gated throughput regression checks (`decode_tps`, `prefill_tps`, warning on `ttft_ms`). Exits `0` (pass, or warn without `--strict`), `1` (hard fail or warn with `--strict`), or `2` (inconclusive).
 
 ### Gaps NOT Covered by Automated CI
 
