@@ -83,3 +83,29 @@ project manager guardrails, see [docs/PLAN.md](docs/PLAN.md).
 - Report what was measured, on which backend and input size, and what remains
   unmeasured. Keep the original checkout and user changes intact when working
   in a separate branch or worktree.
+
+## Pre-push checks
+
+- Run `just check` (or `scripts/pre-push-check.sh`) before pushing. It runs,
+  in order: `cargo fmt --check` (informational per the `docs/SPEC.md`
+  non-blocking lint policy while `origin/main` carries pre-existing rustfmt
+  drift) and a strict `rustfmt --check` on Rust files changed since the merge
+  base with `origin/main`, using the edition in each file's owning
+  `Cargo.toml`; `cargo clippy --all-targets --no-deps`; the focused library
+  test subset `cargo test --lib`; the Python regression-gate tests
+  (`python3 -m unittest discover -s scripts -p 'test_regression_gate.py' -v`)
+  when `scripts/test_regression_gate.py` is present;
+  `scripts/test_pre_push_check.sh` (gate and hook regression tests); and
+  `cargo audit` when `cargo-audit` is installed (non-fatal SKIP otherwise).
+- `just check-full` (or `scripts/pre-push-check.sh --full`) replaces
+  `cargo test --lib` with all test targets (`cargo test --tests`).
+- Do not reformat unrelated files to satisfy `cargo fmt --check`: the base
+  tree has pre-existing drift across the workspace, so keep only the Rust
+  files you touch rustfmt-clean. `-D warnings` clippy is blocked by
+  pre-existing findings on `origin/main` (vendored candle-core lints, joshua
+  warnings under newer toolchains, and the known `src/distributed/shard.rs`
+  error in `docs/SPEC.md`), so the gate runs the scoped `--no-deps` variant:
+  warnings are reported, errors fail; do not add new warnings.
+- Enable the hook with `git config core.hooksPath .githooks`; it reads git's
+  pre-push stdin, rejects pushes whose local SHA is not `HEAD` or that come
+  from a dirty worktree, then runs `scripts/pre-push-check.sh`.

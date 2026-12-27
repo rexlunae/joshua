@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Git pre-push hook: run the local quality gate before every push.
+#
+# Git passes pushed refs on stdin as:
+#   <local ref> <local sha> <remote ref> <remote sha>
+# The gate compiles and tests this checkout, so it must validate the exact
+# commit being pushed from a clean worktree.
+#
+# Enable with:
+#   git config core.hooksPath .githooks
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+cd "$ROOT"
+
+HEAD_SHA="$(git rev-parse --verify HEAD 2>/dev/null || true)"
+if [ -z "$HEAD_SHA" ]; then
+    echo "pre-push: cannot resolve HEAD" >&2
+    exit 1
+fi
+
+saw_ref=0
+has_code_ref=0
+while read -r local_ref local_sha remote_ref remote_sha || [ -n "${local_ref:-}" ]; do
+    [ -n "${local_ref:-}" ] || continue
+    saw_ref=1
+
+    # Deleting a remote ref pushes no local code to validate.
+    if [[ "$local_sha" =~ ^0+$ ]]; then
+        continue
+    fi
+    has_code_ref=1
+
+    # An annotated tag's local_sha is the tag object, not its target commit.
+    if ! commit_sha="$(git rev-parse --verify --quiet "${local_sha}^{commit}")"; then
+        cat >&2 <<EOF
+pre-push: refusing to push $local_ref ($local_sha): not a commit or a tag pointing
+to one. The quality gate validates commits only; check out the commit being
+pushed and retry.
+EOF
+        exit 1
+    fi
+
+    if [ "$commit_sha" != "$HEAD_SHA" ]; then
+        cat >&2 <<EOF
+pre-push: refusing to push $local_ref ($local_sha -> $commit_sha) from this checkout.
+The checked-out HEAD is $HEAD_SHA, so the quality gate would validate the
+wrong commit. Check out $commit_sha (or push from a worktree at that commit)
+and retry.
+EOF
+        exit 1
+    fi
+done
+
+if [ "$saw_ref" -eq 1 ] && [ "$has_code_ref" -eq 0 ]; then
+    exit 0
+fi
+
+if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
+    cat >&2 <<EOF
+pre-push: refusing to push with a dirty working tree.
+The quality gate compiles and tests the working tree, so uncommitted changes
+would be validated instead of the pushed commit. Commit or stash them and retry.
+EOF
+    git status --short --untracked-files=normal | sed -n '1,10p' >&2
+    exit 1
+fi
+
+exec "$ROOT/scripts/pre-push-check.sh"
