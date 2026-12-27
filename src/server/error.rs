@@ -105,6 +105,66 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Sanitize a [`JoshuaError::ModelLoad`] message before emitting it on a
+/// streaming response so SLLM runner details and absolute host filesystem
+/// paths are never exposed over HTTP while GGUF/tensor/device diagnostics
+/// stay actionable.
+fn sanitize_model_load_detail(detail: &str) -> String {
+    if detail.contains("SLLM") {
+        return "SLLM model failed to load".to_string();
+    }
+    let mut out = String::with_capacity(detail.len());
+    for (idx, token) in detail.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | ',' | ';' | ':'));
+        let is_win_abs = trimmed.len() >= 3
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+            && matches!(trimmed.as_bytes()[2], b'\\' | b'/');
+        if trimmed.starts_with('/') || trimmed.starts_with("~/") || is_win_abs {
+            out.push_str("<path>");
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
+}
+
+/// Error `(code/type, message)` emitted on OpenAI Chat Completions and
+/// Responses streaming endpoints when a blocking generation fails after SSE
+/// headers were sent.
+///
+/// Model-load failures carry sanitized GGUF/device diagnostics (never user
+/// prompts, SLLM runner paths, or absolute host paths) and get their own
+/// machine code `model_load_failed` so clients can distinguish them from
+/// generic runtime failures.
+pub(crate) fn stream_error_parts(err: &JoshuaError) -> (&'static str, String) {
+    match err {
+        JoshuaError::ModelLoad(detail) => (
+            "model_load_failed",
+            format!("model load failed: {}", sanitize_model_load_detail(detail)),
+        ),
+        JoshuaError::Overloaded(detail) => ("overloaded", detail.clone()),
+        _ => ("server_error", "generation failed".to_string()),
+    }
+}
+
+/// Error `(type, message)` emitted on Anthropic Messages streaming endpoints,
+/// using Anthropic's wire error types (`overloaded_error`, `api_error`, and
+/// `model_load_failed` for local load diagnostics).
+pub(crate) fn anthropic_stream_error_parts(err: &JoshuaError) -> (&'static str, String) {
+    match err {
+        JoshuaError::ModelLoad(detail) => (
+            "model_load_failed",
+            format!("model load failed: {}", sanitize_model_load_detail(detail)),
+        ),
+        JoshuaError::Overloaded(detail) => ("overloaded_error", detail.clone()),
+        _ => ("api_error", "generation failed".to_string()),
+    }
+}
+
 /// OpenAI in-stream error payload: `{"error":{"message":...,"type":...}}`.
 pub(crate) fn openai_error_value(message: &str, error_type: &str) -> Value {
     json!({
@@ -165,4 +225,55 @@ pub(crate) fn anthropic_error_response(error: ApiError) -> Response {
     let status = error.status();
     let body = anthropic_error_value(anthropic_error_type(status), error.message());
     (status, Json(body)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_error_parts_distinguishes_model_load_failures_and_redacts_paths() {
+        let load_err = JoshuaError::ModelLoad(
+            "model init failed: qwen4exp: missing `output_hc_down.weight`".into(),
+        );
+        let (code, msg) = stream_error_parts(&load_err);
+        assert_eq!(code, "model_load_failed");
+        assert!(msg.contains("output_hc_down.weight"), "{msg}");
+
+        let path_err = JoshuaError::ModelLoad(
+            "missing split GGUF part 2 of 2: \"/home/alice/models/m-00002.gguf\"".into(),
+        );
+        let (code, msg) = stream_error_parts(&path_err);
+        assert_eq!(code, "model_load_failed");
+        assert!(!msg.contains("/home/alice"), "{msg}");
+        assert!(msg.contains("<path>"), "{msg}");
+
+        let sllm_err = JoshuaError::ModelLoad(
+            "cannot start SLLM runner /opt/private/sllm-runner: Permission denied".into(),
+        );
+        let (code, msg) = stream_error_parts(&sllm_err);
+        assert_eq!(code, "model_load_failed");
+        assert!(!msg.contains("/opt/private/sllm-runner"), "{msg}");
+        assert_eq!(msg, "model load failed: SLLM model failed to load");
+
+        let overloaded = JoshuaError::Overloaded("busy".into());
+        assert_eq!(
+            stream_error_parts(&overloaded),
+            ("overloaded", "busy".to_string())
+        );
+        assert_eq!(
+            anthropic_stream_error_parts(&overloaded),
+            ("overloaded_error", "busy".to_string())
+        );
+
+        let generic = JoshuaError::Inference("internal".into());
+        assert_eq!(
+            stream_error_parts(&generic),
+            ("server_error", "generation failed".to_string())
+        );
+        assert_eq!(
+            anthropic_stream_error_parts(&generic),
+            ("api_error", "generation failed".to_string())
+        );
+    }
 }

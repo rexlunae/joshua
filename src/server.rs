@@ -83,8 +83,8 @@ mod streaming;
 
 pub use error::ApiError;
 pub(crate) use error::{
-    anthropic_error_response, anthropic_error_value, llama_error_value, ollama_error_value,
-    openai_error_value,
+    anthropic_error_response, anthropic_error_value, anthropic_stream_error_parts,
+    llama_error_value, ollama_error_value, openai_error_value, stream_error_parts,
 };
 pub use models::{LoadModelRequest, LoadedModel, ModelManager, ModelRegistry, UnloadModelRequest};
 pub(crate) use models::{
@@ -847,8 +847,8 @@ impl<'e> ChatStreamEmitter<'e> {
         let _ = self.tx.send("[DONE]".to_string());
     }
 
-    fn error(&mut self, message: &str) {
-        let payload = openai_error_value(message, "server_error");
+    fn error_typed(&mut self, error_type: &str, message: &str) {
+        let payload = openai_error_value(message, error_type);
         let _ = self.tx.send(payload.to_string());
         let _ = self.tx.send("[DONE]".to_string());
     }
@@ -940,7 +940,8 @@ fn stream_chat_completion(
         }
         Err(error) => {
             tracing::error!("streaming completion failed: {error}");
-            emitter.error("generation failed");
+            let (error_type, message) = stream_error_parts(&error);
+            emitter.error_typed(error_type, &message);
         }
     }
 }
@@ -1032,7 +1033,11 @@ async fn messages(
                             emitter.text(&completion.text);
                             emitter.finish(false, &completion);
                         }
-                        Err(error) => emitter.error(&error.to_string()),
+                        Err(error) => {
+                            tracing::error!("streaming SLLM Anthropic message failed: {error}");
+                            let (error_type, message) = anthropic_stream_error_parts(&error);
+                            emitter.error_typed(error_type, &message);
+                        }
                     }
                 }
             });
@@ -1328,8 +1333,8 @@ impl AnthropicStreamEmitter {
         self.send("message_stop", json!({"type": "message_stop"}));
     }
 
-    fn error(&mut self, message: &str) {
-        self.send("error", anthropic_error_value("api_error", message));
+    fn error_typed(&mut self, error_type: &str, message: &str) {
+        self.send("error", anthropic_error_value(error_type, message));
     }
 }
 
@@ -1365,7 +1370,8 @@ fn stream_messages(
         }
         Err(error) => {
             tracing::error!("streaming Anthropic message failed: {error}");
-            emitter.error("generation failed");
+            let (error_type, message) = anthropic_stream_error_parts(&error);
+            emitter.error_typed(error_type, &message);
         }
     }
 }
@@ -2290,6 +2296,37 @@ mod tests {
         let blocks = anthropic_rebuild(&anthropic_events(ToolCallFormat::Generic, &pieces));
         let kinds: Vec<&str> = blocks.iter().map(|b| b.0.as_str()).collect();
         assert_eq!(kinds, ["text", "tool_use", "tool_use"]);
+    }
+
+    #[test]
+    fn anthropic_stream_emitter_reports_overloaded_error_and_redacts_sllm_paths() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut emitter = AnthropicStreamEmitter::new("msg_1".into(), "m".into(), tx);
+        let (error_type, message) = super::anthropic_stream_error_parts(
+            &crate::JoshuaError::Overloaded("server busy".into()),
+        );
+        emitter.error_typed(error_type, &message);
+        let (event, payload) = rx.try_recv().unwrap();
+        assert_eq!(event, "error");
+        let body: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "overloaded_error");
+        assert_eq!(body["error"]["message"], "server busy");
+
+        let (error_type, message) = super::anthropic_stream_error_parts(
+            &crate::JoshuaError::ModelLoad(
+                "cannot start SLLM runner /opt/secret/runner: permission denied".into(),
+            ),
+        );
+        emitter.error_typed(error_type, &message);
+        let (event, payload) = rx.try_recv().unwrap();
+        assert_eq!(event, "error");
+        let body: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(body["error"]["type"], "model_load_failed");
+        assert!(!body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("/opt/secret"));
     }
 
     #[test]

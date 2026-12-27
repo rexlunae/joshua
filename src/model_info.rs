@@ -55,6 +55,14 @@ pub struct GgufFacts {
     pub expert_bytes: u64,
     /// The file's size in bytes.
     pub file_size: u64,
+    /// Zero-based part index of a multi-part split GGUF (`split.no` when
+    /// `split.count > 1`); `None` for single-file GGUFs.
+    pub split_no: Option<u32>,
+    /// True for single-file GGUFs whose architecture declares transformer
+    /// blocks (`<arch>.block_count > 0`) yet carry no `blk.0.*` base block
+    /// tensors — e.g. standalone MTP draft heads (`mtp-*.gguf`) or PLE-only
+    /// sidecars that set `general.type = "model"`.
+    pub missing_base_blocks: bool,
 }
 
 impl GgufFacts {
@@ -93,6 +101,11 @@ impl GgufFacts {
                 expert_bytes += size;
             }
         }
+        let split_no = header.split_info().map(|s| s.no);
+        let block_count = arch_u32("block_count").unwrap_or(0);
+        let missing_base_blocks = split_no.is_none()
+            && block_count > 0
+            && !header.tensors.keys().any(|name| name.starts_with("blk.0."));
         Self {
             n_ctx_train: arch_u32("context_length"),
             n_embd: arch_u32("embedding_length"),
@@ -106,6 +119,8 @@ impl GgufFacts {
             file_size,
             architecture,
             kind,
+            split_no,
+            missing_base_blocks,
         }
     }
 
@@ -149,12 +164,18 @@ impl GgufFacts {
     }
 
     /// Whether the file is a model on its own, rather than one a model
-    /// uses (a LoRA adapter, a multimodal projector, an importance matrix):
-    /// its `general.type` is `model` or absent, and its architecture is not
-    /// `clip` (projectors written before `general.type`).
+    /// uses (a LoRA adapter, a multimodal projector, an importance matrix, a
+    /// non-primary shard of a split GGUF, or a standalone MTP/PLE sidecar
+    /// lacking `blk.0.*` base blocks): its `general.type` is `model` or
+    /// absent, its architecture is not `clip` (projectors written before
+    /// `general.type`), it is either unsplit or part 1 (`split.no == 0`), and
+    /// any single-file model declaring `<arch>.block_count > 0` contains base
+    /// block 0 tensors.
     pub fn is_model(&self) -> bool {
         self.kind.as_deref().is_none_or(|kind| kind == "model")
             && self.architecture.as_deref() != Some("clip")
+            && self.split_no.is_none_or(|no| no == 0)
+            && !self.missing_base_blocks
     }
 
     /// The quantization as Ollama names it (`"Q4_K_M"`).
@@ -647,6 +668,8 @@ mod tests {
                 tensor_bytes: 32 * 4 + 2 * 144,
                 expert_bytes: 2 * 144,
                 file_size: 5000,
+                split_no: None,
+                missing_base_blocks: false,
             }
         );
         assert_eq!(facts.quantization(), Some("Q4_K_M"));
@@ -670,6 +693,61 @@ mod tests {
         assert!(!facts("qwen3", Some("imatrix")).is_model());
         // A projector written before `general.type`.
         assert!(!facts("clip", None).is_model());
+        // Split GGUFs list only part 1 (split.no == 0), never trailing shards
+        // or standalone --ple sidecars (split.no >= 1).
+        let mut part1 = facts("qwen4exp", Some("model"));
+        part1.split_no = Some(0);
+        assert!(part1.is_model());
+        let mut part2 = facts("qwen4exp", Some("model"));
+        part2.split_no = Some(1);
+        assert!(!part2.is_model());
+
+        // Standalone MTP draft head (e.g. Unsloth `mtp-Qwen3.8-Flash-Next-*.gguf`):
+        // carries `general.type = "model"` and `block_count = 49`, but only
+        // `nextn.*` / `blk.49.*` draft tensors and no `blk.0.*` base blocks.
+        let mtp_header = GgufHeader {
+            version: 3,
+            metadata: [
+                (
+                    "general.architecture",
+                    Value::String("qwen4exp".to_string()),
+                ),
+                ("general.type", Value::String("model".to_string())),
+                ("qwen4exp.block_count", Value::U32(49)),
+                ("qwen4exp.nextn_predict_layers", Value::U32(1)),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+            tensors: [(
+                "blk.49.nextn.eh_proj.weight".to_string(),
+                crate::gguf_ext::RawTensorInfo {
+                    dtype: 0,
+                    dims: vec![16, 16],
+                    offset: 0,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            tensor_data_offset: 4096,
+        };
+        let mtp_facts = GgufFacts::from_header(&mtp_header, 2_700_000_000);
+        assert!(mtp_facts.missing_base_blocks);
+        assert!(!mtp_facts.is_model());
+
+        // A full model with the same metadata plus `blk.0.*` tensors is a model.
+        let mut full_header = mtp_header;
+        full_header.tensors.insert(
+            "blk.0.attn_norm.weight".to_string(),
+            crate::gguf_ext::RawTensorInfo {
+                dtype: 0,
+                dims: vec![16],
+                offset: 1024,
+            },
+        );
+        let full_facts = GgufFacts::from_header(&full_header, 20_000_000_000);
+        assert!(!full_facts.missing_base_blocks);
+        assert!(full_facts.is_model());
     }
 
     #[test]
