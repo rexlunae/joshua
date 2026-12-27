@@ -57,7 +57,11 @@ fn dev_mutex(dev_id: i32) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<i32, Arc<Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(guard.entry(dev_id).or_insert_with(|| Arc::new(Mutex::new(()))))
+    Arc::clone(
+        guard
+            .entry(dev_id)
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
 }
 
 /// Unified pure-Rust handle over all four Linux DRM ANE kernel ABIs.
@@ -322,7 +326,12 @@ impl AneSession {
 
     /// Step `tokens` sequentially starting at contiguous position `pos` and
     /// decode the last token's logits into `out_logits`.
-    pub fn forward(&mut self, tokens: &[u32], pos: u32, out_logits: &mut [f32]) -> Result<(), String> {
+    pub fn forward(
+        &mut self,
+        tokens: &[u32],
+        pos: u32,
+        out_logits: &mut [f32],
+    ) -> Result<(), String> {
         self.forward_inner(tokens, pos, out_logits)
             .map_err(|e| e.message)
     }
@@ -423,7 +432,10 @@ impl AneSession {
             .ok_or_else(|| {
                 SessionErr::new(
                     ERR_CHANNEL_SIZE,
-                    format!("logits output channel {} not readable", self.logits_output_idx),
+                    format!(
+                        "logits output channel {} not readable",
+                        self.logits_output_idx
+                    ),
                 )
             })?;
         self.logits_dtype

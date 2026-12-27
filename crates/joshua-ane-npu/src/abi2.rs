@@ -190,7 +190,9 @@ fn split_h14_tasks(stream: &[u8], cap: usize) -> Result<Vec<H14Task>, String> {
             .checked_mul(4)
             .ok_or_else(|| refuse("task byte length overflow"))?;
         if task_bytes > rem {
-            return Err(refuse("task declares more words than the task stream holds"));
+            return Err(refuse(
+                "task declares more words than the task stream holds",
+            ));
         }
         let task_end = off
             .checked_add(task_bytes)
@@ -263,7 +265,10 @@ fn input_channel_covers_offset(model: &M2Model, bufid: u32, max_offset: u32) -> 
 }
 
 fn scratch_eligible_addr(addr: u32) -> bool {
-    addr == TD_DST || (TD_KDMA_LO..TD_KDMA_HI).contains(&addr) || addr == TD_SRC_A || addr == TD_SRC_B
+    addr == TD_DST
+        || (TD_KDMA_LO..TD_KDMA_HI).contains(&addr)
+        || addr == TD_SRC_A
+        || addr == TD_SRC_B
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -409,7 +414,9 @@ fn scan_slots(stream: &[u8], tasks: &[H14Task]) -> Result<SlotScan, String> {
                 .and_then(|v| v.checked_add(rec_count))
                 .ok_or_else(|| refuse("record index overflow"))?;
             if next_idx > words {
-                return Err(refuse("record declares more payload words than its task holds"));
+                return Err(refuse(
+                    "record declares more payload words than its task holds",
+                ));
             }
             if (h & 0x8000_0000) == 0 && (h & 0x2000_0000) != 0 {
                 if (h & 0x1000_0000) != 0 {
@@ -517,7 +524,9 @@ fn refs_of_task(
             .and_then(|v| v.checked_add(rec_count))
             .ok_or_else(|| refuse("record index overflow"))?;
         if next_idx > word_count {
-            return Err(refuse("record declares more payload words than its task holds"));
+            return Err(refuse(
+                "record declares more payload words than its task holds",
+            ));
         }
         if (h & 0x8000_0000) == 0 && (h & 0x2000_0000) != 0 {
             if (h & 0x1000_0000) != 0 {
@@ -716,7 +725,9 @@ fn scratch_size_bytes(
                 .and_then(|v| v.checked_add(rec_count))
                 .ok_or_else(|| refuse("record index overflow"))?;
             if next_idx > words {
-                return Err(refuse("record declares more payload words than its task holds"));
+                return Err(refuse(
+                    "record declares more payload words than its task holds",
+                ));
             }
             if (h & 0x8000_0000) == 0 && (h & 0x2000_0000) != 0 {
                 let slot = (h >> 23) & 0x3f;
@@ -773,11 +784,7 @@ fn tdprop_block_count(desc: &[u8]) -> Result<u32, String> {
     Ok(walked)
 }
 
-fn emit_io_sections(
-    model: &M2Model,
-    desc: Vec<u8>,
-    kern: Vec<u8>,
-) -> Result<M2Sections, String> {
+fn emit_io_sections(model: &M2Model, desc: Vec<u8>, kern: Vec<u8>) -> Result<M2Sections, String> {
     // GENERIC section: 0x208-byte header + 0x30-byte entries.
     let gen_size = model
         .io
@@ -859,9 +866,10 @@ fn emit_io_sections(
 pub fn bo_size(logical_size: u64) -> Result<u64, String> {
     let total = logical_size
         .checked_add(ANE_M2_GUARD_BYTES)
-        .ok_or_else(|| format!("BO size overflow for {logical_size} + guard {ANE_M2_GUARD_BYTES}"))?;
-    let len = usize::try_from(total)
-        .map_err(|_| format!("BO size {total} overflows usize"))?;
+        .ok_or_else(|| {
+            format!("BO size overflow for {logical_size} + guard {ANE_M2_GUARD_BYTES}")
+        })?;
+    let len = usize::try_from(total).map_err(|_| format!("BO size {total} overflows usize"))?;
     isize::try_from(len).map_err(|_| format!("BO size {total} exceeds isize::MAX"))?;
     Ok(total)
 }
@@ -935,8 +943,8 @@ fn build_program_with_scratch(
     if tsk_size < FRAME_BYTES as u64 {
         return Err(refuse("task stream is shorter than one frame"));
     }
-    let tsk_len = usize::try_from(tsk_size)
-        .map_err(|_| refuse("task stream size overflows usize"))?;
+    let tsk_len =
+        usize::try_from(tsk_size).map_err(|_| refuse("task stream size overflows usize"))?;
     let desc = anec
         .get(ANEC_HEADER_SIZE..)
         .and_then(|s| s.get(..tsk_len))
@@ -995,10 +1003,10 @@ fn build_program_with_scratch(
         });
     }
 
-    let const_off_usize = usize::try_from(const_off)
-        .map_err(|_| refuse("constant region offset overflows usize"))?;
-    let krn_len = usize::try_from(krn_size)
-        .map_err(|_| refuse("kernel section size overflows usize"))?;
+    let const_off_usize =
+        usize::try_from(const_off).map_err(|_| refuse("constant region offset overflows usize"))?;
+    let krn_len =
+        usize::try_from(krn_size).map_err(|_| refuse("kernel section size overflows usize"))?;
     let kern_start = ANEC_HEADER_SIZE
         .checked_add(const_off_usize)
         .ok_or_else(|| refuse("kernel section start overflow"))?;
@@ -1259,7 +1267,12 @@ impl Abi2Program {
     pub fn src_mut(&mut self, idx: u32) -> Option<&mut [u8]> {
         let (pos, io) = self.nth_io(0, idx)?;
         let len = usize::try_from(io.size).ok()?;
-        self.res.io_bos.get_mut(pos)?.region.as_mut_slice()?.get_mut(..len)
+        self.res
+            .io_bos
+            .get_mut(pos)?
+            .region
+            .as_mut_slice()?
+            .get_mut(..len)
     }
 
     pub fn dst_slice(&self, idx: u32) -> Option<&[u8]> {
@@ -1566,11 +1579,9 @@ mod tests {
         }
         unsafe fn exec_m2(&self, req: &mut DrmAneExec) -> Result<(), String> {
             let mut st = self.state.lock().unwrap();
-            let ios = std::slice::from_raw_parts(
-                req.io_ptr as *const DrmAneExecIo,
-                req.count as usize,
-            )
-            .to_vec();
+            let ios =
+                std::slice::from_raw_parts(req.io_ptr as *const DrmAneExecIo, req.count as usize)
+                    .to_vec();
             st.execs.push(RecordedExec {
                 prog_id: req.prog_id,
                 proc_id: req.proc_id,
@@ -1578,7 +1589,8 @@ mod tests {
                 timeout_ms: req.timeout_ms,
                 ios,
             });
-            st.events.push(format!("exec:{}:{}", req.prog_id, req.proc_id));
+            st.events
+                .push(format!("exec:{}:{}", req.prog_id, req.proc_id));
             Ok(())
         }
         unsafe fn prog_lookup(&self, digest: &[u8; 32]) -> Result<Option<u32>, String> {
@@ -1662,10 +1674,7 @@ mod tests {
         );
 
         assert_eq!(model.call_refs.len(), 1);
-        let pairs: Vec<(u32, u32)> = model.call_refs[0]
-            .iter()
-            .map(|r| (r.slot, r.tag))
-            .collect();
+        let pairs: Vec<(u32, u32)> = model.call_refs[0].iter().map(|r| (r.slot, r.tag)).collect();
         assert_eq!(pairs, vec![(1, 2), (4, 5), (5, 4), (6, 6)]);
 
         let gen = &secs.sec[ANE_M2_SEC_GENERIC];
@@ -1802,10 +1811,7 @@ mod tests {
                 size: 0x14000,
             }
         );
-        let pairs: Vec<(u32, u32)> = model.call_refs[0]
-            .iter()
-            .map(|r| (r.slot, r.tag))
-            .collect();
+        let pairs: Vec<(u32, u32)> = model.call_refs[0].iter().map(|r| (r.slot, r.tag)).collect();
         assert_eq!(pairs, vec![(3, 0x40), (4, 5), (5, 4)]);
 
         let gen = &secs.sec[ANE_M2_SEC_GENERIC];
@@ -1962,7 +1968,11 @@ mod tests {
         let st = state.lock().unwrap();
         assert_eq!(st.releases, vec![1]);
         assert_eq!(st.bo_frees.len(), 9);
-        let rel_pos = st.events.iter().position(|e| e == "prog_release:1").unwrap();
+        let rel_pos = st
+            .events
+            .iter()
+            .position(|e| e == "prog_release:1")
+            .unwrap();
         let last_io_free = st
             .events
             .iter()
@@ -1979,9 +1989,11 @@ mod tests {
             ..Default::default()
         }));
         let fd_id = fresh_fd_id();
-        let mut prog =
-            Abi2Program::open(Box::new(MockTransport::new(fd_id, Arc::clone(&state))), &anec)
-                .expect("open hit should succeed");
+        let mut prog = Abi2Program::open(
+            Box::new(MockTransport::new(fd_id, Arc::clone(&state))),
+            &anec,
+        )
+        .expect("open hit should succeed");
 
         {
             let st = state.lock().unwrap();
@@ -2027,12 +2039,21 @@ mod tests {
             ..Default::default()
         }));
 
-        let p1 = Abi2Program::open(Box::new(MockTransport::new(fd_a, Arc::clone(&state))), &anec)
-            .unwrap();
-        let p2 = Abi2Program::open(Box::new(MockTransport::new(fd_a, Arc::clone(&state))), &anec)
-            .unwrap();
-        let p3 = Abi2Program::open(Box::new(MockTransport::new(fd_b, Arc::clone(&state))), &anec)
-            .unwrap();
+        let p1 = Abi2Program::open(
+            Box::new(MockTransport::new(fd_a, Arc::clone(&state))),
+            &anec,
+        )
+        .unwrap();
+        let p2 = Abi2Program::open(
+            Box::new(MockTransport::new(fd_a, Arc::clone(&state))),
+            &anec,
+        )
+        .unwrap();
+        let p3 = Abi2Program::open(
+            Box::new(MockTransport::new(fd_b, Arc::clone(&state))),
+            &anec,
+        )
+        .unwrap();
 
         drop(p1);
         assert!(
@@ -2072,7 +2093,11 @@ mod tests {
         assert_eq!(st.releases, vec![1]);
         assert_eq!(st.bo_inits.len(), 9);
         assert_eq!(st.bo_frees.len(), 9);
-        let rel_pos = st.events.iter().position(|e| e == "prog_release:1").unwrap();
+        let rel_pos = st
+            .events
+            .iter()
+            .position(|e| e == "prog_release:1")
+            .unwrap();
         let first_free = st
             .events
             .iter()
@@ -2089,13 +2114,17 @@ mod tests {
             lookup_result: Ok(Some(99)),
             ..Default::default()
         }));
-        let p1 = Abi2Program::open(Box::new(MockTransport::new(fd_id, Arc::clone(&state))), &anec)
-            .unwrap();
+        let p1 = Abi2Program::open(
+            Box::new(MockTransport::new(fd_id, Arc::clone(&state))),
+            &anec,
+        )
+        .unwrap();
         state.lock().unwrap().fail_proc_create = true;
-        assert!(
-            Abi2Program::open(Box::new(MockTransport::new(fd_id, Arc::clone(&state))), &anec)
-                .is_err()
-        );
+        assert!(Abi2Program::open(
+            Box::new(MockTransport::new(fd_id, Arc::clone(&state))),
+            &anec
+        )
+        .is_err());
         {
             let st = state.lock().unwrap();
             assert!(st.releases.is_empty());

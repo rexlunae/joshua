@@ -278,7 +278,9 @@ pub fn parse_anep(bytes: &[u8]) -> Result<AnepPack, String> {
         let size = rd_u64(bytes, r + 8)?;
         let dsize = rd_u64(bytes, r + 24)?;
         if size == 0 || dir > 1 {
-            return Err(format!("invalid ANEP IO record {i}: dir={dir}, size={size}"));
+            return Err(format!(
+                "invalid ANEP IO record {i}: dir={dir}, size={size}"
+            ));
         }
         let aligned = align_up(size, TILE_ALIGN)?;
         io_ladder = io_ladder
@@ -514,19 +516,11 @@ impl Abi0Program {
     }
 
     pub fn src_size(&self, idx: u32) -> u64 {
-        self.pack
-            .src
-            .get(idx as usize)
-            .map(|s| s.size)
-            .unwrap_or(0)
+        self.pack.src.get(idx as usize).map(|s| s.size).unwrap_or(0)
     }
 
     pub fn dst_size(&self, idx: u32) -> u64 {
-        self.pack
-            .dst
-            .get(idx as usize)
-            .map(|d| d.size)
-            .unwrap_or(0)
+        self.pack.dst.get(idx as usize).map(|d| d.size).unwrap_or(0)
     }
 
     pub fn src_mut(&mut self, idx: u32) -> Option<&mut [u8]> {
@@ -574,7 +568,11 @@ impl Abi0Program {
                 continue;
             };
             let len = u32::try_from(buf.len()).map_err(|_| {
-                format!("input surface {} length {} overflows u32", surf.id, buf.len())
+                format!(
+                    "input surface {} length {} overflows u32",
+                    surf.id,
+                    buf.len()
+                )
             })?;
             let slot = req
                 .inputs
@@ -716,7 +714,11 @@ mod tests {
 
     impl Drop for MockTransport {
         fn drop(&mut self) {
-            self.state.lock().unwrap().events.push("transport_drop".into());
+            self.state
+                .lock()
+                .unwrap()
+                .events
+                .push("transport_drop".into());
         }
     }
 
@@ -779,8 +781,9 @@ mod tests {
         unsafe fn h18_retain_mem(&self, req: &mut AneH18ResRetainMemReq) -> Result<(), String> {
             let mut st = self.state.lock().unwrap();
             st.events.push("h18_retain_mem".into());
-            let blob = std::slice::from_raw_parts(req.prog_ptr as *const u8, req.prog_size as usize)
-                .to_vec();
+            let blob =
+                std::slice::from_raw_parts(req.prog_ptr as *const u8, req.prog_size as usize)
+                    .to_vec();
             st.retain_mem_reqs.push((*req, blob));
             if let Some(err) = st.retain_mem_err.clone() {
                 return Err(err);
@@ -870,23 +873,68 @@ mod tests {
     #[test]
     fn parse_anep_plain_extracts_src_dst_and_layout() {
         let secs = [
-            AnepSecSpec { id: 2, size: 0x4000 },
+            AnepSecSpec {
+                id: 2,
+                size: 0x4000,
+            },
             AnepSecSpec { id: 3, size: 0x100 },
-            AnepSecSpec { id: 99, size: 0x555 }, // ignored (>= ANE_H18RES_MAX_SEC)
+            AnepSecSpec {
+                id: 99,
+                size: 0x555,
+            }, // ignored (>= ANE_H18RES_MAX_SEC)
         ];
         let ios = [
-            AnepIoSpec { id: 10, dir: 0, size: 0x100, doff: 0, dsize: 0 },
-            AnepIoSpec { id: 20, dir: 1, size: 0x5000, doff: 0, dsize: 0 },
-            AnepIoSpec { id: 11, dir: 0, size: 0x4000, doff: 0, dsize: 0 },
+            AnepIoSpec {
+                id: 10,
+                dir: 0,
+                size: 0x100,
+                doff: 0,
+                dsize: 0,
+            },
+            AnepIoSpec {
+                id: 20,
+                dir: 1,
+                size: 0x5000,
+                doff: 0,
+                dsize: 0,
+            },
+            AnepIoSpec {
+                id: 11,
+                dir: 0,
+                size: 0x4000,
+                doff: 0,
+                dsize: 0,
+            },
         ];
         let blob = build_anep(&secs, &ios, &[]);
         let pack = parse_anep(&blob).expect("valid plain ANEP pack");
 
         assert_eq!(pack.src.len(), 2);
-        assert_eq!(pack.src[0], AnepSurface { id: 10, size: 0x100, embedded: false });
-        assert_eq!(pack.src[1], AnepSurface { id: 11, size: 0x4000, embedded: false });
+        assert_eq!(
+            pack.src[0],
+            AnepSurface {
+                id: 10,
+                size: 0x100,
+                embedded: false
+            }
+        );
+        assert_eq!(
+            pack.src[1],
+            AnepSurface {
+                id: 11,
+                size: 0x4000,
+                embedded: false
+            }
+        );
         assert_eq!(pack.dst.len(), 1);
-        assert_eq!(pack.dst[0], AnepSurface { id: 20, size: 0x5000, embedded: false });
+        assert_eq!(
+            pack.dst[0],
+            AnepSurface {
+                id: 20,
+                size: 0x5000,
+                embedded: false
+            }
+        );
         assert!(!pack.has_embedded_input());
         assert_eq!(pack.sec_size[2], 0x4000);
         assert_eq!(pack.sec_size[3], 0x100);
@@ -903,12 +951,27 @@ mod tests {
     #[test]
     fn parse_anep_large_text_and_kern_slot_layout() {
         let secs = [
-            AnepSecSpec { id: 2, size: 0x4001 },
+            AnepSecSpec {
+                id: 2,
+                size: 0x4001,
+            },
             AnepSecSpec { id: 3, size: 0x24c },
         ];
         let ios = [
-            AnepIoSpec { id: 1, dir: 0, size: 0x4000, doff: 0, dsize: 0 },
-            AnepIoSpec { id: 2, dir: 1, size: 0x4000, doff: 0, dsize: 0 },
+            AnepIoSpec {
+                id: 1,
+                dir: 0,
+                size: 0x4000,
+                doff: 0,
+                dsize: 0,
+            },
+            AnepIoSpec {
+                id: 2,
+                dir: 1,
+                size: 0x4000,
+                doff: 0,
+                dsize: 0,
+            },
         ];
         let blob = build_anep(&secs, &ios, &[]);
         let pack = parse_anep(&blob).unwrap();
@@ -924,9 +987,27 @@ mod tests {
     fn parse_anep_embedded_input_marks_only_src_with_dsize() {
         let secs = [AnepSecSpec { id: 3, size: 0x80 }];
         let ios = [
-            AnepIoSpec { id: 5, dir: 0, size: 64, doff: 0x80, dsize: 64 },
-            AnepIoSpec { id: 6, dir: 0, size: 64, doff: 0, dsize: 0 },
-            AnepIoSpec { id: 7, dir: 1, size: 64, doff: 0xc0, dsize: 32 },
+            AnepIoSpec {
+                id: 5,
+                dir: 0,
+                size: 64,
+                doff: 0x80,
+                dsize: 64,
+            },
+            AnepIoSpec {
+                id: 6,
+                dir: 0,
+                size: 64,
+                doff: 0,
+                dsize: 0,
+            },
+            AnepIoSpec {
+                id: 7,
+                dir: 1,
+                size: 64,
+                doff: 0xc0,
+                dsize: 32,
+            },
         ];
         let blob = build_anep(&secs, &ios, &[0xaa; 96]);
         let pack = parse_anep(&blob).unwrap();
@@ -943,7 +1024,13 @@ mod tests {
         assert!(parse_anep(&[0u8; 31]).is_err());
 
         let secs = [AnepSecSpec { id: 3, size: 0x80 }];
-        let ios = [AnepIoSpec { id: 1, dir: 0, size: 16, doff: 0, dsize: 0 }];
+        let ios = [AnepIoSpec {
+            id: 1,
+            dir: 0,
+            size: 16,
+            doff: 0,
+            dsize: 0,
+        }];
 
         // Bad magic
         let mut bad_magic = build_anep(&secs, &ios, &[]);
@@ -956,7 +1043,12 @@ mod tests {
         assert!(parse_anep(&bad_size).is_err());
 
         // nsec == 0 / nsec > ANEP_MAX_SECS / nio == 0 / nio > ANEP_MAX_IOS
-        for (nsec, nio) in [(0u32, 1u32), (ANEP_MAX_SECS + 1, 1), (1, 0), (1, ANEP_MAX_IOS + 1)] {
+        for (nsec, nio) in [
+            (0u32, 1u32),
+            (ANEP_MAX_SECS + 1, 1),
+            (1, 0),
+            (1, ANEP_MAX_IOS + 1),
+        ] {
             let mut hdr = vec![0u8; ANEP_HEADER_SIZE];
             hdr[0..4].copy_from_slice(&ANEP_MAGIC.to_le_bytes());
             hdr[8..12].copy_from_slice(&nsec.to_le_bytes());
@@ -973,17 +1065,43 @@ mod tests {
         assert!(parse_anep(&trunc).is_err());
 
         // Invalid dir
-        let bad_dir = build_anep(&secs, &[AnepIoSpec { id: 1, dir: 2, size: 16, doff: 0, dsize: 0 }], &[]);
+        let bad_dir = build_anep(
+            &secs,
+            &[AnepIoSpec {
+                id: 1,
+                dir: 2,
+                size: 16,
+                doff: 0,
+                dsize: 0,
+            }],
+            &[],
+        );
         assert!(parse_anep(&bad_dir).is_err());
 
         // Zero io size
-        let zero_sz = build_anep(&secs, &[AnepIoSpec { id: 1, dir: 0, size: 0, doff: 0, dsize: 0 }], &[]);
+        let zero_sz = build_anep(
+            &secs,
+            &[AnepIoSpec {
+                id: 1,
+                dir: 0,
+                size: 0,
+                doff: 0,
+                dsize: 0,
+            }],
+            &[],
+        );
         assert!(parse_anep(&zero_sz).is_err());
 
         // io.size overflowing align_up
         let huge_sz = build_anep(
             &secs,
-            &[AnepIoSpec { id: 1, dir: 0, size: u64::MAX - 0x3ffe, doff: 0, dsize: 0 }],
+            &[AnepIoSpec {
+                id: 1,
+                dir: 0,
+                size: u64::MAX - 0x3ffe,
+                doff: 0,
+                dsize: 0,
+            }],
             &[],
         );
         assert!(parse_anep(&huge_sz).is_err());
@@ -992,8 +1110,20 @@ mod tests {
         let ladder_ovf = build_anep(
             &secs,
             &[
-                AnepIoSpec { id: 1, dir: 0, size: u64::MAX - 0x7fff, doff: 0, dsize: 0 },
-                AnepIoSpec { id: 2, dir: 1, size: 0x8000, doff: 0, dsize: 0 },
+                AnepIoSpec {
+                    id: 1,
+                    dir: 0,
+                    size: u64::MAX - 0x7fff,
+                    doff: 0,
+                    dsize: 0,
+                },
+                AnepIoSpec {
+                    id: 2,
+                    dir: 1,
+                    size: 0x8000,
+                    doff: 0,
+                    dsize: 0,
+                },
             ],
             &[],
         );
@@ -1001,18 +1131,37 @@ mod tests {
 
         // More than 8 src surfaces
         let nine_src: Vec<_> = (0..9)
-            .map(|i| AnepIoSpec { id: i, dir: 0, size: 16, doff: 0, dsize: 0 })
+            .map(|i| AnepIoSpec {
+                id: i,
+                dir: 0,
+                size: 16,
+                doff: 0,
+                dsize: 0,
+            })
             .collect();
         assert!(parse_anep(&build_anep(&secs, &nine_src, &[])).is_err());
 
         // More than 8 dst surfaces
         let nine_dst: Vec<_> = (0..9)
-            .map(|i| AnepIoSpec { id: i, dir: 1, size: 16, doff: 0, dsize: 0 })
+            .map(|i| AnepIoSpec {
+                id: i,
+                dir: 1,
+                size: 16,
+                doff: 0,
+                dsize: 0,
+            })
             .collect();
         assert!(parse_anep(&build_anep(&secs, &nine_dst, &[])).is_err());
 
         // Task stream too large for const window layout
-        let big_text = build_anep(&[AnepSecSpec { id: 3, size: 0x4001 }], &ios, &[]);
+        let big_text = build_anep(
+            &[AnepSecSpec {
+                id: 3,
+                size: 0x4001,
+            }],
+            &ios,
+            &[],
+        );
         assert!(parse_anep(&big_text).unwrap().derive_layout().is_err());
 
         // unembed_inputs must not panic on malformed slices
@@ -1026,9 +1175,27 @@ mod tests {
         let secs = [AnepSecSpec { id: 3, size: 0x100 }];
         let payload_off = (ANEP_HEADER_SIZE + 4 * ANEP_REC_SIZE) as u64;
         let ios = [
-            AnepIoSpec { id: 10, dir: 0, size: 32, doff: payload_off, dsize: 32 },
-            AnepIoSpec { id: 11, dir: 0, size: 16, doff: 0, dsize: 0 },
-            AnepIoSpec { id: 20, dir: 1, size: 32, doff: payload_off + 32, dsize: 16 },
+            AnepIoSpec {
+                id: 10,
+                dir: 0,
+                size: 32,
+                doff: payload_off,
+                dsize: 32,
+            },
+            AnepIoSpec {
+                id: 11,
+                dir: 0,
+                size: 16,
+                doff: 0,
+                dsize: 0,
+            },
+            AnepIoSpec {
+                id: 20,
+                dir: 1,
+                size: 32,
+                doff: payload_off + 32,
+                dsize: 16,
+            },
         ];
         let blob = build_anep(&secs, &ios, &[0x55; 48]);
 
@@ -1038,7 +1205,9 @@ mod tests {
         std::fs::write(&fw_file, &blob).unwrap();
 
         let state = Arc::new(Mutex::new(MockState::default()));
-        let transport = Box::new(MockTransport { state: Arc::clone(&state) });
+        let transport = Box::new(MockTransport {
+            state: Arc::clone(&state),
+        });
         let mut prog = Abi0Program::open_with_fw_dir(transport, &blob, Some(&fw_file), &tmp.0)
             .expect("embedded ANEP should retain via RETAIN_MEM");
 
@@ -1051,7 +1220,10 @@ mod tests {
         assert!(prog.src_mut(0).is_some());
 
         let st = state.lock().unwrap();
-        assert!(st.retain_reqs.is_empty(), "must skip RETAIN on embedded packs");
+        assert!(
+            st.retain_reqs.is_empty(),
+            "must skip RETAIN on embedded packs"
+        );
         assert_eq!(st.retain_mem_reqs.len(), 1);
         let (req, retained_blob) = &st.retain_mem_reqs[0];
         assert_eq!(req.version, ANE_H18_RES_ABI_VERSION);
@@ -1074,8 +1246,20 @@ mod tests {
     fn abi0_open_firmware_retain_and_fallback_behavior() {
         let secs = [AnepSecSpec { id: 3, size: 0x80 }];
         let ios = [
-            AnepIoSpec { id: 1, dir: 0, size: 16, doff: 0, dsize: 0 },
-            AnepIoSpec { id: 2, dir: 1, size: 16, doff: 0, dsize: 0 },
+            AnepIoSpec {
+                id: 1,
+                dir: 0,
+                size: 16,
+                doff: 0,
+                dsize: 0,
+            },
+            AnepIoSpec {
+                id: 2,
+                dir: 1,
+                size: 16,
+                doff: 0,
+                dsize: 0,
+            },
         ];
         let blob = build_anep(&secs, &ios, &[]);
         let tmp = TempDir::new("fw");
@@ -1085,7 +1269,9 @@ mod tests {
         // 1. Byte-identical firmware file uses RETAIN (ioctl 0x02).
         {
             let state = Arc::new(Mutex::new(MockState::default()));
-            let transport = Box::new(MockTransport { state: Arc::clone(&state) });
+            let transport = Box::new(MockTransport {
+                state: Arc::clone(&state),
+            });
             let _prog = Abi0Program::open_with_fw_dir(transport, &blob, Some(&fw_file), &tmp.0)
                 .expect("fw match should succeed via RETAIN");
             let st = state.lock().unwrap();
@@ -1106,7 +1292,9 @@ mod tests {
                 )),
                 ..Default::default()
             }));
-            let transport = Box::new(MockTransport { state: Arc::clone(&state) });
+            let transport = Box::new(MockTransport {
+                state: Arc::clone(&state),
+            });
             let _prog = Abi0Program::open_with_fw_dir(transport, &blob, Some(&fw_file), &tmp.0)
                 .expect("EPERM/ENOENT should fall back to RETAIN_MEM");
             let st = state.lock().unwrap();
@@ -1123,7 +1311,9 @@ mod tests {
                 )),
                 ..Default::default()
             }));
-            let transport = Box::new(MockTransport { state: Arc::clone(&state) });
+            let transport = Box::new(MockTransport {
+                state: Arc::clone(&state),
+            });
             assert!(
                 Abi0Program::open_with_fw_dir(transport, &blob, Some(&fw_file), &tmp.0).is_err()
             );
@@ -1141,7 +1331,9 @@ mod tests {
                 )),
                 ..Default::default()
             }));
-            let transport = Box::new(MockTransport { state: Arc::clone(&state) });
+            let transport = Box::new(MockTransport {
+                state: Arc::clone(&state),
+            });
             let err = Abi0Program::open_with_fw_dir(transport, &blob, None, &tmp.0)
                 .err()
                 .expect("RETAIN_MEM EPERM should fail");
@@ -1164,7 +1356,9 @@ mod tests {
             (blob.as_slice(), Some(long_path.as_path())),
         ] {
             let state = Arc::new(Mutex::new(MockState::default()));
-            let transport = Box::new(MockTransport { state: Arc::clone(&state) });
+            let transport = Box::new(MockTransport {
+                state: Arc::clone(&state),
+            });
             let _prog = Abi0Program::open_with_fw_dir(transport, b, p, &tmp.0).unwrap();
             let st = state.lock().unwrap();
             assert!(st.retain_reqs.is_empty());
@@ -1176,15 +1370,35 @@ mod tests {
     fn abi0_exec_persists_staging_across_calls_and_frees_on_drop() {
         let secs = [AnepSecSpec { id: 3, size: 0x80 }];
         let ios = [
-            AnepIoSpec { id: 3, dir: 0, size: 8, doff: 0, dsize: 0 },
-            AnepIoSpec { id: 5, dir: 0, size: 4, doff: 0, dsize: 0 },
-            AnepIoSpec { id: 7, dir: 1, size: 8, doff: 0, dsize: 0 },
+            AnepIoSpec {
+                id: 3,
+                dir: 0,
+                size: 8,
+                doff: 0,
+                dsize: 0,
+            },
+            AnepIoSpec {
+                id: 5,
+                dir: 0,
+                size: 4,
+                doff: 0,
+                dsize: 0,
+            },
+            AnepIoSpec {
+                id: 7,
+                dir: 1,
+                size: 8,
+                doff: 0,
+                dsize: 0,
+            },
         ];
         let blob = build_anep(&secs, &ios, &[]);
         let state = Arc::new(Mutex::new(MockState::default()));
 
         {
-            let transport = Box::new(MockTransport { state: Arc::clone(&state) });
+            let transport = Box::new(MockTransport {
+                state: Arc::clone(&state),
+            });
             let mut prog = Abi0Program::open(transport, &blob, None).unwrap();
             assert_eq!(prog.last_latency_ns(), 0);
             assert_eq!(prog.last_digest(), 0);
@@ -1193,7 +1407,9 @@ mod tests {
             assert_eq!(prog.src_size(2), 0);
             assert_eq!(prog.dst_size(1), 0);
 
-            prog.src_mut(0).unwrap().copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+            prog.src_mut(0)
+                .unwrap()
+                .copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
             prog.src_mut(1).unwrap().copy_from_slice(&[9, 10, 11, 12]);
             prog.exec().expect("first exec");
 
@@ -1202,42 +1418,70 @@ mod tests {
             assert_eq!(prog.dst_slice(0).unwrap(), &[2, 3, 4, 5, 6, 7, 8, 9]);
 
             // Update only src 0; src 1 must persist into the second CALL_MULTI_IO.
-            prog.src_mut(0).unwrap().copy_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80]);
+            prog.src_mut(0)
+                .unwrap()
+                .copy_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80]);
             prog.exec().expect("second exec");
 
             assert_eq!(prog.last_latency_ns(), 2_000);
             assert_eq!(prog.last_digest(), 0xfeed_0002);
-            assert_eq!(prog.dst_slice(0).unwrap(), &[12, 22, 32, 42, 52, 62, 72, 82]);
+            assert_eq!(
+                prog.dst_slice(0).unwrap(),
+                &[12, 22, 32, 42, 52, 62, 72, 82]
+            );
         }
 
         let st = state.lock().unwrap();
         assert_eq!(st.multi_io_calls.len(), 2);
         assert_eq!(st.multi_io_calls[0].version, ANE_H18_RES_ABI_VERSION);
         assert_eq!(st.multi_io_calls[0].handle, 1);
-        assert_eq!(st.multi_io_calls[0].inputs[0], (3, vec![1, 2, 3, 4, 5, 6, 7, 8]));
+        assert_eq!(
+            st.multi_io_calls[0].inputs[0],
+            (3, vec![1, 2, 3, 4, 5, 6, 7, 8])
+        );
         assert_eq!(st.multi_io_calls[0].inputs[1], (5, vec![9, 10, 11, 12]));
         assert_eq!(st.multi_io_calls[0].outputs, vec![(7, 8)]);
         assert_eq!(st.multi_io_calls[1].version, ANE_H18_RES_ABI_VERSION);
         assert_eq!(st.multi_io_calls[1].handle, 1);
-        assert_eq!(st.multi_io_calls[1].inputs[0], (3, vec![10, 20, 30, 40, 50, 60, 70, 80]));
+        assert_eq!(
+            st.multi_io_calls[1].inputs[0],
+            (3, vec![10, 20, 30, 40, 50, 60, 70, 80])
+        );
         assert_eq!(st.multi_io_calls[1].inputs[1], (5, vec![9, 10, 11, 12]));
         assert_eq!(st.freed_handles, vec![1]);
 
         let free_pos = st.events.iter().position(|e| e == "h18_free:1").unwrap();
-        let drop_pos = st.events.iter().position(|e| e == "transport_drop").unwrap();
-        assert!(free_pos < drop_pos, "h18_free must run before transport closes fd");
+        let drop_pos = st
+            .events
+            .iter()
+            .position(|e| e == "transport_drop")
+            .unwrap();
+        assert!(
+            free_pos < drop_pos,
+            "h18_free must run before transport closes fd"
+        );
     }
 
     #[test]
     fn abi0_exec_rejects_single_direction_pack_without_call_multi_io() {
         let secs = [AnepSecSpec { id: 3, size: 0x80 }];
-        let ios = [AnepIoSpec { id: 1, dir: 0, size: 16, doff: 0, dsize: 0 }];
+        let ios = [AnepIoSpec {
+            id: 1,
+            dir: 0,
+            size: 16,
+            doff: 0,
+            dsize: 0,
+        }];
         let blob = build_anep(&secs, &ios, &[]);
         let state = Arc::new(Mutex::new(MockState::default()));
-        let transport = Box::new(MockTransport { state: Arc::clone(&state) });
+        let transport = Box::new(MockTransport {
+            state: Arc::clone(&state),
+        });
 
         let mut prog = Abi0Program::open(transport, &blob, None).unwrap();
-        let err = prog.exec().expect_err("single-direction pack requires CALL_ONE");
+        let err = prog
+            .exec()
+            .expect_err("single-direction pack requires CALL_ONE");
         assert!(err.contains("CALL_ONE"));
         drop(prog);
 
@@ -1250,12 +1494,26 @@ mod tests {
     fn abi0_open_rejects_oversized_surface_for_u32_call_multi_io() {
         let secs = [AnepSecSpec { id: 3, size: 0x80 }];
         let ios = [
-            AnepIoSpec { id: 1, dir: 0, size: (u32::MAX as u64) + 1, doff: 0, dsize: 0 },
-            AnepIoSpec { id: 2, dir: 1, size: 16, doff: 0, dsize: 0 },
+            AnepIoSpec {
+                id: 1,
+                dir: 0,
+                size: (u32::MAX as u64) + 1,
+                doff: 0,
+                dsize: 0,
+            },
+            AnepIoSpec {
+                id: 2,
+                dir: 1,
+                size: 16,
+                doff: 0,
+                dsize: 0,
+            },
         ];
         let blob = build_anep(&secs, &ios, &[]);
         let state = Arc::new(Mutex::new(MockState::default()));
-        let transport = Box::new(MockTransport { state: Arc::clone(&state) });
+        let transport = Box::new(MockTransport {
+            state: Arc::clone(&state),
+        });
 
         assert!(Abi0Program::open(transport, &blob, None).is_err());
         let st = state.lock().unwrap();
@@ -1266,7 +1524,9 @@ mod tests {
     fn abi0_retained_handle_frees_before_transport_drop_on_mid_open_error() {
         let state = Arc::new(Mutex::new(MockState::default()));
         let res: Result<(), String> = (|| {
-            let transport = Box::new(MockTransport { state: Arc::clone(&state) });
+            let transport = Box::new(MockTransport {
+                state: Arc::clone(&state),
+            });
             let _guard = RetainedHandle {
                 handle: 42,
                 transport,
@@ -1277,7 +1537,11 @@ mod tests {
 
         let st = state.lock().unwrap();
         let free_pos = st.events.iter().position(|e| e == "h18_free:42").unwrap();
-        let drop_pos = st.events.iter().position(|e| e == "transport_drop").unwrap();
+        let drop_pos = st
+            .events
+            .iter()
+            .position(|e| e == "transport_drop")
+            .unwrap();
         assert!(free_pos < drop_pos);
     }
 }

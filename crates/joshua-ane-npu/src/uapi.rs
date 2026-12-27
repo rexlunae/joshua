@@ -644,13 +644,22 @@ mod tests {
         assert_eq!(DRM_IOCTL_ANE_SUBMIT_BATCH, expected_ioc(3, d, 0x4c, 16));
         assert_eq!(DRM_IOCTL_ANE_EXEC_LIST, expected_ioc(3, d, 0x4d, 16));
 
-        assert_eq!(DRM_IOCTL_ANE_H18_ACCEL_CALL_IO, expected_ioc(3, d, 0x40, 72));
+        assert_eq!(
+            DRM_IOCTL_ANE_H18_ACCEL_CALL_IO,
+            expected_ioc(3, d, 0x40, 72)
+        );
         assert_eq!(
             DRM_IOCTL_ANE_H18_ACCEL_CALL_MULTI_IO,
             expected_ioc(3, d, 0x41, 304)
         );
-        assert_eq!(DRM_IOCTL_ANE_H18_ACCEL_RETAIN, expected_ioc(3, d, 0x42, 128));
-        assert_eq!(DRM_IOCTL_ANE_H18_ACCEL_CALL_ONE, expected_ioc(3, d, 0x43, 40));
+        assert_eq!(
+            DRM_IOCTL_ANE_H18_ACCEL_RETAIN,
+            expected_ioc(3, d, 0x42, 128)
+        );
+        assert_eq!(
+            DRM_IOCTL_ANE_H18_ACCEL_CALL_ONE,
+            expected_ioc(3, d, 0x43, 40)
+        );
         assert_eq!(DRM_IOCTL_ANE_H18_ACCEL_FREE, expected_ioc(3, d, 0x44, 40));
         assert_eq!(
             DRM_IOCTL_ANE_H18_ACCEL_RETAIN_MEM,

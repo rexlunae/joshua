@@ -268,7 +268,11 @@ fn accel_busy_is_ane(index: u32) -> bool {
         return false;
     };
     let mut contents = String::new();
-    if file.take(MAX_UEVENT_BYTES).read_to_string(&mut contents).is_err() {
+    if file
+        .take(MAX_UEVENT_BYTES)
+        .read_to_string(&mut contents)
+        .is_err()
+    {
         return false;
     }
     uevent_binds_ane_driver(&contents)
@@ -284,13 +288,7 @@ impl LinuxDrmTransport {
         loop {
             // SAFETY: `self.fd` is valid and `arg` matches the exact kernel UAPI
             // struct encoded into `req`.
-            let rc = unsafe {
-                libc::ioctl(
-                    self.fd.as_raw_fd(),
-                    req as libc::Ioctl,
-                    arg as *mut T,
-                )
-            };
+            let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), req as libc::Ioctl, arg as *mut T) };
             if rc == 0 {
                 return Ok(());
             }
@@ -651,7 +649,9 @@ mod tests {
     #[test]
     fn uevent_driver_matching() {
         assert!(uevent_binds_ane_driver("MAJOR=261\nMINOR=0\nDRIVER=ane\n"));
-        assert!(uevent_binds_ane_driver("DRIVER=ane_t6021\nSUBSYSTEM=accel\n"));
+        assert!(uevent_binds_ane_driver(
+            "DRIVER=ane_t6021\nSUBSYSTEM=accel\n"
+        ));
         assert!(uevent_binds_ane_driver("DRIVER=ane_h18"));
         assert!(!uevent_binds_ane_driver("DRIVER=amdgpu\n"));
         assert!(!uevent_binds_ane_driver("FOO_DRIVER=ane\n"));

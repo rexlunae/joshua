@@ -241,10 +241,7 @@ fn walk_task_stream(
                 }
                 for i in 1..count {
                     if !register_valid(base + i) {
-                        return Err(format!(
-                            "invalid register run address word {:#x}",
-                            base + i
-                        ));
+                        return Err(format!("invalid register run address word {:#x}", base + i));
                     }
                 }
                 if (h & (1 << 29)) != 0 {
@@ -298,16 +295,14 @@ pub fn build_sections(hwx: &[u8]) -> Result<Abi3Sections, String> {
         ANE_V3_HWX_SUBTYPE_H16 => (9u32, false),
         ANE_V3_HWX_SUBTYPE_H17 => (9u32, true),
         other => {
-            return Err(format!(
-                "unsupported HWX subtype {other} (expected 6/7/9)"
-            ));
+            return Err(format!("unsupported HWX subtype {other} (expected 6/7/9)"));
         }
     };
 
     let ncmds = rd_u32(hwx, 16)?;
     let sizeofcmds = rd_u32(hwx, 20)?;
-    let sizeofcmds_usize = usize::try_from(sizeofcmds)
-        .map_err(|_| "HWX sizeofcmds overflows usize".to_string())?;
+    let sizeofcmds_usize =
+        usize::try_from(sizeofcmds).map_err(|_| "HWX sizeofcmds overflows usize".to_string())?;
     if ncmds == 0 || ncmds > ANE_V3_HWX_MAX_CMDS || !fits(32, sizeofcmds_usize, hwx.len()) {
         return Err("invalid HWX load command table".into());
     }
@@ -415,10 +410,10 @@ pub fn build_sections(hwx: &[u8]) -> Result<Abi3Sections, String> {
         return Err("HWX missing required text/descriptor/surfaces".into());
     }
 
-    let text_off_usize = usize::try_from(text_off)
-        .map_err(|_| "HWX __text offset overflows usize".to_string())?;
-    let text_size_usize = usize::try_from(text_size)
-        .map_err(|_| "HWX __text size overflows usize".to_string())?;
+    let text_off_usize =
+        usize::try_from(text_off).map_err(|_| "HWX __text offset overflows usize".to_string())?;
+    let text_size_usize =
+        usize::try_from(text_size).map_err(|_| "HWX __text size overflows usize".to_string())?;
     if !fits(text_off_usize, text_size_usize, hwx.len()) {
         return Err("HWX task stream outside file bounds".into());
     }
@@ -501,7 +496,11 @@ pub fn build_sections(hwx: &[u8]) -> Result<Abi3Sections, String> {
             .iter()
             .find(|s| s.vm == base)
             .map(|s| s.id)
-            .or_else(|| scratch_info.filter(|&(vm, _)| vm == base).map(|_| scratch_id))
+            .or_else(|| {
+                scratch_info
+                    .filter(|&(vm, _)| vm == base)
+                    .map(|_| scratch_id)
+            })
             .or_else(|| {
                 kernel_vm
                     .filter(|&vm| vm == base)
@@ -636,9 +635,7 @@ impl Abi3Program {
                 SURFACE_DIR_INPUT => src_surfaces.push(i),
                 SURFACE_DIR_OUTPUT => dst_surfaces.push(i),
                 dir => {
-                    return Err(format!(
-                        "H16_LOAD surface {i} has invalid direction {dir}"
-                    ));
+                    return Err(format!("H16_LOAD surface {i} has invalid direction {dir}"));
                 }
             }
         }
@@ -785,8 +782,9 @@ mod tests {
     use crate::uapi::{
         drm_ane_h16_mmap_offset, AneH18ResCallMultiIo, AneH18ResRetainMemReq, AneH18ResRetainReq,
         AneV3GetCaps, DrmAneBoInit, DrmAneExec, DrmAneH16Buffer, DrmAneH16Exec, DrmAneH16Load,
-        DrmAneH16Section, DrmAneProgLoad, DrmAneSubmit, DrmAneSubmitSync, DRM_ANE_H16_EXEC_IN_PLACE,
-        DRM_ANE_H16_RESOURCE_KERNEL, DRM_ANE_H16_SECTIONS, DRM_ANE_H16_SECTION_GENERIC,
+        DrmAneH16Section, DrmAneProgLoad, DrmAneSubmit, DrmAneSubmitSync,
+        DRM_ANE_H16_EXEC_IN_PLACE, DRM_ANE_H16_RESOURCE_KERNEL, DRM_ANE_H16_SECTIONS,
+        DRM_ANE_H16_SECTION_GENERIC,
     };
     use std::sync::{Arc, Mutex};
 
@@ -945,10 +943,8 @@ mod tests {
         let in0_cmd = build_segment_cmd("__FVMLIB", 4096, 1, &[("__in0", 0x1000_0000, 4096, 0)]);
         let out_cmd = build_segment_cmd("__FVMLIB", 2048, 2, &[("__out0", 0x2000_0000, 2048, 0)]);
         let in1_cmd = build_segment_cmd("__FVMLIB", 8192, 1, &[("__in1", 0x3000_0000, 8192, 0)]);
-        let scratch_cmd =
-            build_segment_cmd("__DATA", 1024, 3, &[("__bss", 0x4000_0000, 1024, 0)]);
-        let kern_cmd =
-            build_segment_cmd("__KERN_0", 512, 1, &[("__kern_0", 0x5000_0000, 512, 0)]);
+        let scratch_cmd = build_segment_cmd("__DATA", 1024, 3, &[("__bss", 0x4000_0000, 1024, 0)]);
+        let kern_cmd = build_segment_cmd("__KERN_0", 512, 1, &[("__kern_0", 0x5000_0000, 512, 0)]);
         let desc_cmd = build_desc_cmd(&[
             (0, 0x1000_0000),
             (1, 0x2000_0000),
@@ -965,8 +961,12 @@ mod tests {
             + desc_cmd.len()
             + (72 + 80); // __TEXT/__text
         let text_off = (32 + prelim_cmds_len) as u32;
-        let text_cmd =
-            build_segment_cmd("__TEXT", text_len as u64, 1, &[("__text", 0, text_len as u64, text_off)]);
+        let text_cmd = build_segment_cmd(
+            "__TEXT",
+            text_len as u64,
+            1,
+            &[("__text", 0, text_len as u64, text_off)],
+        );
 
         let hwx = build_hwx(
             ANE_V3_HWX_SUBTYPE_H17,
@@ -1003,8 +1003,12 @@ mod tests {
         let desc_cmd = build_desc_cmd(&[(0, 0x1000_0000), (1, 0x2000_0000)]);
         let prelim_cmds_len = in_cmd.len() + out_cmd.len() + desc_cmd.len() + (72 + 80);
         let text_off = (32 + prelim_cmds_len) as u32;
-        let text_cmd =
-            build_segment_cmd("__TEXT", text_len as u64, 1, &[("__text", 0, text_len as u64, text_off)]);
+        let text_cmd = build_segment_cmd(
+            "__TEXT",
+            text_len as u64,
+            1,
+            &[("__text", 0, text_len as u64, text_off)],
+        );
         let hwx = build_hwx(
             ANE_V3_HWX_SUBTYPE_H15,
             vec![in_cmd, out_cmd, text_cmd, desc_cmd],
@@ -1171,7 +1175,12 @@ mod tests {
         assert_eq!(get_u32(&secs.generic, 0x00), 1);
         assert_eq!(get_u32(&secs.generic, 0x04), 0x10);
         assert_eq!(get_u32(&secs.generic, 0x204), 4);
-        let expected_entries = [(5u32, 1u32, 4096u64), (4, 2, 2048), (6, 1, 8192), (7, 1, 1024)];
+        let expected_entries = [
+            (5u32, 1u32, 4096u64),
+            (4, 2, 2048),
+            (6, 1, 8192),
+            (7, 1, 1024),
+        ];
         for (i, (id, dir, sz)) in expected_entries.into_iter().enumerate() {
             let e = 0x208 + i * 0x30;
             assert_eq!(get_u32(&secs.generic, e), 1);
@@ -1245,7 +1254,13 @@ mod tests {
         assert!(build_sections(&hwx).is_err());
 
         // Set prologue to 1 at start of __text.
-        let text_off = hwx.len() - get_u64(&build_sections(&synthetic_h17_hwx().0).unwrap().text_properties, 0x20) as usize;
+        let text_off = hwx.len()
+            - get_u64(
+                &build_sections(&synthetic_h17_hwx().0)
+                    .unwrap()
+                    .text_properties,
+                0x20,
+            ) as usize;
         put_u32(&mut hwx, text_off, 1);
         let secs = build_sections(&hwx).expect("H16 with prologue == 1 should parse");
         assert_eq!(secs.subtype, ANE_V3_HWX_SUBTYPE_H16);
@@ -1295,12 +1310,8 @@ mod tests {
         let in_cmd = build_segment_cmd("__FVMLIB", 1024, 1, &[("__in", 0x1000_0000, 1024, 0)]);
         let out_cmd = build_segment_cmd("__FVMLIB", 512, 2, &[("__out", 0x2000_0000, 512, 0)]);
         let desc_cmd = build_desc_cmd(&[(0, 0x1000_0000), (1, 0x2000_0000)]);
-        let oob_text = build_segment_cmd(
-            "__TEXT",
-            u64::MAX,
-            1,
-            &[("__text", 0, u64::MAX, u32::MAX)],
-        );
+        let oob_text =
+            build_segment_cmd("__TEXT", u64::MAX, 1, &[("__text", 0, u64::MAX, u32::MAX)]);
         assert!(build_sections(&build_hwx(
             ANE_V3_HWX_SUBTYPE_H15,
             vec![in_cmd.clone(), out_cmd.clone(), oob_text, desc_cmd.clone()],
@@ -1313,11 +1324,21 @@ mod tests {
             "__TEXT",
             16,
             1,
-            &[("__text", 0, 16, (32 + in_cmd.len() + out_cmd.len() + desc_cmd.len() + 152) as u32)],
+            &[(
+                "__text",
+                0,
+                16,
+                (32 + in_cmd.len() + out_cmd.len() + desc_cmd.len() + 152) as u32,
+            )],
         );
         assert!(build_sections(&build_hwx(
             ANE_V3_HWX_SUBTYPE_H15,
-            vec![in_cmd.clone(), out_cmd.clone(), text_cmd_empty, desc_cmd.clone()],
+            vec![
+                in_cmd.clone(),
+                out_cmd.clone(),
+                text_cmd_empty,
+                desc_cmd.clone()
+            ],
             &bad_stream,
         ))
         .is_err());
@@ -1376,7 +1397,11 @@ mod tests {
         // Task stream with zero BAR slot references
         let mut stream = vec![0u8; 16];
         put_u32(&mut stream, 0, 1);
-        stream.extend_from_slice(&encode_task(8, false, &[encode_reg_run(0x4500, 1, None), 0]));
+        stream.extend_from_slice(&encode_task(
+            8,
+            false,
+            &[encode_reg_run(0x4500, 1, None), 0],
+        ));
         let t_off = (32 + in_cmd.len() + out_cmd.len() + desc_cmd.len() + 152) as u32;
         let t_cmd = build_segment_cmd(
             "__TEXT",
@@ -1386,7 +1411,12 @@ mod tests {
         );
         assert!(build_sections(&build_hwx(
             ANE_V3_HWX_SUBTYPE_H15,
-            vec![in_cmd.clone(), out_cmd.clone(), t_cmd.clone(), desc_cmd.clone()],
+            vec![
+                in_cmd.clone(),
+                out_cmd.clone(),
+                t_cmd.clone(),
+                desc_cmd.clone()
+            ],
             &stream,
         ))
         .is_err());
@@ -1437,15 +1467,24 @@ mod tests {
             build_segment_cmd("__FVMLIB", 1024, 3, &[("__in", 0x1000_0000, 1024, 0)]);
         assert!(build_sections(&build_hwx(
             ANE_V3_HWX_SUBTYPE_H15,
-            vec![bad_fvmlib_prot, out_cmd.clone(), t_cmd.clone(), desc_cmd.clone()],
+            vec![
+                bad_fvmlib_prot,
+                out_cmd.clone(),
+                t_cmd.clone(),
+                desc_cmd.clone()
+            ],
             &stream,
         ))
         .is_err());
-        let bad_fvmlib_sz =
-            build_segment_cmd("__FVMLIB", 0, 1, &[("__in", 0x1000_0000, 0, 0)]);
+        let bad_fvmlib_sz = build_segment_cmd("__FVMLIB", 0, 1, &[("__in", 0x1000_0000, 0, 0)]);
         assert!(build_sections(&build_hwx(
             ANE_V3_HWX_SUBTYPE_H15,
-            vec![bad_fvmlib_sz, out_cmd.clone(), t_cmd.clone(), desc_cmd.clone()],
+            vec![
+                bad_fvmlib_sz,
+                out_cmd.clone(),
+                t_cmd.clone(),
+                desc_cmd.clone()
+            ],
             &stream,
         ))
         .is_err());
@@ -1454,7 +1493,13 @@ mod tests {
         let bad_bss = build_segment_cmd("__DATA", 1024, 1, &[("__bss", 0x4000_0000, 1024, 0)]);
         assert!(build_sections(&build_hwx(
             ANE_V3_HWX_SUBTYPE_H15,
-            vec![in_cmd.clone(), out_cmd.clone(), bad_bss, t_cmd.clone(), desc_cmd.clone()],
+            vec![
+                in_cmd.clone(),
+                out_cmd.clone(),
+                bad_bss,
+                t_cmd.clone(),
+                desc_cmd.clone()
+            ],
             &stream,
         ))
         .is_err());
@@ -1524,12 +1569,24 @@ mod tests {
         assert_eq!(st.load_called, 1);
         assert_eq!(st.loaded_hwx, hwx);
         assert_eq!(st.loaded_sections.len(), DRM_ANE_H16_SECTIONS);
-        assert_eq!(st.loaded_sections[0], (DRM_ANE_H16_SECTION_GENERIC, expected_secs.generic));
-        assert_eq!(st.loaded_sections[1], (DRM_ANE_H16_SECTION_GENERIC + 1, expected_secs.operation));
-        assert_eq!(st.loaded_sections[2], (DRM_ANE_H16_SECTION_GENERIC + 2, expected_secs.procedure));
+        assert_eq!(
+            st.loaded_sections[0],
+            (DRM_ANE_H16_SECTION_GENERIC, expected_secs.generic)
+        );
+        assert_eq!(
+            st.loaded_sections[1],
+            (DRM_ANE_H16_SECTION_GENERIC + 1, expected_secs.operation)
+        );
+        assert_eq!(
+            st.loaded_sections[2],
+            (DRM_ANE_H16_SECTION_GENERIC + 2, expected_secs.procedure)
+        );
         assert_eq!(
             st.loaded_sections[3],
-            (DRM_ANE_H16_SECTION_GENERIC + 3, expected_secs.text_properties)
+            (
+                DRM_ANE_H16_SECTION_GENERIC + 3,
+                expected_secs.text_properties
+            )
         );
         assert_eq!(
             st.mmap_calls,
@@ -1554,7 +1611,8 @@ mod tests {
             state: Arc::clone(&state),
         });
 
-        let mut prog = Abi3Program::open(transport, &hwx, 0).expect("copy-mode open should succeed");
+        let mut prog =
+            Abi3Program::open(transport, &hwx, 0).expect("copy-mode open should succeed");
         assert!(!prog.is_in_place());
         prog.src_mut(0).unwrap()[..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
         prog.src_mut(1).unwrap()[..4].copy_from_slice(&[0x55, 0x66, 0x77, 0x88]);
