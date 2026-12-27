@@ -39,10 +39,12 @@ Both backends implement the same design:
   / `QVulkanStorage` hold the GGUF blocks as on disk for every dtype
   (Q4_0 … Q8_1, Q2_K … Q8_K, F16, BF16, F32).  Decode (≤ 16 rows) runs a
   dequantize-in-kernel GEMV: each work-group owns one output column and
-  streams the row's blocks once, so a 4-bit model moves 4-bit bytes.  Prefill
-  dequantizes the weight to an f32 scratch buffer once and runs the tiled
-  GEMM.  Token embeddings are gathered by a dequantizing row kernel, so the
-  table is never expanded to f32 either.
+  streams the row's blocks once, so a 4-bit model moves 4-bit bytes.  Vulkan
+  also provides fused tile-dequantizing QMM and pure-Rust SPIR-V
+  `VK_KHR_cooperative_matrix` prefill GEMM (`coop_mat.rs`), falling back to
+  dequantizing into an f32 scratch buffer plus the tiled GEMM when ineligible.
+  Token embeddings are gathered by a dequantizing row kernel, so the table is
+  never expanded to f32 either.
 * **Arm Mali / Immortalis (Vulkan).**  On an Arm GPU (Vulkan vendor id
   `0x13B5` — e.g. the Immortalis-G720 of the CIX P1 in the Orange Pi 6)
   the decode GEMV switches to `k_qgemv_mali`: it dequantizes each weight
@@ -71,23 +73,30 @@ Both backends implement the same design:
   bit-identical shift-and-multiply polyfill (used when forced on another
   device).  Like the float Mali kernel, its speed has not been measured on
   Mali hardware.
+* **Apple AGX (Vulkan `0x106B`).**  On Apple Silicon Linux GPUs (Mesa
+  Borealis), the decode GEMV selects `k_qgemv_agx` using subgroup reductions.
+* **Fused Vulkan SDPA & KV cache.**  Vulkan implements tiled/subgroup SDPA
+  decode and causal prefill (`sdpa.rs`, opt out with `JOSHUA_VULKAN_SDPA=0`),
+  decode fusions, and native `f16` / `q8` KV caches (`--kv-cache-type f16|q8`).
 * **Choosing the kernel.**  On an Arm GPU the int8 kernel is the default
   when the dot-product feature is present, else the float Mali kernel;
-  other devices use the generic kernel.
-  `JOSHUA_VULKAN_QGEMV=mali-int8|mali|generic` forces one on any device,
-  and the startup log names the kernel and whether the int8 dot product is
-  on.
+  other devices use the generic kernel (or Apple AGX on `0x106B`).
+  `JOSHUA_VULKAN_QGEMV=apple-agx|cubecl-next|cubecl-packed|cubecl-expanded|cubecl|mali-int8|mali|generic`
+  forces one on any device, and the startup log names the kernel and whether
+  the int8 dot product is on.
 * **Asynchronous execution.**  OpenCL launches on an in-order queue and only
   blocks on a host read-back.  Vulkan records into one command buffer per
   device and submits lazily — on a read-back, an explicit `synchronize`, or
-  every 1024 launches — with a compute→compute barrier after each dispatch;
-  buffers dropped while a batch is open are released after it completes.
-* **Zero-copy weights (OpenCL).**  On a device with host-unified memory the
-  loader wraps page-aligned ranges of the memory-mapped GGUF with
-  `CL_MEM_USE_HOST_PTR`, so the model file's page cache *is* the weight
-  memory: no second copy, and the kernel can evict clean pages under
-  pressure exactly as on the CPU.  Vulkan uploads the blocks (still the
-  on-disk size, not f32).
+  every 1024 launches — with per-buffer sub-range hazard tracking to omit
+  redundant compute→compute barriers (`JOSHUA_VULKAN_STRICT_BARRIERS=1` forces
+  strict barriers); buffers dropped while a batch is open are released after
+  it completes.
+* **Zero-copy weights.**  On OpenCL with host-unified memory the loader wraps
+  page-aligned ranges of the memory-mapped GGUF with `CL_MEM_USE_HOST_PTR`, so
+  the model file's page cache *is* the weight memory: no second copy, and the
+  kernel can evict clean pages under pressure exactly as on the CPU.  On
+  Vulkan, `VK_EXT_external_memory_host` similarly imports zero-copy mmap
+  weights when supported, falling back to uploading the quantized blocks.
 * **Memory.**  The Vulkan backend sub-allocates every tensor from 128 MiB
   blocks of one host-visible, host-coherent memory type (device-local when
   the hardware offers a unified type), because drivers cap the number of

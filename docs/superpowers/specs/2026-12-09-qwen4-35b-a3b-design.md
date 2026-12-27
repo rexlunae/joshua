@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B Full Support Design (Approach 3)
 
 **Date:** 2026-12-09
-**Status:** Ready for user approval (builder check completed)
+**Status:** Implemented & Merged (historical spec — see [docs/SPEC.md](../../SPEC.md) and [docs/PLAN.md](../../PLAN.md) for current status)
 **Target Hardware:**
 - **Kleya** — Linux x86_64, AMD Ryzen 9 9950X, 74–80 GB RAM, RTX 5060 Ti (16 GB VRAM, CUDA), Intel Arc B50 (16 GB VRAM, Vulkan/SYCL), NVMe SSD
 - **MacBook Pro M5 Pro** — macOS arm64, Apple M5 Pro, Metal 4 unified memory (zero-copy Metal mmap)

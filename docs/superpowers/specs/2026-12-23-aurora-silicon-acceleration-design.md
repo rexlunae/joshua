@@ -1,7 +1,7 @@
 # Aurora Silicon (Apple Silicon Linux) Hardware Acceleration Design (Approach C)
 
 **Date:** 2026-12-23
-**Status:** Ready for user approval (builder check completed)
+**Status:** Implemented & Merged in PR #354 (historical spec — post-merge hardware qualification tracked in [docs/PLAN.md](../../PLAN.md); note `src/attention.rs` was modularized into `src/attention/` in PR #372)
 **Target Hardware:**
 - **Primary deployment target:** Apple Silicon Macs (M1–M6, e.g., MacBook Pro M5 Pro) running **Aurora Silicon / Omarchy Linux** (`aarch64`, 16 KiB kernel pages, Mesa **Borealis** Vulkan 1.4 driver for Apple AGX vendor `0x106B`, ARMv8.2+ `dotprod`/`i8mm` and M4–M6 ARMv9 `SME`, and `omarchy-ane` / `libane` DRM accelerator).
 - **Development & CI verification host:** **Kleya** — Linux x86_64, AMD Ryzen 9 9950X, AMD RADV unified iGPU (Vulkan 1.4), Intel Arc Pro B50 (Vulkan 1.4, `0x8086`/`0xE212`), RTX 5060 Ti (Vulkan 1.4 / CUDA), and `llvmpipe` (Vulkan 1.3). All four target Vulkan extensions (`VK_EXT_external_memory_host`, `VK_KHR_shader_float16_int8`, `VK_KHR_shader_integer_dot_product`, `VK_KHR_cooperative_matrix`) are exposed on Kleya's Vulkan 1.4 drivers for functional and numerical parity testing.
