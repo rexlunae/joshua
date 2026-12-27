@@ -1378,6 +1378,10 @@ impl crate::native_session::LayerStack for Weights {
             + state.index.bytes()
             + state.kda.as_ref().map_or(0, KdaState::bytes)
     }
+
+    fn kv_cache_type(state: &LayerState) -> Option<crate::kv_compress::KvCacheType> {
+        state.kv.as_ref().map(|c| c.cache_type())
+    }
 }
 
 /// A quantized DeepSeek-MoE / V2 / V3 / Kimi-K2 model loaded from GGUF: one

@@ -1232,6 +1232,14 @@ impl QuantizedModel {
         matches!(self, Self::Llama(_) | Self::Qwen2(_)) || self.supports_shared_weights()
     }
 
+    /// Effective storage format of the model's allocated
+    /// [`crate::attention::SeqKvCache`], or `None` before the first forward pass
+    /// or when the architecture does not use `SeqKvCache` (such as `deepseek4`
+    /// or candle's stock loaders).
+    pub fn effective_kv_cache_type(&self) -> Option<crate::kv_compress::KvCacheType> {
+        session!(self, m => m.effective_kv_cache_type(), _ => None)
+    }
+
     /// Whether [`QuantizedModel::truncate_kv_cache`] can shorten this
     /// instance's KV cache to an arbitrary prefix length.
     ///

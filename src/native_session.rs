@@ -310,6 +310,13 @@ pub trait LayerStack: Send + Sync + 'static {
 
     /// Bytes one layer's state holds, for the engine's prefix-cache budget.
     fn state_bytes(state: &Self::State) -> u64;
+
+    /// Storage format of an allocated [`crate::attention::SeqKvCache`] in
+    /// this layer's state (`None` when unallocated or when the layer uses no
+    /// `SeqKvCache`).
+    fn kv_cache_type(_state: &Self::State) -> Option<crate::kv_compress::KvCacheType> {
+        None
+    }
 }
 
 /// `t` on `device`, sharing its storage when it is already there.  For the
@@ -1458,6 +1465,13 @@ impl<W: LayerStack> Session<W> {
         self.weights.can_rewind()
     }
 
+    /// Effective storage format of the session's allocated
+    /// [`crate::attention::SeqKvCache`], or `None` before the first forward pass
+    /// (or if the architecture does not use `SeqKvCache`).
+    pub fn effective_kv_cache_type(&self) -> Option<crate::kv_compress::KvCacheType> {
+        self.state.iter().find_map(W::kv_cache_type)
+    }
+
     /// Whether a verification pass is still pending rollback.
     pub fn has_pending_verify(&self) -> bool {
         self.verify.is_some()
@@ -1715,5 +1729,89 @@ mod tests {
         // A dense layer (no ids) clears the prediction.
         record_last_routed(&mut slot, &[], 1);
         assert!(slot.is_empty());
+    }
+
+    #[test]
+    fn effective_kv_cache_type_reads_first_allocated_layer() -> Result<()> {
+        use crate::kv_compress::KvCacheType;
+
+        struct DummyWeights {
+            emb: crate::token_embedding::TokenEmbedding,
+            residency: Arc<dyn ExpertResidency>,
+            device: Device,
+            n_layers: usize,
+        }
+
+        impl LayerStack for DummyWeights {
+            type State = Option<KvCacheType>;
+            type Snapshot = ();
+            type Checkpoint = ();
+
+            fn n_layers(&self) -> usize {
+                self.n_layers
+            }
+            fn n_expert(&self) -> usize {
+                0
+            }
+            fn device(&self) -> &Device {
+                &self.device
+            }
+            fn tok_embeddings(&self) -> &crate::token_embedding::TokenEmbedding {
+                &self.emb
+            }
+            fn residency(&self) -> &Arc<dyn ExpertResidency> {
+                &self.residency
+            }
+            fn layer(
+                &self,
+                l: usize,
+                states: &mut [Self::State],
+                xs: &Tensor,
+                input: &LayerInput<'_>,
+            ) -> Result<(Tensor, Vec<u32>)> {
+                // Simulate a hybrid model where layer 0 is recurrent (None)
+                // and layer 1 allocates a KV cache on first pass.
+                if l == 1 && states[l].is_none() && input.offset == 0 {
+                    states[l] = Some(KvCacheType::Q8);
+                }
+                Ok((xs.clone(), Vec::new()))
+            }
+            fn head(&self, xs: &Tensor) -> Result<Tensor> {
+                Ok(xs.clone())
+            }
+            fn truncate_state(_state: &mut Self::State, _keep: usize) -> Result<()> {
+                Ok(())
+            }
+            fn fork_state(state: &Self::State, _keep: usize, _device: &Device) -> Result<Self::State> {
+                Ok(*state)
+            }
+            fn state_bytes(_state: &Self::State) -> u64 {
+                0
+            }
+            fn kv_cache_type(state: &Self::State) -> Option<KvCacheType> {
+                *state
+            }
+        }
+
+        let dev = Device::Cpu;
+        let weights = DummyWeights {
+            emb: crate::token_embedding::TokenEmbedding::Dense(Tensor::zeros(
+                (4, 8),
+                candle_core::DType::F32,
+                &dev,
+            )?),
+            residency: Arc::new(crate::residency::NoopResidency),
+            device: dev.clone(),
+            n_layers: 2,
+        };
+        let mut session = Session::from_weights(weights);
+        assert_eq!(session.effective_kv_cache_type(), None);
+
+        let _ = session.forward(&Tensor::new(&[[0u32]], &dev)?, 0)?;
+        assert_eq!(session.effective_kv_cache_type(), Some(KvCacheType::Q8));
+
+        session.clear_kv_cache();
+        assert_eq!(session.effective_kv_cache_type(), None);
+        Ok(())
     }
 }

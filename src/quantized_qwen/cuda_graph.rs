@@ -44,8 +44,8 @@ use crate::native_session::{FusedDecodeOut, LayerInput, LayerStack};
 
 const MAX_SPLITS: usize = 32;
 
-fn requested() -> bool {
-    !matches!(std::env::var("JOSHUA_CUDA_GRAPH").as_deref(), Ok("0"))
+pub fn requested() -> bool {
+    super::cuda_graph_requested()
 }
 
 fn linear_dims(w: &Weight) -> Option<(usize, usize)> {
