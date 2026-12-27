@@ -75,6 +75,33 @@ use crate::moe::Gating;
 mod cuda;
 #[cfg(feature = "cuda")]
 mod cuda_graph;
+
+thread_local! {
+    static CUDA_GRAPH_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether CUDA graph capture/replay is requested on the current thread: a
+/// scoped override via [`with_cuda_graph`] takes precedence over
+/// `JOSHUA_CUDA_GRAPH` (which defaults to enabled unless `"0"`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn cuda_graph_requested() -> bool {
+    CUDA_GRAPH_OVERRIDE.with(|c| c.get()).unwrap_or_else(|| {
+        !matches!(std::env::var("JOSHUA_CUDA_GRAPH").as_deref(), Ok("0"))
+    })
+}
+
+/// Run `f` with CUDA graph capture/replay forced to `enabled` on the current
+/// thread, restoring the previous override on return or unwind.
+pub fn with_cuda_graph<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CUDA_GRAPH_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(CUDA_GRAPH_OVERRIDE.with(|c| c.replace(Some(enabled))));
+    f()
+}
 #[cfg(feature = "vulkan")]
 mod vulkan;
 #[cfg(feature = "cuda")]
@@ -3766,6 +3793,10 @@ impl crate::native_session::LayerStack for Weights {
             + state.index.bytes()
             + state.ple_conv.as_ref().map_or(0, tensor_bytes)
     }
+
+    fn kv_cache_type(state: &LayerState) -> Option<crate::kv_compress::KvCacheType> {
+        state.kv.as_ref().map(|c| c.cache_type())
+    }
 }
 
 /// A quantized Qwen-family model loaded from GGUF: one session over shared
@@ -4056,6 +4087,28 @@ fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result
 }
 
 impl Weights {
+    /// CUDA graph attachment, replay, and capture-launch counts for this weight set.
+    ///
+    /// `(attached, replays, captures)`: `attached` is true when either the dense
+    /// or the hybrid CUDA graph captured its state; `replays` counts launches of
+    /// an already-captured graph; `captures` counts successful graph launches
+    /// that happen directly after capture (for example when the key changes at
+    /// an attention split boundary).
+    pub(crate) fn cuda_graph_status(&self) -> (bool, usize, usize) {
+        #[cfg(feature = "cuda")]
+        {
+            let dense = self.cuda_graph.as_ref();
+            let hybrid = self.hybrid_cuda_graph.as_ref();
+            let replays = dense.map_or(0, |g| g.replays()) + hybrid.map_or(0, |g| g.replays());
+            let captures = dense.map_or(0, |g| g.captures()) + hybrid.map_or(0, |g| g.captures());
+            (dense.is_some() || hybrid.is_some(), replays, captures)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            (false, 0, 0)
+        }
+    }
+
     /// Attach the decode megakernel when `JOSHUA_MEGAKERNEL` asks for it and
     /// the model fits it; otherwise say why and keep the layer-by-layer path.
     #[cfg_attr(not(feature = "sycl"), allow(unused_mut))]
@@ -5099,6 +5152,23 @@ mod tests {
 
     fn lin(_rows: usize, _cols: usize, t: &Tensor) -> Weight {
         Weight::Candle(QMatMul::Tensor(t.clone()))
+    }
+
+    #[test]
+    fn with_cuda_graph_restores_on_panic() {
+        let orig = cuda_graph_requested();
+        with_cuda_graph(false, || {
+            assert!(!cuda_graph_requested());
+            let res = std::panic::catch_unwind(|| {
+                with_cuda_graph(true, || {
+                    assert!(cuda_graph_requested());
+                    panic!("boom");
+                });
+            });
+            assert!(res.is_err());
+            assert!(!cuda_graph_requested());
+        });
+        assert_eq!(cuda_graph_requested(), orig);
     }
 
     /// The MTP draft head is the full head's first rows, so its logits are

@@ -109,6 +109,23 @@ pub fn kv_cache_type_for_load() -> KvCacheType {
     LOAD_KV_CACHE_TYPE.get()
 }
 
+/// Whether `dev` natively stores KV cache rows in `ty`.
+///
+/// [`KvCacheType::F32`] is supported on every device. Compressed types
+/// ([`KvCacheType::F16`] and [`KvCacheType::Q8`]) are supported on CPU and on
+/// CUDA, Metal, and Vulkan when their respective crate features are enabled.
+pub fn device_supports_kv_cache_type(dev: &candle_core::Device, ty: KvCacheType) -> bool {
+    match ty {
+        KvCacheType::F32 => true,
+        KvCacheType::F16 | KvCacheType::Q8 => {
+            dev.is_cpu()
+                || (cfg!(feature = "cuda") && dev.is_cuda())
+                || (cfg!(feature = "metal") && dev.is_metal())
+                || (cfg!(feature = "vulkan") && dev.is_vulkan())
+        }
+    }
+}
+
 /// Run `f` (a model load) with its attention layers set to `ty`.
 pub fn with_kv_cache_type<T>(ty: KvCacheType, f: impl FnOnce() -> T) -> T {
     struct Restore(KvCacheType);
@@ -327,5 +344,36 @@ mod tests {
             assert_eq!(kv_cache_type_for_load(), KvCacheType::Q8);
         });
         assert_eq!(kv_cache_type_for_load(), KvCacheType::F32);
+    }
+
+    #[test]
+    fn device_supports_kv_cache_type_cpu_and_feature_matrix() {
+        use candle_core::Device;
+
+        let cpu = Device::Cpu;
+        assert!(device_supports_kv_cache_type(&cpu, KvCacheType::F32));
+        assert!(device_supports_kv_cache_type(&cpu, KvCacheType::F16));
+        assert!(device_supports_kv_cache_type(&cpu, KvCacheType::Q8));
+
+        let probes: [(Result<Device, _>, bool); 5] = [
+            (Device::new_cuda(0), cfg!(feature = "cuda")),
+            (Device::new_metal(0), cfg!(feature = "metal")),
+            (Device::new_vulkan(0), cfg!(feature = "vulkan")),
+            (Device::new_opencl(0), false),
+            (Device::new_sycl(0), false),
+        ];
+        for (dev_res, compressed_supported) in probes {
+            if let Ok(dev) = dev_res {
+                assert!(device_supports_kv_cache_type(&dev, KvCacheType::F32));
+                assert_eq!(
+                    device_supports_kv_cache_type(&dev, KvCacheType::F16),
+                    compressed_supported
+                );
+                assert_eq!(
+                    device_supports_kv_cache_type(&dev, KvCacheType::Q8),
+                    compressed_supported
+                );
+            }
+        }
     }
 }

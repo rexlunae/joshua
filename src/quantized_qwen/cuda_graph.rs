@@ -44,8 +44,8 @@ use crate::native_session::{FusedDecodeOut, LayerInput, LayerStack};
 
 const MAX_SPLITS: usize = 32;
 
-fn requested() -> bool {
-    !matches!(std::env::var("JOSHUA_CUDA_GRAPH").as_deref(), Ok("0"))
+pub fn requested() -> bool {
+    super::cuda_graph_requested()
 }
 
 fn linear_dims(w: &Weight) -> Option<(usize, usize)> {
@@ -122,6 +122,7 @@ fn launch_on_stream(graph: &CudaGraph, stream: &CudaStream) -> std::result::Resu
 pub(super) struct CudaDecodeGraph {
     state: Mutex<GraphState>,
     replays: AtomicUsize,
+    captures: AtomicUsize,
 }
 
 impl Drop for GraphState {
@@ -259,12 +260,16 @@ impl CudaDecodeGraph {
                 max_pos,
             }),
             replays: AtomicUsize::new(0),
+            captures: AtomicUsize::new(0),
         })
     }
 
-    #[cfg(test)]
     pub(super) fn replays(&self) -> usize {
         self.replays.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn captures(&self) -> usize {
+        self.captures.load(Ordering::Relaxed)
     }
 
     pub(super) fn decode(
@@ -445,6 +450,7 @@ impl CudaDecodeGraph {
                         return Ok(None);
                     }
                     st.captured = Some(Captured { key, graph });
+                    self.captures.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok(None) => return Ok(None),
                 Err(e) => {
@@ -982,6 +988,7 @@ enum SegmentOutput {
 pub(super) struct HybridCudaGraph {
     state: Mutex<HybridGraphState>,
     replays: AtomicUsize,
+    captures: AtomicUsize,
 }
 
 impl HybridCudaGraph {
@@ -1216,12 +1223,16 @@ impl HybridCudaGraph {
                 wide,
             }),
             replays: AtomicUsize::new(0),
+            captures: AtomicUsize::new(0),
         })
     }
 
-    #[cfg(test)]
     pub(super) fn replays(&self) -> usize {
         self.replays.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn captures(&self) -> usize {
+        self.captures.load(Ordering::Relaxed)
     }
 
     /// Captured final-head (`HeadNorm` + `output` + `argmax_f32`) for greedy
@@ -1280,6 +1291,7 @@ impl HybridCudaGraph {
                         return Ok(None);
                     }
                     st.head_graph = Some(graph);
+                    self.captures.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok(None) => {
                     st.head_disabled = true;
@@ -1909,6 +1921,7 @@ impl HybridCudaGraph {
                         return Ok(None);
                     }
                     st.slots[layer_idx].captured = Some(LayerCaptured { key, graph });
+                    self.captures.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok(None) => {
                     st.slots[layer_idx].disabled = true;

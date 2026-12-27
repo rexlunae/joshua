@@ -1650,6 +1650,10 @@ impl LayerStack for Weights {
                     + (s.scan.len() * std::mem::size_of::<f32>()) as u64
             })
     }
+
+    fn kv_cache_type(state: &LayerState) -> Option<crate::kv_compress::KvCacheType> {
+        state.kv.as_ref().map(|c| c.cache_type())
+    }
 }
 
 /// A Nemotron-H session over shared [`Weights`].

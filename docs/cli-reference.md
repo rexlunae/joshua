@@ -24,6 +24,7 @@ Commands:
   run          Run a single chat completion and print the response
   bench        Run a repeatable generation benchmark and print throughput
   ppl          Score text and report perplexity — a data-driven quality measurement for a checkpoint (compare a compressed model against its source on the same corpus)
+  verify       Verify correctness (logits, perplexity, mode invariance) and collect performance/memory baselines
   report       Print host, model, and build information for a benchmark report
   transcribe   Transcribe a WAV file with a Whisper model
   embed        Embed one or more texts and print their vector representations
@@ -154,13 +155,14 @@ Model:
 
 Memory:
       --huge-pages <HUGE_PAGES>
-          Physical-memory backing for the model: off, transparent, huge, 2mb, or 1gb (Linux only for the huge-page modes).  Defaults to transparent on Linux (best-effort 2 MiB pages), off elsewhere
+          Physical-memory backing for the model: off, transparent, huge, 2mb, 32mb, or 1gb (Linux only for the huge-page modes).  Defaults to transparent on Linux (best-effort huge pages), off elsewhere
 
           Possible values:
           - off:         Normal pages; file-backed mmap shared via the page cache (the default off Linux — `transparent` is the Linux default)
           - transparent: Transparent huge pages (MADV_HUGEPAGE) on the file-backed mmap; the default on Linux, where it is best-effort and silently keeps normal pages when the kernel cannot honour them
           - huge:        Explicit huge pages at the system default size (anonymous copy)
           - 2mb:         Explicit 2 MiB "large" pages (anonymous copy)
+          - 32mb:        Explicit 32 MiB "large" pages (anonymous copy; 16 KiB Apple Silicon Linux)
           - 1gb:         Explicit 1 GiB "huge" pages (anonymous copy)
           
           [default: transparent]
@@ -216,6 +218,42 @@ Placement and caches:
           [env: JOSHUA_VRAM_EXPERT_CACHE=]
           [default: auto]
 
+      --expert-cache-device <EXPERT_CACHE_DEVICE>
+          Place the VRAM expert cache on a separate accelerator from `--device` (e.g., `--device cuda --expert-cache-device sycl` or `--device sycl --expert-cache-device cuda`). Defaults to `--device` when omitted
+
+          Possible values:
+          - auto:   Best backend this build supports, tried in order: CUDA, Metal, OpenCL, Vulkan, SYCL, then CPU
+          - cpu:    CPU inference
+          - metal:  Apple Metal (build with `--features metal`)
+          - cuda:   NVIDIA CUDA (build with `--features cuda`)
+          - opencl: OpenCL (Intel iGPU/Arc or any OpenCL ICD; build with `--features opencl`; use `--device opencl`)
+          - vulkan: Vulkan (AMD RADV / Intel ANV / any Vulkan ICD; build with `--features vulkan`; use `--device vulkan`). Bring-up target is the AMD Renoir iGPU
+          - sycl:   SYCL 2020 (Intel oneAPI/LLVM `--features sycl` bridge via a dynamically loaded libjoshua_sycl; build with `--features sycl`; use `--device sycl`)
+          
+          [env: JOSHUA_EXPERT_CACHE_DEVICE=]
+
+      --overflow-expert-cache-device <OVERFLOW_EXPERT_CACHE_DEVICE>
+          Optional secondary GPU hosting a Tier-2 overflow VRAM expert cache alongside Tier-1 on `--device` (or `--expert-cache-device`). Accepts `<backend>` or `<backend>:<ordinal>` (e.g. `sycl`, `cuda:1`); must be a distinct physical GPU from both `--device` and Tier-1
+          
+          [env: JOSHUA_OVERFLOW_EXPERT_CACHE_DEVICE=]
+
+      --overflow-vram-expert-cache <OVERFLOW_VRAM_EXPERT_CACHE>
+          Size the Tier-2 overflow VRAM expert cache (`--overflow-expert-cache-device`): `auto` uses live free VRAM minus reserves on backends that report free memory (CUDA); a number fixes the MiB budget; `0` disables
+          
+          [env: JOSHUA_OVERFLOW_VRAM_EXPERT_CACHE=]
+          [default: auto]
+
+      --overflow-tier-order <OVERFLOW_TIER_ORDER>
+          Ordering between host RAM and `--overflow-expert-cache-device`: `auto` probes one expert at load time and puts the faster tier first; `before-ram` always uses GPU-2 as Tier-2; `after-ram` checks host RAM first and uses GPU-2 as Tier-3 ahead of disk
+
+          Possible values:
+          - auto:       Probe one expert on host RAM vs the overflow GPU at load time and put the faster tier first
+          - before-ram: Always consult the overflow GPU before falling back to host RAM
+          - after-ram:  Check host RAM (`mincore`) first; consult the overflow GPU only when an expert is not fully resident in host RAM
+          
+          [env: JOSHUA_OVERFLOW_TIER_ORDER=]
+          [default: auto]
+
       --ssd-expert-cache <SSD_EXPERT_CACHE>
           Size the Tier-3 NVMe/SSD expert staging slab (`--ssd-expert-cache`): a bounded host-RAM slab that `pread(2)`-streams a hot subset of the routed experts off the SSD (see `NvmeResidency`).  `auto` derives the host-RAM byte budget from the machine's available RAM at load; a number is a fixed MiB budget; `0` disables (experts keep their ordinary host page-cache residency)
           
@@ -239,6 +277,13 @@ Placement and caches:
           
           [env: JOSHUA_CACHE_AWARE_MIN_RATIO=]
           [default: 0.75]
+
+      --kv-cache-type <KV_CACHE_TYPE>
+          Storage format of the attention KV cache: f32 (default, exact), f16 (half the memory) or q8 (int8 with per-32-value scales, ~3.6x smaller).  f16 and q8 change outputs slightly.  Applies to CPU caches of the qwen, deepseek2 and nemotron loaders; accelerator caches and DeepSeek V4's own compressed cache stay f32
+          
+          [env: JOSHUA_KV_CACHE_TYPE=]
+          [default: f32]
+          [possible values: f32, f16, q8]
 
       --expert-placement <EXPERT_PLACEMENT>
           Where a MoE model's routed experts live on a GPU: `device` uploads them, `host` keeps them in RAM borrowed from the mapping, `auto` picks `device` only when the model fits with headroom. Host experts can still use the VRAM cache; `--vram-expert-cache 0` opts out. Ignored on the CPU
@@ -663,13 +708,14 @@ Model:
 
 Memory:
       --huge-pages <HUGE_PAGES>
-          Physical-memory backing for the model: off, transparent, huge, 2mb, or 1gb (Linux only for the huge-page modes).  Defaults to transparent on Linux (best-effort 2 MiB pages), off elsewhere
+          Physical-memory backing for the model: off, transparent, huge, 2mb, 32mb, or 1gb (Linux only for the huge-page modes).  Defaults to transparent on Linux (best-effort huge pages), off elsewhere
 
           Possible values:
           - off:         Normal pages; file-backed mmap shared via the page cache (the default off Linux — `transparent` is the Linux default)
           - transparent: Transparent huge pages (MADV_HUGEPAGE) on the file-backed mmap; the default on Linux, where it is best-effort and silently keeps normal pages when the kernel cannot honour them
           - huge:        Explicit huge pages at the system default size (anonymous copy)
           - 2mb:         Explicit 2 MiB "large" pages (anonymous copy)
+          - 32mb:        Explicit 32 MiB "large" pages (anonymous copy; 16 KiB Apple Silicon Linux)
           - 1gb:         Explicit 1 GiB "huge" pages (anonymous copy)
           
           [default: transparent]
@@ -725,6 +771,42 @@ Placement and caches:
           [env: JOSHUA_VRAM_EXPERT_CACHE=]
           [default: auto]
 
+      --expert-cache-device <EXPERT_CACHE_DEVICE>
+          Place the VRAM expert cache on a separate accelerator from `--device` (e.g., `--device cuda --expert-cache-device sycl` or `--device sycl --expert-cache-device cuda`). Defaults to `--device` when omitted
+
+          Possible values:
+          - auto:   Best backend this build supports, tried in order: CUDA, Metal, OpenCL, Vulkan, SYCL, then CPU
+          - cpu:    CPU inference
+          - metal:  Apple Metal (build with `--features metal`)
+          - cuda:   NVIDIA CUDA (build with `--features cuda`)
+          - opencl: OpenCL (Intel iGPU/Arc or any OpenCL ICD; build with `--features opencl`; use `--device opencl`)
+          - vulkan: Vulkan (AMD RADV / Intel ANV / any Vulkan ICD; build with `--features vulkan`; use `--device vulkan`). Bring-up target is the AMD Renoir iGPU
+          - sycl:   SYCL 2020 (Intel oneAPI/LLVM `--features sycl` bridge via a dynamically loaded libjoshua_sycl; build with `--features sycl`; use `--device sycl`)
+          
+          [env: JOSHUA_EXPERT_CACHE_DEVICE=]
+
+      --overflow-expert-cache-device <OVERFLOW_EXPERT_CACHE_DEVICE>
+          Optional secondary GPU hosting a Tier-2 overflow VRAM expert cache alongside Tier-1 on `--device` (or `--expert-cache-device`). Accepts `<backend>` or `<backend>:<ordinal>` (e.g. `sycl`, `cuda:1`); must be a distinct physical GPU from both `--device` and Tier-1
+          
+          [env: JOSHUA_OVERFLOW_EXPERT_CACHE_DEVICE=]
+
+      --overflow-vram-expert-cache <OVERFLOW_VRAM_EXPERT_CACHE>
+          Size the Tier-2 overflow VRAM expert cache (`--overflow-expert-cache-device`): `auto` uses live free VRAM minus reserves on backends that report free memory (CUDA); a number fixes the MiB budget; `0` disables
+          
+          [env: JOSHUA_OVERFLOW_VRAM_EXPERT_CACHE=]
+          [default: auto]
+
+      --overflow-tier-order <OVERFLOW_TIER_ORDER>
+          Ordering between host RAM and `--overflow-expert-cache-device`: `auto` probes one expert at load time and puts the faster tier first; `before-ram` always uses GPU-2 as Tier-2; `after-ram` checks host RAM first and uses GPU-2 as Tier-3 ahead of disk
+
+          Possible values:
+          - auto:       Probe one expert on host RAM vs the overflow GPU at load time and put the faster tier first
+          - before-ram: Always consult the overflow GPU before falling back to host RAM
+          - after-ram:  Check host RAM (`mincore`) first; consult the overflow GPU only when an expert is not fully resident in host RAM
+          
+          [env: JOSHUA_OVERFLOW_TIER_ORDER=]
+          [default: auto]
+
       --ssd-expert-cache <SSD_EXPERT_CACHE>
           Size the Tier-3 NVMe/SSD expert staging slab (`--ssd-expert-cache`): a bounded host-RAM slab that `pread(2)`-streams a hot subset of the routed experts off the SSD (see `NvmeResidency`).  `auto` derives the host-RAM byte budget from the machine's available RAM at load; a number is a fixed MiB budget; `0` disables (experts keep their ordinary host page-cache residency)
           
@@ -748,6 +830,13 @@ Placement and caches:
           
           [env: JOSHUA_CACHE_AWARE_MIN_RATIO=]
           [default: 0.75]
+
+      --kv-cache-type <KV_CACHE_TYPE>
+          Storage format of the attention KV cache: f32 (default, exact), f16 (half the memory) or q8 (int8 with per-32-value scales, ~3.6x smaller).  f16 and q8 change outputs slightly.  Applies to CPU caches of the qwen, deepseek2 and nemotron loaders; accelerator caches and DeepSeek V4's own compressed cache stay f32
+          
+          [env: JOSHUA_KV_CACHE_TYPE=]
+          [default: f32]
+          [possible values: f32, f16, q8]
 
       --expert-placement <EXPERT_PLACEMENT>
           Where a MoE model's routed experts live on a GPU: `device` uploads them, `host` keeps them in RAM borrowed from the mapping, `auto` picks `device` only when the model fits with headroom. Host experts can still use the VRAM cache; `--vram-expert-cache 0` opts out. Ignored on the CPU
@@ -898,13 +987,14 @@ Model:
 
 Memory:
       --huge-pages <HUGE_PAGES>
-          Physical-memory backing for the model: off, transparent, huge, 2mb, or 1gb (Linux only for the huge-page modes).  Defaults to transparent on Linux (best-effort 2 MiB pages), off elsewhere
+          Physical-memory backing for the model: off, transparent, huge, 2mb, 32mb, or 1gb (Linux only for the huge-page modes).  Defaults to transparent on Linux (best-effort huge pages), off elsewhere
 
           Possible values:
           - off:         Normal pages; file-backed mmap shared via the page cache (the default off Linux — `transparent` is the Linux default)
           - transparent: Transparent huge pages (MADV_HUGEPAGE) on the file-backed mmap; the default on Linux, where it is best-effort and silently keeps normal pages when the kernel cannot honour them
           - huge:        Explicit huge pages at the system default size (anonymous copy)
           - 2mb:         Explicit 2 MiB "large" pages (anonymous copy)
+          - 32mb:        Explicit 32 MiB "large" pages (anonymous copy; 16 KiB Apple Silicon Linux)
           - 1gb:         Explicit 1 GiB "huge" pages (anonymous copy)
           
           [default: transparent]
@@ -960,6 +1050,42 @@ Placement and caches:
           [env: JOSHUA_VRAM_EXPERT_CACHE=]
           [default: auto]
 
+      --expert-cache-device <EXPERT_CACHE_DEVICE>
+          Place the VRAM expert cache on a separate accelerator from `--device` (e.g., `--device cuda --expert-cache-device sycl` or `--device sycl --expert-cache-device cuda`). Defaults to `--device` when omitted
+
+          Possible values:
+          - auto:   Best backend this build supports, tried in order: CUDA, Metal, OpenCL, Vulkan, SYCL, then CPU
+          - cpu:    CPU inference
+          - metal:  Apple Metal (build with `--features metal`)
+          - cuda:   NVIDIA CUDA (build with `--features cuda`)
+          - opencl: OpenCL (Intel iGPU/Arc or any OpenCL ICD; build with `--features opencl`; use `--device opencl`)
+          - vulkan: Vulkan (AMD RADV / Intel ANV / any Vulkan ICD; build with `--features vulkan`; use `--device vulkan`). Bring-up target is the AMD Renoir iGPU
+          - sycl:   SYCL 2020 (Intel oneAPI/LLVM `--features sycl` bridge via a dynamically loaded libjoshua_sycl; build with `--features sycl`; use `--device sycl`)
+          
+          [env: JOSHUA_EXPERT_CACHE_DEVICE=]
+
+      --overflow-expert-cache-device <OVERFLOW_EXPERT_CACHE_DEVICE>
+          Optional secondary GPU hosting a Tier-2 overflow VRAM expert cache alongside Tier-1 on `--device` (or `--expert-cache-device`). Accepts `<backend>` or `<backend>:<ordinal>` (e.g. `sycl`, `cuda:1`); must be a distinct physical GPU from both `--device` and Tier-1
+          
+          [env: JOSHUA_OVERFLOW_EXPERT_CACHE_DEVICE=]
+
+      --overflow-vram-expert-cache <OVERFLOW_VRAM_EXPERT_CACHE>
+          Size the Tier-2 overflow VRAM expert cache (`--overflow-expert-cache-device`): `auto` uses live free VRAM minus reserves on backends that report free memory (CUDA); a number fixes the MiB budget; `0` disables
+          
+          [env: JOSHUA_OVERFLOW_VRAM_EXPERT_CACHE=]
+          [default: auto]
+
+      --overflow-tier-order <OVERFLOW_TIER_ORDER>
+          Ordering between host RAM and `--overflow-expert-cache-device`: `auto` probes one expert at load time and puts the faster tier first; `before-ram` always uses GPU-2 as Tier-2; `after-ram` checks host RAM first and uses GPU-2 as Tier-3 ahead of disk
+
+          Possible values:
+          - auto:       Probe one expert on host RAM vs the overflow GPU at load time and put the faster tier first
+          - before-ram: Always consult the overflow GPU before falling back to host RAM
+          - after-ram:  Check host RAM (`mincore`) first; consult the overflow GPU only when an expert is not fully resident in host RAM
+          
+          [env: JOSHUA_OVERFLOW_TIER_ORDER=]
+          [default: auto]
+
       --ssd-expert-cache <SSD_EXPERT_CACHE>
           Size the Tier-3 NVMe/SSD expert staging slab (`--ssd-expert-cache`): a bounded host-RAM slab that `pread(2)`-streams a hot subset of the routed experts off the SSD (see `NvmeResidency`).  `auto` derives the host-RAM byte budget from the machine's available RAM at load; a number is a fixed MiB budget; `0` disables (experts keep their ordinary host page-cache residency)
           
@@ -983,6 +1109,13 @@ Placement and caches:
           
           [env: JOSHUA_CACHE_AWARE_MIN_RATIO=]
           [default: 0.75]
+
+      --kv-cache-type <KV_CACHE_TYPE>
+          Storage format of the attention KV cache: f32 (default, exact), f16 (half the memory) or q8 (int8 with per-32-value scales, ~3.6x smaller).  f16 and q8 change outputs slightly.  Applies to CPU caches of the qwen, deepseek2 and nemotron loaders; accelerator caches and DeepSeek V4's own compressed cache stay f32
+          
+          [env: JOSHUA_KV_CACHE_TYPE=]
+          [default: f32]
+          [possible values: f32, f16, q8]
 
       --expert-placement <EXPERT_PLACEMENT>
           Where a MoE model's routed experts live on a GPU: `device` uploads them, `host` keeps them in RAM borrowed from the mapping, `auto` picks `device` only when the model fits with headroom. Host experts can still use the VRAM cache; `--vram-expert-cache 0` opts out. Ignored on the CPU
@@ -1126,13 +1259,14 @@ Model:
 
 Memory:
       --huge-pages <HUGE_PAGES>
-          Physical-memory backing for the model: off, transparent, huge, 2mb, or 1gb (Linux only for the huge-page modes).  Defaults to transparent on Linux (best-effort 2 MiB pages), off elsewhere
+          Physical-memory backing for the model: off, transparent, huge, 2mb, 32mb, or 1gb (Linux only for the huge-page modes).  Defaults to transparent on Linux (best-effort huge pages), off elsewhere
 
           Possible values:
           - off:         Normal pages; file-backed mmap shared via the page cache (the default off Linux — `transparent` is the Linux default)
           - transparent: Transparent huge pages (MADV_HUGEPAGE) on the file-backed mmap; the default on Linux, where it is best-effort and silently keeps normal pages when the kernel cannot honour them
           - huge:        Explicit huge pages at the system default size (anonymous copy)
           - 2mb:         Explicit 2 MiB "large" pages (anonymous copy)
+          - 32mb:        Explicit 32 MiB "large" pages (anonymous copy; 16 KiB Apple Silicon Linux)
           - 1gb:         Explicit 1 GiB "huge" pages (anonymous copy)
           
           [default: transparent]
@@ -1188,6 +1322,42 @@ Placement and caches:
           [env: JOSHUA_VRAM_EXPERT_CACHE=]
           [default: auto]
 
+      --expert-cache-device <EXPERT_CACHE_DEVICE>
+          Place the VRAM expert cache on a separate accelerator from `--device` (e.g., `--device cuda --expert-cache-device sycl` or `--device sycl --expert-cache-device cuda`). Defaults to `--device` when omitted
+
+          Possible values:
+          - auto:   Best backend this build supports, tried in order: CUDA, Metal, OpenCL, Vulkan, SYCL, then CPU
+          - cpu:    CPU inference
+          - metal:  Apple Metal (build with `--features metal`)
+          - cuda:   NVIDIA CUDA (build with `--features cuda`)
+          - opencl: OpenCL (Intel iGPU/Arc or any OpenCL ICD; build with `--features opencl`; use `--device opencl`)
+          - vulkan: Vulkan (AMD RADV / Intel ANV / any Vulkan ICD; build with `--features vulkan`; use `--device vulkan`). Bring-up target is the AMD Renoir iGPU
+          - sycl:   SYCL 2020 (Intel oneAPI/LLVM `--features sycl` bridge via a dynamically loaded libjoshua_sycl; build with `--features sycl`; use `--device sycl`)
+          
+          [env: JOSHUA_EXPERT_CACHE_DEVICE=]
+
+      --overflow-expert-cache-device <OVERFLOW_EXPERT_CACHE_DEVICE>
+          Optional secondary GPU hosting a Tier-2 overflow VRAM expert cache alongside Tier-1 on `--device` (or `--expert-cache-device`). Accepts `<backend>` or `<backend>:<ordinal>` (e.g. `sycl`, `cuda:1`); must be a distinct physical GPU from both `--device` and Tier-1
+          
+          [env: JOSHUA_OVERFLOW_EXPERT_CACHE_DEVICE=]
+
+      --overflow-vram-expert-cache <OVERFLOW_VRAM_EXPERT_CACHE>
+          Size the Tier-2 overflow VRAM expert cache (`--overflow-expert-cache-device`): `auto` uses live free VRAM minus reserves on backends that report free memory (CUDA); a number fixes the MiB budget; `0` disables
+          
+          [env: JOSHUA_OVERFLOW_VRAM_EXPERT_CACHE=]
+          [default: auto]
+
+      --overflow-tier-order <OVERFLOW_TIER_ORDER>
+          Ordering between host RAM and `--overflow-expert-cache-device`: `auto` probes one expert at load time and puts the faster tier first; `before-ram` always uses GPU-2 as Tier-2; `after-ram` checks host RAM first and uses GPU-2 as Tier-3 ahead of disk
+
+          Possible values:
+          - auto:       Probe one expert on host RAM vs the overflow GPU at load time and put the faster tier first
+          - before-ram: Always consult the overflow GPU before falling back to host RAM
+          - after-ram:  Check host RAM (`mincore`) first; consult the overflow GPU only when an expert is not fully resident in host RAM
+          
+          [env: JOSHUA_OVERFLOW_TIER_ORDER=]
+          [default: auto]
+
       --ssd-expert-cache <SSD_EXPERT_CACHE>
           Size the Tier-3 NVMe/SSD expert staging slab (`--ssd-expert-cache`): a bounded host-RAM slab that `pread(2)`-streams a hot subset of the routed experts off the SSD (see `NvmeResidency`).  `auto` derives the host-RAM byte budget from the machine's available RAM at load; a number is a fixed MiB budget; `0` disables (experts keep their ordinary host page-cache residency)
           
@@ -1211,6 +1381,313 @@ Placement and caches:
           
           [env: JOSHUA_CACHE_AWARE_MIN_RATIO=]
           [default: 0.75]
+
+      --kv-cache-type <KV_CACHE_TYPE>
+          Storage format of the attention KV cache: f32 (default, exact), f16 (half the memory) or q8 (int8 with per-32-value scales, ~3.6x smaller).  f16 and q8 change outputs slightly.  Applies to CPU caches of the qwen, deepseek2 and nemotron loaders; accelerator caches and DeepSeek V4's own compressed cache stay f32
+          
+          [env: JOSHUA_KV_CACHE_TYPE=]
+          [default: f32]
+          [possible values: f32, f16, q8]
+
+      --expert-placement <EXPERT_PLACEMENT>
+          Where a MoE model's routed experts live on a GPU: `device` uploads them, `host` keeps them in RAM borrowed from the mapping, `auto` picks `device` only when the model fits with headroom. Host experts can still use the VRAM cache; `--vram-expert-cache 0` opts out. Ignored on the CPU
+          
+          [env: JOSHUA_EXPERT_PLACEMENT=]
+          [default: auto]
+          [possible values: auto, device, host]
+
+      --vram-budget <VRAM_BUDGET>
+          GPU memory the model may use, in MiB.  Overrides the probe for the `--expert-placement auto` decision and the per-GPU session cap; the way to state the budget on backends without a probe (Metal, OpenCL) or when sharing the card
+          
+          [env: JOSHUA_VRAM_BUDGET=]
+
+      --engram-tier <ENGRAM_TIER>
+          Where a DeepSeek-V4.1 model's Engram n-gram tables are resident (a separate policy from the routed experts): `auto` resolves them straight from the mmap mapping (disk-pinned) and promotes a working subset into RAM only when free RAM is ample (>~192 GiB), `ram` always promotes the working subset into RAM, `disk` always pins them to storage.  The tables never consume a Tier-1 VRAM or Tier-2 host-slot budget under any tier
+          
+          [env: JOSHUA_ENGRAM_TIER=]
+          [default: auto]
+          [possible values: auto, ram, disk]
+
+      --ple <PLE>
+          Optional standalone PLE / engram GGUF sidecar (e.g. `Qwen4-35B-A3B-engram-Q8_0.gguf_file`), overriding any `per_layer_token_embd` table from the primary or split GGUF files
+          
+          [env: JOSHUA_PLE_PATH=]
+
+      --dense-placement <DENSE_PLACEMENT>
+          Where the dense set (embeddings, norms, attention, routers, shared experts, output) runs on a GPU: `device` offloads it (right for a real GPU whose GEMM beats CPU-BLAS), `cpu` keeps it on CPU-BLAS (right when the accelerator is a weak iGPU / software OpenCL-Vulkan path that is slower than the CPU), `auto` runs a quick startup probe and picks by measured throughput.  Ignored on the CPU
+          
+          [env: JOSHUA_DENSE_PLACEMENT=]
+          [default: auto]
+          [possible values: auto, device, cpu]
+
+      --skip-placement-bench [<SKIP_PLACEMENT_BENCH>]
+          Skip the `--dense auto` startup probe (fast launch).  `auto` then keeps its historical on-device default, still gated on the dense set fitting the device memory budget (#176). Also takes `1`/`0`, `yes`/`no` and `on`/`off`, as the environment variable always has
+          
+          [env: JOSHUA_SKIP_PLACEMENT_BENCH=]
+          [default: false]
+          [possible values: true, false]
+
+Prefill:
+      --prefill-chunk <PREFILL_CHUNK>
+          Tokens per prefill chunk (default 1024).  Bounds the per-layer prefill workspace and sets how many prompt rows each routed expert sees per matmul; the joshua-native MoE loaders read each layer's weights once per prefill whatever the chunk
+          
+          [env: JOSHUA_PREFILL_CHUNK=]
+
+      --prefill-budget-ms <PREFILL_BUDGET_MS>
+          Target wall time for one prefill chunk, in milliseconds.  When non-zero, architectures that prefill chunk by chunk choose each chunk from an online cost model; `--prefill-chunk` is the ceiling. 0 (the default) keeps the fixed chunk size
+          
+          [env: JOSHUA_PREFILL_BUDGET_MS=]
+
+Speculative decoding:
+      --speculative <SPECULATIVE>
+          Speculative token generation: draft up to N tokens per step by prompt lookup (the continuation of the latest earlier occurrence of the output's trailing n-gram) and verify them in one forward pass.  Output is unchanged; repetitive output (code edits, quoted context, tool-call arguments) decodes in fewer weight sweeps. `0` (the default) disables it.  Applies to the loaders that can score every position and roll their KV cache back: the plain- attention qwen family (qwen, qwen2moe, qwen2vl, qwen3, qwen3moe, qwen3vl, qwen3vlmoe, chatglm, glm4, glm4moe), the deepseek2 family (deepseek, deepseek2, glm-dsa — incl. V3 / Kimi-K2 / GLM-5), and deepseek4 / deepseek41.  Models with recurrent DeltaNet or KDA layers (qwen3next, qwen3.5, qwen4exp, glm5next, kimi-linear, kimi-k3) and candle's stock loaders cannot roll their KV cache back; there the flag is ignored with a warning
+          
+          [env: JOSHUA_SPECULATIVE=]
+
+      --mtp <MTP>
+          MTP drafting: draft up to N tokens per step (at most 7) with the model's own NextN / MTP block, which GLM-4.5+ and Qwen3.5/3.6 GGUFs carry, and verify them in one forward pass.  Output is unchanged.  Replaces --speculative's prompt lookup on a model with the block and is ignored with a warning on one without.  Every forward pass also runs through the block (one more layer).  `0` (the default) disables it and skips loading the block
+          
+          [env: JOSHUA_MTP=]
+
+      --draft-cached <DRAFT_CACHED>
+          Cached-experts drafting: draft up to N tokens per step (at most 8) by running this model with only the routed experts it already holds in fast memory (the VRAM expert cache, or on a host-only model the experts whose pages are in RAM), and verify them with the full model in one forward pass.  Output is unchanged.  For MoE models larger than VRAM or RAM, where a full step waits on expert reads a draft step skips.  Applies to MoE models on the qwen, deepseek2 and deepseek4 loaders; --draft-model and --mtp take its place.  `0` (the default) disables it
+          
+          [env: JOSHUA_DRAFT_CACHED=]
+
+      --draft-model <DRAFT_MODEL>
+          Draft-model speculative decoding: a small GGUF that shares this model's tokenizer (e.g. Qwen3-0.6B for a Qwen3 MoE) drafts up to --draft-max tokens per step, verified in one forward pass of this model.  Greedy output is unchanged; sampled output is verified against the draft's own distribution, so it is distributed as plain sampling.  The draft must be an attention-only model of a joshua-native loader (qwen3, qwen3moe, glm4, deepseek2, …) and runs on the dense device.  Takes the place of --speculative's prompt lookup and of --mtp
+          
+          [env: JOSHUA_DRAFT_MODEL=]
+
+      --draft-max <DRAFT_MAX>
+          Most draft-model tokens per step (default 4)
+          
+          [env: JOSHUA_DRAFT_MAX=]
+
+NPU:
+      --npu-plugin <NPU_PLUGIN>
+          NPU vendor plugin (a cdylib exporting the joshua_npu_* ABI)
+          
+          [env: JOSHUA_NPU_PLUGIN=]
+
+      --npu-in-process
+          Load the NPU plugin in-process instead of the isolated shim (lower overhead; a plugin crash takes the server down)
+```
+
+## `joshua verify`
+
+```text
+Verify correctness (logits, perplexity, mode invariance) and collect performance/memory baselines
+
+Usage: joshua verify [OPTIONS] --model <MODEL>
+
+Options:
+  -m, --model <MODEL>
+          Path to the GGUF model file
+          
+          [env: JOSHUA_MODEL_PATH=]
+
+      --runs <RUNS>
+          Total probe runs (when > 1, run 0 is warmup and excluded from timing stats)
+          
+          [default: 3]
+
+      --prompt-file <PROMPT_FILE>
+          UTF-8 prompt file to tokenize instead of the built-in deterministic prompt
+
+      --prompt-tokens <PROMPT_TOKENS>
+          Target prompt token count (truncates or repeats the tokenized prompt)
+
+      --decode-tokens <DECODE_TOKENS>
+          Number of decode steps to run and capture logits for
+          
+          [default: 32]
+
+      --ppl-file <PPL_FILE>
+          UTF-8 corpus file for perplexity scoring instead of the built-in mini-corpus
+
+      --no-ppl
+          Skip perplexity scoring
+
+      --save-ref <SAVE_REF>
+          Save reference directory (`meta.json`, `trace.json`, `logits.f32`)
+
+      --ref <REF_DIR>
+          Compare candidate logits against a saved reference directory
+
+      --compare-cpu
+          Run an in-process CPU reference pass after dropping the device engine
+
+      --check-modes
+          Run internal mode-invariance checks (`multi_chunk_prefill`, `cuda_graph_vs_eager`, `batch_decode_b1_vs_b2`)
+
+      --profile <PROFILE>
+          Override tolerance profile (default auto-inferred from load options and arch)
+          
+          [possible values: exact-same-backend, batched-decode-gpu-f32, batched-decode-gpu-compressed, cross-backend-f32, compressed-kv-f16, compressed-kv-q8, moe-cross-backend, synthetic-moe-cross-backend]
+
+      --output <OUTPUT>
+          Write the JSON artifact to this path
+
+      --json
+          Emit the JSON artifact to stdout
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Model:
+      --n-ctx <N_CTX>
+          Context window size in tokens (prompt + generated) for a model loaded without its own, fixed at load: it sizes the KV cache and RoPE tables. With `serve --model-dir`, `POST /v1/models/load` may set each model's `n_ctx` instead, overriding this default; a request may ask for a smaller window with `context_window` (or `num_ctx`), never a larger one than the model was loaded with
+          
+          [env: JOSHUA_N_CTX=]
+          [default: 4096]
+
+      --device <DEVICE>
+          Compute backend: auto, cpu, metal, cuda, opencl, vulkan, or sycl. An explicit GPU request fails the load when the backend is not built in or is unavailable at runtime
+
+          Possible values:
+          - auto:   Best backend this build supports, tried in order: CUDA, Metal, OpenCL, Vulkan, SYCL, then CPU
+          - cpu:    CPU inference
+          - metal:  Apple Metal (build with `--features metal`)
+          - cuda:   NVIDIA CUDA (build with `--features cuda`)
+          - opencl: OpenCL (Intel iGPU/Arc or any OpenCL ICD; build with `--features opencl`; use `--device opencl`)
+          - vulkan: Vulkan (AMD RADV / Intel ANV / any Vulkan ICD; build with `--features vulkan`; use `--device vulkan`). Bring-up target is the AMD Renoir iGPU
+          - sycl:   SYCL 2020 (Intel oneAPI/LLVM `--features sycl` bridge via a dynamically loaded libjoshua_sycl; build with `--features sycl`; use `--device sycl`)
+          
+          [env: JOSHUA_DEVICE=]
+          [default: auto]
+
+Memory:
+      --huge-pages <HUGE_PAGES>
+          Physical-memory backing for the model: off, transparent, huge, 2mb, 32mb, or 1gb (Linux only for the huge-page modes).  Defaults to transparent on Linux (best-effort huge pages), off elsewhere
+
+          Possible values:
+          - off:         Normal pages; file-backed mmap shared via the page cache (the default off Linux — `transparent` is the Linux default)
+          - transparent: Transparent huge pages (MADV_HUGEPAGE) on the file-backed mmap; the default on Linux, where it is best-effort and silently keeps normal pages when the kernel cannot honour them
+          - huge:        Explicit huge pages at the system default size (anonymous copy)
+          - 2mb:         Explicit 2 MiB "large" pages (anonymous copy)
+          - 32mb:        Explicit 32 MiB "large" pages (anonymous copy; 16 KiB Apple Silicon Linux)
+          - 1gb:         Explicit 1 GiB "huge" pages (anonymous copy)
+          
+          [default: transparent]
+
+      --mmap
+          Require the model to be memory-mappable: a compressed model file (a gzip/zstd/... stream, or one the filesystem stores compressed) becomes a load error instead of a warning
+
+      --lazy-weights
+          Optimise the mapping for a model far larger than RAM: no readahead, so pages fault in only as weights are genuinely touched
+          
+          [env: JOSHUA_LAZY_WEIGHTS=]
+
+      --prefetch-model [<PREFETCH_MODEL>]
+          Request whole-file prefetch at load (MADV_WILLNEED). The OS may read only part of the file; this does not guarantee residency. Defaults to on when the model file fits in RAM; pass `--prefetch-model=false` to force it off
+          
+          [env: JOSHUA_PREFETCH_MODEL=]
+          [possible values: true, false]
+
+      --pin-hot-weights [<PIN_HOT_WEIGHTS>]
+          Prefetch the always-touched weights (embeddings, norms, attention, routers, shared experts, output) at load and advise random access on routed experts, so the per-token working set stays resident. Defaults to on when the model file is larger than RAM; pass `--pin-hot-weights=false` to force it off
+          
+          [env: JOSHUA_PIN_HOT_WEIGHTS=]
+          [possible values: true, false]
+
+      --mlock-hot-weights [<MLOCK_HOT_WEIGHTS>]
+          Lock the always-touched weights into RAM (mlock).  Needs the process memlock limit to cover the hot set: `LimitMEMLOCK=infinity` (systemd), `ulimit -l unlimited`, or /etc/security/limits.conf. On a systemd *user* session the hard limit is inherited from the login session, so a unit's LimitMEMLOCK alone is silently capped — apply `sudo prlimit --pid <user manager pid> --memlock=-1:-1` for a live fix, or re-login.  `=required` fails the load instead of degrading when the limit is too low; the limit is checked before any mlock attempt, with one warning naming limit vs required size
+
+          Possible values:
+          - on:       Lock the hot set; degrade to advisory pinning (with a warning) when the memlock limit is too low
+          - required: Lock the hot set; fail the load when the memlock limit is too low
+          - off:      Do not lock (explicitly disable, overriding an env var)
+          
+          [env: JOSHUA_MLOCK_HOT_WEIGHTS=]
+
+      --mlock-weight-budget <MiB>
+          Cap locked weight pages in MiB when the full dense set exceeds RAM. Requires --mlock-hot-weights; skips untied input embeddings and routed experts. Leave RAM for KV state and disk staging
+
+Placement and caches:
+      --pin-hot-experts <PIN_HOT_EXPERTS>
+          Keep the N most frequently routed experts resident (routing- frequency LRU; recency as the tie-break).  0 disables.  Wired for the joshua-native MoE loaders (deepseek2, deepseek4, qwen3moe)
+          
+          [env: JOSHUA_PIN_HOT_EXPERTS=]
+          [default: 0]
+
+      --expert-cache <EXPERT_CACHE>
+          Size the hot-expert cache automatically at load (`auto`), or set a fixed expert count.  Overrides --pin-hot-experts when given a count
+          
+          [env: JOSHUA_EXPERT_CACHE=]
+
+      --vram-expert-cache <VRAM_EXPERT_CACHE>
+          Size the VRAM expert cache. `auto` uses the memory left after dense weights, headroom, scratch and KV reserves on supported accelerators. A number sets a fixed MiB budget and, when known, is rejected if it exceeds the available cache allowance; `0` disables the cache
+          
+          [env: JOSHUA_VRAM_EXPERT_CACHE=]
+          [default: auto]
+
+      --expert-cache-device <EXPERT_CACHE_DEVICE>
+          Place the VRAM expert cache on a separate accelerator from `--device` (e.g., `--device cuda --expert-cache-device sycl` or `--device sycl --expert-cache-device cuda`). Defaults to `--device` when omitted
+
+          Possible values:
+          - auto:   Best backend this build supports, tried in order: CUDA, Metal, OpenCL, Vulkan, SYCL, then CPU
+          - cpu:    CPU inference
+          - metal:  Apple Metal (build with `--features metal`)
+          - cuda:   NVIDIA CUDA (build with `--features cuda`)
+          - opencl: OpenCL (Intel iGPU/Arc or any OpenCL ICD; build with `--features opencl`; use `--device opencl`)
+          - vulkan: Vulkan (AMD RADV / Intel ANV / any Vulkan ICD; build with `--features vulkan`; use `--device vulkan`). Bring-up target is the AMD Renoir iGPU
+          - sycl:   SYCL 2020 (Intel oneAPI/LLVM `--features sycl` bridge via a dynamically loaded libjoshua_sycl; build with `--features sycl`; use `--device sycl`)
+          
+          [env: JOSHUA_EXPERT_CACHE_DEVICE=]
+
+      --overflow-expert-cache-device <OVERFLOW_EXPERT_CACHE_DEVICE>
+          Optional secondary GPU hosting a Tier-2 overflow VRAM expert cache alongside Tier-1 on `--device` (or `--expert-cache-device`). Accepts `<backend>` or `<backend>:<ordinal>` (e.g. `sycl`, `cuda:1`); must be a distinct physical GPU from both `--device` and Tier-1
+          
+          [env: JOSHUA_OVERFLOW_EXPERT_CACHE_DEVICE=]
+
+      --overflow-vram-expert-cache <OVERFLOW_VRAM_EXPERT_CACHE>
+          Size the Tier-2 overflow VRAM expert cache (`--overflow-expert-cache-device`): `auto` uses live free VRAM minus reserves on backends that report free memory (CUDA); a number fixes the MiB budget; `0` disables
+          
+          [env: JOSHUA_OVERFLOW_VRAM_EXPERT_CACHE=]
+          [default: auto]
+
+      --overflow-tier-order <OVERFLOW_TIER_ORDER>
+          Ordering between host RAM and `--overflow-expert-cache-device`: `auto` probes one expert at load time and puts the faster tier first; `before-ram` always uses GPU-2 as Tier-2; `after-ram` checks host RAM first and uses GPU-2 as Tier-3 ahead of disk
+
+          Possible values:
+          - auto:       Probe one expert on host RAM vs the overflow GPU at load time and put the faster tier first
+          - before-ram: Always consult the overflow GPU before falling back to host RAM
+          - after-ram:  Check host RAM (`mincore`) first; consult the overflow GPU only when an expert is not fully resident in host RAM
+          
+          [env: JOSHUA_OVERFLOW_TIER_ORDER=]
+          [default: auto]
+
+      --ssd-expert-cache <SSD_EXPERT_CACHE>
+          Size the Tier-3 NVMe/SSD expert staging slab (`--ssd-expert-cache`): a bounded host-RAM slab that `pread(2)`-streams a hot subset of the routed experts off the SSD (see `NvmeResidency`).  `auto` derives the host-RAM byte budget from the machine's available RAM at load; a number is a fixed MiB budget; `0` disables (experts keep their ordinary host page-cache residency)
+          
+          [env: JOSHUA_SSD_EXPERT_CACHE=]
+
+      --cache-aware-routing[=<CACHE_AWARE_ROUTING>]
+          Cache-aware expert routing (opt-in; changes outputs slightly): on a near tie, route a decode token to an expert already in the VRAM expert cache instead of one that would run on the host.  The top-1 pick is never swapped.  No effect without a VRAM expert cache
+          
+          [env: JOSHUA_CACHE_AWARE_ROUTING=]
+          [default: false]
+          [possible values: true, false]
+
+      --cache-aware-window <CACHE_AWARE_WINDOW>
+          With --cache-aware-routing: how many ranks below the top-k a resident substitute may come from
+          
+          [env: JOSHUA_CACHE_AWARE_WINDOW=]
+          [default: 2]
+
+      --cache-aware-min-ratio <CACHE_AWARE_MIN_RATIO>
+          With --cache-aware-routing: a substitute's router score must be at least this fraction (0 to 1) of the score of the expert it replaces
+          
+          [env: JOSHUA_CACHE_AWARE_MIN_RATIO=]
+          [default: 0.75]
+
+      --kv-cache-type <KV_CACHE_TYPE>
+          Storage format of the attention KV cache: f32 (default, exact), f16 (half the memory) or q8 (int8 with per-32-value scales, ~3.6x smaller).  f16 and q8 change outputs slightly.  Applies to CPU caches of the qwen, deepseek2 and nemotron loaders; accelerator caches and DeepSeek V4's own compressed cache stay f32
+          
+          [env: JOSHUA_KV_CACHE_TYPE=]
+          [default: f32]
+          [possible values: f32, f16, q8]
 
       --expert-placement <EXPERT_PLACEMENT>
           Where a MoE model's routed experts live on a GPU: `device` uploads them, `host` keeps them in RAM borrowed from the mapping, `auto` picks `device` only when the model fits with headroom. Host experts can still use the VRAM cache; `--vram-expert-cache 0` opts out. Ignored on the CPU

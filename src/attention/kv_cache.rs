@@ -155,16 +155,7 @@ impl SeqKvCache {
         let (b, n_kv, seq, dk) = k_new.dims4()?;
         let (_, _, _, dv) = v_new.dims4()?;
         let dev = k_new.device();
-        let supported_dev = dev.is_cpu()
-            || (cfg!(feature = "cuda")
-                && dev.is_cuda()
-                && matches!(ty, KvCacheType::F16 | KvCacheType::Q8))
-            || (cfg!(feature = "metal")
-                && dev.is_metal()
-                && matches!(ty, KvCacheType::F16 | KvCacheType::Q8))
-            || (cfg!(feature = "vulkan")
-                && dev.is_vulkan()
-                && matches!(ty, KvCacheType::F16 | KvCacheType::Q8));
+        let supported_dev = crate::kv_compress::device_supports_kv_cache_type(dev, ty);
         let ty = if ty.is_compressed()
             && supported_dev
             && k_new.dtype() == DType::F32
@@ -728,5 +719,27 @@ fn copy_rows_runs<S: BackendStorage>(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_kv_cache_type_matches_requested_on_cpu() -> Result<()> {
+        let dev = Device::Cpu;
+        let k = Tensor::zeros((1, 2, 4, 8), DType::F32, &dev)?;
+        let v = Tensor::zeros((1, 2, 4, 8), DType::F32, &dev)?;
+        for ty in [KvCacheType::F32, KvCacheType::F16, KvCacheType::Q8] {
+            let cache = SeqKvCache::new_typed(&k, &v, ty)?;
+            assert_eq!(cache.cache_type(), ty);
+        }
+        // Non-F32 input rows fall back to F32 storage.
+        let k_f16 = Tensor::zeros((1, 2, 4, 8), DType::F16, &dev)?;
+        let v_f16 = Tensor::zeros((1, 2, 4, 8), DType::F16, &dev)?;
+        let fallback = SeqKvCache::new_typed(&k_f16, &v_f16, KvCacheType::Q8)?;
+        assert_eq!(fallback.cache_type(), KvCacheType::F32);
+        Ok(())
+    }
 }
 

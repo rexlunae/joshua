@@ -32,6 +32,7 @@ pub mod completions;
 pub mod llama_server;
 pub(crate) mod logprobs;
 pub mod coordinator;
+pub mod correctness;
 pub mod cpu_pinning;
 pub mod numa;
 pub mod profile;
@@ -118,6 +119,7 @@ pub mod yarn;
 pub mod zero_copy_metal;
 pub mod tools;
 pub mod types;
+pub mod verify;
 
 /// Re-exported so consumers of the `tls` feature can configure rustls
 /// (e.g. install a different [`rustls::crypto::CryptoProvider`]) without

@@ -5,6 +5,10 @@ model outputs, bounded memory use, and the distinction between CPU, mmap, and
 accelerator execution. Follow the user's requested scope and keep unrelated
 changes out of the patch.
 
+For current capabilities and architecture, see [docs/SPEC.md](docs/SPEC.md).
+For the completed-work ledger, active backlog, hardware gates, and automated
+project manager guardrails, see [docs/PLAN.md](docs/PLAN.md).
+
 ## Find the cost before changing the code
 
 - Trace the full hot path for the workload in question: load, prefill, decode,

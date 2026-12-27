@@ -55,6 +55,11 @@ FP4 adjacent-column checks), see [GGUF source parity](docs/gguf-source-parity.md
 └──────────────────────────┘    HuggingFace tokenizers library
 ```
 
+For the canonical specification and architecture map, see
+[`docs/SPEC.md`](docs/SPEC.md). For the completed-work ledger, active backlog,
+hardware-qualification gates, and automated project manager guardrails, see
+[`docs/PLAN.md`](docs/PLAN.md).
+
 ---
 
 ## Requirements
@@ -2129,7 +2134,7 @@ separately from other workloads.
 - [x] Anthropic Messages API (`/v1/messages`, streaming and tool use)
 - [x] Operational endpoints (`/status`, `/metrics`, `/props`, `/slots`, `/tokenize`)
 - [x] Repeatable `bench` and `report` commands
-- [x] Compressed KV cache, opt-in (`--kv-cache-type f16|q8`, CPU caches; `src/kv_compress.rs`)
+- [x] Compressed KV cache, opt-in (`--kv-cache-type f16|q8`, CPU, CUDA incl. CUDA Graphs & FlashAttention-2, Metal, and Vulkan; `src/kv_compress.rs`, `src/attention/`)
 - [x] Legacy text completions
 - [x] OpenAI-compatible model list
 - [x] mmap-based model loading
@@ -2151,6 +2156,12 @@ separately from other workloads.
 - [x] Speech-to-text (Whisper — pure-Rust pipeline, `/v1/audio/transcriptions`)
 - [x] NPU backend architecture (isolated vendor-plugin shim + llama.cpp adapter for Hexagon/CANN/…)
 - [x] Kimi-Linear and Kimi K3 (Kimi Delta Attention, attention residuals, latent MoE, `situ`, MXFP4 experts)
+- [x] Qwen4-35B-A3B (`qwen4exp`) full support (N-part split GGUFs, `--ple` host-resident engram sidecar, merged tensors, dense support, raw-dtype `token_embd`, built-in MTP, CUDA DeltaNet/HC/routing fusions)
+- [x] CUDA, Metal & Vulkan attention and decode fusions (CUDA FlashAttention-2 & Tensor Core `mma.sync`, `CudaDecodeGraph` & `HybridCudaGraph` with GPU slot table, `sm_120` MMQ & fused sibling MMVQ, Metal `mul_mat_id` + SDPA fusions, Vulkan tiled/subgroup SDPA + decode fusions, shared `src/cuda_fusions.rs`, modular `src/attention/`)
+- [x] Iteration-level continuous batching decode (`b <= 8`, `src/batch_decode.rs`)
+- [x] Aurora Silicon (Apple Silicon Linux) acceleration stack (Vulkan 1.3/1.4, Apple AGX GEMV, `VK_KHR_cooperative_matrix`, `VK_EXT_external_memory_host`, 16 KiB/32 MiB huge pages, `aarch64` `dotprod`/`i8mm`/SME, pure-Rust Linux DRM ANE driver covering ABIs 0/1/2/3 — real hardware qualification pending)
+
+See [`docs/PLAN.md`](docs/PLAN.md) for active backlog items, open issues, and pending hardware qualification.
 
 ---
 
