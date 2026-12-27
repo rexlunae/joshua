@@ -163,6 +163,36 @@ impl GgufFacts {
         Ok(facts)
     }
 
+    /// Why this GGUF file is not a standalone loadable model, if it is a
+    /// companion, partial shard, or draft sidecar; `None` when it is a
+    /// standalone model.
+    pub fn non_model_reason(&self) -> Option<&'static str> {
+        if let Some(kind) = self.kind.as_deref() {
+            if kind != "model" {
+                return Some(match kind {
+                    "adapter" => "GGUF file is a LoRA adapter, not a standalone model",
+                    "mmproj" => "GGUF file is a multimodal projector, not a standalone model",
+                    "imatrix" => "GGUF file is an importance matrix, not a standalone model",
+                    _ => "GGUF file has a non-model general.type",
+                });
+            }
+        }
+        if self.architecture.as_deref() == Some("clip") {
+            return Some("GGUF file is a multimodal projector (clip), not a standalone model");
+        }
+        if self.split_no.is_some_and(|no| no != 0) {
+            return Some(
+                "GGUF file is a non-primary split shard or sidecar (select part 1 instead)",
+            );
+        }
+        if self.missing_base_blocks {
+            return Some(
+                "GGUF file is a standalone draft/MTP sidecar missing base blocks (blk.0.*), not a complete model",
+            );
+        }
+        None
+    }
+
     /// Whether the file is a model on its own, rather than one a model
     /// uses (a LoRA adapter, a multimodal projector, an importance matrix, a
     /// non-primary shard of a split GGUF, or a standalone MTP/PLE sidecar
@@ -172,10 +202,7 @@ impl GgufFacts {
     /// any single-file model declaring `<arch>.block_count > 0` contains base
     /// block 0 tensors.
     pub fn is_model(&self) -> bool {
-        self.kind.as_deref().is_none_or(|kind| kind == "model")
-            && self.architecture.as_deref() != Some("clip")
-            && self.split_no.is_none_or(|no| no == 0)
-            && !self.missing_base_blocks
+        self.non_model_reason().is_none()
     }
 
     /// The quantization as Ollama names it (`"Q4_K_M"`).
@@ -734,6 +761,9 @@ mod tests {
         let mtp_facts = GgufFacts::from_header(&mtp_header, 2_700_000_000);
         assert!(mtp_facts.missing_base_blocks);
         assert!(!mtp_facts.is_model());
+        assert!(mtp_facts
+            .non_model_reason()
+            .is_some_and(|r| r.contains("MTP") && r.contains("blk.0.*")));
 
         // A full model with the same metadata plus `blk.0.*` tensors is a model.
         let mut full_header = mtp_header;

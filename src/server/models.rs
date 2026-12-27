@@ -4,11 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-use axum::{
-    extract::State,
-    http::StatusCode,
-    Json,
-};
+use axum::{extract::State, http::StatusCode, Json};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -42,7 +38,6 @@ fn model_stem(file: &Path) -> String {
         .unwrap_or("model")
         .to_string()
 }
-
 
 fn discover_model_files(dir: &Path) -> Vec<PathBuf> {
     fn collect_sllm(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -81,7 +76,6 @@ pub(crate) async fn inventory(state: &AppState) -> Result<Vec<ModelInfo>, ApiErr
         .await
         .map_err(|e| ApiError::internal(e.to_string()))
 }
-
 
 // ─── Model registry ─────────────────────────────────────────────────────────
 
@@ -141,19 +135,26 @@ impl ModelRegistry {
     pub fn with_model_named(engine: Arc<Engine>, id: impl Into<String>) -> Self {
         let registry = Self::default();
         let id = id.into();
-        registry.models.write().expect("fresh lock").push(LoadedModel {
-            embedding_job: embedding_job(&engine, &id),
-            id,
-            engine,
-            workers: Vec::new(),
-            stages: Vec::new(),
-            created: unix_time(),
-        });
+        registry
+            .models
+            .write()
+            .expect("fresh lock")
+            .push(LoadedModel {
+                embedding_job: embedding_job(&engine, &id),
+                id,
+                engine,
+                workers: Vec::new(),
+                stages: Vec::new(),
+                created: unix_time(),
+            });
         registry
     }
 
     pub fn list(&self) -> Vec<LoadedModel> {
-        self.models.read().unwrap_or_else(|p| p.into_inner()).clone()
+        self.models
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// The model a request names. With a single model loaded, any name
@@ -255,7 +256,10 @@ impl ModelRegistry {
     /// Claim `workers` for a load, failing if any is claimed already.
     /// Dropping the claim releases them unless it is kept.
     #[cfg(feature = "distributed")]
-    pub(super) fn claim_workers(&self, workers: &[std::net::SocketAddr]) -> crate::Result<WorkerClaim<'_>> {
+    pub(super) fn claim_workers(
+        &self,
+        workers: &[std::net::SocketAddr],
+    ) -> crate::Result<WorkerClaim<'_>> {
         let mut claimed = self.workers.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(w) = workers.iter().find(|w| claimed.contains(w)) {
             return Err(crate::JoshuaError::InvalidRequest(format!(
@@ -783,6 +787,15 @@ async fn load_model_file(
                 "model_exists",
             ));
         }
+        if !is_sllm_manifest(&path) {
+            if let Ok(facts) = crate::model_info::GgufFacts::read(&path) {
+                if let Some(reason) = facts.non_model_reason() {
+                    return Err(ApiError::bad_request(format!(
+                        "cannot load '{id}': {reason}"
+                    )));
+                }
+            }
+        }
         let guard = state.models.reserve(&id)?;
         tracing::info!(model = %id, path = %path.display(), "loading model");
         let model = manager
@@ -828,11 +841,7 @@ pub(crate) async fn select_model(
     };
     // Only a file the inventory lists is loadable here.
     let requested = requested.trim();
-    let Some((id, path)) = state
-        .unloaded()
-        .into_iter()
-        .find(|(id, _)| id == requested)
-    else {
+    let Some((id, path)) = state.unloaded().into_iter().find(|(id, _)| id == requested) else {
         return Err(unselected);
     };
     // Every GGUF in the directory is listed by `unloaded`, but `/v1/models`
@@ -943,14 +952,21 @@ async fn load_adapter_model(
         let status = e.status();
         ApiError::new(
             status,
-            format!("model '{}' runs on '{}', which cannot be loaded", created.name, created.base),
+            format!(
+                "model '{}' runs on '{}', which cannot be loaded",
+                created.name, created.base
+            ),
             "model_not_found",
         )
     })?;
     // Serialised with the runtime routes, so one name is loaded once.
     let _serial = crate::lora_api::RUNTIME_LOADS.lock().await;
     if let Some((engine, id)) = state.models.adapter(&created.name) {
-        return Ok(Selected { model: created.name, engine, adapter: Some(id) });
+        return Ok(Selected {
+            model: created.name,
+            engine,
+            adapter: Some(id),
+        });
     }
     let loaded = tokio::task::spawn_blocking({
         let engine = Arc::clone(&engine);
@@ -968,7 +984,11 @@ async fn load_adapter_model(
         }
         e => ApiError::from(e),
     })?;
-    Ok(Selected { model: created.name, engine, adapter: Some(loaded.id) })
+    Ok(Selected {
+        model: created.name,
+        engine,
+        adapter: Some(loaded.id),
+    })
 }
 
 /// Whether `name` is a model's id: a loaded model's, or that of a
@@ -1020,7 +1040,11 @@ fn embedding_job(engine: &Engine, model: &str) -> JobModel {
         backend: device_label(engine.device()).to_string(),
         input_format: "text".to_string(),
         owner: Uuid::new_v4().to_string(),
-        revision: if engine.supports_embeddings() { engine.embedding_revision() } else { None },
+        revision: if engine.supports_embeddings() {
+            engine.embedding_revision()
+        } else {
+            None
+        },
         max_inputs: 32,
         max_input_bytes: 256 << 10,
         max_output_bytes: 2 << 20,
@@ -1086,7 +1110,9 @@ pub(crate) async fn unload_model(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     manager(&state)?;
     unload(&state, &req.id).await?;
-    Ok(Json(json!({"id": req.id, "object": "model", "unloaded": true})))
+    Ok(Json(
+        json!({"id": req.id, "object": "model", "unloaded": true}),
+    ))
 }
 
 /// Unload model `id` (`404` when it is not loaded), returning once its
@@ -1121,7 +1147,6 @@ pub(crate) async fn unload(state: &AppState, id: &str) -> Result<(), ApiError> {
     .map_err(|e| ApiError::internal(e.to_string()))
 }
 
-
 /// The `/v1/models` entries: [`ServerState::inventory`], then the Whisper
 /// model.
 pub(crate) async fn model_cards(state: AppState) -> Result<Vec<ModelCard>, ApiError> {
@@ -1135,7 +1160,9 @@ pub(crate) async fn model_cards(state: AppState) -> Result<Vec<ModelCard>, ApiEr
 
 /// `GET /v1/models` (also `GET /models`, as llama-server serves it) — the
 /// loaded models, the model directory's other files, and the Whisper model.
-pub(crate) async fn list_models(State(state): State<AppState>) -> Result<Json<ModelListResponse>, ApiError> {
+pub(crate) async fn list_models(
+    State(state): State<AppState>,
+) -> Result<Json<ModelListResponse>, ApiError> {
     Ok(Json(ModelListResponse::new(model_cards(state).await?)))
 }
 
