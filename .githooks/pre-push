@@ -31,11 +31,21 @@ while read -r local_ref local_sha remote_ref remote_sha || [ -n "${local_ref:-}"
     fi
     has_code_ref=1
 
-    if [ "$local_sha" != "$HEAD_SHA" ]; then
+    # An annotated tag's local_sha is the tag object, not its target commit.
+    if ! commit_sha="$(git rev-parse --verify --quiet "${local_sha}^{commit}")"; then
         cat >&2 <<EOF
-pre-push: refusing to push $local_ref ($local_sha) from this checkout.
+pre-push: refusing to push $local_ref ($local_sha): not a commit or a tag pointing
+to one. The quality gate validates commits only; check out the commit being
+pushed and retry.
+EOF
+        exit 1
+    fi
+
+    if [ "$commit_sha" != "$HEAD_SHA" ]; then
+        cat >&2 <<EOF
+pre-push: refusing to push $local_ref ($local_sha -> $commit_sha) from this checkout.
 The checked-out HEAD is $HEAD_SHA, so the quality gate would validate the
-wrong commit. Check out $local_sha (or push from a worktree at that commit)
+wrong commit. Check out $commit_sha (or push from a worktree at that commit)
 and retry.
 EOF
         exit 1

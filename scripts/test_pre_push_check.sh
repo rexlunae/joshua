@@ -11,14 +11,48 @@ fail() {
     exit 1
 }
 
+# An exported GIT_DIR (or GIT_WORK_TREE, GIT_CONFIG_*, etc.) redirects git
+# repository discovery even when git -C changes directories. Clear those
+# variables for the fixture and every subprocess operating on the fixture so
+# the self-test can never read or write the developer's repository.
+clean_git_env() {
+    local var
+    for var in $(compgen -e); do
+        case "$var" in
+            GIT_*) unset "$var" ;;
+        esac
+    done
+}
+
+repo_git() {
+    local dir="$1"
+    shift
+    (
+        clean_git_env
+        git -C "$dir" "$@"
+    )
+}
+
+fixture_git() {
+    repo_git "$REPO" "$@"
+}
+
+isolated_env() {
+    (
+        clean_git_env
+        exec "$@"
+    )
+}
+
 REPO="$TMP/repo"
 mkdir -p "$REPO/scripts" "$REPO/.githooks" "$REPO/src" \
     "$REPO/kernels-cubecl/src" "$REPO/kernels-cubecl/tests"
-git -C "$REPO" init -q
-git -C "$REPO" config user.email test@example.com
-git -C "$REPO" config user.name test
-git -C "$REPO" config commit.gpgsign false
-git -C "$REPO" config core.hooksPath "$REPO/.git/disabled-hooks"
+fixture_git init -q
+fixture_git config --local user.email test@example.com
+fixture_git config --local user.name test
+fixture_git config --local commit.gpgsign false
+fixture_git config --local tag.gpgSign false
+fixture_git config --local core.hooksPath "$REPO/.git/disabled-hooks"
 
 cp "$ROOT/scripts/pre-push-check.sh" "$REPO/scripts/pre-push-check.sh"
 cp "$ROOT/.githooks/pre-push" "$REPO/.githooks/pre-push"
@@ -41,27 +75,27 @@ EOF
 printf 'fn base() {}\n' > "$REPO/src/lib.rs"
 printf 'fn cube() {}\n' > "$REPO/kernels-cubecl/src/lib.rs"
 printf 'fn gemv() {}\n' > "$REPO/kernels-cubecl/tests/gemv.rs"
-git -C "$REPO" add .
-git -C "$REPO" commit -qm base
-git -C "$REPO" branch -M main
-git -C "$REPO" update-ref refs/remotes/origin/main "$(git -C "$REPO" rev-parse main)"
+fixture_git add .
+fixture_git commit -qm base
+fixture_git branch -M main
+fixture_git update-ref refs/remotes/origin/main "$(fixture_git rev-parse main)"
 
-git -C "$REPO" checkout -qb feature
+fixture_git checkout -qb feature
 printf 'fn local() {}\n' > "$REPO/src/local_changed.rs"
 printf 'fn cube_local() {}\n' > "$REPO/kernels-cubecl/src/local_changed.rs"
 printf 'fn gemv_changed() {}\n' > "$REPO/kernels-cubecl/tests/gemv.rs"
-git -C "$REPO" add .
-git -C "$REPO" commit -qm local
+fixture_git add .
+fixture_git commit -qm local
 
 # Advance origin/main with upstream-only Rust files. A two-dot diff would
 # select these even though the feature branch never touched them.
-git -C "$REPO" checkout -q main
+fixture_git checkout -q main
 printf 'fn upstream() {}\n' > "$REPO/src/upstream_only.rs"
 printf 'fn cube_upstream() {}\n' > "$REPO/kernels-cubecl/tests/upstream_only.rs"
-git -C "$REPO" add .
-git -C "$REPO" commit -qm upstream
-git -C "$REPO" update-ref refs/remotes/origin/main "$(git -C "$REPO" rev-parse main)"
-git -C "$REPO" checkout -q feature
+fixture_git add .
+fixture_git commit -qm upstream
+fixture_git update-ref refs/remotes/origin/main "$(fixture_git rev-parse main)"
+fixture_git checkout -q feature
 
 FAKEBIN="$TMP/bin"
 mkdir -p "$FAKEBIN"
@@ -87,7 +121,7 @@ chmod +x "$FAKEBIN/cargo" "$FAKEBIN/rustfmt" "$FAKEBIN/cargo-audit"
 if ! (
     cd "$REPO"
     PATH="$FAKEBIN:$PATH" PRE_PUSH_BASE=origin/main \
-        bash scripts/pre-push-check.sh
+        isolated_env bash scripts/pre-push-check.sh
 ) > "$TMP/gate.out" 2>&1; then
     cat "$TMP/gate.out" >&2
     fail "pre-push-check.sh exited nonzero"
@@ -123,8 +157,8 @@ cat > "$REPO/scripts/pre-push-check.sh" <<EOF
 printf 'gate-ran\n' >> "$TMP/gate.calls"
 EOF
 chmod +x "$REPO/scripts/pre-push-check.sh"
-git -C "$REPO" add scripts/pre-push-check.sh
-git -C "$REPO" commit -qm "stub gate"
+fixture_git add scripts/pre-push-check.sh
+fixture_git commit -qm "stub gate"
 
 HOOK_OUT="$TMP/hook.out"
 run_hook() {
@@ -134,7 +168,7 @@ run_hook() {
     set +e
     (
         cd "$REPO"
-        printf '%s' "$input" | bash .githooks/pre-push origin "$REPO"
+        printf '%s' "$input" | isolated_env bash .githooks/pre-push origin "$REPO"
     ) > "$HOOK_OUT" 2>&1
     status=$?
     set -e
@@ -144,13 +178,20 @@ run_hook() {
     fi
 }
 
-HEAD_SHA="$(git -C "$REPO" rev-parse HEAD)"
-OLD_SHA="$(git -C "$REPO" rev-parse HEAD~1)"
+HEAD_SHA="$(fixture_git rev-parse HEAD)"
+OLD_SHA="$(fixture_git rev-parse HEAD~1)"
 ZERO_SHA="0000000000000000000000000000000000000000"
 
 run_hook "refs/heads/feature $HEAD_SHA refs/heads/feature $ZERO_SHA"$'\n' 0 \
     "matching HEAD with clean tree"
 [ -f "$TMP/gate.calls" ] || fail "gate did not run for matching clean HEAD"
+
+ANNOTATED_TAG_SHA="$(fixture_git tag -a -m release v1.0 "$HEAD_SHA" &&
+    fixture_git rev-parse refs/tags/v1.0)"
+[ "$ANNOTATED_TAG_SHA" != "$HEAD_SHA" ] || fail "expected annotated tag object"
+run_hook "refs/tags/v1.0 $ANNOTATED_TAG_SHA refs/tags/v1.0 $ZERO_SHA"$'\n' 0 \
+    "annotated tag pointing at HEAD"
+[ -f "$TMP/gate.calls" ] || fail "gate did not run for annotated tag at HEAD"
 
 run_hook "refs/heads/feature $OLD_SHA refs/heads/feature $ZERO_SHA"$'\n' 1 \
     "pushed SHA differs from HEAD"
@@ -162,7 +203,7 @@ run_hook "refs/heads/feature $HEAD_SHA refs/heads/feature $ZERO_SHA"$'\n' 1 \
     "tracked dirty tree"
 [ ! -e "$TMP/gate.calls" ] || fail "gate ran with a dirty tracked file"
 grep -q 'dirty working tree' "$HOOK_OUT" || fail "missing dirty tree message"
-git -C "$REPO" checkout -- src/lib.rs
+fixture_git checkout -- src/lib.rs
 
 printf 'fn untracked() {}\n' > "$REPO/src/untracked.rs"
 run_hook "refs/heads/feature $HEAD_SHA refs/heads/feature $ZERO_SHA"$'\n' 1 \
@@ -177,3 +218,40 @@ run_hook "(delete) $ZERO_SHA refs/heads/old $HEAD_SHA"$'\n' 0 \
 run_hook "" 0 "empty stdin validates clean HEAD"
 [ -f "$TMP/gate.calls" ] || fail "gate did not run for manual invocation"
 echo "PASS: hook validates stdin SHA, dirty trees, deletions, and invokes gate"
+
+# Regression: an exported GIT_DIR (for example from a calling git hook) must
+# not redirect fixture git commands at the caller's repository.
+if [ -z "${PRE_PUSH_TEST_NO_GITDIR_REGRESSION:-}" ]; then
+    SENTINEL="$TMP/sentinel"
+    mkdir -p "$SENTINEL"
+    repo_git "$SENTINEL" init -q
+    repo_git "$SENTINEL" config --local user.name sentinel-user
+    repo_git "$SENTINEL" config --local user.email sentinel@example.com
+    repo_git "$SENTINEL" config --local commit.gpgsign true
+    repo_git "$SENTINEL" config --local core.hooksPath "$SENTINEL/sentinel-hooks"
+
+    set +e
+    env \
+        PRE_PUSH_TEST_NO_GITDIR_REGRESSION=1 \
+        GIT_DIR="$SENTINEL/.git" \
+        GIT_WORK_TREE="$SENTINEL" \
+        GIT_INDEX_FILE="$SENTINEL/.git/index" \
+        bash "$ROOT/scripts/test_pre_push_check.sh" \
+        > "$TMP/gitdir-isolation.out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -ne 0 ]; then
+        cat "$TMP/gitdir-isolation.out" >&2
+        fail "nested self-test failed with GIT_DIR exported"
+    fi
+
+    [ "$(repo_git "$SENTINEL" config --local --get user.name)" = "sentinel-user" ] ||
+        fail "GIT_DIR isolation overwrote sentinel user.name"
+    [ "$(repo_git "$SENTINEL" config --local --get user.email)" = "sentinel@example.com" ] ||
+        fail "GIT_DIR isolation overwrote sentinel user.email"
+    [ "$(repo_git "$SENTINEL" config --local --get commit.gpgsign)" = "true" ] ||
+        fail "GIT_DIR isolation overwrote sentinel commit.gpgsign"
+    [ "$(repo_git "$SENTINEL" config --local --get core.hooksPath)" = "$SENTINEL/sentinel-hooks" ] ||
+        fail "GIT_DIR isolation overwrote sentinel core.hooksPath"
+    echo "PASS: exported GIT_DIR cannot redirect fixture git commands to another repo"
+fi
