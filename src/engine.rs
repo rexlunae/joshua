@@ -129,7 +129,7 @@ use crate::types::{
 
 mod admission;
 mod cache_plan;
-mod device;
+pub(crate) mod device;
 pub mod external_draft;
 mod footprint;
 mod metadata;
@@ -3865,6 +3865,430 @@ impl Engine {
         }
         outcome.map(|_| acc)
     }
+
+    /// Run one prefill + decode verification probe on a fresh/cleared session,
+    /// capturing bounded `f32` logits for the last prefill token plus each of
+    /// `decode_tokens` steps.
+    pub(crate) fn verify_probe_run(
+        &self,
+        prompt: &[u32],
+        decode_tokens: usize,
+        teacher_forced: Option<&[u32]>,
+        measure_fallback: bool,
+    ) -> Result<VerifyProbeRun> {
+        if prompt.is_empty() {
+            return Err(JoshuaError::InvalidRequest(
+                "verification prompt must contain at least 1 token".into(),
+            ));
+        }
+        if prompt.len().saturating_add(decode_tokens) > self.n_ctx as usize {
+            return Err(JoshuaError::InvalidRequest(format!(
+                "prompt ({}) + decode_tokens ({decode_tokens}) exceeds context window ({})",
+                prompt.len(),
+                self.n_ctx
+            )));
+        }
+        if let Some(tf) = teacher_forced {
+            if tf.len() < decode_tokens {
+                return Err(JoshuaError::InvalidRequest(format!(
+                    "teacher-forced trace has {} token(s), need {decode_tokens}",
+                    tf.len()
+                )));
+            }
+        }
+
+        let device = &self.dense_device;
+        let (mut session, _) = self.acquire_session(&[], false, None, None)?;
+        let fallback_before = if measure_fallback {
+            backend_fallback_count(device)
+        } else {
+            None
+        };
+
+        let result = (|| -> Result<VerifyProbeRun> {
+            let _prompt = crate::moe::PromptScope::enter();
+            let chunk = self.prefill_chunk.max(1);
+            let prefill_start = Instant::now();
+            let mut last_logits = Vec::new();
+            let mut pos = 0usize;
+            for piece in prompt.chunks(chunk) {
+                last_logits = session.forward_tokens(piece, pos, device)?;
+                pos += piece.len();
+            }
+            let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+            let effective_kv_cache_type = match &session {
+                GenSession::Candle(m) => m.effective_kv_cache_type(),
+                GenSession::Npu(_) => None,
+            };
+
+            let mut logits = Vec::with_capacity(1 + decode_tokens);
+            let mut greedy_tokens = Vec::with_capacity(decode_tokens);
+            logits.push(last_logits);
+
+            let decode_start = Instant::now();
+            for step in 0..decode_tokens {
+                let pred = argmax(logits.last().expect("at least prefill logits"));
+                greedy_tokens.push(pred);
+                let next_tok = teacher_forced.map_or(pred, |tf| tf[step]);
+                let row = session.forward_tokens(
+                    std::slice::from_ref(&next_tok),
+                    prompt.len() + step,
+                    device,
+                )?;
+                logits.push(row);
+            }
+            let decode_ms = if decode_tokens > 0 {
+                decode_start.elapsed().as_secs_f64() * 1000.0
+            } else {
+                0.0
+            };
+
+            let fallback_delta = fallback_before.and_then(|before| {
+                backend_fallback_count(device).map(|after| after.saturating_sub(before))
+            });
+            let prefill_tps = prompt.len() as f64 / (prefill_ms / 1000.0).max(1e-9);
+            let decode_tps = if decode_tokens > 0 {
+                decode_tokens as f64 / (decode_ms / 1000.0).max(1e-9)
+            } else {
+                0.0
+            };
+
+            Ok(VerifyProbeRun {
+                logits,
+                greedy_tokens,
+                prefill_tps,
+                decode_tps,
+                ttft_ms: prefill_ms,
+                total_ms: prefill_ms + decode_ms,
+                effective_kv_cache_type,
+                cpu_fallback_delta: fallback_delta,
+            })
+        })();
+
+        self.release_model(session, Vec::new(), None);
+        result
+    }
+
+    /// Run internal mode-invariance checks (`multi_chunk_prefill`,
+    /// `cuda_graph_vs_eager`, `batch_decode_b1_vs_b2`).
+    pub(crate) fn verify_mode_checks(
+        &self,
+        prompt: &[u32],
+        decode_tokens: usize,
+    ) -> Result<Vec<VerifyModeCheck>> {
+        use crate::correctness::{evaluate_logits, GateVerdict, LogitAccumulator, ProfileName, ToleranceProfile};
+
+        let mut checks = Vec::new();
+        let device = &self.dense_device;
+        let same_backend_profile = if device.is_cpu() {
+            ProfileName::ExactSameBackend
+        } else if self.kv_cache_type != crate::kv_compress::KvCacheType::F32 {
+            ProfileName::BatchedDecodeGpuCompressed
+        } else {
+            ProfileName::BatchedDecodeGpuF32
+        };
+
+        // 1. multi_chunk_prefill: single-pass vs multi-chunk prefill + short decode.
+        if prompt.len() < 2 {
+            checks.push(VerifyModeCheck {
+                name: "multi_chunk_prefill".to_string(),
+                status: "skipped".to_string(),
+                metrics: None,
+                reasons: vec!["prompt shorter than 2 tokens".to_string()],
+            });
+        } else {
+            let chunk_size = if prompt.len() > 64 {
+                64
+            } else {
+                (prompt.len() / 2).max(1)
+            };
+            let decode_steps = decode_tokens
+                .min(4)
+                .min((self.n_ctx as usize).saturating_sub(prompt.len()));
+            let run_with_chunk = |chunk: usize, tf: Option<&[u32]>| -> Result<(Vec<Vec<f32>>, Vec<u32>)> {
+                let (mut session, _) = self.acquire_session(&[], false, None, None)?;
+                let out = (|| -> Result<(Vec<Vec<f32>>, Vec<u32>)> {
+                    let _prompt = crate::moe::PromptScope::enter();
+                    let mut last = Vec::new();
+                    let mut pos = 0usize;
+                    for piece in prompt.chunks(chunk) {
+                        last = session.forward_tokens(piece, pos, device)?;
+                        pos += piece.len();
+                    }
+                    let mut rows = Vec::with_capacity(1 + decode_steps);
+                    let mut greedy = Vec::with_capacity(decode_steps);
+                    rows.push(last);
+                    for step in 0..decode_steps {
+                        let pred = argmax(rows.last().unwrap());
+                        greedy.push(pred);
+                        let tok = tf.map_or(pred, |t| t[step]);
+                        rows.push(session.forward_tokens(
+                            std::slice::from_ref(&tok),
+                            prompt.len() + step,
+                            device,
+                        )?);
+                    }
+                    Ok((rows, greedy))
+                })();
+                self.release_model(session, Vec::new(), None);
+                out
+            };
+
+            let (single_rows, single_greedy) = run_with_chunk(prompt.len(), None)?;
+            let (chunked_rows, _) = run_with_chunk(chunk_size, Some(&single_greedy))?;
+            let mut acc = LogitAccumulator::new();
+            let mut extra = Vec::new();
+            for (i, (r, c)) in single_rows.iter().zip(chunked_rows.iter()).enumerate() {
+                let target = single_greedy.get(i).copied();
+                if let Err(e) = acc.push_row(r, c, target) {
+                    extra.push(e.to_string());
+                }
+            }
+            let metrics = acc.finish();
+            let (status, mut reasons) = match evaluate_logits(
+                &metrics,
+                &ToleranceProfile::for_name(same_backend_profile),
+            ) {
+                GateVerdict::Pass if extra.is_empty() => ("passed", Vec::new()),
+                GateVerdict::Pass => ("failed", Vec::new()),
+                GateVerdict::Fail { reasons } => ("failed", reasons),
+            };
+            reasons.extend(extra);
+            checks.push(VerifyModeCheck {
+                name: "multi_chunk_prefill".to_string(),
+                status: status.to_string(),
+                metrics: Some(metrics),
+                reasons,
+            });
+        }
+
+        // 2. cuda_graph_vs_eager: CUDA only, comparing fresh eager vs graph-enabled model.
+        #[cfg(feature = "cuda")]
+        {
+            if device.is_cuda() {
+                let steps = decode_tokens
+                    .min(8)
+                    .min((self.n_ctx as usize).saturating_sub(prompt.len()));
+                let run_graph_mode = |enabled: bool, tf: Option<&[u32]>| -> Result<(Vec<Vec<f32>>, Vec<u32>)> {
+                    let mut model = crate::quantized_qwen::with_cuda_graph(enabled, || self.load_model())?;
+                    let mut last = Vec::new();
+                    let chunk = self.prefill_chunk.max(1);
+                    let mut pos = 0usize;
+                    for piece in prompt.chunks(chunk) {
+                        last = forward_candle_tokens(&mut model, piece, pos, device)?;
+                        pos += piece.len();
+                    }
+                    let mut rows = Vec::with_capacity(1 + steps);
+                    let mut greedy = Vec::with_capacity(steps);
+                    rows.push(last);
+                    for step in 0..steps {
+                        let pred = argmax(rows.last().unwrap());
+                        greedy.push(pred);
+                        let tok = tf.map_or(pred, |t| t[step]);
+                        rows.push(forward_candle_tokens(
+                            &mut model,
+                            std::slice::from_ref(&tok),
+                            prompt.len() + step,
+                            device,
+                        )?);
+                    }
+                    drop(model);
+                    Ok((rows, greedy))
+                };
+                let (eager_rows, eager_greedy) = run_graph_mode(false, None)?;
+                let (graph_rows, _) = run_graph_mode(true, Some(&eager_greedy))?;
+                let mut acc = LogitAccumulator::new();
+                let mut extra = Vec::new();
+                for (i, (r, c)) in eager_rows.iter().zip(graph_rows.iter()).enumerate() {
+                    if let Err(e) = acc.push_row(r, c, eager_greedy.get(i).copied()) {
+                        extra.push(e.to_string());
+                    }
+                }
+                let metrics = acc.finish();
+                let (status, mut reasons) = match evaluate_logits(
+                    &metrics,
+                    &ToleranceProfile::for_name(same_backend_profile),
+                ) {
+                    GateVerdict::Pass if extra.is_empty() => ("passed", Vec::new()),
+                    GateVerdict::Pass => ("failed", Vec::new()),
+                    GateVerdict::Fail { reasons } => ("failed", reasons),
+                };
+                reasons.extend(extra);
+                checks.push(VerifyModeCheck {
+                    name: "cuda_graph_vs_eager".to_string(),
+                    status: status.to_string(),
+                    metrics: Some(metrics),
+                    reasons,
+                });
+            } else {
+                checks.push(VerifyModeCheck {
+                    name: "cuda_graph_vs_eager".to_string(),
+                    status: "unsupported".to_string(),
+                    metrics: None,
+                    reasons: vec!["active device is not CUDA".to_string()],
+                });
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            checks.push(VerifyModeCheck {
+                name: "cuda_graph_vs_eager".to_string(),
+                status: "unsupported".to_string(),
+                metrics: None,
+                reasons: vec!["CUDA feature not compiled in".to_string()],
+            });
+        }
+
+        // 3. batch_decode_b1_vs_b2: serial b=1 vs ragged forward_batch_decode b=2 when supported.
+        let batch_check = (|| -> Result<VerifyModeCheck> {
+            if prompt.len() < 2 || prompt.len() + 1 > self.n_ctx as usize {
+                return Ok(VerifyModeCheck {
+                    name: "batch_decode_b1_vs_b2".to_string(),
+                    status: "skipped".to_string(),
+                    metrics: None,
+                    reasons: vec!["prompt length incompatible with b=2 decode check".to_string()],
+                });
+            }
+            let (base_session, _) = self.acquire_session(&[], false, None, None)?;
+            let mut m1 = match base_session {
+                GenSession::Candle(m) => m,
+                GenSession::Npu(npu) => {
+                    self.release_model(GenSession::Npu(npu), Vec::new(), None);
+                    return Ok(VerifyModeCheck {
+                        name: "batch_decode_b1_vs_b2".to_string(),
+                        status: "unsupported".to_string(),
+                        metrics: None,
+                        reasons: vec!["NPU sessions do not support batched decode".to_string()],
+                    });
+                }
+            };
+            if !m1.supports_batch_decode() {
+                self.release_model(GenSession::Candle(m1), Vec::new(), None);
+                return Ok(VerifyModeCheck {
+                    name: "batch_decode_b1_vs_b2".to_string(),
+                    status: "unsupported".to_string(),
+                    metrics: None,
+                    reasons: vec!["architecture does not support forward_batch_decode".to_string()],
+                });
+            }
+            let Some(mut m2) = m1.new_session() else {
+                self.release_model(GenSession::Candle(m1), Vec::new(), None);
+                return Ok(VerifyModeCheck {
+                    name: "batch_decode_b1_vs_b2".to_string(),
+                    status: "unsupported".to_string(),
+                    metrics: None,
+                    reasons: vec!["model cannot share weights across sessions".to_string()],
+                });
+            };
+            let p1 = prompt;
+            let p2 = &prompt[..prompt.len() - 1];
+            let last1 = forward_candle_tokens(&mut m1, p1, 0, device)?;
+            let last2 = forward_candle_tokens(&mut m2, p2, 0, device)?;
+            let tok1 = argmax(&last1);
+            let tok2 = argmax(&last2);
+            let ref1 = forward_candle_tokens(&mut m1, std::slice::from_ref(&tok1), p1.len(), device)?;
+            let ref2 = forward_candle_tokens(&mut m2, std::slice::from_ref(&tok2), p2.len(), device)?;
+
+            // Reset both sessions (sharing weights) for the b=2 pass.
+            let ok1 = m1.clear_kv_cache();
+            let ok2 = m2.clear_kv_cache();
+            if !ok1 || !ok2 {
+                drop(m2);
+                self.release_model(GenSession::Candle(m1), Vec::new(), None);
+                return Ok(VerifyModeCheck {
+                    name: "batch_decode_b1_vs_b2".to_string(),
+                    status: "unsupported".to_string(),
+                    metrics: None,
+                    reasons: vec!["session cache cannot be cleared for b=2 check".to_string()],
+                });
+            }
+            let _ = forward_candle_tokens(&mut m1, p1, 0, device)?;
+            let _ = forward_candle_tokens(&mut m2, p2, 0, device)?;
+            let batch_logits = QuantizedModel::forward_batch_decode(
+                &mut [m1.as_mut(), &mut m2],
+                &[tok1, tok2],
+                &[p1.len(), p2.len()],
+            )
+            .map_err(|e| JoshuaError::Inference(e.to_string()))?;
+            let batch_rows = batch_logits
+                .to_device(&Device::Cpu)
+                .and_then(|t| t.to_vec2::<f32>())
+                .map_err(|e| JoshuaError::Inference(e.to_string()))?;
+
+            drop(m2);
+            self.release_model(GenSession::Candle(m1), Vec::new(), None);
+
+            let mut acc = LogitAccumulator::new();
+            let mut extra = Vec::new();
+            if batch_rows.len() != 2 {
+                extra.push(format!("expected 2 batch logit rows, got {}", batch_rows.len()));
+            } else {
+                if let Err(e) = acc.push_row(&ref1, &batch_rows[0], None) {
+                    extra.push(e.to_string());
+                }
+                if let Err(e) = acc.push_row(&ref2, &batch_rows[1], None) {
+                    extra.push(e.to_string());
+                }
+            }
+            let metrics = acc.finish();
+            let (status, mut reasons) = match evaluate_logits(
+                &metrics,
+                &ToleranceProfile::for_name(same_backend_profile),
+            ) {
+                GateVerdict::Pass if extra.is_empty() => ("passed", Vec::new()),
+                GateVerdict::Pass => ("failed", Vec::new()),
+                GateVerdict::Fail { reasons } => ("failed", reasons),
+            };
+            reasons.extend(extra);
+            Ok(VerifyModeCheck {
+                name: "batch_decode_b1_vs_b2".to_string(),
+                status: status.to_string(),
+                metrics: Some(metrics),
+                reasons,
+            })
+        })()?;
+        checks.push(batch_check);
+
+        Ok(checks)
+    }
+}
+
+pub(crate) struct VerifyProbeRun {
+    pub logits: Vec<Vec<f32>>,
+    pub greedy_tokens: Vec<u32>,
+    pub prefill_tps: f64,
+    pub decode_tps: f64,
+    pub ttft_ms: f64,
+    pub total_ms: f64,
+    pub effective_kv_cache_type: Option<crate::kv_compress::KvCacheType>,
+    pub cpu_fallback_delta: Option<usize>,
+}
+
+pub(crate) struct VerifyModeCheck {
+    pub name: String,
+    pub status: String,
+    pub metrics: Option<crate::correctness::LogitMetrics>,
+    pub reasons: Vec<String>,
+}
+
+fn backend_fallback_count(device: &Device) -> Option<usize> {
+    #[cfg(feature = "vulkan")]
+    if device.is_vulkan() {
+        return Some(candle_core::vulkan_backend::kernels::fallback_count());
+    }
+    #[cfg(feature = "opencl")]
+    if device.is_opencl() {
+        return Some(candle_core::opencl_backend::kernels::fallback_count());
+    }
+    #[cfg(feature = "sycl")]
+    if device.is_sycl() {
+        return Some(candle_core::sycl_backend::kernels::fallback_count());
+    }
+    let _ = device;
+    None
+}
+
+impl Engine {
 
     /// Score how well each `(query, document)` pair matches, as a
     /// generative reranker (Qwen3-Reranker and its fine-tunes) does: the

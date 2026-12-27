@@ -208,6 +208,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Verify correctness (logits, perplexity, mode invariance) and collect
+    /// performance/memory baselines.
+    Verify(joshua::verify::VerifyArgs),
     /// Print host, model, and build information for a benchmark report.
     Report {
         /// Optional GGUF model whose size and header describe the run.
@@ -577,6 +580,16 @@ async fn async_main() -> anyhow::Result<()> {
                     "speed      {:.2} scored tokens/s ({elapsed_s:.1}s)",
                     acc.scored() as f64 / elapsed_s.max(1e-9)
                 );
+            }
+        }
+
+        Commands::Verify(args) => {
+            let outcome = joshua::verify::run(args);
+            if let Some(err) = &outcome.error {
+                eprintln!("error: {err}");
+            }
+            if outcome.exit_code != 0 {
+                std::process::exit(outcome.exit_code);
             }
         }
 

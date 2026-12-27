@@ -265,7 +265,7 @@ fn check_metal_ordinal_in_bounds(ordinal: usize, available_count: usize) -> std:
 /// CPU with a warning.  An explicit GPU request is strict: failing to
 /// initialise the device — or a build without the matching cargo feature —
 /// is a load error, never a silent CPU fallback.
-pub(super) fn resolve_device(backend: ComputeBackend) -> Result<Device> {
+pub(crate) fn resolve_device(backend: ComputeBackend) -> Result<Device> {
     resolve_device_ordinal(backend, 0)
 }
 
@@ -546,7 +546,7 @@ pub(super) fn resolve_overflow_device(
     Ok(candidate)
 }
 
-pub(super) fn adapter_name(dev: &Device) -> Option<String> {
+pub(crate) fn adapter_name(dev: &Device) -> Option<String> {
     match dev {
         #[cfg(feature = "cuda")]
         Device::Cuda(d) => d
