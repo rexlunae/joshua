@@ -1,6 +1,6 @@
 # Joshua Execution Plan & Automated Project Manager Runbook
 
-**Repository state:** `main` @ `fb0599b` (2026-12-26); correctness & perf gates (`E1`) implemented on `feat/correctness-and-perf-gates` (pending merge)
+**Repository state:** `main` @ `ce770f5` (2026-12-27); merged on `main`: `E1` correctness & perf gates (`#375`, `bea0079`), unified local pre-push quality gate (`#378`, `76d2fc3`), and pure-Rust ANE driver rustfmt alignment (`#377`, `ce770f5`)
 **Companion documents:**
 - [SPEC.md](SPEC.md) — current architecture, capability matrix, and summary of delivered work
 - [AGENTS.md](../AGENTS.md) — standing engineering rules (mandatory for every task)
@@ -62,7 +62,7 @@ An automated PM **must stop and request human review** (do not auto-merge or sil
 
 ## 2. Completed Work Ledger (Do Not Re-Implement)
 
-All items below are already **merged on `main`** (`fb0599b`).
+All items below are already **merged on `main`** (`ce770f5`).
 
 | Milestone / Historical Doc | PRs / Merge SHA | Status | Notes |
 |---|---|---|---|
@@ -79,6 +79,9 @@ All items below are already **merged on `main`** (`fb0599b`).
 | **Iteration-level continuous batching decode (`b <= 8`)** | `#368` (`afa2f23`) | `MERGED` | Leader-follower rendezvous in `src/batch_decode.rs`; default cap 4 (`JOSHUA_MAX_DECODE_BATCH`) |
 | **Non-cache MoE `expert_device` alignment fix** | `#370` (`1eff759`) | `MERGED` | Aligns `expert_device` to CPU when dense weights resolve to CPU |
 | **DRY CUDA fusions & modular `src/attention/` refactor** | `#372` (`fb0599b`) | `MERGED` | Consolidated `src/cuda_fusions.rs`; deleted `src/moe/mlp_cuda.rs`; split `src/attention.rs` → `src/attention/` |
+| **Correctness & perf regression gates (`E1`)** ([spec](superpowers/specs/2026-12-26-correctness-and-perf-gates-design.md), [plan](superpowers/plans/2026-12-26-correctness-and-perf-gates.md)) | `#375` (`bea0079`) | `MERGED` | Two-tier gates: shared `src/correctness.rs` (`LogitMetrics`, `ToleranceProfile`, `evaluate_logits`); 9-fixture / 8-mode `tests/backend_matrix.rs` matrix (incl. CUDA & `JOSHUA_MATRIX_JSON`); `joshua verify` (`src/verify.rs`, `schema_version: 1`, exit `0`/`1`/`2`); stdlib `scripts/regression_gate.py` + `benchmark-tools` CI hook; docs (`SPEC.md`, `PLAN.md`, `cli-reference.md`) |
+| **Unified local pre-push quality gate** | `#378` (`76d2fc3`) | `MERGED` | `just check` / `scripts/pre-push-check.sh` (scoped rustfmt on changed Rust files, scoped `cargo clippy --no-deps`, `cargo test --lib`, Python regression-gate tests, optional `cargo audit`), `.githooks/pre-push` hook, documented in `AGENTS.md` and `README.md` |
+| **Pure-Rust ANE driver rustfmt alignment** | `#377` (`ce770f5`) | `MERGED` | rustfmt-only alignment of the pure-Rust DRM ANE driver files (`crates/joshua-ane-npu/`, ABIs 0/1/2/3 and `AneProgram` wiring already merged via `#354`) plus recorded verification |
 
 ---
 
@@ -124,12 +127,14 @@ Start only after Tracks A–C are triaged or when explicitly requested by a main
 
 Design: [2026-12-26-correctness-and-perf-gates-design.md](superpowers/specs/2026-12-26-correctness-and-perf-gates-design.md) · Plan: [2026-12-26-correctness-and-perf-gates.md](superpowers/plans/2026-12-26-correctness-and-perf-gates.md)
 
+**Track status:** `E1` is **done and merged** on `main` (`#375`, `bea0079`). `E2`–`E7` remain hardware-gated (or `backlog`) and are scheduled only on matching hosts.
+
 | ID | Priority | Status | Owner / Host | Target Files / Scope | Acceptance Criteria & Verification |
 |---|---|---|---|---|---|
-| **E1** | `P0` | `implemented on feat/correctness-and-perf-gates (pending merge)` | Automated PM / Linux runner | Tasks 1–6 in `2026-12-26-correctness-and-perf-gates.md` (`src/correctness.rs`, `tests/backend_matrix.rs`, `src/verify.rs`, `scripts/regression_gate.py`, `.github/workflows/ci.yml`) | Commits `7b25fb6`, `1f0b8d6`, `ca79586`, `b2ce1e1`, `a2044a1`, `70d4f30` (+ docs sync on `feat/correctness-and-perf-gates`, pending PR/merge to `main`): `LogitMetrics` + `ToleranceProfile`, 8-mode Tier 1 parity matrix (incl. CUDA & `JOSHUA_MATRIX_JSON`), `joshua verify` (`schema_version: 1`, exit `0`/`1`/`2`), stdlib `scripts/regression_gate.py` + `benchmark-tools` CI hook. |
-| **E2** | `P1` | `needs-hardware` | Kleya (RTX 5060 Ti, Arc B50, CPU) & M5 Pro (Metal) | Real-model baselines (depends on `E1` merge) | Ready for automated PM scheduling on matching hosts once `E1` merges: capture initial `joshua verify` baselines across dense Qwen3 and MoE Qwen4-35B-A3B (`f32`/`f16`/`q8` KV), verify `regression_gate.py` self-check passes, and calibrate `ToleranceProfile` thresholds from measured drift/noise. |
-| **E3** | `P1` | `needs-hardware` | Kleya (RTX 5060 Ti CUDA) | Long-context stress profile (depends on `E1` merge) | Ready for automated PM scheduling on CUDA host once `E1` merges: run `joshua verify` at `16k` context with multi-chunk prefill and compressed KV caches (`f16`/`q8`) to catch `#269`-class chunk-boundary and `SeqKvCache::grow` regressions. |
-| **E4** | `P2` | `backlog` | Automated PM / Linux runner | External `llama.cpp` reference adapter (depends on `E1` merge) | Tracked for Phase 2 once `E1` merges: add a thin script/converter emitting `joshua verify --ref` directories (`meta.json`, `trace.json`, `logits.f32`) from `llama.cpp` for cross-engine numerical parity checks. |
-| **E5** | `P2` | `backlog` | Kleya (CUDA) | Concurrent batching perf gate (depends on `E1` merge) | Tracked for Phase 2 once `E1` merges: extend `joshua verify` or add a sibling mode measuring aggregate tok/s and `p95` tail latency under concurrent continuous batching (`b=2, 4` in `src/batch_decode.rs`). |
-| **E6** | `P2` | `needs-hardware` | Kleya (dual-GPU) | Multi-GPU MoE expert cache & P2P DMA profile (depends on `E1` merge) | Ready for automated PM scheduling on dual-GPU host once `E1` merges: capture `joshua verify` baseline covering hit rate, bounded VRAM growth, and parity on two-tier GPU expert cache + PCIe P2P DMA configurations. |
-| **E7** | `P2` | `needs-hardware` | Apple Silicon Linux (`aarch64`) | Aurora Silicon baseline profile (depends on `E1` merge & `A3`) | Ready for automated PM scheduling on Aurora Silicon hardware once `E1` merges & `A3` lands: run `joshua verify` on real Aurora Silicon hardware (AGX `0x106B` Vulkan + pure-Rust DRM ANE driver) and store its pinned baseline. |
+| **E1** | `P0` | `MERGED` (`#375`, `bea0079`) | Automated PM / Linux runner | Tasks 1–6 in `2026-12-26-correctness-and-perf-gates.md` (`src/correctness.rs`, `tests/backend_matrix.rs`, `src/verify.rs`, `scripts/regression_gate.py`, `.github/workflows/ci.yml`) | **Done and merged on `main`** (`#375`, `bea0079`): `LogitMetrics` + `ToleranceProfile`, 9-fixture / 8-mode Tier 1 parity matrix (incl. CUDA & `JOSHUA_MATRIX_JSON`), `joshua verify` (`schema_version: 1`, exit `0`/`1`/`2`), stdlib `scripts/regression_gate.py` + `benchmark-tools` CI hook, and docs sync (`SPEC.md`, `PLAN.md`, `cli-reference.md`). |
+| **E2** | `P1` | `needs-hardware` | Kleya (RTX 5060 Ti, Arc B50, CPU) & M5 Pro (Metal) | Real-model baselines (unblocked: `E1` merged) | Ready for automated PM scheduling on matching hosts (`E1` merged): capture initial `joshua verify` baselines across dense Qwen3 and MoE Qwen4-35B-A3B (`f32`/`f16`/`q8` KV), verify `regression_gate.py` self-check passes, and calibrate `ToleranceProfile` thresholds from measured drift/noise. |
+| **E3** | `P1` | `needs-hardware` | Kleya (RTX 5060 Ti CUDA) | Long-context stress profile (unblocked: `E1` merged) | Ready for automated PM scheduling on CUDA host (`E1` merged): run `joshua verify` at `16k` context with multi-chunk prefill and compressed KV caches (`f16`/`q8`) to catch `#269`-class chunk-boundary and `SeqKvCache::grow` regressions. |
+| **E4** | `P2` | `backlog` | Automated PM / Linux runner | External `llama.cpp` reference adapter (unblocked: `E1` merged) | Tracked for Phase 2 (`E1` merged): add a thin script/converter emitting `joshua verify --ref` directories (`meta.json`, `trace.json`, `logits.f32`) from `llama.cpp` for cross-engine numerical parity checks. |
+| **E5** | `P2` | `backlog` | Kleya (CUDA) | Concurrent batching perf gate (unblocked: `E1` merged) | Tracked for Phase 2 (`E1` merged): extend `joshua verify` or add a sibling mode measuring aggregate tok/s and `p95` tail latency under concurrent continuous batching (`b=2, 4` in `src/batch_decode.rs`). |
+| **E6** | `P2` | `needs-hardware` | Kleya (dual-GPU) | Multi-GPU MoE expert cache & P2P DMA profile (unblocked: `E1` merged) | Ready for automated PM scheduling on dual-GPU host (`E1` merged): capture `joshua verify` baseline covering hit rate, bounded VRAM growth, and parity on two-tier GPU expert cache + PCIe P2P DMA configurations. |
+| **E7** | `P2` | `needs-hardware` | Apple Silicon Linux (`aarch64`) | Aurora Silicon baseline profile (unblocked: `E1` merged; still gated on `A3`) | Ready for automated PM scheduling on Aurora Silicon hardware once `A3` lands (`E1` merged): run `joshua verify` on real Aurora Silicon hardware (AGX `0x106B` Vulkan + pure-Rust DRM ANE driver) and store its pinned baseline. |
