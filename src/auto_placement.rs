@@ -472,11 +472,108 @@ mod tests {
         assert_eq!(ws.len(), 2);
     }
 
+    /// Wall-clock allowance this test gives the CPU probe.
+    ///
+    /// The probe's *work* is fixed — `BENCH_DEADLINE` on the 16-core reference
+    /// host, i.e. ~128 core-seconds of debug-build Q4_K GEMV/GEMM — but the
+    /// wall-clock time it takes is not: it is that work divided by the share of
+    /// the machine this process actually gets. A flat `BENCH_DEADLINE` bound
+    /// assumes an idle 16-core host, and fails on a shared runner whenever a
+    /// neighbour is busy (measured here on 16 cores: 9.1 s at load 8, and
+    /// 61.7 s with 64 competing spinners, ~7x the idle cost), or on a host
+    /// with fewer cores to parallelise over. Scale by both, with headroom for
+    /// a spike that lands mid-probe and a finite ceiling, so a probe whose work
+    /// blew up — or a wedged one — still fails the test.
+    fn probe_allowance() -> std::time::Duration {
+        probe_allowance_for(host_load(), available_cores())
+    }
+
+    /// [`probe_allowance`] with the host readings injected: `load` is
+    /// [`host_load`] (`None` where unavailable) and `cores` the CPUs this
+    /// process may run on.
+    fn probe_allowance_for(load: Option<f64>, cores: usize) -> std::time::Duration {
+        /// Cores `BENCH_DEADLINE` is calibrated against.
+        const REFERENCE_CORES: f64 = 16.0;
+        /// Headroom over the model: the load is sampled once, before the
+        /// probe, and a spike that arrives mid-probe must not fail it.
+        const HEADROOM: f64 = 3.0;
+        /// Floor (2x the startup budget) and ceiling on the scaling; the
+        /// ceiling keeps a wedged probe bounded.
+        const MIN_FACTOR: f64 = 2.0;
+        const MAX_FACTOR: f64 = 32.0;
+        let cores = cores.max(1) as f64;
+        // Fewer cores than the reference → proportionally less parallelism.
+        let parallelism = REFERENCE_CORES / cores;
+        // Load above the core count → every thread runs `load / cores` slower,
+        // because the scheduler splits each core between more runnable tasks.
+        let contention = load.unwrap_or(cores).max(cores) / cores;
+        let factor = (HEADROOM * parallelism * contention).clamp(MIN_FACTOR, MAX_FACTOR);
+        BENCH_DEADLINE.mul_f64(factor)
+    }
+
+    /// How loaded the host is: `/proc/loadavg`'s larger of the 1- and 5-minute
+    /// runnable-task averages and its instantaneous `running/total` count
+    /// (`None` where the kernel does not publish them, i.e. off Linux). The
+    /// 1-minute figure can already have decayed while the jobs that slowed the
+    /// probe are still queued, and the runnable count catches a load that only
+    /// arrived moments ago, before any average has moved.
+    #[cfg(target_os = "linux")]
+    fn host_load() -> Option<f64> {
+        let text = std::fs::read_to_string("/proc/loadavg").ok()?;
+        let mut fields = text.split_whitespace();
+        let mut load = fields
+            .by_ref()
+            .take(2)
+            .filter_map(|field| field.parse::<f64>().ok())
+            .reduce(f64::max)?;
+        if let Some(running) = fields
+            .next()
+            .and_then(|field| field.split('/').next())
+            .and_then(|count| count.parse::<f64>().ok())
+        {
+            load = load.max(running);
+        }
+        Some(load)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn host_load() -> Option<f64> {
+        None
+    }
+
+    /// CPUs this process may run on (respects cgroup / `taskset` quotas).
+    fn available_cores() -> usize {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    }
+
+    #[test]
+    fn probe_allowance_scales_with_host_load_and_stays_bounded() {
+        // The idle reference host (or one where the load is unreadable) gets
+        // headroom over the startup budget, never less than it.
+        assert_eq!(probe_allowance_for(None, 16), BENCH_DEADLINE * 3);
+        assert_eq!(probe_allowance_for(Some(4.0), 16), BENCH_DEADLINE * 3);
+        // A saturated reference host stretches the bound by its oversubscription.
+        assert_eq!(probe_allowance_for(Some(96.0), 16), BENCH_DEADLINE * 18);
+        // A host with fewer cores parallelises the probe less, so is allowed more.
+        assert_eq!(probe_allowance_for(Some(4.0), 4), BENCH_DEADLINE * 12);
+        // More cores than the reference is still floored at the budget, not below.
+        assert_eq!(probe_allowance_for(Some(8.0), 64), BENCH_DEADLINE * 2);
+        // ... and no amount of load removes the ceiling: the probe stays bounded.
+        assert_eq!(probe_allowance_for(Some(1e9), 16), BENCH_DEADLINE * 32);
+        // A zero core count must not divide by zero.
+        assert_eq!(probe_allowance_for(Some(0.5), 0), BENCH_DEADLINE * 32);
+    }
+
     #[test]
     fn cpu_probe_measures_both_shapes_within_the_deadline() {
         let (buf, range) = probe_weight_bytes().expect("probe weight");
+        let allowance = probe_allowance();
         let start = std::time::Instant::now();
-        let deadline = start + BENCH_DEADLINE;
+        // The probe's cooperative bail gets the same scaled bound, so a busy
+        // host does not read as an unmeasurable probe below.
+        let deadline = start + allowance;
         let dec = measure_gemm(
             &Device::Cpu,
             &buf[range.clone()],
@@ -493,7 +590,13 @@ mod tests {
         );
         assert!(dec.is_some_and(|g| g.is_finite() && g > 0.0), "{dec:?}");
         assert!(pre.is_some_and(|g| g.is_finite() && g > 0.0), "{pre:?}");
-        assert!(start.elapsed() < BENCH_DEADLINE);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < allowance,
+            "CPU probe took {elapsed:?}, past its {allowance:?} allowance (host load {:?}, cores {})",
+            host_load(),
+            available_cores()
+        );
     }
 
     #[test]
