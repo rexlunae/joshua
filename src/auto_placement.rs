@@ -67,9 +67,13 @@ pub(crate) fn validated_b50_qwen_shape(
     {
         return false;
     }
-    [("token_embd.weight", 12), ("output.weight", 14)].iter().all(|&(name, dtype)| {
-        raw.tensors.get(name).is_some_and(|t| t.dtype == dtype && t.dims == [151936, 4096])
-    })
+    [("token_embd.weight", 12), ("output.weight", 14)]
+        .iter()
+        .all(|&(name, dtype)| {
+            raw.tensors
+                .get(name)
+                .is_some_and(|t| t.dtype == dtype && t.dims == [151936, 4096])
+        })
 }
 
 /// Reference hidden width for the probe GEMMs: a real dense projection
@@ -385,24 +389,46 @@ mod tests {
 
     #[test]
     fn full_model_profile_rejects_unmeasured_shapes_and_formats() {
-        use candle_core::quantized::gguf_file::Value;
         use crate::gguf_ext::{GgufHeader, RawTensorInfo};
+        use candle_core::quantized::gguf_file::Value;
         let mut raw = GgufHeader {
-            version: 3, metadata: Default::default(), tensors: Default::default(),
+            version: 3,
+            metadata: Default::default(),
+            tensors: Default::default(),
             tensor_data_offset: 0,
         };
-        raw.metadata.insert("general.architecture".into(), Value::String("qwen3".into()));
-        raw.metadata.insert("general.file_type".into(), Value::U32(15));
+        raw.metadata
+            .insert("general.architecture".into(), Value::String("qwen3".into()));
+        raw.metadata
+            .insert("general.file_type".into(), Value::U32(15));
         for (key, value) in [
-            ("block_count", 36), ("context_length", 40960), ("embedding_length", 4096),
-            ("feed_forward_length", 12288), ("attention.head_count", 32),
-            ("attention.head_count_kv", 8), ("attention.key_length", 128),
+            ("block_count", 36),
+            ("context_length", 40960),
+            ("embedding_length", 4096),
+            ("feed_forward_length", 12288),
+            ("attention.head_count", 32),
+            ("attention.head_count_kv", 8),
+            ("attention.key_length", 128),
             ("attention.value_length", 128),
-        ] { raw.metadata.insert(format!("qwen3.{key}"), Value::U32(value)); }
-        raw.metadata.insert("qwen3.rope.freq_base".into(), Value::F32(1_000_000.));
-        raw.metadata.insert("qwen3.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-6));
+        ] {
+            raw.metadata
+                .insert(format!("qwen3.{key}"), Value::U32(value));
+        }
+        raw.metadata
+            .insert("qwen3.rope.freq_base".into(), Value::F32(1_000_000.));
+        raw.metadata.insert(
+            "qwen3.attention.layer_norm_rms_epsilon".into(),
+            Value::F32(1e-6),
+        );
         for (name, dtype) in [("token_embd.weight", 12), ("output.weight", 14)] {
-            raw.tensors.insert(name.into(), RawTensorInfo { dtype, dims: vec![151936, 4096], offset: 0 });
+            raw.tensors.insert(
+                name.into(),
+                RawTensorInfo {
+                    dtype,
+                    dims: vec![151936, 4096],
+                    offset: 0,
+                },
+            );
         }
         assert!(validated_b50_qwen_shape(&raw, 254, 32));
         for (ctx, chunk) in [(255, 32), (254, 33), (0, 32), (254, 0)] {
@@ -594,7 +620,12 @@ mod tests {
         // The operator's explicit choice wins so the load fails with the
         // error that states the numbers, rather than silently running on CPU.
         assert_eq!(
-            recommend_dense(DensePlacement::Device, &bench(0.0, 0.0, 40.0, 120.0), false, false),
+            recommend_dense(
+                DensePlacement::Device,
+                &bench(0.0, 0.0, 40.0, 120.0),
+                false,
+                false
+            ),
             ResolvedDense::Device
         );
         assert_eq!(
