@@ -1,6 +1,6 @@
 # Joshua Engine Specification & Architecture Reference
 
-**Repository state:** `main` @ `fb0599b` (2026-12-26); correctness & perf gates implemented on `feat/correctness-and-perf-gates` (pending merge)
+**Repository state:** `main` @ `ce770f5` (2026-12-27); merged on `main`: `E1` correctness & perf gates (`#375`, `bea0079`), unified local pre-push quality gate (`#378`, `76d2fc3`), and pure-Rust ANE driver rustfmt alignment (`#377`, `ce770f5`)
 **Companion documents:**
 - [PLAN.md](PLAN.md) — completed-work ledger, active backlog, and automated project manager operating protocol
 - [AGENTS.md](../AGENTS.md) — standing engineering rules (performance, memory, DRY, verification)
@@ -147,7 +147,7 @@ vendor/
 
 ## 5. Summary of Delivered Engineering Work (December 2026)
 
-This section summarizes what was delivered on `main` between `2026-12-09` and `2026-12-26` (PRs `#303`–`#372`) so reviewers and automated project managers have a complete record without mining chat history:
+This section summarizes what was delivered on `main` between `2026-12-09` and `2026-12-27` (PRs `#303`–`#378`) so reviewers and automated project managers have a complete record without mining chat history:
 
 1. **Qwen4-35B-A3B Full Support & Kernel Tuning (PRs `#303`–`#315`).** Implemented Approach 3 from the [2026-12-09 design spec](superpowers/specs/2026-12-09-qwen4-35b-a3b-design.md): multi-part split GGUFs, `--ple` host-resident engram sidecar, merged `qwen4exp` tensors, dense support, raw-dtype `token_embd`, Qwen4 Jinja `{% generation %}` tags & `reasoning_effort`, built-in `blk.40` MTP speculative decoding, prefill workspace reservation (`#315`), default prefill chunk 1024 (`#314`), full CUDA expert cache slots by default (`#307`), QSA mask slab reuse (`#308`), and fused CUDA kernels for hyper-connections (`#309`), DeltaNet (`#310`, `#313`), MoE routing (`#311`), and MLP elementwise ops (`#312`).
 2. **Multi-GPU Expert Caching, P2P DMA & Cache-Aware Routing (PRs `#322`–`#332`, `#340`).** Fixed DeepSeek-V4 VRAM cache placement (`#322`), added opt-in `--cache-aware-routing` (disabled during prefill, `#325`/`#329`), PCIe P2P DMA (`#327`), secondary GPU expert cache (`#328`), two-tier GPU overflow cache (`#331`), Qwen prefill/cache separation & B50 matmul tuning (`#332`), and CUDA gate/up-on-device (`#340`).
