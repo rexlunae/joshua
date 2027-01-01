@@ -2953,7 +2953,7 @@ impl Engine {
             }
             (false, false, budget, None)
         } else {
-            let qwen4_cuda_cache_capable = arch == Some(Architecture::Qwen4Exp)
+            let qwen4_cuda_cache_capable = arch.is_some_and(|a| a.is_qwen_loader())
                 && dense_device.is_cuda()
                 && expert_device.is_cpu()
                 && crate::quantized_qwen::supports_gate_up_cache(&raw);

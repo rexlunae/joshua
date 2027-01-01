@@ -115,3 +115,64 @@ extern "C" __global__ void gated_delta_inplace_f32(
         out[t * nv * dv + col] = y;
     }
 }
+
+// Kimi Delta Attention (KDA) recurrence with per-channel decay `g` `[tokens, h, d]`
+// and per-head write gate `beta` `[tokens, h]`. Reads `prev` `[h, d, d]` and writes
+// `next` `[h, d, d]` (out-of-place so cloned snapshots/forks never alias mutable state).
+// One block handles one head: `q`, `k`, and FP32 `expf(g)` are loaded once per
+// token into shared memory (`3 * d * sizeof(float)` bytes), eliminating redundant
+// transcendentals across the `d` state columns.
+extern "C" __global__ void kda_recurrent_f32(
+    const float * __restrict__ q,
+    const float * __restrict__ k,
+    const float * __restrict__ v,
+    const float * __restrict__ g,
+    const float * __restrict__ beta,
+    const float * __restrict__ prev,
+    float * __restrict__ next,
+    float * __restrict__ out,
+    size_t tokens,
+    size_t h,
+    size_t d) {
+    const size_t hh = size_t(blockIdx.x);
+    if (hh >= h) return;
+    extern __shared__ float smem[];
+    float *s_q = smem;
+    float *s_k = smem + d;
+    float *s_decay = smem + 2 * d;
+    const size_t head_base = hh * d * d;
+    const float *state_in = prev;
+    for (size_t t = 0; t < tokens; ++t) {
+        const size_t hd_off = (t * h + hh) * d;
+        for (size_t i = threadIdx.x; i < d; i += blockDim.x) {
+            s_q[i] = q[hd_off + i];
+            s_k[i] = k[hd_off + i];
+            s_decay[i] = expf(g[hd_off + i]);
+        }
+        __syncthreads();
+        const float b = beta[t * h + hh];
+        for (size_t c = threadIdx.x; c < d; c += blockDim.x) {
+            const size_t base = head_base + c;
+            float dot = 0.0f;
+            for (size_t i = 0; i < d; ++i) {
+                const float s = __fmul_rn(state_in[base + i * d], s_decay[i]);
+                next[base + i * d] = s;
+                dot = __fadd_rn(dot, __fmul_rn(s_k[i], s));
+            }
+            const float err = __fsub_rn(v[hd_off + c], dot);
+            float y = 0.0f;
+            for (size_t i = 0; i < d; ++i) {
+                const float bk = __fmul_rn(b, s_k[i]);
+                float s = next[base + i * d];
+                if (bk != 0.0f) {
+                    s = __fadd_rn(s, __fmul_rn(bk, err));
+                    next[base + i * d] = s;
+                }
+                y = __fadd_rn(y, __fmul_rn(s_q[i], s));
+            }
+            out[hd_off + c] = y;
+        }
+        state_in = next;
+        __syncthreads();
+    }
+}

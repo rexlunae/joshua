@@ -1684,6 +1684,41 @@ fn hadamard_rows(x: &Tensor) -> Result<Tensor> {
         candle_core::bail!("deepseek4: Hadamard rotation needs a power-of-two head dim, got {d}");
     }
     let n = shape[..shape.len() - 1].iter().product::<usize>();
+    if n == 0 {
+        return Ok(x.clone());
+    }
+    #[cfg(feature = "cuda")]
+    if x.device().is_cuda() && x.dtype() == DType::F32 && d <= 4096 {
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle_core::cuda_backend::{kernels, WrapErr};
+        use candle_core::{CudaStorage, Storage};
+        let xc = x.contiguous()?;
+        let dev = xc.device().as_cuda_device()?;
+        let func = dev.get_or_load_func("hadamard_rows_f32", &kernels::MLP_OPS)?;
+        let (xs, xl) = xc.storage_and_layout();
+        let Storage::Cuda(xs) = &*xs else {
+            unreachable!("checked is_cuda()");
+        };
+        let xv = xs.as_cuda_slice::<f32>()?.slice(xl.start_offset()..);
+        // SAFETY: kernel writes every element of out[0..n * d].
+        let mut out = unsafe { dev.alloc::<f32>(n * d)? };
+        let cfg = LaunchConfig {
+            grid_dim: (u32::try_from(n).map_err(candle_core::Error::wrap)?, 1, 1),
+            block_dim: ((d / 2).clamp(1, 1024) as u32, 1, 1),
+            shared_mem_bytes: (d * std::mem::size_of::<f32>()) as u32,
+        };
+        let mut args = func.builder();
+        args.arg(&xv).arg(&mut out).arg(&n).arg(&d);
+        // SAFETY: n * d elements valid, d is a power of two <= 4096 (<= 16 KiB smem).
+        unsafe { args.launch(cfg) }.w()?;
+        return Tensor::from_storage(
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
+            candle_core::Shape::from((n, d)),
+            candle_core::op::BackpropOp::none(),
+            false,
+        )
+        .reshape(shape);
+    }
     let mut data: Vec<f32> = x.flatten_all()?.to_vec1()?;
     let scale = 1.0 / (d as f32).sqrt();
     for row in data.chunks_exact_mut(d) {
@@ -6696,6 +6731,35 @@ mod tests {
             }
         }
         assert_eq!(input.flatten_all()?.to_vec1::<f32>()?, original);
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn hadamard_rows_cuda_matches_cpu_across_dims() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        for d in [1usize, 2, 8, 16, 64, 128, 256] {
+            let values: Vec<f32> = (0..(2 * 3 * d))
+                .map(|i| ((i as f32) * 0.137 - 1.5).sin() * 1.7)
+                .collect();
+            let cpu_in = Tensor::from_vec(values, (2, 3, d), &Device::Cpu)?.transpose(0, 1)?;
+            let gpu_in = cpu_in.to_device(&dev)?;
+            let orig_gpu = gpu_in.flatten_all()?.to_vec1::<f32>()?;
+            let want = hadamard_rows(&cpu_in)?.flatten_all()?.to_vec1::<f32>()?;
+            let got_t = hadamard_rows(&gpu_in)?;
+            assert!(got_t.device().is_cuda());
+            assert_eq!(got_t.dims(), gpu_in.dims());
+            let got = got_t.flatten_all()?.to_vec1::<f32>()?;
+            for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "d={d} idx={i}: cuda={a} cpu={b}"
+                );
+            }
+            assert_eq!(gpu_in.flatten_all()?.to_vec1::<f32>()?, orig_gpu);
+        }
         Ok(())
     }
 }

@@ -1783,3 +1783,223 @@ extern "C" __global__ void qk_norm_rope_kv_append_pos_f16(
         0, pos_ptr, q_out, k_dst, v_dst,
         n_q, n_kv, cap, hd, q_head_stride, n_rot, interleaved, q_eps, k_eps);
 }
+
+// Fast Walsh-Hadamard transform over the trailing dimension `d` (power of 2)
+// for `n` rows, normalized by `1 / sqrt(d)`. One block handles one row in
+// shared memory (matches `deepseek4::hadamard_rows`).
+extern "C" __global__ void hadamard_rows_f32(
+    const float * __restrict__ x,
+    float * __restrict__ out,
+    size_t n,
+    size_t d) {
+    const size_t row = size_t(blockIdx.x);
+    if (row >= n) return;
+    extern __shared__ float smem[];
+    const size_t base = row * d;
+    for (size_t i = threadIdx.x; i < d; i += blockDim.x) {
+        smem[i] = x[base + i];
+    }
+    __syncthreads();
+    const size_t half = d >> 1;
+    for (size_t h = 1; h < d; h <<= 1) {
+        for (size_t tid = threadIdx.x; tid < half; tid += blockDim.x) {
+            const size_t blk = tid / h;
+            const size_t off = tid - blk * h;
+            const size_t i0 = (blk << 1) * h + off;
+            const size_t i1 = i0 + h;
+            const float a = smem[i0];
+            const float b = smem[i1];
+            smem[i0] = a + b;
+            smem[i1] = a - b;
+        }
+        __syncthreads();
+    }
+    const float scale = 1.0f / sqrtf(float(d));
+    for (size_t i = threadIdx.x; i < d; i += blockDim.x) {
+        out[base + i] = smem[i] * scale;
+    }
+}
+
+static __device__ __forceinline__ unsigned int f32_total_key(float v) {
+    unsigned int bits = __float_as_uint(v);
+    return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+}
+
+// Bit-exact top-k sparse attention indices for DeepSeek Sparse Attention (`dsa.rs`).
+// One block of 256 threads handles one query row `i in 0..t`. Uses a 4-pass
+// 8-bit radix select over total-order float keys (matching `f32::total_cmp`)
+// and warp-ballot prefix sums for deterministic earliest-index tie-breaking
+// (matching `a.cmp(b)`). Writes compact `[t, keep]` `u32` candidate indices so
+// streamed IndexShare layers do not retain quadratic dense masks in VRAM.
+// When `n <= keep` or `keep == 0`, selection is skipped and
+// `dsa_indices_to_mask_f32` fills `0..=pos` directly.
+extern "C" __global__ void dsa_topk_indices_u32(
+    const float * __restrict__ scores,
+    unsigned int * __restrict__ indices,
+    size_t t,
+    size_t n_cols,
+    size_t offset,
+    size_t keep,
+    size_t kpool) {
+    const size_t row = size_t(blockIdx.x);
+    if (row >= t) return;
+    const unsigned int tid = threadIdx.x;
+    const size_t pos = offset + row;
+    const size_t n = (kpool == 0) ? (pos + 1) : ((pos + 1) / kpool);
+    if (n <= keep || keep == 0) return;
+
+    __shared__ unsigned int hist[256];
+    __shared__ unsigned int prefix_key;
+    __shared__ unsigned int rem_k;
+    __shared__ unsigned int eq_base;
+    __shared__ unsigned int sel_base;
+
+    if (tid == 0) {
+        prefix_key = 0u;
+        rem_k = static_cast<unsigned int>(keep);
+        eq_base = 0u;
+        sel_base = 0u;
+    }
+    __syncthreads();
+
+    const float * __restrict__ srow = scores + row * n_cols;
+    unsigned int prefix_mask = 0u;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0u;
+        __syncthreads();
+        const unsigned int pkey = prefix_key;
+        for (size_t j = tid; j < n; j += blockDim.x) {
+            const unsigned int key = f32_total_key(srow[j]);
+            if ((key & prefix_mask) == pkey) {
+                atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            unsigned int acc = 0u;
+            const unsigned int rk = rem_k;
+            unsigned int chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                const unsigned int c = hist[b];
+                if (acc + c >= rk) {
+                    chosen = static_cast<unsigned int>(b);
+                    rem_k = rk - acc;
+                    break;
+                }
+                acc += c;
+            }
+            prefix_key = pkey | (chosen << shift);
+        }
+        __syncthreads();
+        prefix_mask |= (0xFFu << shift);
+    }
+
+    const unsigned int threshold_key = prefix_key;
+    const unsigned int ties_needed = rem_k;
+    const unsigned int warp = tid >> 5;
+    const unsigned int lane = tid & 31u;
+    const unsigned int lane_mask = (lane == 31u) ? 0xFFFFFFFFu : ((1u << (lane + 1u)) - 1u);
+    __shared__ unsigned int eq_warp_sums[8];
+    __shared__ unsigned int eq_warp_offsets[8];
+    __shared__ unsigned int sel_warp_sums[8];
+    __shared__ unsigned int sel_warp_offsets[8];
+
+    unsigned int * __restrict__ out = indices + row * keep;
+    for (size_t chunk = 0; chunk < n; chunk += blockDim.x) {
+        const size_t j = chunk + tid;
+        const bool valid = (j < n);
+        unsigned int my_key = 0u;
+        if (valid) {
+            my_key = f32_total_key(srow[j]);
+        }
+        const bool is_eq = valid && (my_key == threshold_key);
+        const unsigned int eq_ballot = __ballot_sync(0xFFFFFFFFu, is_eq);
+        const unsigned int eq_lane_inc = __popc(eq_ballot & lane_mask);
+        if (lane == 31u) {
+            eq_warp_sums[warp] = __popc(eq_ballot);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            unsigned int acc = eq_base;
+            for (int w = 0; w < 8; ++w) {
+                eq_warp_offsets[w] = acc;
+                acc += eq_warp_sums[w];
+            }
+            eq_base = acc;
+        }
+        __syncthreads();
+        const unsigned int eq_rank = eq_warp_offsets[warp] + eq_lane_inc;
+        const bool is_sel = valid && (my_key > threshold_key || (is_eq && eq_rank <= ties_needed));
+
+        const unsigned int sel_ballot = __ballot_sync(0xFFFFFFFFu, is_sel);
+        const unsigned int sel_lane_inc = __popc(sel_ballot & lane_mask);
+        if (lane == 31u) {
+            sel_warp_sums[warp] = __popc(sel_ballot);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            unsigned int acc = sel_base;
+            for (int w = 0; w < 8; ++w) {
+                sel_warp_offsets[w] = acc;
+                acc += sel_warp_sums[w];
+            }
+            sel_base = acc;
+        }
+        __syncthreads();
+        if (is_sel) {
+            const unsigned int out_pos = sel_warp_offsets[warp] + sel_lane_inc - 1u;
+            if (out_pos < keep) {
+                out[out_pos] = static_cast<unsigned int>(j);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Materialize `[t, mask_len]` additive attention mask on demand from compact
+// `[t, keep]` indices produced by `dsa_topk_indices_u32`.
+extern "C" __global__ void dsa_indices_to_mask_f32(
+    const unsigned int * __restrict__ indices,
+    float * __restrict__ mask,
+    size_t t,
+    size_t mask_len,
+    size_t offset,
+    size_t keep,
+    size_t kpool) {
+    const size_t row = size_t(blockIdx.x);
+    if (row >= t) return;
+    const unsigned int tid = threadIdx.x;
+    const size_t pos = offset + row;
+    const size_t n = (kpool == 0) ? (pos + 1) : ((pos + 1) / kpool);
+    float * __restrict__ out = mask + row * mask_len;
+
+    if (n <= keep) {
+        for (size_t j = tid; j < mask_len; j += blockDim.x) {
+            out[j] = (j <= pos) ? 0.0f : -INFINITY;
+        }
+        return;
+    }
+
+    for (size_t j = tid; j < mask_len; j += blockDim.x) {
+        out[j] = -INFINITY;
+    }
+    __syncthreads();
+
+    const unsigned int * __restrict__ idx_row = indices + row * keep;
+    for (size_t i = tid; i < keep; i += blockDim.x) {
+        const size_t p = static_cast<size_t>(idx_row[i]);
+        if (kpool == 0) {
+            if (p < mask_len) out[p] = 0.0f;
+        } else {
+            const size_t base = p * kpool;
+            for (size_t u = 0; u < kpool; ++u) {
+                if (base + u < mask_len) out[base + u] = 0.0f;
+            }
+        }
+    }
+    if (kpool > 0) {
+        for (size_t j = n * kpool + tid; j <= pos && j < mask_len; j += blockDim.x) {
+            out[j] = 0.0f;
+        }
+    }
+}

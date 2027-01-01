@@ -61,13 +61,63 @@ impl KdaConfig {
     }
 }
 
+#[derive(Clone)]
+enum KdaMatrix {
+    Host { data: Vec<f32>, h: usize, d: usize },
+    #[cfg(feature = "cuda")]
+    Cuda(Tensor), // [h, d, d] F32 contiguous on CUDA
+}
+
+impl KdaMatrix {
+    fn on(&self, device: &candle_core::Device) -> Result<Self> {
+        match self {
+            Self::Host { data, h, d } => {
+                #[cfg(feature = "cuda")]
+                if device.is_cuda() {
+                    let t = Tensor::from_vec(data.clone(), (*h, *d, *d), device)?;
+                    return Ok(Self::Cuda(t));
+                }
+                let _ = device;
+                Ok(Self::Host {
+                    data: data.clone(),
+                    h: *h,
+                    d: *d,
+                })
+            }
+            #[cfg(feature = "cuda")]
+            Self::Cuda(t) => {
+                let (h, d, _) = t.dims3()?;
+                if device.is_cuda() && t.device().same_device(device) {
+                    Ok(Self::Cuda(t.copy()?))
+                } else if device.is_cuda() {
+                    Ok(Self::Cuda(t.to_device(device)?))
+                } else {
+                    Ok(Self::Host {
+                        data: t.flatten_all()?.to_vec1()?,
+                        h,
+                        d,
+                    })
+                }
+            }
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Host { data, .. } => (data.len() * std::mem::size_of::<f32>()) as u64,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(t) => crate::attention::tensor_bytes(t),
+        }
+    }
+}
+
 /// One KDA layer's recurrent state.
 #[derive(Clone)]
 pub struct KdaState {
     /// The last `d_conv - 1` inputs of the Q, K and V convs, `[d_conv - 1, inner]`.
     conv: [Tensor; 3],
     /// Per head `[head_dim (key), head_dim (value)]`, head-major.
-    s: Vec<f32>,
+    s: KdaMatrix,
 }
 
 impl KdaState {
@@ -81,15 +131,111 @@ impl KdaState {
                 tensor_on(&self.conv[1], device)?,
                 tensor_on(&self.conv[2], device)?,
             ],
-            s: self.s.clone(),
+            s: self.s.on(device)?,
         })
     }
 
     /// Bytes the state holds.
     pub(super) fn bytes(&self) -> u64 {
-        self.conv.iter().map(crate::attention::tensor_bytes).sum::<u64>()
-            + (self.s.len() * std::mem::size_of::<f32>()) as u64
+        self.conv.iter().map(crate::attention::tensor_bytes).sum::<u64>() + self.s.bytes()
     }
+}
+
+#[cfg(feature = "cuda")]
+#[derive(Clone)]
+struct KdaCudaInputs {
+    q: Tensor,
+    key: Tensor,
+    v: Tensor,
+    g: Tensor,
+    beta: Tensor,
+    conv: [Tensor; 3],
+    t: usize,
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn kda_recurrent_cuda(
+    q: &Tensor,
+    key: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    prev: &Tensor,
+    t: usize,
+    h: usize,
+    d: usize,
+) -> Result<(Tensor, Tensor)> {
+    use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+    use candle_core::cuda_backend::{kernels, WrapErr};
+    use candle_core::{CudaStorage, Storage};
+
+    let qc = q.contiguous()?;
+    let kc = key.contiguous()?;
+    let vc = v.contiguous()?;
+    let gc = g.contiguous()?;
+    let bc = beta.contiguous()?;
+    let pc = prev.contiguous()?;
+    let dev = qc.device().as_cuda_device()?;
+    let func = dev.get_or_load_func("kda_recurrent_f32", &kernels::GATED_DELTA)?;
+    let (qs, ql) = qc.storage_and_layout();
+    let (ks, kl) = kc.storage_and_layout();
+    let (vs, vl) = vc.storage_and_layout();
+    let (gs, gl) = gc.storage_and_layout();
+    let (bs, bl) = bc.storage_and_layout();
+    let (ps, pl) = pc.storage_and_layout();
+    let (
+        Storage::Cuda(qs),
+        Storage::Cuda(ks),
+        Storage::Cuda(vs),
+        Storage::Cuda(gs),
+        Storage::Cuda(bs),
+        Storage::Cuda(ps),
+    ) = (&*qs, &*ks, &*vs, &*gs, &*bs, &*ps)
+    else {
+        candle_core::bail!("expected CUDA f32 storage in kda_recurrent_cuda");
+    };
+    let qv = qs.as_cuda_slice::<f32>()?.slice(ql.start_offset()..);
+    let kv = ks.as_cuda_slice::<f32>()?.slice(kl.start_offset()..);
+    let vv = vs.as_cuda_slice::<f32>()?.slice(vl.start_offset()..);
+    let gv = gs.as_cuda_slice::<f32>()?.slice(gl.start_offset()..);
+    let bv = bs.as_cuda_slice::<f32>()?.slice(bl.start_offset()..);
+    let pv = ps.as_cuda_slice::<f32>()?.slice(pl.start_offset()..);
+    // SAFETY: kernel writes every element of next[0..h*d*d] and out[0..t*h*d].
+    let mut next = unsafe { dev.alloc::<f32>(h * d * d)? };
+    let mut out = unsafe { dev.alloc::<f32>(t * h * d)? };
+    let cfg = LaunchConfig {
+        grid_dim: (u32::try_from(h).map_err(candle_core::Error::wrap)?, 1, 1),
+        block_dim: (d.clamp(1, 256) as u32, 1, 1),
+        shared_mem_bytes: (3 * d * std::mem::size_of::<f32>()) as u32,
+    };
+    let mut args = func.builder();
+    args.arg(&qv)
+        .arg(&kv)
+        .arg(&vv)
+        .arg(&gv)
+        .arg(&bv)
+        .arg(&pv)
+        .arg(&mut next)
+        .arg(&mut out)
+        .arg(&t)
+        .arg(&h)
+        .arg(&d);
+    // SAFETY: all slices match [t, h, d] / [t, h] / [h, d, d]; prev and next are disjoint.
+    unsafe { args.launch(cfg) }.w()?;
+    let next_t = Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(next, dev.clone())),
+        candle_core::Shape::from((h, d, d)),
+        candle_core::op::BackpropOp::none(),
+        false,
+    );
+    let out_t = Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
+        candle_core::Shape::from((t, h, d)),
+        candle_core::op::BackpropOp::none(),
+        false,
+    );
+    Ok((next_t, out_t))
 }
 
 /// One verification pass's worth of KDA recurrence inputs: the per-token `q`,
@@ -132,6 +278,9 @@ pub struct KdaSnapshot {
     pre: Option<KdaState>,
     /// The pass's recurrence inputs, token-major over its tokens.
     inputs: Option<KdaInputs>,
+    /// Device-resident copy of the pass's recurrence inputs for CUDA replay.
+    #[cfg(feature = "cuda")]
+    cuda_inputs: Option<KdaCudaInputs>,
     /// The layer's KDA geometry.  Carried so the restore path — a static method
     /// with no handle on the weights — can replay without one.
     cfg: Option<KdaConfig>,
@@ -158,6 +307,40 @@ impl KdaSnapshot {
             return Ok(());
         };
         *state = Some(pre.clone());
+        #[cfg(feature = "cuda")]
+        if let (Some(inputs), Some(cfg)) = (&self.cuda_inputs, &self.cfg) {
+            let kept = retained.min(inputs.t);
+            if kept == 0 {
+                return Ok(());
+            }
+            let (h, d) = (cfg.n_head, cfg.head_dim);
+            let k1 = cfg.d_conv.saturating_sub(1);
+            let slot = state.as_mut().expect("just restored");
+            for (c, rows) in inputs.conv.iter().enumerate() {
+                let new = rows.narrow(0, 0, kept)?;
+                let hist = Tensor::cat(&[&pre.conv[c], &new], 0)?;
+                slot.conv[c] = hist.narrow(0, kept, k1)?.contiguous()?;
+            }
+            let prev_t = match &pre.s {
+                KdaMatrix::Cuda(t) => t.clone(),
+                KdaMatrix::Host { data, .. } => {
+                    Tensor::from_vec(data.clone(), (h, d, d), inputs.q.device())?
+                }
+            };
+            let (next_t, _) = kda_recurrent_cuda(
+                &inputs.q.narrow(0, 0, kept)?,
+                &inputs.key.narrow(0, 0, kept)?,
+                &inputs.v.narrow(0, 0, kept)?,
+                &inputs.g.narrow(0, 0, kept)?,
+                &inputs.beta.narrow(0, 0, kept)?,
+                &prev_t,
+                kept,
+                h,
+                d,
+            )?;
+            slot.s = KdaMatrix::Cuda(next_t);
+            return Ok(());
+        }
         let (Some(inputs), Some(cfg)) = (&self.inputs, &self.cfg) else {
             return Ok(());
         };
@@ -168,10 +351,6 @@ impl KdaSnapshot {
         let (h, d) = (cfg.n_head, cfg.head_dim);
         let inner = cfg.inner();
         let slot = state.as_mut().expect("just restored");
-        // Each conv tail is the last `d_conv - 1` rows of the pre-pass window
-        // continued by the pass's rows, so rebuilding it for the kept prefix is
-        // the same window a pass of that length would have built.  Reusing a
-        // rejected row here would leak the draft into the next token's conv.
         let k1 = cfg.d_conv.saturating_sub(1);
         for (c, rows) in inputs.conv.iter().enumerate() {
             let new = Tensor::from_vec(
@@ -182,9 +361,16 @@ impl KdaSnapshot {
             let hist = Tensor::cat(&[&pre.conv[c], &new], 0)?; // [k - 1 + kept, inner]
             slot.conv[c] = hist.narrow(0, kept, k1)?.contiguous()?;
         }
-        // Replay the accepted prefix through the same per-head recurrence, in
-        // the same order, so the restored state is bit-identical to plain
-        // decoding (the outputs are discarded — only the matrices matter).
+        let host_s = match &mut slot.s {
+            KdaMatrix::Host { data, .. } => data,
+            #[cfg(feature = "cuda")]
+            KdaMatrix::Cuda(t) => {
+                let v = t.flatten_all()?.to_vec1::<f32>()?;
+                slot.s = KdaMatrix::Host { data: v, h, d };
+                let KdaMatrix::Host { data, .. } = &mut slot.s else { unreachable!() };
+                data
+            }
+        };
         let (mut hq, mut hk, mut hv, mut hg, mut hb) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut out = vec![0f32; kept * d];
@@ -192,7 +378,6 @@ impl KdaSnapshot {
         type HeadSlices<'a> = (&'a [f32], &'a [f32], &'a [f32], &'a [f32], &'a [f32]);
         for hh in 0..h {
             let (qs, ks, vs, gs, bs): HeadSlices = if kept == 1 {
-                // One token: head `hh` is the slice the forward borrowed.
                 (
                     &inputs.q[hh * d..(hh + 1) * d],
                     &inputs.key[hh * d..(hh + 1) * d],
@@ -215,7 +400,7 @@ impl KdaSnapshot {
                 vs,
                 gs,
                 bs,
-                &mut slot.s[hh * d * d..(hh + 1) * d * d],
+                &mut host_s[hh * d * d..(hh + 1) * d * d],
                 kept,
                 d,
                 d,
@@ -323,19 +508,40 @@ impl Kda {
                     Tensor::zeros((k - 1, inner), candle_core::DType::F32, x.device())
                 })
                 .map(|z| z.expect("zeros")),
-                s: vec![0f32; h * d * d],
+                s: {
+                    #[cfg(feature = "cuda")]
+                    if x.device().is_cuda() {
+                        KdaMatrix::Cuda(Tensor::zeros(
+                            (h, d, d),
+                            candle_core::DType::F32,
+                            x.device(),
+                        )?)
+                    } else {
+                        KdaMatrix::Host {
+                            data: vec![0f32; h * d * d],
+                            h,
+                            d,
+                        }
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    {
+                        KdaMatrix::Host {
+                            data: vec![0f32; h * d * d],
+                            h,
+                            d,
+                        }
+                    }
+                },
             }),
         };
-        // An armed verification pass records what it is about to overwrite, so a
-        // rejected draft can be rolled back.  Clone *before* the conv advances
-        // the tails and the delta rule advances the matrices below: a snapshot
-        // taken afterwards would carry the rejected tokens' convolution history
-        // and re-seed it on rollback.  Unarmed (prefill, plain decode) the clone
-        // is skipped entirely.
         let pre = cap.as_ref().map(|_| st.clone());
-        // The pre-conv Q/K/V rows of this pass, token-major `[t, inner]`, kept
-        // only while armed: a rollback rebuilds each conv tail from them.
         let mut conv_rows: [Vec<f32>; 3] = Default::default();
+        #[cfg(feature = "cuda")]
+        let mut cuda_conv_tmp: Vec<Tensor> = if cap.is_some() && x.device().is_cuda() {
+            Vec::with_capacity(3)
+        } else {
+            Vec::new()
+        };
 
         // Causal depthwise conv over [history ‖ new], then SiLU.
         let proj: [Tensor; 3] = match &self.qkv {
@@ -359,14 +565,16 @@ impl Kda {
         for (c, y) in proj.iter().enumerate() {
             let y = y.reshape((t, inner))?;
             if cap.is_some() {
-                // Armed only — an ordinary decode and every prefill skip this.
-                // It is still three device→host readbacks per KDA layer on an
-                // accelerator, on top of the five the delta rule already reads
-                // back below on *every* forward, so the extra is bounded by
-                // the pre-existing host-bound path rather than introducing a new
-                // one.  Unmeasured on a device; on CPU the tensors are already
-                // host-resident.
-                conv_rows[c] = y.flatten_all()?.to_vec1::<f32>()?;
+                #[cfg(feature = "cuda")]
+                if x.device().is_cuda() {
+                    cuda_conv_tmp.push(y.contiguous()?);
+                } else {
+                    conv_rows[c] = y.flatten_all()?.to_vec1::<f32>()?;
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    conv_rows[c] = y.flatten_all()?.to_vec1::<f32>()?;
+                }
             }
             let hist = Tensor::cat(&[&st.conv[c], &y], 0)?; // [k - 1 + t, inner]
             let mut out = hist
@@ -402,87 +610,194 @@ impl Kda {
         };
         let beta = sigmoid(&self.beta.forward(x)?.reshape((t, h))?)?;
 
-        // The delta rule, one head at a time on the host. Each tensor is
-        // read once in its natural [t, h, d] layout: for a decode step
-        // (t == 1) head `hh`'s rows are already contiguous there and the
-        // per-head slices below borrow them, while a prefill chunk gathers
-        // them into per-head scratch (the same bytes the old
-        // transpose+contiguous pass copied, without the intermediate
-        // [h, t, d] tensor). Outputs go straight into the [t, h, d] buffer,
-        // so no transpose copy follows the loop.
-        type HeadSlices<'a> =
-            (&'a [f32], &'a [f32], &'a [f32], &'a [f32], &'a [f32], &'a mut [f32]);
-        let flat = |x: &Tensor| -> Result<Vec<f32>> { x.flatten_all()?.to_vec1() };
-        let (q, key, v, g) = (flat(&q)?, flat(&key)?, flat(v)?, flat(&g)?);
-        let beta = flat(&beta)?; // flat [t, h]: one read, no per-row Vecs
-        if let (Some(pre), Some(cap)) = (pre, cap.as_mut()) {
-            // Exactly the values the rule below consumes, in the same
-            // token-major layout, so a rollback replays them bit for bit.
-            *cap = KdaSnapshot {
-                pre: Some(pre),
-                inputs: Some(KdaInputs {
-                    q: q.clone(),
-                    key: key.clone(),
-                    v: v.clone(),
-                    g: g.clone(),
-                    beta: beta.clone(),
-                    conv: std::mem::take(&mut conv_rows),
-                    t,
-                }),
-                cfg: Some(self.cfg.clone()),
-            };
-        }
-        let mut o = vec![0f32; t * h * d]; // [t, h, d]
-        let mut delta = vec![0f32; d];
-        let mut hq: Vec<f32> = Vec::new();
-        let mut hk: Vec<f32> = Vec::new();
-        let mut hv: Vec<f32> = Vec::new();
-        let mut hg: Vec<f32> = Vec::new();
-        let mut hb: Vec<f32> = Vec::new();
-        let mut ho: Vec<f32> = Vec::new();
-        for hh in 0..h {
-            let (qs, ks, vs, gs, bs, os): HeadSlices =
-                if t == 1 {
-                    (
-                        &q[hh * d..(hh + 1) * d],
-                        &key[hh * d..(hh + 1) * d],
-                        &v[hh * d..(hh + 1) * d],
-                        &g[hh * d..(hh + 1) * d],
-                        std::slice::from_ref(&beta[hh]),
-                        &mut o[hh * d..(hh + 1) * d],
-                    )
-                } else {
-                    gather_head(&q, hh, t, h, d, &mut hq);
-                    gather_head(&key, hh, t, h, d, &mut hk);
-                    gather_head(&v, hh, t, h, d, &mut hv);
-                    gather_head(&g, hh, t, h, d, &mut hg);
-                    hb.clear();
-                    hb.extend((0..t).map(|tok| beta[tok * h + hh]));
-                    ho.clear();
-                    ho.resize(t * d, 0.0);
-                    (&hq, &hk, &hv, &hg, &hb, &mut ho)
+        #[cfg(feature = "cuda")]
+        let o = if x.device().is_cuda() && d <= 2048 {
+            if let (Some(pre), Some(cap)) = (pre, cap.as_mut()) {
+                let c0 = cuda_conv_tmp.remove(0);
+                let c1 = cuda_conv_tmp.remove(0);
+                let c2 = cuda_conv_tmp.remove(0);
+                *cap = KdaSnapshot {
+                    pre: Some(pre),
+                    inputs: None,
+                    cuda_inputs: Some(KdaCudaInputs {
+                        q: q.contiguous()?,
+                        key: key.contiguous()?,
+                        v: v.contiguous()?,
+                        g: g.contiguous()?,
+                        beta: beta.contiguous()?,
+                        conv: [c0, c1, c2],
+                        t,
+                    }),
+                    cfg: Some(self.cfg.clone()),
                 };
-            crate::kimi_k3::kda_recurrent_head_into(
-                qs,
-                ks,
-                vs,
-                gs,
-                bs,
-                &mut st.s[hh * d * d..(hh + 1) * d * d],
-                t,
-                d,
-                d,
-                os,
-                &mut delta,
-            );
-            if t > 1 {
-                for tok in 0..t {
-                    let base = (tok * h + hh) * d;
-                    o[base..base + d].copy_from_slice(&ho[tok * d..(tok + 1) * d]);
+            }
+            let prev_t = match &st.s {
+                KdaMatrix::Cuda(s_t) => s_t.clone(),
+                KdaMatrix::Host { data, .. } => {
+                    Tensor::from_vec(data.clone(), (h, d, d), x.device())?
+                }
+            };
+            let (next_t, o_t) = kda_recurrent_cuda(&q, &key, v, &g, &beta, &prev_t, t, h, d)?;
+            st.s = KdaMatrix::Cuda(next_t);
+            o_t
+        } else {
+            type HeadSlices<'a> =
+                (&'a [f32], &'a [f32], &'a [f32], &'a [f32], &'a [f32], &'a mut [f32]);
+            let flat = |x: &Tensor| -> Result<Vec<f32>> { x.flatten_all()?.to_vec1() };
+            let (q, key, v, g) = (flat(&q)?, flat(&key)?, flat(v)?, flat(&g)?);
+            let beta = flat(&beta)?;
+            if let (Some(pre), Some(cap)) = (pre, cap.as_mut()) {
+                *cap = KdaSnapshot {
+                    pre: Some(pre),
+                    inputs: Some(KdaInputs {
+                        q: q.clone(),
+                        key: key.clone(),
+                        v: v.clone(),
+                        g: g.clone(),
+                        beta: beta.clone(),
+                        conv: std::mem::take(&mut conv_rows),
+                        t,
+                    }),
+                    cuda_inputs: None,
+                    cfg: Some(self.cfg.clone()),
+                };
+            }
+            let host_s = match &mut st.s {
+                KdaMatrix::Host { data, .. } => data,
+                KdaMatrix::Cuda(s_t) => {
+                    let sv = s_t.flatten_all()?.to_vec1::<f32>()?;
+                    st.s = KdaMatrix::Host { data: sv, h, d };
+                    let KdaMatrix::Host { data, .. } = &mut st.s else { unreachable!() };
+                    data
+                }
+            };
+            let mut o = vec![0f32; t * h * d];
+            let mut delta = vec![0f32; d];
+            let mut hq: Vec<f32> = Vec::new();
+            let mut hk: Vec<f32> = Vec::new();
+            let mut hv: Vec<f32> = Vec::new();
+            let mut hg: Vec<f32> = Vec::new();
+            let mut hb: Vec<f32> = Vec::new();
+            let mut ho: Vec<f32> = Vec::new();
+            for hh in 0..h {
+                let (qs, ks, vs, gs, bs, os): HeadSlices =
+                    if t == 1 {
+                        (
+                            &q[hh * d..(hh + 1) * d],
+                            &key[hh * d..(hh + 1) * d],
+                            &v[hh * d..(hh + 1) * d],
+                            &g[hh * d..(hh + 1) * d],
+                            std::slice::from_ref(&beta[hh]),
+                            &mut o[hh * d..(hh + 1) * d],
+                        )
+                    } else {
+                        gather_head(&q, hh, t, h, d, &mut hq);
+                        gather_head(&key, hh, t, h, d, &mut hk);
+                        gather_head(&v, hh, t, h, d, &mut hv);
+                        gather_head(&g, hh, t, h, d, &mut hg);
+                        hb.clear();
+                        hb.extend((0..t).map(|tok| beta[tok * h + hh]));
+                        ho.clear();
+                        ho.resize(t * d, 0.0);
+                        (&hq, &hk, &hv, &hg, &hb, &mut ho)
+                    };
+                crate::kimi_k3::kda_recurrent_head_into(
+                    qs,
+                    ks,
+                    vs,
+                    gs,
+                    bs,
+                    &mut host_s[hh * d * d..(hh + 1) * d * d],
+                    t,
+                    d,
+                    d,
+                    os,
+                    &mut delta,
+                );
+                if t > 1 {
+                    for tok in 0..t {
+                        let base = (tok * h + hh) * d;
+                        o[base..base + d].copy_from_slice(&ho[tok * d..(tok + 1) * d]);
+                    }
                 }
             }
-        }
-        let o = Tensor::from_vec(o, (t, h, d), x.device())?; // [t, h, d]
+            Tensor::from_vec(o, (t, h, d), x.device())?
+        };
+        #[cfg(not(feature = "cuda"))]
+        let o = {
+            type HeadSlices<'a> =
+                (&'a [f32], &'a [f32], &'a [f32], &'a [f32], &'a [f32], &'a mut [f32]);
+            let flat = |x: &Tensor| -> Result<Vec<f32>> { x.flatten_all()?.to_vec1() };
+            let (q, key, v, g) = (flat(&q)?, flat(&key)?, flat(v)?, flat(&g)?);
+            let beta = flat(&beta)?;
+            if let (Some(pre), Some(cap)) = (pre, cap.as_mut()) {
+                *cap = KdaSnapshot {
+                    pre: Some(pre),
+                    inputs: Some(KdaInputs {
+                        q: q.clone(),
+                        key: key.clone(),
+                        v: v.clone(),
+                        g: g.clone(),
+                        beta: beta.clone(),
+                        conv: std::mem::take(&mut conv_rows),
+                        t,
+                    }),
+                    cfg: Some(self.cfg.clone()),
+                };
+            }
+            let KdaMatrix::Host { data: host_s, .. } = &mut st.s;
+            let mut o = vec![0f32; t * h * d];
+            let mut delta = vec![0f32; d];
+            let mut hq: Vec<f32> = Vec::new();
+            let mut hk: Vec<f32> = Vec::new();
+            let mut hv: Vec<f32> = Vec::new();
+            let mut hg: Vec<f32> = Vec::new();
+            let mut hb: Vec<f32> = Vec::new();
+            let mut ho: Vec<f32> = Vec::new();
+            for hh in 0..h {
+                let (qs, ks, vs, gs, bs, os): HeadSlices =
+                    if t == 1 {
+                        (
+                            &q[hh * d..(hh + 1) * d],
+                            &key[hh * d..(hh + 1) * d],
+                            &v[hh * d..(hh + 1) * d],
+                            &g[hh * d..(hh + 1) * d],
+                            std::slice::from_ref(&beta[hh]),
+                            &mut o[hh * d..(hh + 1) * d],
+                        )
+                    } else {
+                        gather_head(&q, hh, t, h, d, &mut hq);
+                        gather_head(&key, hh, t, h, d, &mut hk);
+                        gather_head(&v, hh, t, h, d, &mut hv);
+                        gather_head(&g, hh, t, h, d, &mut hg);
+                        hb.clear();
+                        hb.extend((0..t).map(|tok| beta[tok * h + hh]));
+                        ho.clear();
+                        ho.resize(t * d, 0.0);
+                        (&hq, &hk, &hv, &hg, &hb, &mut ho)
+                    };
+                crate::kimi_k3::kda_recurrent_head_into(
+                    qs,
+                    ks,
+                    vs,
+                    gs,
+                    bs,
+                    &mut host_s[hh * d * d..(hh + 1) * d * d],
+                    t,
+                    d,
+                    d,
+                    os,
+                    &mut delta,
+                );
+                if t > 1 {
+                    for tok in 0..t {
+                        let base = (tok * h + hh) * d;
+                        o[base..base + d].copy_from_slice(&ho[tok * d..(tok + 1) * d]);
+                    }
+                }
+            }
+            Tensor::from_vec(o, (t, h, d), x.device())?
+        };
 
         // RMSNorm(o) · σ(g(x)), then the output projection.
         let gate = match &self.gate {
@@ -492,5 +807,143 @@ impl Kda {
         .reshape((t, h, d))?;
         let o = (self.o_norm.forward(&o)? * sigmoid(&gate)?)?.reshape((1, t, inner))?;
         self.o.forward(&o)
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+    use candle_core::{DType, Device};
+
+    #[test]
+    fn kda_recurrent_cuda_matches_cpu_prefill_decode_and_snapshot_replay() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let (h, d, t_pre) = (4usize, 16usize, 5usize);
+        let mk = |shape: &[usize], seed: f32| -> Result<Tensor> {
+            let n: usize = shape.iter().product();
+            let v: Vec<f32> = (0..n)
+                .map(|i| ((i as f32) * 0.173 + seed).sin() * 0.4)
+                .collect();
+            Tensor::from_vec(v, shape, &Device::Cpu)
+        };
+        let q = mk(&[t_pre, h, d], 1.0)?;
+        let k = mk(&[t_pre, h, d], 2.0)?;
+        let v = mk(&[t_pre, h, d], 3.0)?;
+        let g = (mk(&[t_pre, h, d], 4.0)? - 0.8)?;
+        let beta = (mk(&[t_pre, h], 5.0)?.abs()? * 0.5)?;
+        let init = mk(&[h, d, d], 6.0)?;
+
+        let run_cpu = |len: usize| -> Result<(Vec<f32>, Vec<f32>)> {
+            let qv = q.flatten_all()?.to_vec1::<f32>()?;
+            let kv = k.flatten_all()?.to_vec1::<f32>()?;
+            let vv = v.flatten_all()?.to_vec1::<f32>()?;
+            let gv = g.flatten_all()?.to_vec1::<f32>()?;
+            let bv = beta.flatten_all()?.to_vec1::<f32>()?;
+            let mut s = init.flatten_all()?.to_vec1::<f32>()?;
+            let mut o = vec![0f32; len * h * d];
+            let mut delta = vec![0f32; d];
+            let (mut hq, mut hk, mut hv, mut hg, mut hb, mut ho) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for hh in 0..h {
+                gather_head(&qv, hh, len, h, d, &mut hq);
+                gather_head(&kv, hh, len, h, d, &mut hk);
+                gather_head(&vv, hh, len, h, d, &mut hv);
+                gather_head(&gv, hh, len, h, d, &mut hg);
+                hb.clear();
+                hb.extend((0..len).map(|tok| bv[tok * h + hh]));
+                ho.clear();
+                ho.resize(len * d, 0.0);
+                crate::kimi_k3::kda_recurrent_head_into(
+                    &hq, &hk, &hv, &hg, &hb, &mut s[hh * d * d..(hh + 1) * d * d], len, d, d, &mut ho, &mut delta,
+                );
+                for tok in 0..len {
+                    let base = (tok * h + hh) * d;
+                    o[base..base + d].copy_from_slice(&ho[tok * d..(tok + 1) * d]);
+                }
+            }
+            Ok((s, o))
+        };
+
+        let (want_s5, want_o5) = run_cpu(t_pre)?;
+        let (want_s3, _) = run_cpu(3)?;
+
+        let qg = q.to_device(&dev)?;
+        let kg = k.to_device(&dev)?;
+        let vg = v.to_device(&dev)?;
+        let gg = g.to_device(&dev)?;
+        let bg = beta.to_device(&dev)?;
+        let init_g = init.to_device(&dev)?;
+
+        let (got_s5, got_o5) = kda_recurrent_cuda(&qg, &kg, &vg, &gg, &bg, &init_g, t_pre, h, d)?;
+        for (label, got, want) in [
+            ("state5", got_s5.flatten_all()?.to_vec1::<f32>()?, want_s5),
+            ("out5", got_o5.flatten_all()?.to_vec1::<f32>()?, want_o5),
+        ] {
+            for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
+                assert!((a - b).abs() < 1e-5, "{label}[{i}]: cuda={a} cpu={b}");
+            }
+        }
+
+        let conv0: [Tensor; 3] = std::array::from_fn(|_| Tensor::zeros((2, h * d), DType::F32, &dev).unwrap());
+        let conv_in: [Tensor; 3] = std::array::from_fn(|_| Tensor::zeros((t_pre, h * d), DType::F32, &dev).unwrap());
+        let pre_state = KdaState {
+            conv: conv0,
+            s: KdaMatrix::Cuda(init_g.clone()),
+        };
+        let snap = KdaSnapshot {
+            pre: Some(pre_state),
+            inputs: None,
+            cuda_inputs: Some(KdaCudaInputs {
+                q: qg,
+                key: kg,
+                v: vg,
+                g: gg,
+                beta: bg,
+                conv: conv_in,
+                t: t_pre,
+            }),
+            cfg: Some(KdaConfig {
+                n_head: h,
+                head_dim: d,
+                d_conv: 3,
+                lower_bound: None,
+                l2_eps: 1e-6,
+            }),
+        };
+        let mut st = Some(KdaState {
+            conv: std::array::from_fn(|_| Tensor::zeros((2, h * d), DType::F32, &dev).unwrap()),
+            s: KdaMatrix::Cuda(got_s5),
+        });
+        snap.replay(&mut st, 3)?;
+        let KdaMatrix::Cuda(ref s3_t) = st.as_ref().unwrap().s else { unreachable!() };
+        for (i, (&a, &b)) in s3_t.flatten_all()?.to_vec1::<f32>()?.iter().zip(&want_s3).enumerate() {
+            assert!((a - b).abs() < 1e-5, "replay3[{i}]: cuda={a} cpu={b}");
+        }
+        snap.replay(&mut st, 0)?;
+        let KdaMatrix::Cuda(ref s0_t) = st.as_ref().unwrap().s else { unreachable!() };
+        assert_eq!(
+            s0_t.flatten_all()?.to_vec1::<f32>()?,
+            init.flatten_all()?.to_vec1::<f32>()?,
+            "zero-accept rollback must leave initial state unmutated"
+        );
+        // Verify Host -> Cuda -> Host round-trip through KdaState::on preserves shape and data.
+        let host_init = KdaState {
+            conv: std::array::from_fn(|_| Tensor::zeros((2, h * d), DType::F32, &Device::Cpu).unwrap()),
+            s: KdaMatrix::Host {
+                data: init.flatten_all()?.to_vec1::<f32>()?,
+                h,
+                d,
+            },
+        };
+        let on_gpu = host_init.on(&dev)?;
+        let KdaMatrix::Cuda(ref gpu_s) = on_gpu.s else { unreachable!() };
+        assert_eq!(gpu_s.dims(), &[h, d, d]);
+        let back_host = on_gpu.on(&Device::Cpu)?;
+        let KdaMatrix::Host { data: ref back_v, h: bh, d: bd } = back_host.s else { unreachable!() };
+        assert_eq!((bh, bd), (h, d));
+        assert_eq!(back_v, &init.flatten_all()?.to_vec1::<f32>()?);
+        Ok(())
     }
 }
