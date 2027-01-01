@@ -132,7 +132,7 @@ static __device__ __forceinline__ uint4 load_q8_chunk8(
             | ((uint32_t)p[6] << 16)
             | ((uint32_t)p[7] << 24);
     }
-    // D is a multiple of 32 (64, 128, or 256), so each 8-element chunk lies
+    // D is a multiple of 32 (64, 128, 192, or 256), so each 8-element chunk lies
     // completely inside a single 32-element Q8 block (`chunk >> 2`).
     const float s = row_scales[chunk >> 2];
     const float v0 = (float)(int8_t)(w0 & 0xffu) * s;
@@ -150,7 +150,7 @@ static __device__ __forceinline__ uint4 load_q8_chunk8(
         pack_h2_clamped(v6, v7));
 }
 
-template <typename KV, int D>
+template <typename KV, int DK, int DV>
 struct KvTcDenseLoader {
     static constexpr bool UNROLL_FULL = (sizeof(KV) == 2);
 
@@ -164,25 +164,26 @@ struct KvTcDenseLoader {
         const KV *v,
         uint32_t kv,
         size_t cap_sz) {
-        k_base = k + (size_t)kv * cap_sz * (size_t)D;
-        v_base = v + (size_t)kv * cap_sz * (size_t)D;
+        k_base = k + (size_t)kv * cap_sz * (size_t)DK;
+        v_base = v + (size_t)kv * cap_sz * (size_t)DV;
         k_aligned16 = ((((uintptr_t)k_base) & 15u) == 0u);
         v_aligned16 = ((((uintptr_t)v_base) & 15u) == 0u);
     }
 
     __device__ __forceinline__ uint4 load_k(uint32_t kv_pos, uint32_t chunk) const {
-        return load_kv_chunk8<KV>(k_base + (size_t)kv_pos * (size_t)D, chunk, k_aligned16);
+        return load_kv_chunk8<KV>(k_base + (size_t)kv_pos * (size_t)DK, chunk, k_aligned16);
     }
 
     __device__ __forceinline__ uint4 load_v(uint32_t kv_pos, uint32_t chunk) const {
-        return load_kv_chunk8<KV>(v_base + (size_t)kv_pos * (size_t)D, chunk, v_aligned16);
+        return load_kv_chunk8<KV>(v_base + (size_t)kv_pos * (size_t)DV, chunk, v_aligned16);
     }
 };
 
-template <int D>
+template <int DK, int DV>
 struct KvTcQ8Loader {
     static constexpr bool UNROLL_FULL = false;
-    static constexpr size_t NB = (size_t)(D / 32);
+    static constexpr size_t NB_K = (size_t)(DK / 32);
+    static constexpr size_t NB_V = (size_t)(DV / 32);
 
     const uint8_t *k_base;
     const float *ks_base;
@@ -198,26 +199,26 @@ struct KvTcQ8Loader {
         const float *v_scales,
         uint32_t kv,
         size_t cap_sz) {
-        k_base = k_codes + (size_t)kv * cap_sz * (size_t)D;
-        ks_base = k_scales + (size_t)kv * cap_sz * NB;
-        v_base = v_codes + (size_t)kv * cap_sz * (size_t)D;
-        vs_base = v_scales + (size_t)kv * cap_sz * NB;
+        k_base = k_codes + (size_t)kv * cap_sz * (size_t)DK;
+        ks_base = k_scales + (size_t)kv * cap_sz * NB_K;
+        v_base = v_codes + (size_t)kv * cap_sz * (size_t)DV;
+        vs_base = v_scales + (size_t)kv * cap_sz * NB_V;
         k_aligned8 = ((((uintptr_t)k_base) & 7u) == 0u);
         v_aligned8 = ((((uintptr_t)v_base) & 7u) == 0u);
     }
 
     __device__ __forceinline__ uint4 load_k(uint32_t kv_pos, uint32_t chunk) const {
         return load_q8_chunk8(
-            k_base + (size_t)kv_pos * (size_t)D,
-            ks_base + (size_t)kv_pos * NB,
+            k_base + (size_t)kv_pos * (size_t)DK,
+            ks_base + (size_t)kv_pos * NB_K,
             chunk,
             k_aligned8);
     }
 
     __device__ __forceinline__ uint4 load_v(uint32_t kv_pos, uint32_t chunk) const {
         return load_q8_chunk8(
-            v_base + (size_t)kv_pos * (size_t)D,
-            vs_base + (size_t)kv_pos * NB,
+            v_base + (size_t)kv_pos * (size_t)DV,
+            vs_base + (size_t)kv_pos * NB_V,
             chunk,
             v_aligned8);
     }
@@ -265,7 +266,7 @@ static __device__ __forceinline__ void mma_m16n8k16_f32_f16(
           "r"(b0), "r"(b1));
 }
 
-template <typename Loader, int D, int WARPS, int BC, bool KEEP_Q_IN_REGS>
+template <typename Loader, int DK, int DV, int WARPS, int BC, bool KEEP_Q_IN_REGS>
 static __device__ __forceinline__ void flash_attn_tc_prefill_core(
     const float * __restrict__ q,
     const Loader &loader,
@@ -275,19 +276,26 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_core(
     size_t seq_len_sz,
     size_t offset_sz,
     float scale) {
-    static_assert(D == 64 || D == 128 || D == 256, "D must be 64, 128, or 256");
+    static_assert((DK == 64 && DV == 64) || (DK == 128 && DV == 128)
+        || (DK == 256 && DV == 256) || (DK == 192 && DV == 128),
+        "(DK, DV) must be (64,64), (128,128), (256,256), or (192,128)");
     static_assert(BC % 16 == 0, "BC must be a multiple of 16");
 
     extern __shared__ uint4 smem_u4[];
 
     constexpr int BLOCK_THREADS = WARPS * 32;
     constexpr int BLOCK_M = WARPS * 16;
-    constexpr int CHUNKS_PER_ROW = D / 8;         // 8 (D=64), 16 (D=128), 32 (D=256)
-    constexpr int ROWS_PER_ITER = BLOCK_THREADS / CHUNKS_PER_ROW;
-    constexpr int K_TILES = D / 16;               // 4, 8, or 16
+    constexpr int K_CHUNKS_PER_ROW = DK / 8;      // 8, 16, 24, or 32 (multiple of 8)
+    constexpr int V_CHUNKS_PER_ROW = DV / 8;      // 8, 16, or 32 (multiple of 8)
+    constexpr bool K_ROW_DIVIDES = (BLOCK_THREADS % K_CHUNKS_PER_ROW) == 0;
+    constexpr bool V_ROW_DIVIDES = (BLOCK_THREADS % V_CHUNKS_PER_ROW) == 0;
+    constexpr int K_ROWS_PER_ITER = K_ROW_DIVIDES ? (BLOCK_THREADS / K_CHUNKS_PER_ROW) : 1;
+    constexpr int V_ROWS_PER_ITER = V_ROW_DIVIDES ? (BLOCK_THREADS / V_CHUNKS_PER_ROW) : 1;
+    constexpr int K_TILES = DK / 16;              // 4, 8, 12, or 16
+    constexpr int V_TILES = DV / 16;              // 4, 8, or 16
     constexpr int N_TILES = BC / 8;               // number of 16x8 S tiles
     constexpr int P_TILES = BC / 16;              // number of 16x16 P tiles
-    constexpr int D_TILES = D / 8;                // number of 16x8 O tiles
+    constexpr int D_TILES = DV / 8;               // number of 16x8 O tiles
 
     const uint32_t n_head = (uint32_t)n_head_sz;
     const uint32_t n_kv = (uint32_t)n_kv_sz;
@@ -329,39 +337,62 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_core(
 
     const bool q_aligned16 = ((((uintptr_t)q) & 15u) == 0u);
 
-    const int tid_row = tid / CHUNKS_PER_ROW;
-    const int tid_chunk = tid & (CHUNKS_PER_ROW - 1);
+    const int k_tid_row = K_ROW_DIVIDES ? (tid / K_CHUNKS_PER_ROW) : 0;
+    const int k_tid_chunk = K_ROW_DIVIDES ? (tid & (K_CHUNKS_PER_ROW - 1)) : 0;
+    const int v_tid_row = V_ROW_DIVIDES ? (tid / V_CHUNKS_PER_ROW) : 0;
+    const int v_tid_chunk = V_ROW_DIVIDES ? (tid & (V_CHUNKS_PER_ROW - 1)) : 0;
 
-    // Stage Q[block_idx_0..block_idx_0+BLOCK_M, 0..D] into XOR-swizzled FP16 smem.
+    // Stage Q[block_idx_0..block_idx_0+BLOCK_M, 0..DK] into XOR-swizzled FP16 smem.
     uint4 *s_q = smem_u4;
-    if constexpr (KEEP_Q_IN_REGS) {
-        #pragma unroll
-        for (int r = tid_row; r < BLOCK_M; r += ROWS_PER_ITER) {
-            const uint32_t idx = block_idx_0 + (uint32_t)r;
-            const int swiz_chunk = tid_chunk ^ (r & 7);
-            uint4 *dst = s_q + r * CHUNKS_PER_ROW + swiz_chunk;
-            if (idx < total_qr) {
-                const uint32_t qp = idx / rep;
-                const uint32_t rr = idx % rep;
-                const uint32_t h = kv * rep + rr;
-                const float *q_row = q + ((size_t)h * seq_len_sz + (size_t)qp) * (size_t)D;
-                *dst = load_kv_chunk8<float>(q_row, (uint32_t)tid_chunk, q_aligned16);
-            } else {
-                *dst = make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (K_ROW_DIVIDES) {
+        if constexpr (KEEP_Q_IN_REGS) {
+            #pragma unroll
+            for (int r = k_tid_row; r < BLOCK_M; r += K_ROWS_PER_ITER) {
+                const uint32_t idx = block_idx_0 + (uint32_t)r;
+                const int swiz_chunk = k_tid_chunk ^ (r & 7);
+                uint4 *dst = s_q + r * K_CHUNKS_PER_ROW + swiz_chunk;
+                if (idx < total_qr) {
+                    const uint32_t qp = idx / rep;
+                    const uint32_t rr = idx % rep;
+                    const uint32_t h = kv * rep + rr;
+                    const float *q_row = q + ((size_t)h * seq_len_sz + (size_t)qp) * (size_t)DK;
+                    *dst = load_kv_chunk8<float>(q_row, (uint32_t)k_tid_chunk, q_aligned16);
+                } else {
+                    *dst = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        } else {
+            #pragma unroll 1
+            for (int r = k_tid_row; r < BLOCK_M; r += K_ROWS_PER_ITER) {
+                const uint32_t idx = block_idx_0 + (uint32_t)r;
+                const int swiz_chunk = k_tid_chunk ^ (r & 7);
+                uint4 *dst = s_q + r * K_CHUNKS_PER_ROW + swiz_chunk;
+                if (idx < total_qr) {
+                    const uint32_t qp = idx / rep;
+                    const uint32_t rr = idx % rep;
+                    const uint32_t h = kv * rep + rr;
+                    const float *q_row = q + ((size_t)h * seq_len_sz + (size_t)qp) * (size_t)DK;
+                    *dst = load_kv_chunk8<float>(q_row, (uint32_t)k_tid_chunk, q_aligned16);
+                } else {
+                    *dst = make_uint4(0u, 0u, 0u, 0u);
+                }
             }
         }
     } else {
+        constexpr int TOTAL_Q_CHUNKS = BLOCK_M * K_CHUNKS_PER_ROW;
         #pragma unroll 1
-        for (int r = tid_row; r < BLOCK_M; r += ROWS_PER_ITER) {
+        for (int c = tid; c < TOTAL_Q_CHUNKS; c += BLOCK_THREADS) {
+            const int r = c / K_CHUNKS_PER_ROW;
+            const int chunk = c - r * K_CHUNKS_PER_ROW;
             const uint32_t idx = block_idx_0 + (uint32_t)r;
-            const int swiz_chunk = tid_chunk ^ (r & 7);
-            uint4 *dst = s_q + r * CHUNKS_PER_ROW + swiz_chunk;
+            const int swiz_chunk = chunk ^ (r & 7);
+            uint4 *dst = s_q + r * K_CHUNKS_PER_ROW + swiz_chunk;
             if (idx < total_qr) {
                 const uint32_t qp = idx / rep;
                 const uint32_t rr = idx % rep;
                 const uint32_t h = kv * rep + rr;
-                const float *q_row = q + ((size_t)h * seq_len_sz + (size_t)qp) * (size_t)D;
-                *dst = load_kv_chunk8<float>(q_row, (uint32_t)tid_chunk, q_aligned16);
+                const float *q_row = q + ((size_t)h * seq_len_sz + (size_t)qp) * (size_t)DK;
+                *dst = load_kv_chunk8<float>(q_row, (uint32_t)chunk, q_aligned16);
             } else {
                 *dst = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -372,9 +403,9 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_core(
     const int q_ld_row = warp_id * 16 + (lane & 15);
     const int q_ld_half = lane >> 4;
 
-    // When KEEP_Q_IN_REGS is true (D=64, D=128), load warp's [16, D] Q slice into
-    // registers once and reuse s_q's smem for K and V tiles. When false (D=256),
-    // keep s_q in smem and stream K then V through a shared [BC, D] smem tile.
+    // When KEEP_Q_IN_REGS is true (D=64, D=128, MLA 192/128), load warp's [16, DK] Q slice
+    // into registers once and reuse s_q's smem for K and V tiles. When false (D=256),
+    // keep s_q in smem and stream K then V through a shared [BC, DK] smem tile.
     uint32_t q_frag[KEEP_Q_IN_REGS ? K_TILES : 1][4];
     if constexpr (KEEP_Q_IN_REGS) {
         #pragma unroll
@@ -383,13 +414,13 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_core(
             const int swiz_chunk = chunk ^ (q_ld_row & 7);
             ldmatrix_x4(
                 q_frag[kt][0], q_frag[kt][1], q_frag[kt][2], q_frag[kt][3],
-                s_q + q_ld_row * CHUNKS_PER_ROW + swiz_chunk);
+                s_q + q_ld_row * K_CHUNKS_PER_ROW + swiz_chunk);
         }
         __syncthreads();
     }
 
-    uint4 *s_k = KEEP_Q_IN_REGS ? smem_u4 : (smem_u4 + BLOCK_M * CHUNKS_PER_ROW);
-    uint4 *s_v = KEEP_Q_IN_REGS ? (smem_u4 + BC * CHUNKS_PER_ROW) : s_k;
+    uint4 *s_k = KEEP_Q_IN_REGS ? smem_u4 : (smem_u4 + BLOCK_M * K_CHUNKS_PER_ROW);
+    uint4 *s_v = KEEP_Q_IN_REGS ? (smem_u4 + BC * K_CHUNKS_PER_ROW) : s_k;
 
     float m0 = -INFINITY;
     float m1 = -INFINITY;
@@ -416,60 +447,190 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_core(
         const int tile_len = rem < (uint32_t)BC ? (int)rem : BC;
 
         if constexpr (KEEP_Q_IN_REGS) {
-            // Cooperatively load K and V [kv_start..kv_start+tile_len, 0..D] as FP16.
-            // Unroll F16 (1x uint4 per row) for maximum memory-level parallelism; keep
-            // F32/Q8 rolled so ptxas does not hoist loads across rows and keeps D=128
-            // at <= 168 registers (3 blocks/SM) with 0 spills.
-            if (tile_len == BC) {
-                if constexpr (Loader::UNROLL_FULL) {
-                    #pragma unroll
-                    for (int row = tid_row; row < BC; row += ROWS_PER_ITER) {
-                        const uint32_t kv_pos = kv_start + (uint32_t)row;
-                        const int swiz_chunk = tid_chunk ^ (row & 7);
-                        s_k[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)tid_chunk);
-                        s_v[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)tid_chunk);
+            // Cooperatively load K [kv_start..kv_start+tile_len, 0..DK] and
+            // V [kv_start..kv_start+tile_len, 0..DV] as FP16.
+            // Preserve the exact fused row loop when DK == DV and K_ROW_DIVIDES
+            // so existing d64/d128 codegen and register counts stay unchanged.
+            if constexpr (DK == DV && K_ROW_DIVIDES) {
+                if (tile_len == BC) {
+                    if constexpr (Loader::UNROLL_FULL) {
+                        #pragma unroll
+                        for (int row = k_tid_row; row < BC; row += K_ROWS_PER_ITER) {
+                            const uint32_t kv_pos = kv_start + (uint32_t)row;
+                            const int swiz_chunk = k_tid_chunk ^ (row & 7);
+                            s_k[row * K_CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)k_tid_chunk);
+                            s_v[row * V_CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)k_tid_chunk);
+                        }
+                    } else {
+                        #pragma unroll 1
+                        for (int row = k_tid_row; row < BC; row += K_ROWS_PER_ITER) {
+                            const uint32_t kv_pos = kv_start + (uint32_t)row;
+                            const int swiz_chunk = k_tid_chunk ^ (row & 7);
+                            s_k[row * K_CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)k_tid_chunk);
+                            s_v[row * V_CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)k_tid_chunk);
+                        }
                     }
                 } else {
                     #pragma unroll 1
-                    for (int row = tid_row; row < BC; row += ROWS_PER_ITER) {
-                        const uint32_t kv_pos = kv_start + (uint32_t)row;
-                        const int swiz_chunk = tid_chunk ^ (row & 7);
-                        s_k[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)tid_chunk);
-                        s_v[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)tid_chunk);
+                    for (int row = k_tid_row; row < BC; row += K_ROWS_PER_ITER) {
+                        const int swiz_chunk = k_tid_chunk ^ (row & 7);
+                        if (row < tile_len) {
+                            const uint32_t kv_pos = kv_start + (uint32_t)row;
+                            s_k[row * K_CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)k_tid_chunk);
+                            s_v[row * V_CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)k_tid_chunk);
+                        } else {
+                            s_k[row * K_CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
+                            s_v[row * V_CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
+                        }
                     }
                 }
             } else {
-                #pragma unroll 1
-                for (int row = tid_row; row < BC; row += ROWS_PER_ITER) {
-                    const int swiz_chunk = tid_chunk ^ (row & 7);
-                    if (row < tile_len) {
-                        const uint32_t kv_pos = kv_start + (uint32_t)row;
-                        s_k[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)tid_chunk);
-                        s_v[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)tid_chunk);
+                // Separate K and V staging for asymmetric shapes (e.g. MLA DK=192, DV=128).
+                if constexpr (K_ROW_DIVIDES) {
+                    if (tile_len == BC) {
+                        if constexpr (Loader::UNROLL_FULL) {
+                            #pragma unroll
+                            for (int row = k_tid_row; row < BC; row += K_ROWS_PER_ITER) {
+                                const uint32_t kv_pos = kv_start + (uint32_t)row;
+                                const int swiz_chunk = k_tid_chunk ^ (row & 7);
+                                s_k[row * K_CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)k_tid_chunk);
+                            }
+                        } else {
+                            #pragma unroll 1
+                            for (int row = k_tid_row; row < BC; row += K_ROWS_PER_ITER) {
+                                const uint32_t kv_pos = kv_start + (uint32_t)row;
+                                const int swiz_chunk = k_tid_chunk ^ (row & 7);
+                                s_k[row * K_CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)k_tid_chunk);
+                            }
+                        }
                     } else {
-                        s_k[row * CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
-                        s_v[row * CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
+                        #pragma unroll 1
+                        for (int row = k_tid_row; row < BC; row += K_ROWS_PER_ITER) {
+                            const int swiz_chunk = k_tid_chunk ^ (row & 7);
+                            if (row < tile_len) {
+                                const uint32_t kv_pos = kv_start + (uint32_t)row;
+                                s_k[row * K_CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)k_tid_chunk);
+                            } else {
+                                s_k[row * K_CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
+                            }
+                        }
+                    }
+                } else {
+                    constexpr int TOTAL_K_CHUNKS = BC * K_CHUNKS_PER_ROW;
+                    if (tile_len == BC) {
+                        if constexpr (Loader::UNROLL_FULL) {
+                            #pragma unroll
+                            for (int c = tid; c < TOTAL_K_CHUNKS; c += BLOCK_THREADS) {
+                                const int row = c / K_CHUNKS_PER_ROW;
+                                const int chunk = c - row * K_CHUNKS_PER_ROW;
+                                const uint32_t kv_pos = kv_start + (uint32_t)row;
+                                const int swiz_chunk = chunk ^ (row & 7);
+                                s_k[row * K_CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)chunk);
+                            }
+                        } else {
+                            #pragma unroll 1
+                            for (int c = tid; c < TOTAL_K_CHUNKS; c += BLOCK_THREADS) {
+                                const int row = c / K_CHUNKS_PER_ROW;
+                                const int chunk = c - row * K_CHUNKS_PER_ROW;
+                                const uint32_t kv_pos = kv_start + (uint32_t)row;
+                                const int swiz_chunk = chunk ^ (row & 7);
+                                s_k[row * K_CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)chunk);
+                            }
+                        }
+                    } else {
+                        #pragma unroll 1
+                        for (int c = tid; c < TOTAL_K_CHUNKS; c += BLOCK_THREADS) {
+                            const int row = c / K_CHUNKS_PER_ROW;
+                            const int chunk = c - row * K_CHUNKS_PER_ROW;
+                            const int swiz_chunk = chunk ^ (row & 7);
+                            if (row < tile_len) {
+                                const uint32_t kv_pos = kv_start + (uint32_t)row;
+                                s_k[row * K_CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)chunk);
+                            } else {
+                                s_k[row * K_CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
+                            }
+                        }
+                    }
+                }
+                if constexpr (V_ROW_DIVIDES) {
+                    if (tile_len == BC) {
+                        if constexpr (Loader::UNROLL_FULL) {
+                            #pragma unroll
+                            for (int row = v_tid_row; row < BC; row += V_ROWS_PER_ITER) {
+                                const uint32_t kv_pos = kv_start + (uint32_t)row;
+                                const int swiz_chunk = v_tid_chunk ^ (row & 7);
+                                s_v[row * V_CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)v_tid_chunk);
+                            }
+                        } else {
+                            #pragma unroll 1
+                            for (int row = v_tid_row; row < BC; row += V_ROWS_PER_ITER) {
+                                const uint32_t kv_pos = kv_start + (uint32_t)row;
+                                const int swiz_chunk = v_tid_chunk ^ (row & 7);
+                                s_v[row * V_CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)v_tid_chunk);
+                            }
+                        }
+                    } else {
+                        #pragma unroll 1
+                        for (int row = v_tid_row; row < BC; row += V_ROWS_PER_ITER) {
+                            const int swiz_chunk = v_tid_chunk ^ (row & 7);
+                            if (row < tile_len) {
+                                const uint32_t kv_pos = kv_start + (uint32_t)row;
+                                s_v[row * V_CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)v_tid_chunk);
+                            } else {
+                                s_v[row * V_CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
+                            }
+                        }
+                    }
+                } else {
+                    constexpr int TOTAL_V_CHUNKS = BC * V_CHUNKS_PER_ROW;
+                    #pragma unroll 1
+                    for (int c = tid; c < TOTAL_V_CHUNKS; c += BLOCK_THREADS) {
+                        const int row = c / V_CHUNKS_PER_ROW;
+                        const int chunk = c - row * V_CHUNKS_PER_ROW;
+                        const int swiz_chunk = chunk ^ (row & 7);
+                        if (row < tile_len) {
+                            const uint32_t kv_pos = kv_start + (uint32_t)row;
+                            s_v[row * V_CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)chunk);
+                        } else {
+                            s_v[row * V_CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
+                        }
                     }
                 }
             }
         } else {
             // Stage K tile only into shared s_k/s_v buffer.
-            if (tile_len == BC) {
-                #pragma unroll 1
-                for (int row = tid_row; row < BC; row += ROWS_PER_ITER) {
-                    const uint32_t kv_pos = kv_start + (uint32_t)row;
-                    const int swiz_chunk = tid_chunk ^ (row & 7);
-                    s_k[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)tid_chunk);
+            if constexpr (K_ROW_DIVIDES) {
+                if (tile_len == BC) {
+                    #pragma unroll 1
+                    for (int row = k_tid_row; row < BC; row += K_ROWS_PER_ITER) {
+                        const uint32_t kv_pos = kv_start + (uint32_t)row;
+                        const int swiz_chunk = k_tid_chunk ^ (row & 7);
+                        s_k[row * K_CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)k_tid_chunk);
+                    }
+                } else {
+                    #pragma unroll 1
+                    for (int row = k_tid_row; row < BC; row += K_ROWS_PER_ITER) {
+                        const int swiz_chunk = k_tid_chunk ^ (row & 7);
+                        if (row < tile_len) {
+                            const uint32_t kv_pos = kv_start + (uint32_t)row;
+                            s_k[row * K_CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)k_tid_chunk);
+                        } else {
+                            s_k[row * K_CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
+                        }
+                    }
                 }
             } else {
+                constexpr int TOTAL_K_CHUNKS = BC * K_CHUNKS_PER_ROW;
                 #pragma unroll 1
-                for (int row = tid_row; row < BC; row += ROWS_PER_ITER) {
-                    const int swiz_chunk = tid_chunk ^ (row & 7);
+                for (int c = tid; c < TOTAL_K_CHUNKS; c += BLOCK_THREADS) {
+                    const int row = c / K_CHUNKS_PER_ROW;
+                    const int chunk = c - row * K_CHUNKS_PER_ROW;
+                    const int swiz_chunk = chunk ^ (row & 7);
                     if (row < tile_len) {
                         const uint32_t kv_pos = kv_start + (uint32_t)row;
-                        s_k[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)tid_chunk);
+                        s_k[row * K_CHUNKS_PER_ROW + swiz_chunk] = loader.load_k(kv_pos, (uint32_t)chunk);
                     } else {
-                        s_k[row * CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
+                        s_k[row * K_CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
                     }
                 }
             }
@@ -501,7 +662,7 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_core(
                         uint32_t b0, b1, b2, b3;
                         ldmatrix_x4(
                             b0, b1, b2, b3,
-                            s_k + k_row * CHUNKS_PER_ROW + swiz_chunk);
+                            s_k + k_row * K_CHUNKS_PER_ROW + swiz_chunk);
                         mma_m16n8k16_f32_f16(s[np * 2 + 0], q_frag[kt], b0, b1);
                         mma_m16n8k16_f32_f16(s[np * 2 + 1], q_frag[kt], b2, b3);
                     }
@@ -514,7 +675,7 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_core(
                     uint32_t qf[4];
                     ldmatrix_x4(
                         qf[0], qf[1], qf[2], qf[3],
-                        s_q + q_ld_row * CHUNKS_PER_ROW + q_swiz);
+                        s_q + q_ld_row * K_CHUNKS_PER_ROW + q_swiz);
                     #pragma unroll
                     for (int np = 0; np < P_TILES; ++np) {
                         const int k_row = np * 16 + k_ld_row_off;
@@ -523,7 +684,7 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_core(
                         uint32_t b0, b1, b2, b3;
                         ldmatrix_x4(
                             b0, b1, b2, b3,
-                            s_k + k_row * CHUNKS_PER_ROW + swiz_chunk);
+                            s_k + k_row * K_CHUNKS_PER_ROW + swiz_chunk);
                         mma_m16n8k16_f32_f16(s[np * 2 + 0], qf, b0, b1);
                         mma_m16n8k16_f32_f16(s[np * 2 + 1], qf, b2, b3);
                     }
@@ -650,22 +811,38 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_core(
         if constexpr (!KEEP_Q_IN_REGS) {
             // Wait for all warps to finish reading s_k before staging s_v in place.
             __syncthreads();
-            if (tile_len == BC) {
-                #pragma unroll 1
-                for (int row = tid_row; row < BC; row += ROWS_PER_ITER) {
-                    const uint32_t kv_pos = kv_start + (uint32_t)row;
-                    const int swiz_chunk = tid_chunk ^ (row & 7);
-                    s_v[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)tid_chunk);
+            if constexpr (V_ROW_DIVIDES) {
+                if (tile_len == BC) {
+                    #pragma unroll 1
+                    for (int row = v_tid_row; row < BC; row += V_ROWS_PER_ITER) {
+                        const uint32_t kv_pos = kv_start + (uint32_t)row;
+                        const int swiz_chunk = v_tid_chunk ^ (row & 7);
+                        s_v[row * V_CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)v_tid_chunk);
+                    }
+                } else {
+                    #pragma unroll 1
+                    for (int row = v_tid_row; row < BC; row += V_ROWS_PER_ITER) {
+                        const int swiz_chunk = v_tid_chunk ^ (row & 7);
+                        if (row < tile_len) {
+                            const uint32_t kv_pos = kv_start + (uint32_t)row;
+                            s_v[row * V_CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)v_tid_chunk);
+                        } else {
+                            s_v[row * V_CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
+                        }
+                    }
                 }
             } else {
+                constexpr int TOTAL_V_CHUNKS = BC * V_CHUNKS_PER_ROW;
                 #pragma unroll 1
-                for (int row = tid_row; row < BC; row += ROWS_PER_ITER) {
-                    const int swiz_chunk = tid_chunk ^ (row & 7);
+                for (int c = tid; c < TOTAL_V_CHUNKS; c += BLOCK_THREADS) {
+                    const int row = c / V_CHUNKS_PER_ROW;
+                    const int chunk = c - row * V_CHUNKS_PER_ROW;
+                    const int swiz_chunk = chunk ^ (row & 7);
                     if (row < tile_len) {
                         const uint32_t kv_pos = kv_start + (uint32_t)row;
-                        s_v[row * CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)tid_chunk);
+                        s_v[row * V_CHUNKS_PER_ROW + swiz_chunk] = loader.load_v(kv_pos, (uint32_t)chunk);
                     } else {
-                        s_v[row * CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
+                        s_v[row * V_CHUNKS_PER_ROW + swiz_chunk] = make_uint4(0u, 0u, 0u, 0u);
                     }
                 }
             }
@@ -673,18 +850,18 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_core(
         }
 
         if (warp_active && kv_start <= warp_max_k) {
-            // 3) O += P · V  ([16, BC] x [BC, D] -> [16, D] in F32 registers)
+            // 3) O += P · V  ([16, BC] x [BC, DV] -> [16, DV] in F32 registers)
             #pragma unroll
             for (int pt = 0; pt < P_TILES; ++pt) {
                 #pragma unroll
-                for (int dp = 0; dp < K_TILES; ++dp) {
+                for (int dp = 0; dp < V_TILES; ++dp) {
                     const int v_row = pt * 16 + v_ld_row_off;
                     const int v_chunk = dp * 2 + v_ld_chunk_off;
                     const int swiz_chunk = v_chunk ^ (v_row & 7);
                     uint32_t b0, b1, b2, b3;
                     ldmatrix_x4_trans(
                         b0, b1, b2, b3,
-                        s_v + v_row * CHUNKS_PER_ROW + swiz_chunk);
+                        s_v + v_row * V_CHUNKS_PER_ROW + swiz_chunk);
                     mma_m16n8k16_f32_f16(o[dp * 2 + 0], p_frag[pt], b0, b1);
                     mma_m16n8k16_f32_f16(o[dp * 2 + 1], p_frag[pt], b2, b3);
                 }
@@ -694,13 +871,13 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_core(
         __syncthreads();
     }
 
-    // Epilogue: normalize and write [1, seq_len, n_head * D] as coalesced float2.
+    // Epilogue: normalize and write [1, seq_len, n_head * DV] as coalesced float2.
     if (valid0) {
         const uint32_t qp0 = idx0 / rep;
         const uint32_t h0 = kv * rep + (idx0 % rep);
         const float inv_l0 = (l0 > 0.f) ? (1.f / l0) : 0.f;
         float2 *out_row0 = reinterpret_cast<float2 *>(
-            out + ((size_t)qp0 * n_head_sz + (size_t)h0) * (size_t)D);
+            out + ((size_t)qp0 * n_head_sz + (size_t)h0) * (size_t)DV);
         #pragma unroll
         for (int dt = 0; dt < D_TILES; ++dt) {
             out_row0[dt * 4 + tid_in_group] =
@@ -712,7 +889,7 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_core(
         const uint32_t h1 = kv * rep + (idx1 % rep);
         const float inv_l1 = (l1 > 0.f) ? (1.f / l1) : 0.f;
         float2 *out_row1 = reinterpret_cast<float2 *>(
-            out + ((size_t)qp1 * n_head_sz + (size_t)h1) * (size_t)D);
+            out + ((size_t)qp1 * n_head_sz + (size_t)h1) * (size_t)DV);
         #pragma unroll
         for (int dt = 0; dt < D_TILES; ++dt) {
             out_row1[dt * 4 + tid_in_group] =
@@ -721,7 +898,7 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_core(
     }
 }
 
-template <typename KV, int D, int WARPS, int BC, bool KEEP_Q_IN_REGS>
+template <typename KV, int DK, int DV, int WARPS, int BC, bool KEEP_Q_IN_REGS>
 static __device__ __forceinline__ void flash_attn_tc_prefill_dense(
     const float * __restrict__ q,
     const KV * __restrict__ k,
@@ -733,12 +910,12 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_dense(
     size_t offset_sz,
     size_t cap_sz,
     float scale) {
-    KvTcDenseLoader<KV, D> loader(k, v, (uint32_t)blockIdx.y, cap_sz);
-    flash_attn_tc_prefill_core<KvTcDenseLoader<KV, D>, D, WARPS, BC, KEEP_Q_IN_REGS>(
+    KvTcDenseLoader<KV, DK, DV> loader(k, v, (uint32_t)blockIdx.y, cap_sz);
+    flash_attn_tc_prefill_core<KvTcDenseLoader<KV, DK, DV>, DK, DV, WARPS, BC, KEEP_Q_IN_REGS>(
         q, loader, out, n_head_sz, n_kv_sz, seq_len_sz, offset_sz, scale);
 }
 
-template <int D, int WARPS, int BC, bool KEEP_Q_IN_REGS>
+template <int DK, int DV, int WARPS, int BC, bool KEEP_Q_IN_REGS>
 static __device__ __forceinline__ void flash_attn_tc_prefill_q8(
     const float * __restrict__ q,
     const uint8_t * __restrict__ k_codes,
@@ -752,9 +929,9 @@ static __device__ __forceinline__ void flash_attn_tc_prefill_q8(
     size_t offset_sz,
     size_t cap_sz,
     float scale) {
-    KvTcQ8Loader<D> loader(
+    KvTcQ8Loader<DK, DV> loader(
         k_codes, k_scales, v_codes, v_scales, (uint32_t)blockIdx.y, cap_sz);
-    flash_attn_tc_prefill_core<KvTcQ8Loader<D>, D, WARPS, BC, KEEP_Q_IN_REGS>(
+    flash_attn_tc_prefill_core<KvTcQ8Loader<DK, DV>, DK, DV, WARPS, BC, KEEP_Q_IN_REGS>(
         q, loader, out, n_head_sz, n_kv_sz, seq_len_sz, offset_sz, scale);
 }
 
@@ -769,7 +946,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void flash_attn_tc_prefill_f32_d
     size_t offset,
     size_t cap,
     float scale) {
-    flash_attn_tc_prefill_dense<float, 64, 4, 64, true>(
+    flash_attn_tc_prefill_dense<float, 64, 64, 4, 64, true>(
         q, k, v, out, n_head, n_kv, seq_len, offset, cap, scale);
 }
 
@@ -784,7 +961,7 @@ extern "C" __global__ __launch_bounds__(128, 3) void flash_attn_tc_prefill_f32_d
     size_t offset,
     size_t cap,
     float scale) {
-    flash_attn_tc_prefill_dense<float, 128, 4, 64, true>(
+    flash_attn_tc_prefill_dense<float, 128, 128, 4, 64, true>(
         q, k, v, out, n_head, n_kv, seq_len, offset, cap, scale);
 }
 
@@ -799,7 +976,22 @@ extern "C" __global__ __launch_bounds__(128, 2) void flash_attn_tc_prefill_f32_d
     size_t offset,
     size_t cap,
     float scale) {
-    flash_attn_tc_prefill_dense<float, 256, 4, 32, false>(
+    flash_attn_tc_prefill_dense<float, 256, 256, 4, 32, false>(
+        q, k, v, out, n_head, n_kv, seq_len, offset, cap, scale);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void flash_attn_tc_prefill_f32_dk192_dv128(
+    const float * __restrict__ q,
+    const float * __restrict__ k,
+    const float * __restrict__ v,
+    float * __restrict__ out,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_len,
+    size_t offset,
+    size_t cap,
+    float scale) {
+    flash_attn_tc_prefill_dense<float, 192, 128, 4, 64, true>(
         q, k, v, out, n_head, n_kv, seq_len, offset, cap, scale);
 }
 
@@ -814,7 +1006,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void flash_attn_tc_prefill_f16_d
     size_t offset,
     size_t cap,
     float scale) {
-    flash_attn_tc_prefill_dense<__half, 64, 4, 64, true>(
+    flash_attn_tc_prefill_dense<__half, 64, 64, 4, 64, true>(
         q, k, v, out, n_head, n_kv, seq_len, offset, cap, scale);
 }
 
@@ -829,7 +1021,7 @@ extern "C" __global__ __launch_bounds__(128, 3) void flash_attn_tc_prefill_f16_d
     size_t offset,
     size_t cap,
     float scale) {
-    flash_attn_tc_prefill_dense<__half, 128, 4, 64, true>(
+    flash_attn_tc_prefill_dense<__half, 128, 128, 4, 64, true>(
         q, k, v, out, n_head, n_kv, seq_len, offset, cap, scale);
 }
 
@@ -844,7 +1036,22 @@ extern "C" __global__ __launch_bounds__(128, 2) void flash_attn_tc_prefill_f16_d
     size_t offset,
     size_t cap,
     float scale) {
-    flash_attn_tc_prefill_dense<__half, 256, 4, 32, false>(
+    flash_attn_tc_prefill_dense<__half, 256, 256, 4, 32, false>(
+        q, k, v, out, n_head, n_kv, seq_len, offset, cap, scale);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void flash_attn_tc_prefill_f16_dk192_dv128(
+    const float * __restrict__ q,
+    const __half * __restrict__ k,
+    const __half * __restrict__ v,
+    float * __restrict__ out,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_len,
+    size_t offset,
+    size_t cap,
+    float scale) {
+    flash_attn_tc_prefill_dense<__half, 192, 128, 4, 64, true>(
         q, k, v, out, n_head, n_kv, seq_len, offset, cap, scale);
 }
 
@@ -861,7 +1068,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void flash_attn_tc_prefill_q8_d6
     size_t offset,
     size_t cap,
     float scale) {
-    flash_attn_tc_prefill_q8<64, 4, 64, true>(
+    flash_attn_tc_prefill_q8<64, 64, 4, 64, true>(
         q, k_codes, k_scales, v_codes, v_scales, out,
         n_head, n_kv, seq_len, offset, cap, scale);
 }
@@ -879,7 +1086,7 @@ extern "C" __global__ __launch_bounds__(128, 3) void flash_attn_tc_prefill_q8_d1
     size_t offset,
     size_t cap,
     float scale) {
-    flash_attn_tc_prefill_q8<128, 4, 64, true>(
+    flash_attn_tc_prefill_q8<128, 128, 4, 64, true>(
         q, k_codes, k_scales, v_codes, v_scales, out,
         n_head, n_kv, seq_len, offset, cap, scale);
 }
@@ -897,7 +1104,25 @@ extern "C" __global__ __launch_bounds__(128, 2) void flash_attn_tc_prefill_q8_d2
     size_t offset,
     size_t cap,
     float scale) {
-    flash_attn_tc_prefill_q8<256, 4, 32, false>(
+    flash_attn_tc_prefill_q8<256, 256, 4, 32, false>(
+        q, k_codes, k_scales, v_codes, v_scales, out,
+        n_head, n_kv, seq_len, offset, cap, scale);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void flash_attn_tc_prefill_q8_dk192_dv128(
+    const float * __restrict__ q,
+    const uint8_t * __restrict__ k_codes,
+    const float * __restrict__ k_scales,
+    const uint8_t * __restrict__ v_codes,
+    const float * __restrict__ v_scales,
+    float * __restrict__ out,
+    size_t n_head,
+    size_t n_kv,
+    size_t seq_len,
+    size_t offset,
+    size_t cap,
+    float scale) {
+    flash_attn_tc_prefill_q8<192, 128, 4, 64, true>(
         q, k_codes, k_scales, v_codes, v_scales, out,
         n_head, n_kv, seq_len, offset, cap, scale);
 }

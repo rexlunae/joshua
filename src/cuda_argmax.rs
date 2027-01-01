@@ -321,6 +321,274 @@ fn cuda_argmax_run(
     Ok(Some(out[0]))
 }
 
+// ── Two-stage CUDA radix Top-K candidate extraction ─────────────────────────
+
+const TOPK_BLOCK_SIZE: u32 = 256;
+const TOPK_ITEMS_PER_BLOCK: u32 = 2048;
+const TOPK_MAX_BLOCKS: u32 = 64;
+const TOPK_DEFAULT_BATCH_CAP: usize = 16;
+/// Maximum candidate count `m` supported by `topk_f32_stage1`/`stage2`
+/// (`top_k <= 128` + 1 tie sentinel + up to 64 distinct recent penalty tokens).
+pub(crate) const CUDA_TOPK_MAX_M: usize = 193;
+
+/// Reusable per-session device scratch buffers (~120 KiB) for the two-stage
+/// CUDA radix `topk_f32` kernels. Allocated lazily only on non-greedy requests.
+pub(crate) struct TopKScratch {
+    device_id: DeviceId,
+    partial_vals: CudaSlice<f32>,
+    partial_idxs: CudaSlice<u32>,
+    partial_flags: CudaSlice<u32>,
+    out_packed: CudaSlice<u32>,
+    out_packed_cap: usize,
+    host_buf: Vec<u32>,
+}
+
+impl TopKScratch {
+    fn new(dev: &CudaDevice) -> Result<Self> {
+        let partial_cap = (TOPK_MAX_BLOCKS as usize) * CUDA_TOPK_MAX_M;
+        let out_packed_cap = TOPK_DEFAULT_BATCH_CAP * (1 + 2 * CUDA_TOPK_MAX_M);
+        // SAFETY: all slots written by kernels before stage 2 / D2H read.
+        let partial_vals = unsafe { dev.alloc::<f32>(partial_cap)? };
+        let partial_idxs = unsafe { dev.alloc::<u32>(partial_cap)? };
+        let partial_flags = unsafe { dev.alloc::<u32>(TOPK_MAX_BLOCKS as usize)? };
+        let out_packed = unsafe { dev.alloc::<u32>(out_packed_cap)? };
+        Ok(Self {
+            device_id: dev.id(),
+            partial_vals,
+            partial_idxs,
+            partial_flags,
+            out_packed,
+            out_packed_cap,
+            host_buf: Vec::with_capacity(1 + 2 * CUDA_TOPK_MAX_M),
+        })
+    }
+
+    fn ensure_out_cap(&mut self, dev: &CudaDevice, len: usize) -> Result<()> {
+        if self.out_packed_cap >= len {
+            return Ok(());
+        }
+        let next = len.max(self.out_packed_cap * 2);
+        // SAFETY: all slots written before D2H copy.
+        self.out_packed = unsafe { dev.alloc::<u32>(next)? };
+        self.out_packed_cap = next;
+        Ok(())
+    }
+}
+
+fn ensure_topk_scratch<'a>(
+    dev: &CudaDevice,
+    scratch: &'a mut Option<TopKScratch>,
+) -> Result<&'a mut TopKScratch> {
+    let needs_alloc = match scratch.as_ref() {
+        Some(s) => s.device_id != dev.id(),
+        None => true,
+    };
+    if needs_alloc {
+        *scratch = Some(TopKScratch::new(dev)?);
+    }
+    Ok(scratch.as_mut().expect("topk scratch initialized"))
+}
+
+fn launch_row_topk(
+    dev: &CudaDevice,
+    src: &CudaView<'_, f32>,
+    vocab: u32,
+    m: u32,
+    partial_vals: &mut CudaSlice<f32>,
+    partial_idxs: &mut CudaSlice<u32>,
+    partial_flags: &mut CudaSlice<u32>,
+    out_packed: &mut candle_core::cuda_backend::cudarc::driver::CudaViewMut<'_, u32>,
+) -> Result<()> {
+    // Ensure single block when `vocab <= m` so stage 1 writes directly to `out_packed`.
+    let num_blocks = if vocab <= m {
+        1
+    } else {
+        vocab.div_ceil(TOPK_ITEMS_PER_BLOCK).clamp(1, TOPK_MAX_BLOCKS)
+    };
+    let stage1 = dev.get_or_load_func("topk_f32_stage1", &kernels::ARGMAX)?;
+    let cfg1 = LaunchConfig {
+        grid_dim: (num_blocks, 1, 1),
+        block_dim: (TOPK_BLOCK_SIZE, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut args1 = stage1.builder();
+    args1
+        .arg(src)
+        .arg(&mut *partial_vals)
+        .arg(&mut *partial_idxs)
+        .arg(&mut *partial_flags)
+        .arg(&mut *out_packed)
+        .arg(&vocab)
+        .arg(&m);
+    // SAFETY: shapes, dtypes, `m <= CUDA_TOPK_MAX_M`, and scratch capacities checked by caller.
+    unsafe { args1.launch(cfg1) }.w()?;
+
+    if num_blocks > 1 {
+        let stage2 = dev.get_or_load_func("topk_f32_stage2", &kernels::ARGMAX)?;
+        let cfg2 = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (TOPK_BLOCK_SIZE, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args2 = stage2.builder();
+        args2
+            .arg(&*partial_vals)
+            .arg(&*partial_idxs)
+            .arg(&*partial_flags)
+            .arg(&mut *out_packed)
+            .arg(&num_blocks)
+            .arg(&m);
+        // SAFETY: `num_blocks <= TOPK_MAX_BLOCKS` and scratch buffers hold `TOPK_MAX_BLOCKS * CUDA_TOPK_MAX_M`.
+        unsafe { args2.launch(cfg2) }.w()?;
+    }
+    Ok(())
+}
+
+/// Extract the `m` largest `(logit, token_id)` pairs from a contiguous CUDA
+/// F32 `[1, vocab]` tensor with a single `4 * (1 + 2 * m)`-byte D2H copy.
+///
+/// Returns `Ok(None)` when ineligible (non-CUDA, non-F32, non-contiguous,
+/// `dims != [1, vocab]`, `m == 0`, `m > CUDA_TOPK_MAX_M`, `vocab < m`, or
+/// `vocab >= u32::MAX`) or when any logit in the row is non-finite (NaN / ±inf).
+pub(crate) fn cuda_topk_last_row_with_scratch(
+    logits: &Tensor,
+    m: usize,
+    scratch: &mut Option<TopKScratch>,
+) -> Result<Option<Vec<(f32, u32)>>> {
+    if !logits.device().is_cuda()
+        || logits.dtype() != DType::F32
+        || !logits.is_contiguous()
+        || m == 0
+        || m > CUDA_TOPK_MAX_M
+    {
+        return Ok(None);
+    }
+    let dims = logits.dims();
+    if dims.len() != 2 || dims[0] != 1 {
+        return Ok(None);
+    }
+    let vocab = dims[1];
+    if vocab < m || vocab >= ARGMAX_INVALID_IDX as usize {
+        return Ok(None);
+    }
+
+    let dev = logits.device().as_cuda_device()?;
+    let scratch = ensure_topk_scratch(dev, scratch)?;
+    let packed_len = 1 + 2 * m;
+    scratch.ensure_out_cap(dev, packed_len)?;
+
+    let (storage, layout) = logits.storage_and_layout();
+    let Storage::Cuda(cuda_storage) = &*storage else {
+        unreachable!("checked logits.device().is_cuda()");
+    };
+    let src = cuda_storage
+        .as_cuda_slice::<f32>()?
+        .slice(layout.start_offset()..layout.start_offset() + vocab);
+    let mut dst = scratch.out_packed.slice_mut(0..packed_len);
+    launch_row_topk(
+        dev,
+        &src,
+        vocab as u32,
+        m as u32,
+        &mut scratch.partial_vals,
+        &mut scratch.partial_idxs,
+        &mut scratch.partial_flags,
+        &mut dst,
+    )?;
+
+    scratch.host_buf.resize(packed_len, 0);
+    dev.memcpy_dtoh(&scratch.out_packed.slice(0..packed_len), &mut scratch.host_buf)?;
+    let host = &scratch.host_buf;
+    if host[0] != 0 {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(m);
+    for j in 0..m {
+        out.push((f32::from_bits(host[1 + 2 * j]), host[2 + 2 * j]));
+    }
+    Ok(Some(out))
+}
+
+/// Extract per-row top-`row_ms[r]` `(logit, token_id)` pairs from a contiguous
+/// CUDA F32 `[n_rows, vocab]` tensor in a SINGLE D2H copy.
+///
+/// Rows with `row_ms[r] == 0` are skipped and return `None`. Rows with any
+/// non-finite logit also return `None`.
+pub(crate) fn cuda_topk_rows_with_scratch(
+    logits: &Tensor,
+    row_ms: &[usize],
+    scratch: &mut Option<TopKScratch>,
+) -> Result<Option<crate::gpu_argmax::TopKRows>> {
+    if !logits.device().is_cuda() || logits.dtype() != DType::F32 || !logits.is_contiguous() {
+        return Ok(None);
+    }
+    let dims = logits.dims();
+    if dims.len() != 2 || dims[0] != row_ms.len() {
+        return Ok(None);
+    }
+    let (n_rows, vocab) = (dims[0], dims[1]);
+    if n_rows == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let max_m = row_ms.iter().copied().max().unwrap_or(0);
+    if max_m == 0 || max_m > CUDA_TOPK_MAX_M || vocab < max_m || vocab >= ARGMAX_INVALID_IDX as usize
+    {
+        return Ok(None);
+    }
+
+    let dev = logits.device().as_cuda_device()?;
+    let scratch = ensure_topk_scratch(dev, scratch)?;
+    let stride = 1 + 2 * max_m;
+    let total_u32 = n_rows * stride;
+    scratch.ensure_out_cap(dev, total_u32)?;
+
+    let (storage, layout) = logits.storage_and_layout();
+    let Storage::Cuda(cuda_storage) = &*storage else {
+        unreachable!("checked logits.device().is_cuda()");
+    };
+    let base = cuda_storage.as_cuda_slice::<f32>()?;
+    let start = layout.start_offset();
+    for (r, &m) in row_ms.iter().enumerate() {
+        if m == 0 {
+            continue;
+        }
+        let row_src = base.slice(start + r * vocab..start + (r + 1) * vocab);
+        let mut dst = scratch.out_packed.slice_mut(r * stride..r * stride + 1 + 2 * m);
+        launch_row_topk(
+            dev,
+            &row_src,
+            vocab as u32,
+            m as u32,
+            &mut scratch.partial_vals,
+            &mut scratch.partial_idxs,
+            &mut scratch.partial_flags,
+            &mut dst,
+        )?;
+    }
+
+    let mut host = vec![0u32; total_u32];
+    dev.memcpy_dtoh(&scratch.out_packed.slice(0..total_u32), &mut host)?;
+
+    let mut outs = Vec::with_capacity(n_rows);
+    for (r, &m) in row_ms.iter().enumerate() {
+        if m == 0 {
+            outs.push(None);
+            continue;
+        }
+        let row = &host[r * stride..r * stride + 1 + 2 * m];
+        if row[0] != 0 {
+            outs.push(None);
+            continue;
+        }
+        let mut pairs = Vec::with_capacity(m);
+        for j in 0..m {
+            pairs.push((f32::from_bits(row[1 + 2 * j]), row[2 + 2 * j]));
+        }
+        outs.push(Some(pairs));
+    }
+    Ok(Some(outs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -618,7 +886,7 @@ mod tests {
         // Only the row containing a non-finite value reports ARGMAX_INVALID_IDX.
         let vocab = 2048usize;
         let mut data = vec![-1.0f32; 4 * vocab];
-        data[0 * vocab + 10] = 5.0;
+        data[10] = 5.0;
         data[1 * vocab + 777] = f32::NAN;
         data[2 * vocab + 1900] = 8.0;
         data[3 * vocab + 5] = f32::INFINITY;
@@ -630,5 +898,200 @@ mod tests {
             got,
             vec![10, ARGMAX_INVALID_IDX, 1900, ARGMAX_INVALID_IDX]
         );
+    }
+
+    fn assert_topk_matches_cpu(data: &[f32], m: usize, got: &[(f32, u32)], label: &str) {
+        assert_eq!(got.len(), m, "{label}: len mismatch");
+        let mut seen = std::collections::HashSet::with_capacity(m);
+        for &(v, idx) in got {
+            let idx = idx as usize;
+            assert!(idx < data.len(), "{label}: idx {idx} out of bounds");
+            assert!(seen.insert(idx), "{label}: duplicate idx {idx}");
+            assert_eq!(
+                v.to_bits(),
+                data[idx].to_bits(),
+                "{label}: value mismatch at idx {idx}"
+            );
+        }
+        let mut cpu_vals = data.to_vec();
+        cpu_vals.sort_by(|a, b| b.total_cmp(a));
+        let mut got_vals: Vec<f32> = got.iter().map(|&(v, _)| v).collect();
+        got_vals.sort_by(|a, b| b.total_cmp(a));
+        for i in 0..m {
+            // Canonicalize -0.0 == +0.0 for order check.
+            let a = if got_vals[i] == 0.0 { 0.0 } else { got_vals[i] };
+            let b = if cpu_vals[i] == 0.0 { 0.0 } else { cpu_vals[i] };
+            assert_eq!(
+                a, b,
+                "{label}: rank {i} value mismatch (got={got_vals:?}, want={:?})",
+                &cpu_vals[..m]
+            );
+        }
+    }
+
+    #[test]
+    fn cuda_topk_parity_sizes_edge_cases_and_non_finite() {
+        let dev = cuda_dev();
+        let mut scratch = None;
+        let sizes = [21usize, 100, 2048, 2049, 4096, 151936, 256000];
+        let ms = [2usize, 21, 41, 105, 129, 193];
+        for &n in &sizes {
+            let mut data = Vec::with_capacity(n);
+            let mut s: u64 = 0x9E37_79B9_7F4A_7C15 ^ (n as u64);
+            for _ in 0..n {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = ((s >> 40) as f32) / ((1u32 << 24) as f32);
+                data.push((u - 0.5) * 30.0);
+            }
+            let t = tensor_from_slice(&dev, &data);
+            for &m in &ms {
+                if m > n {
+                    continue;
+                }
+                let got = cuda_topk_last_row_with_scratch(&t, m, &mut scratch)
+                    .expect("cuda_topk failed")
+                    .expect("expected Some");
+                assert_topk_matches_cpu(&data, m, &got, &format!("n={n} m={m}"));
+            }
+        }
+
+        // Edge cases: all-equal, ties inside top-k and at k/k+1 boundary, signed zeros,
+        // subnormals, ±FLT_MAX, negative-only.
+        let n = 4099usize;
+        let all_eq = vec![1.25f32; n];
+        let t = tensor_from_slice(&dev, &all_eq);
+        let got = cuda_topk_last_row_with_scratch(&t, 41, &mut scratch).unwrap().unwrap();
+        assert_topk_matches_cpu(&all_eq, 41, &got, "all_eq");
+
+        let mut tied = vec![-10.0f32; n];
+        for i in 0..30 {
+            tied[i * 100] = 5.0;
+        }
+        for i in 0..5 {
+            tied[50 + i * 200] = 12.0;
+        }
+        let t = tensor_from_slice(&dev, &tied);
+        let got = cuda_topk_last_row_with_scratch(&t, 21, &mut scratch).unwrap().unwrap();
+        assert_topk_matches_cpu(&tied, 21, &got, "boundary_tie");
+
+        let mut signed_zero = vec![-1.0f32; n];
+        for i in 0..50 {
+            signed_zero[i * 70] = if i % 2 == 0 { 0.0 } else { -0.0 };
+        }
+        let t = tensor_from_slice(&dev, &signed_zero);
+        let got = cuda_topk_last_row_with_scratch(&t, 41, &mut scratch).unwrap().unwrap();
+        assert_topk_matches_cpu(&signed_zero, 41, &got, "signed_zero");
+
+        let mut extremes = vec![-f32::MAX; n];
+        extremes[0] = f32::MAX;
+        extremes[1] = -f32::from_bits(1);
+        extremes[2] = f32::from_bits(1);
+        extremes[3] = 0.0;
+        extremes[4] = -0.0;
+        extremes[5] = -1e-30;
+        extremes[6] = 1e-30;
+        extremes[7] = -f32::MAX * 0.5;
+        let t = tensor_from_slice(&dev, &extremes);
+        let got = cuda_topk_last_row_with_scratch(&t, 21, &mut scratch).unwrap().unwrap();
+        assert_topk_matches_cpu(&extremes, 21, &got, "extremes");
+
+        // Non-finite values at start, middle, end must return Ok(None).
+        for &(pos, bad) in &[
+            (0usize, f32::NAN),
+            (n / 2, f32::INFINITY),
+            (n - 1, f32::NEG_INFINITY),
+            (17, f32::NAN),
+        ] {
+            let mut v = vec![1.0f32; n];
+            v[pos] = bad;
+            let t = tensor_from_slice(&dev, &v);
+            assert_eq!(
+                cuda_topk_last_row_with_scratch(&t, 21, &mut scratch).unwrap(),
+                None,
+                "expected None for bad={bad} at pos={pos}"
+            );
+        }
+
+        // Unaligned start offset (exercises scalar fallback).
+        let unaligned_src: Vec<f32> = (0..n + 1).map(|i| ((i as f32) * 0.13).sin() * 20.0).collect();
+        let flat = Tensor::from_slice(&unaligned_src, n + 1, &dev).unwrap();
+        let view = flat.narrow(0, 1, n).unwrap().reshape((1, n)).unwrap();
+        let got = cuda_topk_last_row_with_scratch(&view, 41, &mut scratch).unwrap().unwrap();
+        assert_topk_matches_cpu(&unaligned_src[1..], 41, &got, "unaligned");
+
+        // Batched multi-row with mixed m, skipped row (0), and one NaN row.
+        let vocab = 4096usize;
+        let mut batch_data = Vec::with_capacity(4 * vocab);
+        for r in 0..4 {
+            let mut row: Vec<f32> = (0..vocab)
+                .map(|i| (((r * 1009 + i * 37) % 1000) as f32) * 0.01 - 5.0)
+                .collect();
+            if r == 2 {
+                row[1234] = f32::NAN;
+            }
+            batch_data.extend_from_slice(&row);
+        }
+        let bt = Tensor::from_slice(&batch_data, (4, vocab), &dev).unwrap();
+        let got_rows = cuda_topk_rows_with_scratch(&bt, &[21, 0, 41, 105], &mut scratch)
+            .unwrap()
+            .expect("batched topk should run");
+        assert_eq!(got_rows.len(), 4);
+        assert_topk_matches_cpu(&batch_data[0..vocab], 21, got_rows[0].as_ref().unwrap(), "batch_r0");
+        assert!(got_rows[1].is_none());
+        assert!(got_rows[2].is_none());
+        assert_topk_matches_cpu(
+            &batch_data[3 * vocab..4 * vocab],
+            105,
+            got_rows[3].as_ref().unwrap(),
+            "batch_r3",
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn cuda_topk_microbenchmark_151936() {
+        let dev = cuda_dev();
+        let cuda = dev.as_cuda_device().unwrap();
+        let n = 151_936usize;
+        let data: Vec<f32> = (0..n)
+            .map(|i| ((i as f32) * 0.0173).sin() * 12.0 + ((i as f32) * 0.0031).cos() * 4.0)
+            .collect();
+        let logits = tensor_from_slice(&dev, &data);
+        let mut scratch = None;
+        let iters = 200usize;
+
+        for &m in &[21usize, 105, 129] {
+            for _ in 0..20 {
+                let _ = cuda_topk_last_row_with_scratch(&logits, m, &mut scratch).unwrap();
+            }
+            cuda.synchronize().unwrap();
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let p = cuda_topk_last_row_with_scratch(&logits, m, &mut scratch).unwrap();
+                std::hint::black_box(p);
+            }
+            cuda.synchronize().unwrap();
+            let gpu_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            for _ in 0..20 {
+                let v = logits.squeeze(0).unwrap().to_vec1::<f32>().unwrap();
+                std::hint::black_box(v);
+            }
+            cuda.synchronize().unwrap();
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                let v = logits.squeeze(0).unwrap().to_vec1::<f32>().unwrap();
+                std::hint::black_box(v);
+            }
+            cuda.synchronize().unwrap();
+            let d2h_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            eprintln!(
+                "[bench] vocab={n} m={m:3} iters={iters}: gpu_topk={}B_d2h={gpu_us:.2} us, \
+                 full_608KiB_d2h_only={d2h_us:.2} us, speedup_vs_d2h={:.2}x",
+                4 * (1 + 2 * m),
+                d2h_us / gpu_us
+            );
+        }
     }
 }

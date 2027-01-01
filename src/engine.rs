@@ -1240,6 +1240,12 @@ enum VerifyOut {
 enum DecodeStepOut {
     Logits(Vec<f32>),
     Argmax(u32),
+    TopK(Vec<(u32, f32)>),
+}
+
+enum GpuNext {
+    Token(u32),
+    TopK(Vec<(u32, f32)>),
 }
 
 /// Feed `tokens` through a Candle model at `pos`, returning last-token host logits.
@@ -1294,6 +1300,36 @@ fn forward_candle_tokens_greedy(
     squeeze_batch_logits(&logits).map(DecodeStepOut::Logits)
 }
 
+/// Feed a single decode token through a Candle model on the eligible non-greedy
+/// top-k path, taking the on-device GPU radix top-k fast path when eligible.
+/// Falls back seamlessly to full host logits on any ineligible tensor,
+/// non-finite logit, boundary tie, or filter underflow.
+fn forward_candle_tokens_topk(
+    model: &mut QuantizedModel,
+    tokens: &[u32],
+    pos: usize,
+    device: &Device,
+    spec: &crate::batch_decode::GpuTopKSpec,
+    scratch: &mut crate::gpu_argmax::GpuArgmaxScratch,
+) -> Result<DecodeStepOut> {
+    let input_dev = model.input_device(device);
+    let input = Tensor::new(tokens, &input_dev)
+        .and_then(|t| t.unsqueeze(0))
+        .map_err(|e| JoshuaError::Inference(e.to_string()))?;
+    let logits = model
+        .forward(&input, pos)
+        .map_err(|e| JoshuaError::Inference(e.to_string()))?;
+    if let Some(mut cands) =
+        crate::gpu_argmax::gpu_topk_last_row_with_scratch(&logits, spec.fetch_m, scratch)
+            .map_err(|e| JoshuaError::Inference(e.to_string()))?
+    {
+        if let Some(pairs) = finalize_gpu_top_k_candidates(&mut cands, spec) {
+            return Ok(DecodeStepOut::TopK(pairs));
+        }
+    }
+    squeeze_batch_logits(&logits).map(DecodeStepOut::Logits)
+}
+
 impl GenSession {
     /// Feed `tokens` at absolute position `pos`, returning last-token logits.
     fn forward_tokens(&mut self, tokens: &[u32], pos: usize, device: &Device) -> Result<Vec<f32>> {
@@ -1325,6 +1361,28 @@ impl GenSession {
         match self {
             Self::Candle(model) => {
                 forward_candle_tokens_greedy(model, tokens, pos, device, scratch)
+            }
+            Self::Npu(session) => session
+                .forward(tokens, pos)
+                .map(DecodeStepOut::Logits)
+                .map_err(JoshuaError::Inference),
+        }
+    }
+
+    /// Feed a single decode token on an eligible non-greedy top-k path, taking
+    /// the on-device GPU radix top-k fast path when available and all logits
+    /// are finite without a boundary tie.
+    fn forward_tokens_topk(
+        &mut self,
+        tokens: &[u32],
+        pos: usize,
+        device: &Device,
+        spec: &crate::batch_decode::GpuTopKSpec,
+        scratch: &mut crate::gpu_argmax::GpuArgmaxScratch,
+    ) -> Result<DecodeStepOut> {
+        match self {
+            Self::Candle(model) => {
+                forward_candle_tokens_topk(model, tokens, pos, device, spec, scratch)
             }
             Self::Npu(session) => session
                 .forward(tokens, pos)
@@ -6472,10 +6530,10 @@ impl Engine {
         key: crate::batch_decode::BatchKey,
         token: u32,
         pos: usize,
-        want_argmax: bool,
+        output_req: crate::batch_decode::DecodeOutputRequest,
         argmax_scratch: &mut crate::gpu_argmax::GpuArgmaxScratch,
     ) -> (Box<QuantizedModel>, Result<DecodeStepOut>) {
-        use crate::batch_decode::{BatchStepOut, DecodeExecutor};
+        use crate::batch_decode::{BatchStepOut, DecodeExecutor, DecodeOutputRequest};
 
         struct EngineBatchExecutor<'a> {
             device: &'a Device,
@@ -6488,10 +6546,10 @@ impl Engine {
                 model: &mut Box<QuantizedModel>,
                 token: u32,
                 pos: usize,
-                want_argmax: bool,
+                output_req: &DecodeOutputRequest,
             ) -> Result<BatchStepOut> {
-                if want_argmax {
-                    match forward_candle_tokens_greedy(
+                match output_req {
+                    DecodeOutputRequest::Argmax => match forward_candle_tokens_greedy(
                         model,
                         &[token],
                         pos,
@@ -6499,11 +6557,25 @@ impl Engine {
                         self.scratch,
                     )? {
                         DecodeStepOut::Argmax(t) => Ok(BatchStepOut::Argmax(t)),
+                        DecodeStepOut::TopK(pairs) => Ok(BatchStepOut::TopK(pairs)),
                         DecodeStepOut::Logits(v) => Ok(BatchStepOut::Logits(v)),
+                    },
+                    DecodeOutputRequest::TopK(spec) => match forward_candle_tokens_topk(
+                        model,
+                        &[token],
+                        pos,
+                        self.device,
+                        spec,
+                        self.scratch,
+                    )? {
+                        DecodeStepOut::TopK(pairs) => Ok(BatchStepOut::TopK(pairs)),
+                        DecodeStepOut::Argmax(t) => Ok(BatchStepOut::Argmax(t)),
+                        DecodeStepOut::Logits(v) => Ok(BatchStepOut::Logits(v)),
+                    },
+                    DecodeOutputRequest::Logits => {
+                        forward_candle_tokens(model, &[token], pos, self.device)
+                            .map(BatchStepOut::Logits)
                     }
-                } else {
-                    forward_candle_tokens(model, &[token], pos, self.device)
-                        .map(BatchStepOut::Logits)
                 }
             }
 
@@ -6512,57 +6584,98 @@ impl Engine {
                 models: &mut [&mut Box<QuantizedModel>],
                 tokens: &[u32],
                 offsets: &[usize],
-                want_argmax: &[bool],
+                output_reqs: &[DecodeOutputRequest],
             ) -> Result<Vec<BatchStepOut>> {
                 let mut refs: Vec<&mut QuantizedModel> =
                     models.iter_mut().map(|m| m.as_mut()).collect();
                 let logits = QuantizedModel::forward_batch_decode(&mut refs, tokens, offsets)
                     .map_err(|e| JoshuaError::Inference(e.to_string()))?;
                 let b = tokens.len();
-                let try_gpu_argmax = want_argmax.iter().any(|&w| w)
-                    && (logits.device().is_cuda()
-                        || logits.device().is_vulkan()
-                        || logits.device().is_metal());
-                if !try_gpu_argmax {
+                let any_argmax = output_reqs
+                    .iter()
+                    .any(|r| matches!(r, DecodeOutputRequest::Argmax));
+                let any_topk = output_reqs
+                    .iter()
+                    .any(|r| matches!(r, DecodeOutputRequest::TopK(_)));
+                let is_cuda = logits.device().is_cuda();
+                let is_other_gpu = logits.device().is_vulkan() || logits.device().is_metal();
+                if !(any_argmax && (is_cuda || is_other_gpu)) && !(any_topk && is_cuda) {
                     let rows = logits
                         .to_vec2::<f32>()
                         .map_err(|e| JoshuaError::Inference(e.to_string()))?;
                     return Ok(rows.into_iter().map(BatchStepOut::Logits).collect());
                 }
+
+                let cuda_argmax_ids = if any_argmax && is_cuda {
+                    crate::gpu_argmax::gpu_argmax_rows_with_scratch(&logits, self.scratch)
+                        .map_err(|e| JoshuaError::Inference(e.to_string()))?
+                } else {
+                    None
+                };
+                let cuda_topk_rows = if any_topk && is_cuda {
+                    let row_ms: Vec<usize> = output_reqs
+                        .iter()
+                        .map(|r| match r {
+                            DecodeOutputRequest::TopK(spec) => spec.fetch_m,
+                            _ => 0,
+                        })
+                        .collect();
+                    crate::gpu_argmax::gpu_topk_rows_with_scratch(
+                        &logits,
+                        &row_ms,
+                        self.scratch,
+                    )
+                    .map_err(|e| JoshuaError::Inference(e.to_string()))?
+                } else {
+                    None
+                };
+
                 let mut outs = Vec::with_capacity(b);
-                if logits.device().is_cuda() {
-                    if let Some(ids) =
-                        crate::gpu_argmax::gpu_argmax_rows_with_scratch(&logits, self.scratch)
-                            .map_err(|e| JoshuaError::Inference(e.to_string()))?
-                    {
-                        for (i, (&wa, &tok)) in want_argmax.iter().zip(ids.iter()).enumerate() {
-                            if wa && tok != crate::gpu_argmax::GPU_ARGMAX_INVALID_IDX {
-                                outs.push(BatchStepOut::Argmax(tok));
-                            } else {
+                let mut cuda_topk_rows = cuda_topk_rows;
+                for (i, req) in output_reqs.iter().enumerate() {
+                    match req {
+                        DecodeOutputRequest::Argmax => {
+                            if let Some(ids) = cuda_argmax_ids.as_ref() {
+                                let tok = ids[i];
+                                if tok != crate::gpu_argmax::GPU_ARGMAX_INVALID_IDX {
+                                    outs.push(BatchStepOut::Argmax(tok));
+                                    continue;
+                                }
+                            } else if is_other_gpu {
                                 let row = logits
                                     .narrow(0, i, 1)
                                     .map_err(|e| JoshuaError::Inference(e.to_string()))?;
+                                if let Some(tok) =
+                                    crate::gpu_argmax::gpu_argmax_last_row_with_scratch(
+                                        &row,
+                                        self.scratch,
+                                    )
+                                    .map_err(|e| JoshuaError::Inference(e.to_string()))?
+                                {
+                                    outs.push(BatchStepOut::Argmax(tok));
+                                    continue;
+                                }
                                 outs.push(BatchStepOut::Logits(squeeze_batch_logits(&row)?));
+                                continue;
                             }
                         }
-                        return Ok(outs);
+                        DecodeOutputRequest::TopK(spec) => {
+                            if let Some(rows) = cuda_topk_rows.as_mut() {
+                                if let Some(mut cands) = rows[i].take() {
+                                    if let Some(pairs) =
+                                        finalize_gpu_top_k_candidates(&mut cands, spec)
+                                    {
+                                        outs.push(BatchStepOut::TopK(pairs));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        DecodeOutputRequest::Logits => {}
                     }
-                }
-                for (i, &wa) in want_argmax.iter().enumerate() {
                     let row = logits
                         .narrow(0, i, 1)
                         .map_err(|e| JoshuaError::Inference(e.to_string()))?;
-                    if wa {
-                        if let Some(tok) = crate::gpu_argmax::gpu_argmax_last_row_with_scratch(
-                            &row,
-                            self.scratch,
-                        )
-                        .map_err(|e| JoshuaError::Inference(e.to_string()))?
-                        {
-                            outs.push(BatchStepOut::Argmax(tok));
-                            continue;
-                        }
-                    }
                     outs.push(BatchStepOut::Logits(squeeze_batch_logits(&row)?));
                 }
                 Ok(outs)
@@ -6575,9 +6688,10 @@ impl Engine {
         };
         let (model, res) =
             self.batch_decode
-                .step(candle_model, key, token, pos, want_argmax, &mut exec);
+                .step(candle_model, key, token, pos, output_req, &mut exec);
         let mapped = res.map(|out| match out {
             BatchStepOut::Argmax(t) => DecodeStepOut::Argmax(t),
+            BatchStepOut::TopK(pairs) => DecodeStepOut::TopK(pairs),
             BatchStepOut::Logits(v) => DecodeStepOut::Logits(v),
         });
         (model, mapped)
@@ -6796,8 +6910,16 @@ impl Engine {
                 constraint.is_some(),
                 bad_words.is_empty(),
             );
+        let gpu_topk_base_eligible = draft_model.is_none()
+            && !gpu_argmax_eligible
+            && can_gpu_topk_base(
+                options,
+                &sampler.controls,
+                constraint.is_some(),
+                bad_words.is_empty(),
+            );
         let mut argmax_scratch = crate::gpu_argmax::GpuArgmaxScratch::default();
-        let mut gpu_next_token: Option<u32> = None;
+        let mut gpu_next: Option<GpuNext> = None;
         let mut drafts = Vec::new();
         let mut block = Vec::new();
 
@@ -6835,33 +6957,40 @@ impl Engine {
                 }
                 None => None,
             };
-            let gpu_tok = gpu_next_token.take();
-            let next_token = match pending.take().or_else(|| forced.pop_front()).or(gpu_tok) {
+            let pending_or_forced = pending.take().or_else(|| forced.pop_front());
+            let gpu_out = gpu_next.take();
+            let next_token = match pending_or_forced {
                 Some(t) => t,
-                None => {
-                    sampler.set_bans(options, &self.eos_token_ids, &text.decoded_ids, &bad_words);
-                    let t = sampler.sample_at(
-                        &logits_vec,
-                        options,
-                        &text.recent_tokens,
-                        mask.as_ref(),
-                        seed,
-                        n_cur as u64,
-                    )?;
-                    if debug_tokens() {
-                        let mut order: Vec<usize> = (0..logits_vec.len()).collect();
-                        order.sort_by(|&a, &b| logits_vec[b].total_cmp(&logits_vec[a]));
-                        let top5: Vec<(usize, f32)> = order[..5.min(order.len())]
-                            .iter()
-                            .map(|&i| (i, logits_vec[i]))
-                            .collect();
-                        eprintln!(
-                            "[eng] n_cur={n_cur} tok={t} temp={} topk={} topp={} minp={} reppen={} top5={top5:?}",
-                            options.temperature, options.top_k, options.top_p, options.min_p, options.repetition_penalty
-                        );
+                None => match gpu_out {
+                    Some(GpuNext::Token(t)) => t,
+                    Some(GpuNext::TopK(pairs)) => {
+                        crate::speculative::sample_pairs_at(&pairs, seed, n_cur as u64)?
                     }
-                    t
-                }
+                    None => {
+                        sampler.set_bans(options, &self.eos_token_ids, &text.decoded_ids, &bad_words);
+                        let t = sampler.sample_at(
+                            &logits_vec,
+                            options,
+                            &text.recent_tokens,
+                            mask.as_ref(),
+                            seed,
+                            n_cur as u64,
+                        )?;
+                        if debug_tokens() {
+                            let mut order: Vec<usize> = (0..logits_vec.len()).collect();
+                            order.sort_by(|&a, &b| logits_vec[b].total_cmp(&logits_vec[a]));
+                            let top5: Vec<(usize, f32)> = order[..5.min(order.len())]
+                                .iter()
+                                .map(|&i| (i, logits_vec[i]))
+                                .collect();
+                            eprintln!(
+                                "[eng] n_cur={n_cur} tok={t} temp={} topk={} topp={} minp={} reppen={} top5={top5:?}",
+                                options.temperature, options.top_k, options.top_p, options.min_p, options.repetition_penalty
+                            );
+                        }
+                        t
+                    }
+                },
             };
 
             if !options.ignore_eos && self.eos_token_ids.contains(&next_token) {
@@ -6978,6 +7107,16 @@ impl Engine {
             if drafts.is_empty() {
                 // Single-token decode step (batched across concurrent peers
                 // when `batch_key` is active, else serial b == 1).
+                let output_req = if gpu_argmax_eligible {
+                    crate::batch_decode::DecodeOutputRequest::Argmax
+                } else if gpu_topk_base_eligible {
+                    match build_gpu_topk_spec(options, &text.recent_tokens) {
+                        Some(spec) => crate::batch_decode::DecodeOutputRequest::TopK(spec),
+                        None => crate::batch_decode::DecodeOutputRequest::Logits,
+                    }
+                } else {
+                    crate::batch_decode::DecodeOutputRequest::Logits
+                };
                 if let Some(key) = batch_key {
                     let GenSession::Candle(candle_model) =
                         model_slot.take().expect("session present")
@@ -6989,29 +7128,47 @@ impl Engine {
                         key,
                         next_token,
                         n_cur,
-                        gpu_argmax_eligible,
+                        output_req,
                         &mut argmax_scratch,
                     );
                     *model_slot = Some(GenSession::Candle(candle_model));
                     match step_res? {
-                        DecodeStepOut::Argmax(tok) => gpu_next_token = Some(tok),
+                        DecodeStepOut::Argmax(tok) => gpu_next = Some(GpuNext::Token(tok)),
+                        DecodeStepOut::TopK(pairs) => gpu_next = Some(GpuNext::TopK(pairs)),
                         DecodeStepOut::Logits(v) => logits_vec = v,
                     }
                 } else {
                     let model = model_slot.as_mut().expect("session present");
-                    if gpu_argmax_eligible {
-                        match model.forward_tokens_greedy(
-                            &[next_token],
-                            n_cur,
-                            &self.dense_device,
-                            &mut argmax_scratch,
-                        )? {
-                            DecodeStepOut::Argmax(tok) => gpu_next_token = Some(tok),
-                            DecodeStepOut::Logits(v) => logits_vec = v,
+                    match output_req {
+                        crate::batch_decode::DecodeOutputRequest::Argmax => {
+                            match model.forward_tokens_greedy(
+                                &[next_token],
+                                n_cur,
+                                &self.dense_device,
+                                &mut argmax_scratch,
+                            )? {
+                                DecodeStepOut::Argmax(tok) => gpu_next = Some(GpuNext::Token(tok)),
+                                DecodeStepOut::TopK(pairs) => gpu_next = Some(GpuNext::TopK(pairs)),
+                                DecodeStepOut::Logits(v) => logits_vec = v,
+                            }
                         }
-                    } else {
-                        logits_vec =
-                            model.forward_tokens(&[next_token], n_cur, &self.dense_device)?;
+                        crate::batch_decode::DecodeOutputRequest::TopK(ref spec) => {
+                            match model.forward_tokens_topk(
+                                &[next_token],
+                                n_cur,
+                                &self.dense_device,
+                                spec,
+                                &mut argmax_scratch,
+                            )? {
+                                DecodeStepOut::TopK(pairs) => gpu_next = Some(GpuNext::TopK(pairs)),
+                                DecodeStepOut::Argmax(tok) => gpu_next = Some(GpuNext::Token(tok)),
+                                DecodeStepOut::Logits(v) => logits_vec = v,
+                            }
+                        }
+                        crate::batch_decode::DecodeOutputRequest::Logits => {
+                            logits_vec =
+                                model.forward_tokens(&[next_token], n_cur, &self.dense_device)?;
+                        }
                     }
                 }
                 fed_tokens.push(next_token);
@@ -7156,7 +7313,7 @@ impl Engine {
             if pending.is_none() {
                 // Whole draft accepted: the last row predicts the next token.
                 match &mut verify_out {
-                    VerifyOut::Argmax(ids) => gpu_next_token = Some(ids[drafts.len()]),
+                    VerifyOut::Argmax(ids) => gpu_next = Some(GpuNext::Token(ids[drafts.len()])),
                     VerifyOut::Logits(rows) => logits_vec = rows.swap_remove(drafts.len()),
                 }
             }
@@ -9279,6 +9436,172 @@ struct TopKBuffers<'a> {
     sorted_idx: &'a mut Vec<usize>,
 }
 
+/// Shared min-p, top-p (nucleus), and normalization pass for ascending-ID
+/// top-k survivor entries. Using accessors keeps both the zero-alloc host
+/// `probs`/`support` path and the compact GPU `(u32, f32)` pair path on the
+/// exact same IEEE-754 operation order.
+#[allow(clippy::too_many_arguments)]
+fn filter_top_k_entries<T: ?Sized>(
+    data: &mut T,
+    len: usize,
+    get: impl Fn(&T, usize) -> f32,
+    set: impl Fn(&mut T, usize, f32),
+    max_p: f32,
+    min_p: f32,
+    top_p: f32,
+    sorted_idx: &mut Vec<usize>,
+) -> bool {
+    if min_p > 0.0 {
+        let threshold = max_p * min_p;
+        for pos in 0..len {
+            let p = get(data, pos);
+            if p < threshold {
+                set(data, pos, 0.0);
+            }
+        }
+    }
+
+    if top_p < 1.0 && top_p > 0.0 {
+        let mut sum = 0.0_f32;
+        for pos in 0..len {
+            sum += get(data, pos);
+        }
+        if sum > 0.0 {
+            sorted_idx.clear();
+            for pos in 0..len {
+                if get(data, pos) > 0.0 {
+                    sorted_idx.push(pos);
+                }
+            }
+            sorted_idx.sort_unstable_by(|&a, &b| {
+                get(data, b)
+                    .partial_cmp(&get(data, a))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut cumsum = 0.0_f32;
+            let mut cut_from = sorted_idx.len();
+            for (rank, &pos) in sorted_idx.iter().enumerate() {
+                cumsum += get(data, pos) / sum;
+                if cumsum > top_p {
+                    cut_from = rank + 1;
+                    break;
+                }
+            }
+            for &pos in sorted_idx.iter().skip(cut_from) {
+                set(data, pos, 0.0);
+            }
+        }
+    }
+
+    let mut total = 0.0_f32;
+    for pos in 0..len {
+        total += get(data, pos);
+    }
+    if total <= 0.0 {
+        return false;
+    }
+    for pos in 0..len {
+        let p = get(data, pos);
+        set(data, pos, p / total);
+    }
+    true
+}
+
+/// Apply the exact `SamplingWorkspace::fill` penalties, temperature softmax,
+/// tie check, min-p, top-p, and normalization to the `spec.fetch_m` largest raw
+/// logits returned by the GPU radix top-k kernel.
+///
+/// Returns `None` when the CPU dense path must decide (non-finite max/exp,
+/// tie at the `k`/`k+1` cut, or empty surviving distribution).
+fn finalize_gpu_top_k_candidates(
+    candidates: &mut [(f32, u32)],
+    spec: &crate::batch_decode::GpuTopKSpec,
+) -> Option<Vec<(u32, f32)>> {
+    let k = spec.k;
+    if k == 0 || candidates.len() <= k {
+        return None;
+    }
+    let inv_temp = 1.0_f32 / spec.temperature;
+    if !inv_temp.is_finite() || inv_temp <= 0.0 {
+        return None;
+    }
+
+    let reppen = spec.repetition_penalty;
+    let presence = spec.presence_penalty;
+    let frequency = spec.frequency_penalty;
+    let additive = presence != 0.0 || frequency != 0.0;
+    if (reppen != 1.0 || additive) && !spec.recent_tokens.is_empty() {
+        if reppen != 1.0 {
+            for &tok in &spec.recent_tokens {
+                for entry in candidates.iter_mut() {
+                    if entry.1 == tok {
+                        if entry.0 > 0.0 {
+                            entry.0 /= reppen;
+                        } else {
+                            entry.0 *= reppen;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if additive {
+            let mut window = spec.recent_tokens.clone();
+            window.sort_unstable();
+            for run in window.chunk_by(|a, b| a == b) {
+                let tok = run[0];
+                let penalty = presence + frequency * run.len() as f32;
+                for entry in candidates.iter_mut() {
+                    if entry.1 == tok {
+                        entry.0 -= penalty;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let max_logit = candidates
+        .iter()
+        .map(|&(l, _)| l)
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max_logit.is_finite() {
+        return None;
+    }
+    for entry in candidates.iter_mut() {
+        let p = ((entry.0 - max_logit) * inv_temp).exp();
+        if !p.is_finite() {
+            return None;
+        }
+        entry.0 = p;
+    }
+    candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    if candidates[k - 1].0 == candidates[k].0 {
+        return None;
+    }
+    let max_p = candidates[0].0;
+    let mut pairs: Vec<(u32, f32)> = candidates[..k]
+        .iter()
+        .map(|&(p, id)| (id, p))
+        .collect();
+    pairs.sort_unstable_by_key(|&(id, _)| id);
+    let mut sorted_idx = Vec::with_capacity(k);
+    if !filter_top_k_entries(
+        pairs.as_mut_slice(),
+        k,
+        |ps, i| ps[i].1,
+        |ps, i, v| ps[i].1 = v,
+        max_p,
+        spec.min_p,
+        spec.top_p,
+        &mut sorted_idx,
+    ) {
+        return None;
+    }
+    Some(pairs)
+}
+
 /// The unmasked top-k path of [`SamplingWorkspace::fill`] without a
 /// vocabulary-wide `exp()` pass or per-token full-vocab zero-fill.
 ///
@@ -9357,42 +9680,17 @@ fn fill_top_k(
     }
     support.sort_unstable();
 
-    // ── Min-p ─────────────────────────────────────────────────────────────────
-    if opts.min_p > 0.0 {
-        // The largest survivor is the vocabulary-wide maximum.
-        let threshold = heap[0].0 * opts.min_p;
-        for &i in support.iter() {
-            let p = &mut probs[i as usize];
-            if *p < threshold {
-                *p = 0.0;
-            }
-        }
-    }
-
-    // ── Top-p (nucleus) ───────────────────────────────────────────────────────
-    if opts.top_p < 1.0 && opts.top_p > 0.0 {
-        let sum: f32 = support.iter().map(|&i| probs[i as usize]).sum();
-        if sum > 0.0 {
-            sorted_idx.clear();
-            sorted_idx.extend(
-                support
-                    .iter()
-                    .map(|&i| i as usize)
-                    .filter(|&i| probs[i] > 0.0),
-            );
-            cut_nucleus(probs, sorted_idx, sum, opts.top_p);
-        }
-    }
-
-    // ── Normalise ─────────────────────────────────────────────────────────────
-    let total: f32 = support.iter().map(|&i| probs[i as usize]).sum();
-    if total <= 0.0 {
-        return false;
-    }
-    for &i in support.iter() {
-        probs[i as usize] /= total;
-    }
-    true
+    let max_p = heap[0].0;
+    filter_top_k_entries(
+        probs.as_mut_slice(),
+        support.len(),
+        |ps, pos| ps[support[pos] as usize],
+        |ps, pos, v| ps[support[pos] as usize] = v,
+        max_p,
+        opts.min_p,
+        opts.top_p,
+        sorted_idx,
+    )
 }
 
 /// Restore the min-heap order (by probability) below `root`.
@@ -9519,6 +9817,79 @@ fn can_gpu_argmax(
         && bad_words_empty
         && !controls.adjusts_logits()
         && !debug_tokens()
+}
+
+/// Largest `top_k` handled by the on-device GPU radix top-k fast path.
+const GPU_TOP_K_MAX: usize = 128;
+
+fn can_gpu_topk_base(
+    options: &GenerationOptions,
+    controls: &LogitControls,
+    constraint_active: bool,
+    bad_words_empty: bool,
+) -> bool {
+    let temp = options.temperature;
+    let inv_temp = 1.0_f32 / temp;
+    let k = options.top_k;
+    let xtc = options.xtc_probability > 0.0 && options.xtc_threshold <= 0.5;
+    let extra = options.typical_p < 1.0 || options.top_n_sigma > 0.0 || xtc || options.mirostat != 0;
+    temp > 0.0
+        && inv_temp.is_finite()
+        && inv_temp > 0.0
+        && k > 0
+        && (k as usize) <= GPU_TOP_K_MAX
+        && !extra
+        && options.repetition_penalty.is_finite()
+        && options.repetition_penalty >= 1.0
+        && options.presence_penalty.is_finite()
+        && options.presence_penalty >= 0.0
+        && options.frequency_penalty.is_finite()
+        && options.frequency_penalty >= 0.0
+        && !options.ignore_eos
+        && options.min_tokens == 0
+        && options.logprobs.is_none()
+        && !constraint_active
+        && bad_words_empty
+        && !controls.adjusts_logits()
+        && !debug_tokens()
+}
+
+fn build_gpu_topk_spec(
+    options: &GenerationOptions,
+    recent_tokens: &[u32],
+) -> Option<crate::batch_decode::GpuTopKSpec> {
+    let k = options.top_k as usize;
+    let penalties_active = (options.repetition_penalty != 1.0
+        || options.presence_penalty != 0.0
+        || options.frequency_penalty != 0.0)
+        && !recent_tokens.is_empty();
+    let (fetch_m, recent_copy) = if penalties_active {
+        let mut distinct = recent_tokens.to_vec();
+        distinct.sort_unstable();
+        distinct.dedup();
+        let m = k.checked_add(1)?.checked_add(distinct.len())?;
+        if m > crate::gpu_argmax::GPU_TOPK_MAX_M {
+            return None;
+        }
+        (m, recent_tokens.to_vec())
+    } else {
+        let m = k.checked_add(1)?;
+        if m > crate::gpu_argmax::GPU_TOPK_MAX_M {
+            return None;
+        }
+        (m, Vec::new())
+    };
+    Some(crate::batch_decode::GpuTopKSpec {
+        k,
+        temperature: options.temperature,
+        min_p: options.min_p,
+        top_p: options.top_p,
+        repetition_penalty: options.repetition_penalty,
+        presence_penalty: options.presence_penalty,
+        frequency_penalty: options.frequency_penalty,
+        recent_tokens: recent_copy,
+        fetch_m,
+    })
 }
 
 pub(crate) fn argmax(logits: &[f32]) -> u32 {
@@ -9671,6 +10042,161 @@ mod tests {
         let mut with_dry = LogitControls::default();
         with_dry.dry = Some(crate::sampling::Dry::new(&dry_opts, 64, &[], &|_| Vec::new()));
         assert!(!can_gpu_argmax(&base_opts, &with_dry, false, true));
+    }
+
+    #[test]
+    fn can_gpu_topk_base_and_sampling_parity() {
+        let base_opts = GenerationOptions {
+            temperature: 0.7,
+            top_k: 40,
+            top_p: 0.9,
+            min_p: 0.05,
+            repetition_penalty: 1.1,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            ..Default::default()
+        };
+        let base_ctrl = LogitControls::default();
+        assert!(can_gpu_topk_base(&base_opts, &base_ctrl, false, true));
+        assert!(!can_gpu_topk_base(
+            &GenerationOptions { temperature: 0.0, ..base_opts.clone() },
+            &base_ctrl,
+            false,
+            true,
+        ));
+        assert!(!can_gpu_topk_base(
+            &GenerationOptions { temperature: f32::INFINITY, ..base_opts.clone() },
+            &base_ctrl,
+            false,
+            true,
+        ));
+        assert!(!can_gpu_topk_base(
+            &GenerationOptions { top_k: 0, ..base_opts.clone() },
+            &base_ctrl,
+            false,
+            true,
+        ));
+        assert!(!can_gpu_topk_base(
+            &GenerationOptions { top_k: 129, ..base_opts.clone() },
+            &base_ctrl,
+            false,
+            true,
+        ));
+        assert!(!can_gpu_topk_base(
+            &GenerationOptions { repetition_penalty: 0.9, ..base_opts.clone() },
+            &base_ctrl,
+            false,
+            true,
+        ));
+        assert!(!can_gpu_topk_base(
+            &GenerationOptions { presence_penalty: -0.1, ..base_opts.clone() },
+            &base_ctrl,
+            false,
+            true,
+        ));
+        assert!(!can_gpu_topk_base(
+            &GenerationOptions { typical_p: 0.95, ..base_opts.clone() },
+            &base_ctrl,
+            false,
+            true,
+        ));
+        assert!(!can_gpu_topk_base(&base_opts, &base_ctrl, true, true));
+        assert!(!can_gpu_topk_base(&base_opts, &base_ctrl, false, false));
+
+        // Exceeding GPU_TOPK_MAX_M with penalties returns None cleanly.
+        let wide_opts = GenerationOptions {
+            top_k: 128,
+            repetition_penalty: 1.1,
+            ..base_opts.clone()
+        };
+        let distinct_65: Vec<u32> = (0..65).collect();
+        assert!(build_gpu_topk_spec(&wide_opts, &distinct_65).is_none());
+
+        // End-to-end bit-identical sampling parity vs CPU SamplingWorkspace.
+        let configs = [
+            (
+                GenerationOptions {
+                    temperature: 1.0,
+                    top_k: 20,
+                    top_p: 0.95,
+                    min_p: 0.0,
+                    repetition_penalty: 1.0,
+                    presence_penalty: 0.0,
+                    frequency_penalty: 0.0,
+                    ..Default::default()
+                },
+                vec![],
+            ),
+            (
+                base_opts.clone(),
+                (0u32..64).map(|i| (i * 7) % 45).collect::<Vec<_>>(),
+            ),
+            (
+                GenerationOptions {
+                    temperature: 0.85,
+                    top_k: 32,
+                    top_p: 0.92,
+                    min_p: 0.02,
+                    repetition_penalty: 1.15,
+                    presence_penalty: 0.3,
+                    frequency_penalty: 0.2,
+                    ..Default::default()
+                },
+                (0u32..40).map(|i| (i * 3) % 25).collect::<Vec<_>>(),
+            ),
+        ];
+
+        let vocab = 1024usize;
+        let mut ws = SamplingWorkspace::default();
+        for (cfg_idx, (opts, recent)) in configs.iter().enumerate() {
+            let spec = build_gpu_topk_spec(opts, recent).expect("eligible spec");
+            let mut rng: u64 = 0xD1B5_4A32_D192_ED03 ^ (cfg_idx as u64);
+            let mut logits = Vec::with_capacity(vocab);
+            for _ in 0..vocab {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = ((rng >> 40) as f32) / ((1u32 << 24) as f32);
+                logits.push((u - 0.5) * 20.0);
+            }
+            let mut cands: Vec<(f32, u32)> = logits
+                .iter()
+                .enumerate()
+                .map(|(i, &l)| (l, i as u32))
+                .collect();
+            cands.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            cands.truncate(spec.fetch_m);
+            let pairs = finalize_gpu_top_k_candidates(&mut cands, &spec)
+                .expect("non-tied finite test logits should succeed");
+            for step in 0..500u64 {
+                let seed = 42u64.wrapping_add(step * 13);
+                let cpu_tok = ws.sample_at(&logits, opts, recent, None, seed, step).unwrap();
+                let gpu_tok = crate::speculative::sample_pairs_at(&pairs, seed, step).unwrap();
+                assert_eq!(
+                    gpu_tok, cpu_tok,
+                    "cfg={cfg_idx} step={step}: GPU top-k sample diverged from CPU"
+                );
+            }
+        }
+
+        // Boundary tie must return None so caller falls back to CPU verbatim.
+        let mut tied_logits = vec![-1.0f32; 64];
+        tied_logits[..25].fill(5.0);
+        let tie_opts = GenerationOptions {
+            temperature: 1.0,
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            ..Default::default()
+        };
+        let tie_spec = build_gpu_topk_spec(&tie_opts, &[]).unwrap();
+        let mut tie_cands: Vec<(f32, u32)> = tied_logits
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| (l, i as u32))
+            .collect();
+        tie_cands.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        tie_cands.truncate(tie_spec.fetch_m);
+        assert!(finalize_gpu_top_k_candidates(&mut tie_cands, &tie_spec).is_none());
     }
 
     fn sorted_top_k(probs: &mut [f32], k: usize, indexed: &mut Vec<(usize, f32)>) {
