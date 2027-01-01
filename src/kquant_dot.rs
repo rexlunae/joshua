@@ -3322,7 +3322,7 @@ pub fn try_matmul_fused_avx512_vnni(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")]
-#[inline(always)]
+#[inline]
 unsafe fn vnni_perm_16() -> [std::arch::x86_64::__m512i; 4] {
     use std::arch::x86_64::_mm512_setr_epi32;
     [
@@ -3335,7 +3335,7 @@ unsafe fn vnni_perm_16() -> [std::arch::x86_64::__m512i; 4] {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")]
-#[inline(always)]
+#[inline]
 unsafe fn vnni_perm_32() -> [std::arch::x86_64::__m512i; 4] {
     use std::arch::x86_64::_mm512_setr_epi32;
     [
@@ -3348,7 +3348,7 @@ unsafe fn vnni_perm_32() -> [std::arch::x86_64::__m512i; 4] {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")]
-#[inline(always)]
+#[inline]
 unsafe fn vnni_q4k_scales_f32(
     block: &BlockQ4KRaw,
 ) -> (std::arch::x86_64::__m256, std::arch::x86_64::__m256) {
@@ -3372,7 +3372,7 @@ unsafe fn vnni_q4k_scales_f32(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")]
-#[inline(always)]
+#[inline]
 unsafe fn vnni_q5k_scales_f32(
     block: &BlockQ5KRaw,
 ) -> (std::arch::x86_64::__m256, std::arch::x86_64::__m256) {
@@ -3397,7 +3397,7 @@ unsafe fn vnni_q5k_scales_f32(
 /// Reduce each 4-lane (`16`-element) group of `p` into lanes `0, 4, 8, 12`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")]
-#[inline(always)]
+#[inline]
 unsafe fn hsum_i32_4x4(p: std::arch::x86_64::__m512i) -> std::arch::x86_64::__m512i {
     use std::arch::x86_64::*;
     let t1 = _mm512_add_epi32(p, _mm512_shuffle_epi32::<0x4E>(p));
@@ -3407,7 +3407,7 @@ unsafe fn hsum_i32_4x4(p: std::arch::x86_64::__m512i) -> std::arch::x86_64::__m5
 /// Reduce each 8-lane (`32`-element) group of `p` into lanes `0` and `8`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")]
-#[inline(always)]
+#[inline]
 unsafe fn hsum_i32_8x2(p: std::arch::x86_64::__m512i) -> std::arch::x86_64::__m512i {
     use std::arch::x86_64::*;
     let t = hsum_i32_4x4(p);

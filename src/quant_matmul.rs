@@ -111,14 +111,20 @@ pub fn decode_raw_to_f32(dtype: u32, bytes: &[u8], elems: usize) -> Result<Optio
 /// * `Some(Err(e))` — the input was accepted but something failed; surface
 ///   the error rather than silently retrying.
 ///
-/// Dtype routing: Q8_0 / Q2_K / Q4_K go to the fused dequant-in-registers
-/// kernels ([`crate::kquant_dot::try_matmul_fused`], AVX2 on x86_64, NEON on
-/// aarch64); Q6_K is also fused on AVX2 and AVX-512, and Q5_K on AVX2.
+/// Dtype routing: `Q8_0` / `Q2_K` / `Q4_K` / `Q5_K` / `Q6_K` go to the fused
+/// dequant-in-registers kernels ([`crate::kquant_dot::try_matmul_fused`])
+/// across AVX-512 VNNI, AVX-512, AVX2, SME, and NEON I8MM/DotProd/NEON.
 /// Other k-quants use candle's `to_float` dequant per row plus the SIMD dot
 /// and rayon row parallelism.
-/// Both paths dot **f32 activations**, matching candle's dequantize-then-gemm
-/// semantics up to FMA rounding (the same contract as the rest of this
-/// module), so results differ from candle by rounding only.
+///
+/// Activation precision:
+/// * `Avx512`, `Avx2`, `Neon`, tiled `Sme`, `Scalar`, and `Avx512Vnni` below
+///   the weight-shape threshold (`k < 512 || n < 512`) dot **f32 activations**,
+///   matching candle's dequantize-then-gemm semantics up to FMA rounding.
+/// * Integer dot-product tiers (`Avx512Vnni` for `k >= 512 && n >= 512`,
+///   independent of `m`; `NeonDotProd`; and `NeonI8mm`) quantize activations
+///   to `Q8_0`, matching candle / llama.cpp k-quant matmul semantics. On VNNI
+///   hosts, `JOSHUA_SIMD=avx512` selects exact f32 activations.
 pub fn try_fast_cpu_qmatmul(qt: &QTensor, xs: &Tensor) -> Option<Result<Tensor>> {
     if !matches!(xs.device(), Device::Cpu) || xs.dtype() != DType::F32 {
         return None;
