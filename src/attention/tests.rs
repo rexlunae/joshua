@@ -507,6 +507,7 @@ use candle_nn::ops::softmax_last_dim;
             v_scale: None,
             ty: KvCacheType::F32,
             len: 0,
+            grow_base: 0,
             #[cfg(feature = "cuda")]
             split_scratch: None,
             #[cfg(feature = "vulkan")]
@@ -2098,6 +2099,7 @@ use candle_nn::ops::softmax_last_dim;
             v_scale: Some(Tensor::zeros((b, n_kv, cap / 2, nb), DType::F32, &cpu)?),
             ty: KvCacheType::Q8,
             len: 2,
+            grow_base: 0,
             #[cfg(feature = "cuda")]
             split_scratch: None,
             #[cfg(feature = "vulkan")]

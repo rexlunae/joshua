@@ -39,6 +39,10 @@ pub struct SeqKvCache {
     /// The storage format actually in use.
     pub(super) ty: KvCacheType,
     pub(super) len: usize,
+    /// Unpadded row count used as the doubling base on the first `grow()` after
+    /// `fork_with_headroom`, so restore headroom never inflates subsequent
+    /// reallocations (`0` means double `old_cap` as usual).
+    pub(super) grow_base: usize,
     #[cfg(feature = "cuda")]
     pub(super) split_scratch: Option<CudaSplitScratch>,
     #[cfg(feature = "vulkan")]
@@ -54,6 +58,7 @@ impl Clone for SeqKvCache {
             v_scale: self.v_scale.clone(),
             ty: self.ty,
             len: self.len,
+            grow_base: self.grow_base,
             #[cfg(feature = "cuda")]
             split_scratch: None,
             #[cfg(feature = "vulkan")]
@@ -209,6 +214,7 @@ impl SeqKvCache {
             v_scale: scales(dv)?,
             ty,
             len: 0,
+            grow_base: 0,
             #[cfg(feature = "cuda")]
             split_scratch: None,
             #[cfg(feature = "vulkan")]
@@ -568,6 +574,7 @@ impl SeqKvCache {
             v_scale: scales(&self.v_scale)?,
             ty: self.ty,
             len: keep,
+            grow_base: if headroom > 0 { keep } else { 0 },
             #[cfg(feature = "cuda")]
             split_scratch: None,
             #[cfg(feature = "vulkan")]
@@ -587,7 +594,12 @@ impl SeqKvCache {
                 self.v.dims()
             );
         }
-        let cap = needed.max(old_cap * 2);
+        let base = if self.grow_base > 0 {
+            self.grow_base
+        } else {
+            old_cap
+        };
+        let cap = needed.max(base * 2);
         let dev = self.k.device().clone();
         let (dt_k, dt_v) = (self.k.dtype(), self.v.dtype());
         let grow_scale = |sc: &Option<Tensor>, label: &str| -> Result<Option<Tensor>> {
@@ -617,6 +629,7 @@ impl SeqKvCache {
         self.v = v;
         self.k_scale = k_scale;
         self.v_scale = v_scale;
+        self.grow_base = 0;
         Ok(())
     }
 }
@@ -820,6 +833,28 @@ mod tests {
             data.as_ptr()
         };
         assert_eq!(k_ptr_before, k_ptr_after, "append should not reallocate");
+
+        // Overflowing restore headroom must grow from the unpadded `keep` base,
+        // never doubling the reserved headroom rows.
+        let mut big_live = SeqKvCache::new_typed(
+            &Tensor::zeros((1, 2, 2048, 8), DType::F32, &dev)?,
+            &Tensor::zeros((1, 2, 2048, 8), DType::F32, &dev)?,
+            KvCacheType::F32,
+        )?;
+        big_live.len = 2048;
+        let big_kv = Some(big_live);
+        let mut compact_2k = fork_kv(&big_kv, 2048, &dev)?.expect("compact 2k fork");
+        let hr_2k = restore_headroom(2048);
+        assert_eq!(hr_2k, 512);
+        let mut restored_2k =
+            fork_kv_with_headroom(&big_kv, 2048, &dev, hr_2k)?.expect("headroom 2k fork");
+        assert_eq!(restored_2k.k.dim(2)?, 2560);
+        let suffix_k = Tensor::zeros((1, 2, hr_2k + 1, 8), DType::F32, &dev)?;
+        let suffix_v = Tensor::zeros((1, 2, hr_2k + 1, 8), DType::F32, &dev)?;
+        compact_2k.append(&suffix_k, &suffix_v)?;
+        restored_2k.append(&suffix_k, &suffix_v)?;
+        assert_eq!(compact_2k.k.dim(2)?, 4096);
+        assert_eq!(restored_2k.k.dim(2)?, 4096);
         Ok(())
     }
 }
