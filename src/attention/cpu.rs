@@ -277,6 +277,270 @@ pub(super) fn cached_attention_cpu_decode(
     Some(Tensor::from_vec(out, (1, 1, n_head * dv), q.device()))
 }
 
+/// Fused CPU FlashAttention-2 tiled prefill (`b = 1, seq_len > 1`, F32 queries).
+///
+/// Streams `K` and `V` directly from the cache in `BK = 64` blocks per
+/// `(kv_head, q_block)` tile (`BQ = 32`), avoiding `O(seq_len * seq_total)`
+/// score/probability allocations, global-rayon softmax wakeups, full
+/// compressed-cache F32 expansion, and the final `permute().contiguous()`.
+///
+/// When a query row attends to at most `BK` keys (`valid_len <= BK`), it uses
+/// the exact same normalized single-pass softmax order as
+/// [`cached_attention_cpu_decode`] so short contexts stay bit-identical to
+/// single-token decode. Longer contexts use online softmax across `BK` tiles.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cached_attention_cpu_flash_prefill(
+    q: &Tensor,
+    cache: &SeqKvCache,
+    n_head: usize,
+    n_kv: usize,
+    seq_len: usize,
+    seq_total: usize,
+    dk: usize,
+    dv: usize,
+    scale: f32,
+    causal: bool,
+) -> Option<Result<Tensor>> {
+    const BQ: usize = 32;
+    const BK: usize = 64;
+
+    if n_kv == 0
+        || n_head == 0
+        || !n_head.is_multiple_of(n_kv)
+        || seq_len <= 1
+        || seq_total < seq_len
+        || dk == 0
+        || dv == 0
+    {
+        return None;
+    }
+
+    let out = {
+        let (q_s, q_l) = q.storage_and_layout();
+        let Storage::Cpu(CpuStorage::F32(q_data)) = &*q_s else {
+            return None;
+        };
+        let (k_s, k_l) = cache.k.storage_and_layout();
+        let (v_s, v_l) = cache.v.storage_and_layout();
+        if !k_l.is_contiguous() || !v_l.is_contiguous() {
+            return None;
+        }
+        if k_l.start_offset() != 0 || v_l.start_offset() != 0 {
+            return None;
+        }
+        let k_sc = cache.k_scale.as_ref().map(|t| t.storage_and_layout());
+        let v_sc = cache.v_scale.as_ref().map(|t| t.storage_and_layout());
+        let k_rows = kv_rows(cache.ty, &k_s, k_sc.as_ref().map(|(s, _)| &**s), dk)?;
+        let v_rows = kv_rows(cache.ty, &v_s, v_sc.as_ref().map(|(s, _)| &**s), dv)?;
+        let q_stride = q_l.stride();
+        if dk > 1 && q_stride[3] != 1 {
+            return None;
+        }
+        let q_off = q_l.start_offset();
+        let q_head_stride = q_stride[1];
+        let q_seq_stride = q_stride[2];
+        if q_off + (n_head - 1) * q_head_stride + (seq_len - 1) * q_seq_stride + dk > q_data.len() {
+            return None;
+        }
+        let k_cap = k_l.dims()[2];
+        let v_cap = v_l.dims()[2];
+        if seq_total > k_cap || seq_total > v_cap {
+            return None;
+        }
+        if n_kv * k_cap * dk > k_rows.len(dk) || n_kv * v_cap * dv > v_rows.len(dv) {
+            return None;
+        }
+
+        let is_compressed = cache.ty.is_compressed();
+        let rep = n_head / n_kv;
+        let past = seq_total - seq_len;
+        let n_q_blocks = seq_len.div_ceil(BQ);
+        let total_tasks = n_kv * n_q_blocks;
+        let parallel = total_tasks > 1
+            && seq_len
+                .saturating_mul(n_head)
+                .saturating_mul(seq_total)
+                .saturating_mul(dk + dv)
+                >= 65_536;
+
+        let mut out = vec![0f32; seq_len * n_head * dv];
+        let out_ptr = crate::simd::DstPtr::new(&mut out);
+        let dot = crate::simd::dot_fn();
+        let axpy = crate::simd::axpy_fn();
+
+        let run_task = |task: usize| {
+            let kv = task / n_q_blocks;
+            let qb = task % n_q_blocks;
+            let q_start = qb * BQ;
+            let q_end = (q_start + BQ).min(seq_len);
+            let q_cnt = q_end - q_start;
+            let h0 = kv * rep;
+            let k0_base = kv * k_cap;
+            let v0_base = kv * v_cap;
+
+            let max_valid = if causal { past + q_end } else { seq_total };
+            let n_qr = q_cnt * rep;
+            let mut m_state = vec![f32::NEG_INFINITY; n_qr];
+            let mut l_state = vec![0f32; n_qr];
+            let mut scores = [0f32; BK];
+            // Decode compressed K/V rows once per BK tile and reuse across all
+            // `q_cnt * rep` query heads sharing this KV head.
+            let mut k_tile = vec![0f32; if is_compressed { BK * dk } else { 0 }];
+            let mut v_tile = vec![0f32; if is_compressed { BK * dv } else { 0 }];
+            let mut k_scratch = vec![0f32; if is_compressed { dk } else { 0 }];
+            let mut v_scratch = vec![0f32; if is_compressed { dv } else { 0 }];
+
+            let mut k0 = 0;
+            while k0 < max_valid {
+                let k1 = (k0 + BK).min(max_valid);
+                let tile_len = k1 - k0;
+                if is_compressed {
+                    for t in 0..tile_len {
+                        let dst_k = &mut k_tile[t * dk..(t + 1) * dk];
+                        let src_k = k_rows.row(k0_base + k0 + t, dk, &mut k_scratch);
+                        dst_k.copy_from_slice(src_k);
+                        let dst_v = &mut v_tile[t * dv..(t + 1) * dv];
+                        let src_v = v_rows.row(v0_base + k0 + t, dv, &mut v_scratch);
+                        dst_v.copy_from_slice(src_v);
+                    }
+                }
+                let k_row_slice = |t: usize| -> &[f32] {
+                    if is_compressed {
+                        &k_tile[t * dk..(t + 1) * dk]
+                    } else {
+                        match &k_rows {
+                            KvRows::F32(s) => {
+                                let off = (k0_base + k0 + t) * dk;
+                                &s[off..off + dk]
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                };
+                let v_row_slice = |t: usize| -> &[f32] {
+                    if is_compressed {
+                        &v_tile[t * dv..(t + 1) * dv]
+                    } else {
+                        match &v_rows {
+                            KvRows::F32(s) => {
+                                let off = (v0_base + k0 + t) * dv;
+                                &s[off..off + dv]
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                };
+
+                for qi in 0..q_cnt {
+                    let q_row = q_start + qi;
+                    let valid_len = if causal { past + q_row + 1 } else { seq_total };
+                    let k_end_row = k1.min(valid_len);
+                    if k0 >= k_end_row {
+                        continue;
+                    }
+                    let blen = k_end_row - k0;
+                    let single_tile = valid_len <= BK;
+                    for r in 0..rep {
+                        let qr = qi * rep + r;
+                        let h = h0 + r;
+                        let q_idx = q_off + h * q_head_stride + q_row * q_seq_stride;
+                        let q_vec = &q_data[q_idx..q_idx + dk];
+                        let mut block_max = f32::NEG_INFINITY;
+                        for t in 0..blen {
+                            let s = dot(q_vec, k_row_slice(t)) * scale;
+                            scores[t] = s;
+                            if s > block_max {
+                                block_max = s;
+                            }
+                        }
+                        if !block_max.is_finite() && block_max == f32::NEG_INFINITY {
+                            continue;
+                        }
+                        let out_h = unsafe {
+                            std::slice::from_raw_parts_mut(out_ptr.ptr_at((q_row * n_head + h) * dv), dv)
+                        };
+                        if single_tile {
+                            // Bit-exact match with `cached_attention_cpu_decode`.
+                            let mut sum = 0f32;
+                            for s in &mut scores[..blen] {
+                                let e = (*s - block_max).exp();
+                                *s = e;
+                                sum += e;
+                            }
+                            let inv = 1.0 / sum;
+                            for t in 0..blen {
+                                let p = scores[t] * inv;
+                                if p != 0.0 {
+                                    axpy(out_h, p, v_row_slice(t));
+                                }
+                            }
+                            m_state[qr] = block_max;
+                            l_state[qr] = 1.0;
+                        } else {
+                            let m_old = m_state[qr];
+                            let m_new = if m_old > block_max { m_old } else { block_max };
+                            if m_old.is_finite() {
+                                let alpha = (m_old - m_new).exp();
+                                if alpha != 1.0 {
+                                    for v in out_h.iter_mut() {
+                                        *v *= alpha;
+                                    }
+                                    l_state[qr] *= alpha;
+                                }
+                            }
+                            let mut l_add = 0f32;
+                            for t in 0..blen {
+                                let p = (scores[t] - m_new).exp();
+                                l_add += p;
+                                if p != 0.0 {
+                                    axpy(out_h, p, v_row_slice(t));
+                                }
+                            }
+                            m_state[qr] = m_new;
+                            l_state[qr] += l_add;
+                        }
+                    }
+                }
+                k0 += BK;
+            }
+
+            // Finalize online-softmax rows (`valid_len <= BK` rows were already normalized).
+            for qi in 0..q_cnt {
+                let q_row = q_start + qi;
+                let valid_len = if causal { past + q_row + 1 } else { seq_total };
+                if valid_len <= BK {
+                    continue;
+                }
+                for r in 0..rep {
+                    let qr = qi * rep + r;
+                    let l = l_state[qr];
+                    if l > 0.0 && l.is_finite() {
+                        let inv = 1.0 / l;
+                        let out_h = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                out_ptr.ptr_at((q_row * n_head + h0 + r) * dv),
+                                dv,
+                            )
+                        };
+                        for v in out_h.iter_mut() {
+                            *v *= inv;
+                        }
+                    }
+                }
+            }
+        };
+        if parallel {
+            crate::simd::dispatch_indexed(total_tasks, run_task);
+        } else {
+            for task in 0..total_tasks {
+                run_task(task);
+            }
+        }
+        out
+    };
+    Some(Tensor::from_vec(out, (1, seq_len, n_head * dv), q.device()))
+}
+
 /// Fused single-token CPU `qk_norm + rope + kv_append + GQA decode attention`.
 ///
 /// Writes normalized/rotated `K` and raw `V` directly into `cache` at `offset`

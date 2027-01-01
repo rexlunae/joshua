@@ -43,10 +43,8 @@ pub fn is_routed_expert(name: &str) -> bool {
 
 // ─── Per-session state ───────────────────────────────────────────────────────
 
-#[cfg(any(feature = "cuda", feature = "metal"))]
 const CAUSAL_MASK_RING: usize = 64;
 
-#[cfg(any(feature = "cuda", feature = "metal"))]
 #[derive(Clone, Copy)]
 struct CausalMaskEntry {
     id: candle_core::TensorId,
@@ -54,14 +52,11 @@ struct CausalMaskEntry {
     offset: usize,
 }
 
-#[cfg(any(feature = "cuda", feature = "metal"))]
 static CAUSAL_MASKS: std::sync::Mutex<[Option<CausalMaskEntry>; CAUSAL_MASK_RING]> =
     std::sync::Mutex::new([const { None }; CAUSAL_MASK_RING]);
-#[cfg(any(feature = "cuda", feature = "metal"))]
 static CAUSAL_MASK_NEXT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(any(feature = "cuda", feature = "metal"))]
 fn register_causal_mask(mask: &Tensor, seq_len: usize, offset: usize) {
     let idx = CAUSAL_MASK_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         % CAUSAL_MASK_RING;
@@ -74,16 +69,11 @@ fn register_causal_mask(mask: &Tensor, seq_len: usize, offset: usize) {
     }
 }
 
-#[cfg(not(any(feature = "cuda", feature = "metal")))]
-#[inline]
-fn register_causal_mask(_mask: &Tensor, _seq_len: usize, _offset: usize) {}
-
 /// Returns `true` iff `mask` was constructed by [`causal_mask`] or
 /// [`CausalMask::mask`] with the exact `(seq_len, offset)`.
 ///
 /// Never synchronizes the device; custom, sparse, sliding-window, or
 /// reshaped masks return `false`.
-#[cfg(any(feature = "cuda", feature = "metal"))]
 pub(crate) fn is_causal_mask(mask: &Tensor, seq_len: usize, offset: usize) -> bool {
     let id = mask.id();
     let Ok(ring) = CAUSAL_MASKS.lock() else {

@@ -785,7 +785,7 @@ mod tests {
         use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
         use candle_core::Module;
         assert!(cpu_enabled());
-        assert_eq!(crate::simd::simd_level(), crate::simd::SimdLevel::Avx512);
+        assert!(crate::simd::simd_level().is_avx512());
         let (m, k, n) = (5, 1280, 17);
         let weights: Vec<f32> = (0..n * k)
             .map(|i| ((i * 31 % 251) as f32 - 125.) / 64.)

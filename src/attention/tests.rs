@@ -4856,3 +4856,112 @@ use candle_nn::ops::softmax_last_dim;
         Ok(())
     }
 
+    #[test]
+    fn cpu_flash_prefill_matches_gemm_across_kv_types_masks_and_shapes() -> Result<()> {
+        let dev = Device::Cpu;
+        // Exercise GQA/MHA, standard head dims + MLA (dk=192, dv=128), and
+        // odd sequence lengths crossing BK=64 (both single-tile <=64 and multi-tile >64).
+        let shapes = [
+            (4usize, 2usize, 64usize, 64usize, 17usize, 0usize),
+            (4, 4, 64, 64, 17, 13),
+            (8, 2, 128, 128, 65, 0),
+            (8, 2, 128, 128, 65, 31),
+            (4, 2, 192, 128, 131, 0),
+            (4, 2, 192, 128, 33, 50),
+        ];
+        for (n_head, n_kv, dk, dv, seq_len, past) in shapes {
+            let scale = 1.0 / (dk as f64).sqrt();
+            let q = det_normal(n_head * seq_len * dk, (11 + seq_len + past) as u64, (1, n_head, seq_len, dk), &dev)?;
+            let k_new = det_normal(n_kv * seq_len * dk, (23 + seq_len) as u64, (1, n_kv, seq_len, dk), &dev)?;
+            let v_new = det_normal(n_kv * seq_len * dv, (37 + past) as u64, (1, n_kv, seq_len, dv), &dev)?;
+            let k_past = if past > 0 {
+                Some(det_normal(n_kv * past * dk, (53 + past) as u64, (1, n_kv, past, dk), &dev)?)
+            } else {
+                None
+            };
+            let v_past = if past > 0 {
+                Some(det_normal(n_kv * past * dv, (71 + seq_len) as u64, (1, n_kv, past, dv), &dev)?)
+            } else {
+                None
+            };
+            let explicit_causal = crate::moe::causal_mask(seq_len, past, &dev)?;
+            for ty in [KvCacheType::F32, KvCacheType::F16, KvCacheType::Q8] {
+                for mode in 0..3 {
+                    let mut kv_flash = None;
+                    let mut kv_ref = None;
+                    if let (Some(kp), Some(vp)) = (&k_past, &v_past) {
+                        let mut c1 = SeqKvCache::new_typed(kp, vp, ty)?;
+                        c1.append(kp, vp)?;
+                        kv_flash = Some(c1);
+                        let mut c2 = SeqKvCache::new_typed(kp, vp, ty)?;
+                        c2.append(kp, vp)?;
+                        kv_ref = Some(c2);
+                    }
+                    let mask = match mode {
+                        0 => AttentionMask::None,
+                        1 => AttentionMask::Causal,
+                        _ => AttentionMask::Explicit(&explicit_causal),
+                    };
+                    let got = cached_attention_with_mask(
+                        &mut kv_flash,
+                        ty,
+                        &q,
+                        k_new.clone(),
+                        v_new.clone(),
+                        mask,
+                        scale,
+                    )?;
+                    let c_ref = kv_ref.get_or_insert(SeqKvCache::new_typed(&k_new, &v_new, ty)?);
+                    c_ref.append(&k_new, &v_new)?;
+                    let ref_mask = match mode {
+                        0 => None,
+                        _ => Some(&explicit_causal),
+                    };
+                    let want = cached_attention_gemm(
+                        c_ref, &q, 1, n_head, n_kv, seq_len, dk, dv, ref_mask, scale,
+                    )?;
+                    let diff = max_abs_diff(&got, &want)?;
+                    assert!(
+                        diff <= 1e-5,
+                        "CPU flash prefill mismatch ty={ty} mode={mode} ({n_head}/{n_kv} dk={dk} dv={dv} s={seq_len} p={past}): diff={diff}"
+                    );
+                }
+            }
+        }
+        // Verify short-context single-tile causal prefill matches CPU decode bit-for-bit on row 0.
+        let (n_head, n_kv, dk, dv, seq_len) = (4usize, 2usize, 64usize, 64usize, 12usize);
+        let scale = 1.0 / (dk as f64).sqrt();
+        let q = det_normal(n_head * seq_len * dk, 99, (1, n_head, seq_len, dk), &dev)?;
+        let k = det_normal(n_kv * seq_len * dk, 101, (1, n_kv, seq_len, dk), &dev)?;
+        let v = det_normal(n_kv * seq_len * dv, 103, (1, n_kv, seq_len, dv), &dev)?;
+        let mut kv_p = None;
+        let prefill_out = cached_attention_with_mask(
+            &mut kv_p,
+            KvCacheType::F32,
+            &q,
+            k.clone(),
+            v.clone(),
+            AttentionMask::Causal,
+            scale,
+        )?;
+        let prefill_r0 = prefill_out.narrow(1, 0, 1)?.flatten_all()?.to_vec1::<f32>()?;
+        let mut kv_d = None;
+        let decode_r0 = cached_attention_with_mask(
+            &mut kv_d,
+            KvCacheType::F32,
+            &q.narrow(2, 0, 1)?,
+            k.narrow(2, 0, 1)?,
+            v.narrow(2, 0, 1)?,
+            AttentionMask::Causal,
+            scale,
+        )?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+        assert_eq!(
+            prefill_r0.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            decode_r0.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "short-context CPU flash prefill row 0 must match decode bit-for-bit"
+        );
+        Ok(())
+    }
+
