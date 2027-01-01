@@ -313,6 +313,276 @@ static POOL: LazyLock<ThreadPool> = LazyLock::new(|| {
         .expect("failed to build the joshua matmul thread pool")
 });
 
+/// Cache-line-aligned per-worker control slot for [`MatmulBarrierPool`].
+#[repr(C, align(64))]
+struct BarrierSlot {
+    go: std::sync::atomic::AtomicUsize,
+    done: std::sync::atomic::AtomicUsize,
+}
+
+struct BarrierWorkDesc {
+    trampoline: unsafe fn(*const (), usize),
+    data: *const (),
+}
+
+struct BarrierPoolInner {
+    slots: Box<[BarrierSlot]>,
+    handles: std::sync::OnceLock<Box<[std::thread::Thread]>>,
+    work: std::cell::UnsafeCell<BarrierWorkDesc>,
+    stop: std::sync::atomic::AtomicBool,
+    panic_payload: std::sync::Mutex<Option<Box<dyn std::any::Any + Send>>>,
+}
+
+// SAFETY: `work` is written only under `call_lock` before Release stores to
+// `slot.go` and read by workers only after matching Acquire loads before
+// signalling `slot.done`.
+unsafe impl Sync for BarrierPoolInner {}
+unsafe impl Send for BarrierPoolInner {}
+
+/// Persistent spin-wait barrier pool for low-latency CPU matmul, attention,
+/// and norm dispatches (mirrors `candle_core::utils::BarrierPool` with a
+/// longer spin window to avoid futex wakeups between layers in a token).
+struct MatmulBarrierPool {
+    inner: Box<BarrierPoolInner>,
+    n_workers: usize,
+    _threads: Vec<std::thread::JoinHandle<()>>,
+    call_lock: std::sync::Mutex<usize>,
+}
+
+unsafe impl Sync for MatmulBarrierPool {}
+unsafe impl Send for MatmulBarrierPool {}
+
+std::thread_local! {
+    static IN_BARRIER_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct InBarrierGuard(bool);
+
+impl InBarrierGuard {
+    #[inline(always)]
+    fn enter() -> Self {
+        let prev = IN_BARRIER_POOL.with(|c| c.replace(true));
+        Self(prev)
+    }
+}
+
+impl Drop for InBarrierGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        IN_BARRIER_POOL.with(|c| c.set(self.0));
+    }
+}
+
+unsafe fn barrier_trampoline<F: Fn(usize) + Sync>(data: *const (), tid: usize) {
+    (*(data as *const F))(tid);
+}
+
+struct BarrierGuard<'a> {
+    inner: &'a BarrierPoolInner,
+    n_workers: usize,
+    gen: usize,
+}
+
+impl Drop for BarrierGuard<'_> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        for slot in &self.inner.slots[..self.n_workers] {
+            while slot.done.load(Ordering::Acquire) != self.gen {
+                std::hint::spin_loop();
+            }
+        }
+        let payload = self
+            .inner
+            .panic_payload
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if !std::thread::panicking() {
+            if let Some(p) = payload {
+                std::panic::resume_unwind(p);
+            }
+        }
+    }
+}
+
+impl MatmulBarrierPool {
+    fn new(n_workers: usize) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let inner = Box::new(BarrierPoolInner {
+            slots: (0..n_workers)
+                .map(|_| BarrierSlot {
+                    go: AtomicUsize::new(0),
+                    done: AtomicUsize::new(0),
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            handles: std::sync::OnceLock::new(),
+            work: std::cell::UnsafeCell::new(BarrierWorkDesc {
+                trampoline: |_, _| {},
+                data: std::ptr::null(),
+            }),
+            stop: AtomicBool::new(false),
+            panic_payload: std::sync::Mutex::new(None),
+        });
+        let inner_ptr = &*inner as *const BarrierPoolInner as usize;
+        let threads: Vec<_> = (0..n_workers)
+            .map(|tid| {
+                std::thread::Builder::new()
+                    .name(format!("joshua-bp-{tid}"))
+                    .spawn(move || {
+                        crate::numa::pin_worker(tid);
+                        // SAFETY: `BARRIER_POOL` is a process-lifetime static.
+                        let inner = unsafe { &*(inner_ptr as *const BarrierPoolInner) };
+                        let slot = &inner.slots[tid];
+                        let mut gen = 0usize;
+                        const SPIN_LIMIT: u32 = 50_000;
+                        loop {
+                            let mut spins = 0u32;
+                            loop {
+                                let g = slot.go.load(Ordering::Acquire);
+                                if g != gen {
+                                    gen = g;
+                                    break;
+                                }
+                                if inner.stop.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                spins += 1;
+                                if spins < SPIN_LIMIT {
+                                    std::hint::spin_loop();
+                                } else {
+                                    std::thread::park();
+                                    spins = 0;
+                                }
+                            }
+                            if inner.stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let _in = InBarrierGuard::enter();
+                            if let Err(payload) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let work = unsafe { &*inner.work.get() };
+                                    unsafe { (work.trampoline)(work.data, tid) };
+                                }))
+                            {
+                                let mut p = inner
+                                    .panic_payload
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if p.is_none() {
+                                    *p = Some(payload);
+                                }
+                            }
+                            slot.done.store(gen, Ordering::Release);
+                        }
+                    })
+                    .expect("failed to spawn joshua barrier pool worker")
+            })
+            .collect();
+        inner
+            .handles
+            .set(
+                threads
+                    .iter()
+                    .map(|jh| jh.thread().clone())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            )
+            .ok();
+        Self {
+            inner,
+            n_workers,
+            _threads: threads,
+            call_lock: std::sync::Mutex::new(0),
+        }
+    }
+
+    #[inline]
+    fn try_execute<F: Fn(usize) + Sync>(&self, f: F) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.n_workers == 0 || IN_BARRIER_POOL.with(|c| c.get()) {
+            return false;
+        }
+        let Ok(mut guard) = self.call_lock.try_lock() else {
+            return false;
+        };
+        let new_gen = guard.wrapping_add(1);
+        // Generation 0 is the initial state, so skip wrapping back to 0.
+        let new_gen = if new_gen == 0 { 1 } else { new_gen };
+        *guard = new_gen;
+        unsafe {
+            let work = &mut *self.inner.work.get();
+            work.trampoline = barrier_trampoline::<F>;
+            work.data = &f as *const F as *const ();
+        }
+        let handles = self.inner.handles.get().expect("handles initialized");
+        for (i, slot) in self.inner.slots.iter().enumerate() {
+            slot.go.store(new_gen, Ordering::Release);
+            handles[i].unpark();
+        }
+        let _guard = BarrierGuard {
+            inner: &self.inner,
+            n_workers: self.n_workers,
+            gen: new_gen,
+        };
+        let _in = InBarrierGuard::enter();
+        f(self.n_workers);
+        true
+    }
+}
+
+static BARRIER_POOL: LazyLock<MatmulBarrierPool> =
+    LazyLock::new(|| MatmulBarrierPool::new(default_pool_threads().saturating_sub(1)));
+
+/// Execute `f(idx)` for every `idx in 0..count` across the low-latency
+/// spin-wait [`BARRIER_POOL`] with zero heap allocation, dynamically stealing
+/// indices via an `AtomicUsize` cursor.
+///
+/// Falls back cleanly without blocking or oversubscribing:
+/// - Inside a barrier-pool worker (`IN_BARRIER_POOL`): runs serially.
+/// - Inside a Rayon worker (`in_matmul_pool`) or when another thread holds
+///   `BARRIER_POOL`: dispatches on `POOL`.
+pub(crate) fn dispatch_indexed(count: usize, f: impl Fn(usize) + Send + Sync) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if count == 0 {
+        return;
+    }
+    if count == 1 || IN_BARRIER_POOL.with(|c| c.get()) {
+        for idx in 0..count {
+            f(idx);
+        }
+        return;
+    }
+    let pool_threads = pool_threads();
+    if pool_threads <= 1 {
+        for idx in 0..count {
+            f(idx);
+        }
+        return;
+    }
+    // Avoid hijacking the barrier pool from inside a Rayon `in_matmul_pool`
+    // fan-out (e.g. concurrent MoE experts).
+    if rayon::current_thread_index().is_some() {
+        POOL.install(|| {
+            (0..count).into_par_iter().for_each(&f);
+        });
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    let work = |_tid: usize| loop {
+        let idx = next.fetch_add(1, Ordering::Relaxed);
+        if idx >= count {
+            break;
+        }
+        f(idx);
+    };
+    if !BARRIER_POOL.try_execute(work) {
+        POOL.install(|| {
+            (0..count).into_par_iter().for_each(&f);
+        });
+    }
+}
+
 /// Route candle's worker-pool thread starts through [`crate::numa::pin_worker`]
 /// so `JOSHUA_NUMA=distribute` pins those workers too.  Call before the first
 /// tensor op; a no-op unless that mode is active.
@@ -335,10 +605,15 @@ pub(crate) fn in_matmul_pool<T: Send>(f: impl FnOnce() -> T + Send) -> T {
 /// Run `f(row)` for every row in `0..n`, in parallel across the global pool
 /// when there is enough work to amortize the dispatch cost.
 pub fn for_each_row(n: usize, f: impl Fn(usize) + Send + Sync) {
-    let pool = &*POOL;
-    let threads = pool.current_num_threads();
-    run_chunks(pool, threads, n, |rows| {
-        for row in rows {
+    let threads = pool_threads();
+    if is_serial(threads, n) {
+        for row in 0..n {
+            f(row);
+        }
+        return;
+    }
+    dispatch_indexed(chunk_count(n, threads), |c| {
+        for row in chunk_rows(n, threads, c) {
             f(row);
         }
     });
@@ -357,9 +632,14 @@ pub fn for_each_row(n: usize, f: impl Fn(usize) + Send + Sync) {
 /// every quantized matmul — while still costing one `f` call (hence one
 /// scratch buffer) per chunk.
 pub fn for_each_row_chunks(n: usize, f: impl Fn(Range<usize>) + Send + Sync) {
-    let pool = &*POOL;
-    let threads = pool.current_num_threads();
-    run_chunks(pool, threads, n, f);
+    let threads = pool_threads();
+    if is_serial(threads, n) {
+        f(0..n);
+        return;
+    }
+    dispatch_indexed(chunk_count(n, threads), |c| {
+        f(chunk_rows(n, threads, c));
+    });
 }
 
 /// Same as [`for_each_row`] but with an explicit thread count — used by the
@@ -411,6 +691,7 @@ fn test_pool(threads: usize) -> ThreadPool {
 /// split over individual rows would allocate nothing either, but would hand
 /// `f` one row at a time and turn its per-task scratch back into a per-row
 /// allocation.)
+#[cfg(test)]
 fn run_chunks(
     pool: &ThreadPool,
     threads: usize,
@@ -748,23 +1029,13 @@ pub(crate) fn for_each_panel(
         let nr = (n - n0).min(nr_max);
         f(n0, nr);
     };
-    if !parallel || n_panels <= 1 {
+    if !parallel || n_panels <= 1 || pool_threads() <= 1 {
         for p in 0..n_panels {
             run_panel(p);
         }
         return;
     }
-    let pool = &*POOL;
-    let threads = pool.current_num_threads();
-    if threads <= 1 {
-        for p in 0..n_panels {
-            run_panel(p);
-        }
-        return;
-    }
-    pool.install(|| {
-        (0..n_panels).into_par_iter().for_each(run_panel);
-    });
+    dispatch_indexed(n_panels, run_panel);
 }
 
 /// Transpose `nr` rows of length `k_len` (`src[r][k]`, row stride `TILED_GEMM_K_PANEL`)
@@ -1022,7 +1293,7 @@ unsafe fn gemm_panel_avx512(
     }
 }
 
-/// Pure AVX2+FMA outer-product F32 microkernel (`4×16` main loop, 8 `ymm` accumulators).
+/// Pure AVX2+FMA outer-product F32 microkernel (`6×16` main loop, 12 `ymm` accumulators).
 ///
 /// # Safety
 /// Caller must have verified `avx2_fma_available()`, bounds, and disjoint `n0..n0+nr`.
@@ -1043,22 +1314,22 @@ unsafe fn gemm_panel_avx2(
     use std::arch::x86_64::*;
     if nr == 16 {
         let mut m0 = 0;
-        while m0 + 4 <= m {
-            let mut c0 = [_mm256_setzero_ps(); 4];
-            let mut c1 = [_mm256_setzero_ps(); 4];
+        while m0 + 6 <= m {
+            let mut c0 = [_mm256_setzero_ps(); 6];
+            let mut c1 = [_mm256_setzero_ps(); 6];
             let a_base = lhs_sub.add(m0 * lda);
             let mut bp = panel;
             for kk in 0..k_len {
                 let b0 = _mm256_loadu_ps(bp);
                 let b1 = _mm256_loadu_ps(bp.add(8));
                 bp = bp.add(16);
-                for i in 0..4 {
+                for i in 0..6 {
                     let a = _mm256_set1_ps(*a_base.add(i * lda + kk));
                     c0[i] = _mm256_fmadd_ps(a, b0, c0[i]);
                     c1[i] = _mm256_fmadd_ps(a, b1, c1[i]);
                 }
             }
-            for i in 0..4 {
+            for i in 0..6 {
                 let cp = dst_col.add((m0 + i) * ldc);
                 if !first {
                     c0[i] = _mm256_add_ps(_mm256_loadu_ps(cp), c0[i]);
@@ -1067,7 +1338,33 @@ unsafe fn gemm_panel_avx2(
                 _mm256_storeu_ps(cp, c0[i]);
                 _mm256_storeu_ps(cp.add(8), c1[i]);
             }
-            m0 += 4;
+            m0 += 6;
+        }
+        while m0 + 2 <= m {
+            let mut c0 = [_mm256_setzero_ps(); 2];
+            let mut c1 = [_mm256_setzero_ps(); 2];
+            let a_base = lhs_sub.add(m0 * lda);
+            let mut bp = panel;
+            for kk in 0..k_len {
+                let b0 = _mm256_loadu_ps(bp);
+                let b1 = _mm256_loadu_ps(bp.add(8));
+                bp = bp.add(16);
+                for i in 0..2 {
+                    let a = _mm256_set1_ps(*a_base.add(i * lda + kk));
+                    c0[i] = _mm256_fmadd_ps(a, b0, c0[i]);
+                    c1[i] = _mm256_fmadd_ps(a, b1, c1[i]);
+                }
+            }
+            for i in 0..2 {
+                let cp = dst_col.add((m0 + i) * ldc);
+                if !first {
+                    c0[i] = _mm256_add_ps(_mm256_loadu_ps(cp), c0[i]);
+                    c1[i] = _mm256_add_ps(_mm256_loadu_ps(cp.add(8)), c1[i]);
+                }
+                _mm256_storeu_ps(cp, c0[i]);
+                _mm256_storeu_ps(cp.add(8), c1[i]);
+            }
+            m0 += 2;
         }
         while m0 < m {
             let cp = dst_col.add(m0 * ldc);
@@ -1353,22 +1650,13 @@ pub(crate) fn try_tiled_gemm_for(
 /// Run `f(head)` over `0..n`, in parallel on Joshua's matmul pool when
 /// `parallel` is true and `n > 1`, avoiding wakeups on Candle's global pool.
 pub(crate) fn for_each_head(n: usize, parallel: bool, f: impl Fn(usize) + Send + Sync) {
-    if !parallel || n <= 1 {
+    if !parallel || n <= 1 || pool_threads() <= 1 {
         for h in 0..n {
             f(h);
         }
         return;
     }
-    let pool = &*POOL;
-    if pool.current_num_threads() <= 1 {
-        for h in 0..n {
-            f(h);
-        }
-        return;
-    }
-    pool.install(|| {
-        (0..n).into_par_iter().for_each(f);
-    });
+    dispatch_indexed(n, f);
 }
 
 /// Return the `axpy` implementation for the active SIMD level so inner loops
@@ -1505,11 +1793,10 @@ pub(crate) fn vecmat_f32(x: &[f32], mat: &[f32], n: usize) -> Option<Vec<f32>> {
     };
     let blocks = n.div_ceil(VECMAT_COLS);
     // Waking the pool costs more than a small product.
-    if blocks == 1 || k * n < 1 << 17 {
+    if blocks == 1 || k * n < 1 << 17 || pool_threads() <= 1 {
         (0..blocks).for_each(block);
     } else {
-        use rayon::prelude::*;
-        POOL.install(|| (0..blocks).into_par_iter().for_each(block));
+        dispatch_indexed(blocks, block);
     }
     Some(out)
 }
@@ -1749,8 +2036,7 @@ pub(crate) fn fused_swiglu_into(gate: &[f32], up: &[f32], dst: &mut [f32]) {
         }
         return;
     }
-    let pool = &*POOL;
-    let threads = pool.current_num_threads();
+    let threads = pool_threads();
     if threads <= 1 {
         for i in 0..n {
             let g = gate[i];
@@ -1759,18 +2045,19 @@ pub(crate) fn fused_swiglu_into(gate: &[f32], up: &[f32], dst: &mut [f32]) {
         return;
     }
     let chunk = (n / (threads * 2)).max(4096);
-    pool.install(|| {
-        dst.par_chunks_mut(chunk)
-            .enumerate()
-            .for_each(|(ci, out)| {
-                let start = ci * chunk;
-                let g = &gate[start..start + out.len()];
-                let u = &up[start..start + out.len()];
-                for i in 0..out.len() {
-                    let v = g[i];
-                    out[i] = (v / (1.0 + (-v).exp())) * u[i];
-                }
-            });
+    let n_chunks = n.div_ceil(chunk);
+    let dst_ptr = DstPtr::new(dst);
+    dispatch_indexed(n_chunks, |ci| {
+        let start = ci * chunk;
+        let len = (n - start).min(chunk);
+        // SAFETY: chunks are disjoint and cover `0..n`.
+        let out = unsafe { dst_ptr.slice_mut(start, len) };
+        let g = &gate[start..start + len];
+        let u = &up[start..start + len];
+        for i in 0..len {
+            let v = g[i];
+            out[i] = (v / (1.0 + (-v).exp())) * u[i];
+        }
     });
 }
 
@@ -1781,6 +2068,383 @@ pub(crate) fn fused_swiglu_f32(gate: &[f32], up: &[f32]) -> Vec<f32> {
     let mut out = vec![0f32; n];
     fused_swiglu_into(gate, up, &mut out);
     out
+}
+
+/// Apply RMSNorm `y[i] = x[i] * inv_rms * w[i]` in place on one row of width `d`,
+/// using the exact same SIMD reduction order as [`rms_norm_rows_f32`] so
+/// fused single-token decode stays bit-identical to prefill.
+#[inline]
+pub(crate) fn rms_norm_row_inplace(row: &mut [f32], w: &[f32], eps: f32) {
+    let d = row.len().min(w.len());
+    if d == 0 {
+        return;
+    }
+    let level = simd_level();
+    // SAFETY: `tmp` holds an independent copy so `x` and `dst` never alias.
+    const STACK_MAX: usize = 512;
+    if d <= STACK_MAX {
+        let mut tmp = [0f32; STACK_MAX];
+        tmp[..d].copy_from_slice(&row[..d]);
+        unsafe { rms_norm_row_dispatch(level, &tmp[..d], &w[..d], eps, &mut row[..d]) };
+    } else {
+        let tmp = row[..d].to_vec();
+        unsafe { rms_norm_row_dispatch(level, &tmp, &w[..d], eps, &mut row[..d]) };
+    }
+}
+
+/// SIMD RMSNorm over `[rows, d]` contiguous row-major f32 slices, running
+/// inline for single-token decode and across [`BARRIER_POOL`] for large prefill.
+pub(crate) fn rms_norm_rows_f32(x: &[f32], w: &[f32], eps: f32, rows: usize, d: usize) -> Vec<f32> {
+    let n = rows * d;
+    debug_assert!(x.len() >= n && w.len() >= d);
+    let mut out = vec![0f32; n];
+    if rows == 0 || d == 0 {
+        return out;
+    }
+    let level = simd_level();
+    let do_row = |r: usize, dst: &mut [f32]| {
+        let src = &x[r * d..(r + 1) * d];
+        // SAFETY: `level` is supported by this CPU and slices have len `d`.
+        unsafe { rms_norm_row_dispatch(level, src, &w[..d], eps, dst) };
+    };
+    if rows == 1 || n < 65_536 {
+        for r in 0..rows {
+            do_row(r, &mut out[r * d..(r + 1) * d]);
+        }
+    } else {
+        let dst_ptr = DstPtr::new(&mut out);
+        dispatch_indexed(rows, |r| {
+            // SAFETY: each row writes a disjoint `d`-element slice.
+            let dst = unsafe { dst_ptr.slice_mut(r * d, d) };
+            do_row(r, dst);
+        });
+    }
+    out
+}
+
+/// Fused `sum = xs + h; norm = rms_norm(sum, w, eps)` over `[rows, d]`
+/// contiguous row-major f32 slices (single pass per row for `sum_sq`, avoiding
+/// an intermediate allocation and Candle's global Rayon pool wakeup).
+pub(crate) fn residual_add_rms_norm_rows_f32(
+    xs: &[f32],
+    h: &[f32],
+    w: &[f32],
+    eps: f32,
+    rows: usize,
+    d: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let n = rows * d;
+    debug_assert!(xs.len() >= n && h.len() >= n && w.len() >= d);
+    let mut sum = vec![0f32; n];
+    let mut norm = vec![0f32; n];
+    if rows == 0 || d == 0 {
+        return (sum, norm);
+    }
+    let level = simd_level();
+    let do_row = |r: usize, sum_dst: &mut [f32], norm_dst: &mut [f32]| {
+        let off = r * d;
+        unsafe {
+            residual_add_rms_norm_row_dispatch(
+                level,
+                &xs[off..off + d],
+                &h[off..off + d],
+                &w[..d],
+                eps,
+                sum_dst,
+                norm_dst,
+            );
+        }
+    };
+    if rows == 1 || n < 65_536 {
+        for r in 0..rows {
+            let off = r * d;
+            do_row(r, &mut sum[off..off + d], &mut norm[off..off + d]);
+        }
+    } else {
+        let sum_ptr = DstPtr::new(&mut sum);
+        let norm_ptr = DstPtr::new(&mut norm);
+        dispatch_indexed(rows, |r| {
+            // SAFETY: each row writes disjoint `d`-element slices.
+            let s = unsafe { sum_ptr.slice_mut(r * d, d) };
+            let nm = unsafe { norm_ptr.slice_mut(r * d, d) };
+            do_row(r, s, nm);
+        });
+    }
+    (sum, norm)
+}
+
+#[inline]
+unsafe fn rms_norm_row_dispatch(
+    level: SimdLevel,
+    x: &[f32],
+    w: &[f32],
+    eps: f32,
+    dst: &mut [f32],
+) {
+    match level {
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx512 => rms_norm_row_avx512(x, w, eps, dst),
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx2 => rms_norm_row_avx2(x, w, eps, dst),
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon | SimdLevel::NeonDotProd | SimdLevel::NeonI8mm | SimdLevel::Sme => {
+            rms_norm_row_neon(x, w, eps, dst)
+        }
+        _ => {
+            let d = x.len();
+            let sum_sq: f32 = x.iter().map(|&v| v * v).sum();
+            let inv = 1.0f32 / (sum_sq / d as f32 + eps).sqrt();
+            for i in 0..d {
+                dst[i] = x[i] * inv * w[i];
+            }
+        }
+    }
+}
+
+#[inline]
+unsafe fn residual_add_rms_norm_row_dispatch(
+    level: SimdLevel,
+    xs: &[f32],
+    h: &[f32],
+    w: &[f32],
+    eps: f32,
+    sum_dst: &mut [f32],
+    norm_dst: &mut [f32],
+) {
+    match level {
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx512 => residual_add_rms_norm_row_avx512(xs, h, w, eps, sum_dst, norm_dst),
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx2 => residual_add_rms_norm_row_avx2(xs, h, w, eps, sum_dst, norm_dst),
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon | SimdLevel::NeonDotProd | SimdLevel::NeonI8mm | SimdLevel::Sme => {
+            residual_add_rms_norm_row_neon(xs, h, w, eps, sum_dst, norm_dst)
+        }
+        _ => {
+            let d = xs.len();
+            let mut sum_sq = 0f32;
+            for i in 0..d {
+                let s = xs[i] + h[i];
+                sum_dst[i] = s;
+                sum_sq += s * s;
+            }
+            let inv = 1.0f32 / (sum_sq / d as f32 + eps).sqrt();
+            for i in 0..d {
+                norm_dst[i] = sum_dst[i] * inv * w[i];
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn rms_norm_row_avx512(x: &[f32], w: &[f32], eps: f32, dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let d = x.len();
+    let mut acc = _mm512_setzero_ps();
+    let mut i = 0;
+    while i + 16 <= d {
+        let v = _mm512_loadu_ps(x.as_ptr().add(i));
+        acc = _mm512_fmadd_ps(v, v, acc);
+        i += 16;
+    }
+    let mut sum_sq = _mm512_reduce_add_ps(acc);
+    for j in i..d {
+        let v = *x.get_unchecked(j);
+        sum_sq = v.mul_add(v, sum_sq);
+    }
+    let inv = 1.0f32 / (sum_sq / d as f32 + eps).sqrt();
+    let inv_v = _mm512_set1_ps(inv);
+    i = 0;
+    while i + 16 <= d {
+        let v = _mm512_loadu_ps(x.as_ptr().add(i));
+        let wv = _mm512_loadu_ps(w.as_ptr().add(i));
+        _mm512_storeu_ps(dst.as_mut_ptr().add(i), _mm512_mul_ps(_mm512_mul_ps(v, inv_v), wv));
+        i += 16;
+    }
+    for j in i..d {
+        *dst.get_unchecked_mut(j) = *x.get_unchecked(j) * inv * *w.get_unchecked(j);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn rms_norm_row_avx2(x: &[f32], w: &[f32], eps: f32, dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let d = x.len();
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 8 <= d {
+        let v = _mm256_loadu_ps(x.as_ptr().add(i));
+        acc = _mm256_fmadd_ps(v, v, acc);
+        i += 8;
+    }
+    let mut sum_sq = hsum256(acc);
+    for j in i..d {
+        let v = *x.get_unchecked(j);
+        sum_sq = v.mul_add(v, sum_sq);
+    }
+    let inv = 1.0f32 / (sum_sq / d as f32 + eps).sqrt();
+    let inv_v = _mm256_set1_ps(inv);
+    i = 0;
+    while i + 8 <= d {
+        let v = _mm256_loadu_ps(x.as_ptr().add(i));
+        let wv = _mm256_loadu_ps(w.as_ptr().add(i));
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_mul_ps(_mm256_mul_ps(v, inv_v), wv));
+        i += 8;
+    }
+    for j in i..d {
+        *dst.get_unchecked_mut(j) = *x.get_unchecked(j) * inv * *w.get_unchecked(j);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn rms_norm_row_neon(x: &[f32], w: &[f32], eps: f32, dst: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let d = x.len();
+    let mut acc = vdupq_n_f32(0.0);
+    let mut i = 0;
+    while i + 4 <= d {
+        let v = vld1q_f32(x.as_ptr().add(i));
+        acc = vfmaq_f32(acc, v, v);
+        i += 4;
+    }
+    let mut sum_sq = hsum128(acc);
+    for j in i..d {
+        let v = *x.get_unchecked(j);
+        sum_sq = v.mul_add(v, sum_sq);
+    }
+    let inv = 1.0f32 / (sum_sq / d as f32 + eps).sqrt();
+    let inv_v = vdupq_n_f32(inv);
+    i = 0;
+    while i + 4 <= d {
+        let v = vld1q_f32(x.as_ptr().add(i));
+        let wv = vld1q_f32(w.as_ptr().add(i));
+        vst1q_f32(dst.as_mut_ptr().add(i), vmulq_f32(vmulq_f32(v, inv_v), wv));
+        i += 4;
+    }
+    for j in i..d {
+        *dst.get_unchecked_mut(j) = *x.get_unchecked(j) * inv * *w.get_unchecked(j);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn residual_add_rms_norm_row_avx512(
+    xs: &[f32],
+    h: &[f32],
+    w: &[f32],
+    eps: f32,
+    sum_dst: &mut [f32],
+    norm_dst: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let d = xs.len();
+    let mut acc = _mm512_setzero_ps();
+    let mut i = 0;
+    while i + 16 <= d {
+        let s = _mm512_add_ps(_mm512_loadu_ps(xs.as_ptr().add(i)), _mm512_loadu_ps(h.as_ptr().add(i)));
+        _mm512_storeu_ps(sum_dst.as_mut_ptr().add(i), s);
+        acc = _mm512_fmadd_ps(s, s, acc);
+        i += 16;
+    }
+    let mut sum_sq = _mm512_reduce_add_ps(acc);
+    for j in i..d {
+        let s = *xs.get_unchecked(j) + *h.get_unchecked(j);
+        *sum_dst.get_unchecked_mut(j) = s;
+        sum_sq = s.mul_add(s, sum_sq);
+    }
+    let inv = 1.0f32 / (sum_sq / d as f32 + eps).sqrt();
+    let inv_v = _mm512_set1_ps(inv);
+    i = 0;
+    while i + 16 <= d {
+        let s = _mm512_loadu_ps(sum_dst.as_ptr().add(i));
+        let wv = _mm512_loadu_ps(w.as_ptr().add(i));
+        _mm512_storeu_ps(norm_dst.as_mut_ptr().add(i), _mm512_mul_ps(_mm512_mul_ps(s, inv_v), wv));
+        i += 16;
+    }
+    for j in i..d {
+        *norm_dst.get_unchecked_mut(j) = *sum_dst.get_unchecked(j) * inv * *w.get_unchecked(j);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn residual_add_rms_norm_row_avx2(
+    xs: &[f32],
+    h: &[f32],
+    w: &[f32],
+    eps: f32,
+    sum_dst: &mut [f32],
+    norm_dst: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let d = xs.len();
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 8 <= d {
+        let s = _mm256_add_ps(_mm256_loadu_ps(xs.as_ptr().add(i)), _mm256_loadu_ps(h.as_ptr().add(i)));
+        _mm256_storeu_ps(sum_dst.as_mut_ptr().add(i), s);
+        acc = _mm256_fmadd_ps(s, s, acc);
+        i += 8;
+    }
+    let mut sum_sq = hsum256(acc);
+    for j in i..d {
+        let s = *xs.get_unchecked(j) + *h.get_unchecked(j);
+        *sum_dst.get_unchecked_mut(j) = s;
+        sum_sq = s.mul_add(s, sum_sq);
+    }
+    let inv = 1.0f32 / (sum_sq / d as f32 + eps).sqrt();
+    let inv_v = _mm256_set1_ps(inv);
+    i = 0;
+    while i + 8 <= d {
+        let s = _mm256_loadu_ps(sum_dst.as_ptr().add(i));
+        let wv = _mm256_loadu_ps(w.as_ptr().add(i));
+        _mm256_storeu_ps(norm_dst.as_mut_ptr().add(i), _mm256_mul_ps(_mm256_mul_ps(s, inv_v), wv));
+        i += 8;
+    }
+    for j in i..d {
+        *norm_dst.get_unchecked_mut(j) = *sum_dst.get_unchecked(j) * inv * *w.get_unchecked(j);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn residual_add_rms_norm_row_neon(
+    xs: &[f32],
+    h: &[f32],
+    w: &[f32],
+    eps: f32,
+    sum_dst: &mut [f32],
+    norm_dst: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+    let d = xs.len();
+    let mut acc = vdupq_n_f32(0.0);
+    let mut i = 0;
+    while i + 4 <= d {
+        let s = vaddq_f32(vld1q_f32(xs.as_ptr().add(i)), vld1q_f32(h.as_ptr().add(i)));
+        vst1q_f32(sum_dst.as_mut_ptr().add(i), s);
+        acc = vfmaq_f32(acc, s, s);
+        i += 4;
+    }
+    let mut sum_sq = hsum128(acc);
+    for j in i..d {
+        let s = *xs.get_unchecked(j) + *h.get_unchecked(j);
+        *sum_dst.get_unchecked_mut(j) = s;
+        sum_sq = s.mul_add(s, sum_sq);
+    }
+    let inv = 1.0f32 / (sum_sq / d as f32 + eps).sqrt();
+    let inv_v = vdupq_n_f32(inv);
+    i = 0;
+    while i + 4 <= d {
+        let s = vld1q_f32(sum_dst.as_ptr().add(i));
+        let wv = vld1q_f32(w.as_ptr().add(i));
+        vst1q_f32(norm_dst.as_mut_ptr().add(i), vmulq_f32(vmulq_f32(s, inv_v), wv));
+        i += 4;
+    }
+    for j in i..d {
+        *norm_dst.get_unchecked_mut(j) = *sum_dst.get_unchecked(j) * inv * *w.get_unchecked(j);
+    }
 }
 
 #[cfg(test)]
@@ -1928,6 +2592,56 @@ mod tests {
             let mut visited = seen.into_inner().unwrap();
             visited.sort_unstable();
             assert_eq!(visited, (0..n).collect::<Vec<_>>(), "for_each_row n={n}");
+        }
+    }
+
+    #[test]
+    fn cpu_rms_norm_and_residual_add_match_candle() {
+        let rows = 5;
+        for d in [13usize, 64, 128, 259] {
+            let xs: Vec<f32> = (0..rows * d).map(|i| ((i * 37) % 101) as f32 * 0.05 - 2.5).collect();
+            let h: Vec<f32> = (0..rows * d).map(|i| ((i * 19) % 89) as f32 * 0.04 - 1.7).collect();
+            let w: Vec<f32> = (0..d).map(|i| 0.5 + (i % 17) as f32 * 0.1).collect();
+            let eps = 1e-5f32;
+
+            let xt = candle_core::Tensor::from_vec(xs.clone(), (rows, d), &candle_core::Device::Cpu).unwrap();
+            let ht = candle_core::Tensor::from_vec(h.clone(), (rows, d), &candle_core::Device::Cpu).unwrap();
+            let wt = candle_core::Tensor::from_vec(w.clone(), d, &candle_core::Device::Cpu).unwrap();
+            let ref_norm = candle_nn::ops::rms_norm(&xt, &wt, eps).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let ref_sum_t = (&xt + &ht).unwrap();
+            let ref_sum = ref_sum_t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let ref_res_norm = candle_nn::ops::rms_norm(&ref_sum_t, &wt, eps).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+
+            let got_norm = rms_norm_rows_f32(&xs, &w, eps, rows, d);
+            let (got_sum, got_res_norm) = residual_add_rms_norm_rows_f32(&xs, &h, &w, eps, rows, d);
+            for i in 0..rows * d {
+                assert!((got_norm[i] - ref_norm[i]).abs() <= 1e-5 * ref_norm[i].abs().max(1.0), "norm d={d} i={i}");
+                assert_eq!(got_sum[i].to_bits(), ref_sum[i].to_bits(), "sum d={d} i={i}");
+                assert!((got_res_norm[i] - ref_res_norm[i]).abs() <= 1e-5 * ref_res_norm[i].abs().max(1.0), "res_norm d={d} i={i}");
+            }
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                if avx512_available() {
+                    let (mut sn, mut rn) = (vec![0f32; d], vec![0f32; d]);
+                    let mut n1 = vec![0f32; d];
+                    rms_norm_row_avx512(&xs[..d], &w, eps, &mut n1);
+                    residual_add_rms_norm_row_avx512(&xs[..d], &h[..d], &w, eps, &mut sn, &mut rn);
+                    for i in 0..d {
+                        assert!((n1[i] - ref_norm[i]).abs() <= 1e-5 * ref_norm[i].abs().max(1.0));
+                        assert!((rn[i] - ref_res_norm[i]).abs() <= 1e-5 * ref_res_norm[i].abs().max(1.0));
+                    }
+                }
+                if avx2_fma_available() {
+                    let (mut sn, mut rn) = (vec![0f32; d], vec![0f32; d]);
+                    let mut n1 = vec![0f32; d];
+                    rms_norm_row_avx2(&xs[..d], &w, eps, &mut n1);
+                    residual_add_rms_norm_row_avx2(&xs[..d], &h[..d], &w, eps, &mut sn, &mut rn);
+                    for i in 0..d {
+                        assert!((n1[i] - ref_norm[i]).abs() <= 1e-5 * ref_norm[i].abs().max(1.0));
+                        assert!((rn[i] - ref_res_norm[i]).abs() <= 1e-5 * ref_res_norm[i].abs().max(1.0));
+                    }
+                }
+            }
         }
     }
 

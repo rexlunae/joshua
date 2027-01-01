@@ -768,8 +768,8 @@ fn fused_swiglu(gate: &Tensor, up: &Tensor) -> Result<Option<Tensor>> {
     Ok(None)
 }
 
-/// Dispatch fused `residual_add + rms_norm` across enabled GPU backends,
-/// honoring `activation_trace::enabled()`.
+/// Dispatch fused `residual_add + rms_norm` across CPU and enabled GPU
+/// backends, honoring `activation_trace::enabled()`.
 fn fused_residual_add_rms_norm(
     xs: &Tensor,
     h: &Tensor,
@@ -777,6 +777,57 @@ fn fused_residual_add_rms_norm(
 ) -> Result<Option<(Tensor, Tensor)>> {
     if crate::activation_trace::enabled() {
         return Ok(None);
+    }
+    if xs.device().is_cpu()
+        && h.device().is_cpu()
+        && xs.dtype() == DType::F32
+        && h.dtype() == DType::F32
+        && norm.weight().dtype() == DType::F32
+        && xs.is_contiguous()
+        && h.is_contiguous()
+        && norm.weight().is_contiguous()
+        && xs.dims() == h.dims()
+    {
+        let rank = xs.rank();
+        if rank >= 2 {
+            let d = xs.dim(rank - 1)?;
+            let total = xs.elem_count();
+            if d > 0 && total == (total / d) * d && norm.weight().elem_count() == d {
+                let rows = total / d;
+                let (sum, nm) = {
+                    let (xs_s, xs_l) = xs.storage_and_layout();
+                    let (h_s, h_l) = h.storage_and_layout();
+                    let (w_s, w_l) = norm.weight().storage_and_layout();
+                    match (&*xs_s, &*h_s, &*w_s) {
+                        (
+                            candle_core::Storage::Cpu(candle_core::CpuStorage::F32(x)),
+                            candle_core::Storage::Cpu(candle_core::CpuStorage::F32(hv)),
+                            candle_core::Storage::Cpu(candle_core::CpuStorage::F32(w)),
+                        ) => {
+                            let xo = xs_l.start_offset();
+                            let ho = h_l.start_offset();
+                            let wo = w_l.start_offset();
+                            Some(crate::simd::residual_add_rms_norm_rows_f32(
+                                &x[xo..xo + total],
+                                &hv[ho..ho + total],
+                                &w[wo..wo + d],
+                                norm.eps() as f32,
+                                rows,
+                                d,
+                            ))
+                        }
+                        _ => None,
+                    }
+                }
+                .unzip();
+                if let (Some(sum), Some(nm)) = (sum, nm) {
+                    return Ok(Some((
+                        Tensor::from_vec(sum, xs.shape(), xs.device())?,
+                        Tensor::from_vec(nm, xs.shape(), xs.device())?,
+                    )));
+                }
+            }
+        }
     }
     #[cfg(feature = "cuda")]
     if xs.device().is_cuda() {
@@ -792,6 +843,51 @@ fn fused_residual_add_rms_norm(
     }
     let _ = (xs, h, norm);
     Ok(None)
+}
+
+/// Apply `norm` using Joshua's SIMD CPU kernel (inline for decode, barrier pool
+/// for large prefill) when inputs are contiguous CPU F32, falling back to
+/// `norm.forward(xs)` otherwise.
+fn cpu_rms_norm(norm: &RmsNorm, xs: &Tensor) -> Result<Tensor> {
+    if !crate::activation_trace::enabled()
+        && xs.device().is_cpu()
+        && xs.dtype() == DType::F32
+        && norm.weight().dtype() == DType::F32
+        && xs.is_contiguous()
+        && norm.weight().is_contiguous()
+        && xs.rank() >= 1
+    {
+        let d = xs.dim(xs.rank() - 1)?;
+        let total = xs.elem_count();
+        if d > 0 && norm.weight().elem_count() == d {
+            let rows = total / d;
+            let out = {
+                let (xs_s, xs_l) = xs.storage_and_layout();
+                let (w_s, w_l) = norm.weight().storage_and_layout();
+                match (&*xs_s, &*w_s) {
+                    (
+                        candle_core::Storage::Cpu(candle_core::CpuStorage::F32(x)),
+                        candle_core::Storage::Cpu(candle_core::CpuStorage::F32(w)),
+                    ) => {
+                        let xo = xs_l.start_offset();
+                        let wo = w_l.start_offset();
+                        Some(crate::simd::rms_norm_rows_f32(
+                            &x[xo..xo + total],
+                            &w[wo..wo + d],
+                            norm.eps() as f32,
+                            rows,
+                            d,
+                        ))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(out) = out {
+                return Tensor::from_vec(out, xs.shape(), xs.device());
+            }
+        }
+    }
+    norm.forward(xs)
 }
 
 impl Qkv {
@@ -876,7 +972,7 @@ impl Qkv {
 /// tensor independently.
 fn per_head_norm(norm: &RmsNorm, x: &Tensor) -> Result<Tensor> {
     let (b, h, s, d) = x.dims4()?;
-    norm.forward(&x.flatten(0, 2)?)?.reshape((b, h, s, d))
+    cpu_rms_norm(norm, &x.flatten(0, 2)?)?.reshape((b, h, s, d))
 }
 
 // ─── Attention (GQA; optional biases, Q/K norm, output gate) ────────────────
@@ -979,7 +1075,6 @@ impl Attention {
         crate::activation_trace::record("qwen-k-proj", &k)?;
         crate::activation_trace::record("qwen-v-proj", &v)?;
 
-        #[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
         if b == 1
             && seq_len == 1
             && matches!(
@@ -3094,7 +3189,7 @@ impl Layer {
             Residual::PreNorm { attn_norm, ffn_norm } => {
                 crate::activation_trace::record("qwen-input", xs)?;
                 let h = {
-                    let norm = attn_norm.forward(xs)?;
+                    let norm = cpu_rms_norm(attn_norm, xs)?;
                     crate::activation_trace::record("qwen-attn-norm", &norm)?;
                     self.mixer_forward(state, &norm, mask, offset, lora)?
                 };
@@ -3103,7 +3198,7 @@ impl Layer {
                     Some(pair) => pair,
                     None => {
                         let xs = (xs + h)?;
-                        let norm = ffn_norm.forward(&xs)?;
+                        let norm = cpu_rms_norm(ffn_norm, &xs)?;
                         (xs, norm)
                     }
                 };
@@ -3118,10 +3213,10 @@ impl Layer {
                 Ok((out, routed))
             }
             Residual::Sandwich { attn_norm, attn_post_norm, ffn_norm, ffn_post_norm } => {
-                let h = self.mixer_forward(state, &attn_norm.forward(xs)?, mask, offset, lora)?;
-                let xs = (xs + attn_post_norm.forward(&h)?)?;
-                let (h, routed) = self.ffn.forward(&ffn_norm.forward(&xs)?, lora, input.verify)?;
-                Ok(((xs + ffn_post_norm.forward(&h)?)?, routed))
+                let h = self.mixer_forward(state, &cpu_rms_norm(attn_norm, xs)?, mask, offset, lora)?;
+                let xs = (xs + cpu_rms_norm(attn_post_norm, &h)?)?;
+                let (h, routed) = self.ffn.forward(&cpu_rms_norm(ffn_norm, &xs)?, lora, input.verify)?;
+                Ok(((xs + cpu_rms_norm(ffn_post_norm, &h)?)?, routed))
             }
             Residual::Hyper { attn, ffn, ple } => {
                 let res = match ple {
@@ -3153,13 +3248,13 @@ impl Layer {
         };
         match &self.residual {
             Residual::PreNorm { attn_norm, ffn_norm } => {
-                let norm = attn_norm.forward(xs)?;
+                let norm = cpu_rms_norm(attn_norm, xs)?;
                 let h = a.forward_batch(states, &norm, offsets, lora)?;
                 let (xs, norm) = match fused_residual_add_rms_norm(xs, &h, ffn_norm)? {
                     Some(pair) => pair,
                     None => {
                         let xs = (xs + h)?;
-                        let norm = ffn_norm.forward(&xs)?;
+                        let norm = cpu_rms_norm(ffn_norm, &xs)?;
                         (xs, norm)
                     }
                 };
@@ -3169,10 +3264,10 @@ impl Layer {
                 Ok(((xs + h)?, routed))
             }
             Residual::Sandwich { attn_norm, attn_post_norm, ffn_norm, ffn_post_norm } => {
-                let h = a.forward_batch(states, &attn_norm.forward(xs)?, offsets, lora)?;
-                let xs = (xs + attn_post_norm.forward(&h)?)?;
-                let (h, routed) = self.ffn.forward(&ffn_norm.forward(&xs)?, lora, true)?;
-                Ok(((xs + ffn_post_norm.forward(&h)?)?, routed))
+                let h = a.forward_batch(states, &cpu_rms_norm(attn_norm, xs)?, offsets, lora)?;
+                let xs = (xs + cpu_rms_norm(attn_post_norm, &h)?)?;
+                let (h, routed) = self.ffn.forward(&cpu_rms_norm(ffn_norm, &xs)?, lora, true)?;
+                Ok(((xs + cpu_rms_norm(ffn_post_norm, &h)?)?, routed))
             }
             Residual::Hyper { .. } => {
                 candle_core::bail!("batched decode is not supported for hyper-connection layers")
@@ -5162,7 +5257,7 @@ impl CpuPipelineWeights {
             let HeadNorm::Rms(norm) = norm else {
                 candle_core::bail!("pipeline: unsupported residual norm");
             };
-            xs = output.forward(&norm.forward(&xs)?)?.to_dtype(DType::F32)?;
+            xs = output.forward(&cpu_rms_norm(norm, &xs)?)?.to_dtype(DType::F32)?;
         }
         xs.flatten_all()?.to_vec1::<f32>()
     }

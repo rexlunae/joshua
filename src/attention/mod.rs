@@ -12,7 +12,6 @@ use candle_core::DType;
 use candle_core::{bail, Device, Result, Tensor, D};
 
 pub use crate::kv_compress::KvCacheType;
-#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 use crate::kv_compress::q8_blocks;
 
 mod cpu;
@@ -26,7 +25,7 @@ mod vulkan;
 #[cfg(test)]
 mod tests;
 
-use cpu::{cached_attention_cpu_decode, cached_attention_gemm};
+use cpu::{cached_attention_cpu_decode, cached_attention_cpu_decode_qk_fused, cached_attention_gemm};
 #[cfg(feature = "cuda")]
 use cuda::{
     cached_attention_cuda_decode, cached_attention_cuda_flash_prefill,
@@ -556,10 +555,9 @@ pub fn cached_attention_with_mask(
 }
 
 
-/// Validate inputs shared by the CUDA, Metal, and Vulkan fused single-token
-/// `qk_norm + rope + kv_append` paths (`b == 1, seq == 1`, `hd <= 256`,
+/// Validate inputs shared by the CPU, CUDA, Metal, and Vulkan fused single-token
+/// `qk_norm + rope + kv_append` paths (`b == 1, seq == 1`, `hd <= max_hd`,
 /// even `hd` / `n_rot <= hd`).
-#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 #[allow(clippy::too_many_arguments)]
 fn qk_norm_rope_inputs_eligible_on(
     q_in: &Tensor,
@@ -573,9 +571,10 @@ fn qk_norm_rope_inputs_eligible_on(
     hd: usize,
     q_head_stride: usize,
     device_ok: bool,
+    max_hd: usize,
 ) -> Result<bool> {
     if hd == 0
-        || hd > 256
+        || hd > max_hd
         || !hd.is_multiple_of(2)
         || n_head == 0
         || n_kv == 0
@@ -584,9 +583,9 @@ fn qk_norm_rope_inputs_eligible_on(
         || !device_ok
         || !k_in.device().same_device(q_in.device())
         || !v_in.device().same_device(q_in.device())
-        || q_in.dtype() != DType::F32
-        || k_in.dtype() != DType::F32
-        || v_in.dtype() != DType::F32
+        || q_in.dtype() != candle_core::DType::F32
+        || k_in.dtype() != candle_core::DType::F32
+        || v_in.dtype() != candle_core::DType::F32
         || !q_in.is_contiguous()
         || !k_in.is_contiguous()
         || !v_in.is_contiguous()
@@ -595,8 +594,8 @@ fn qk_norm_rope_inputs_eligible_on(
         || v_in.elem_count() != n_kv * hd
         || !rope.cos.is_contiguous()
         || !rope.sin.is_contiguous()
-        || rope.cos.dtype() != DType::F32
-        || rope.sin.dtype() != DType::F32
+        || rope.cos.dtype() != candle_core::DType::F32
+        || rope.sin.dtype() != candle_core::DType::F32
         || !rope.cos.device().same_device(q_in.device())
         || !rope.sin.device().same_device(q_in.device())
     {
@@ -605,7 +604,7 @@ fn qk_norm_rope_inputs_eligible_on(
     for norm in [q_norm, k_norm].into_iter().flatten() {
         let (w, _) = norm;
         if !w.is_contiguous()
-            || w.dtype() != DType::F32
+            || w.dtype() != candle_core::DType::F32
             || w.elem_count() != hd
             || !w.device().same_device(q_in.device())
         {
@@ -620,7 +619,6 @@ fn qk_norm_rope_inputs_eligible_on(
 /// Validate or initialize `kv_cache` for a single-token fused
 /// `qk_norm + rope + kv_append` step and reserve space for 1 new row.
 /// Returns `Ok(None)` without mutating `kv_cache` when incompatible.
-#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ensure_decode_qk_fused_cache<'a>(
     kv_cache: &'a mut KvCache,
@@ -633,6 +631,7 @@ pub(super) fn ensure_decode_qk_fused_cache<'a>(
     hd: usize,
     allow_q8: bool,
 ) -> Result<Option<&'a mut SeqKvCache>> {
+    use candle_core::DType;
     let nb = q8_blocks(hd);
     match kv_cache.as_ref() {
         None if offset != 0 => return Ok(None),
@@ -683,10 +682,9 @@ pub(super) fn ensure_decode_qk_fused_cache<'a>(
 }
 
 /// Dispatch single-token fused `qk_norm + rope + kv_append + decode` across
-/// enabled GPU backends (CUDA, Metal, Vulkan), returning `Ok(None)` without
-/// mutating `kv_cache` when ineligible.
+/// CPU and enabled GPU backends (CUDA, Metal, Vulkan), returning `Ok(None)`
+/// without mutating `kv_cache` when ineligible.
 #[allow(clippy::too_many_arguments)]
-#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 pub(crate) fn cached_attention_decode_qk_fused(
     kv_cache: &mut KvCache,
     ty: KvCacheType,
@@ -703,6 +701,12 @@ pub(crate) fn cached_attention_decode_qk_fused(
     q_head_stride: usize,
     softmax_scale: f64,
 ) -> Result<Option<Tensor>> {
+    if q_in.device().is_cpu() {
+        return cached_attention_cpu_decode_qk_fused(
+            kv_cache, ty, q_in, k_in, v_in, q_norm, k_norm, rope, offset, n_head, n_kv, hd,
+            q_head_stride, softmax_scale,
+        );
+    }
     #[cfg(feature = "cuda")]
     if q_in.device().is_cuda() {
         return cached_attention_cuda_decode_qk_fused(

@@ -161,12 +161,79 @@ impl Rope {
     pub fn apply_leading(&self, x: &Tensor, offset: usize) -> Result<Tensor> {
         let d = x.dim(D::Minus1)?;
         let n_rot = self.n_rot()?;
+        if x.device().is_cpu() && x.dtype() == candle_core::DType::F32 {
+            if let Some(res) = self.apply_leading_cpu(x, offset, n_rot, d) {
+                return res;
+            }
+        }
         if n_rot >= d {
             return self.apply(x, offset);
         }
         let rot = self.apply(&x.narrow(D::Minus1, 0, n_rot)?, offset)?;
         let pass = x.narrow(D::Minus1, n_rot, d - n_rot)?.contiguous()?;
         Tensor::cat(&[&rot, &pass], D::Minus1)
+    }
+
+    /// Single-pass CPU RoPE (full or partial `n_rot <= d`) writing directly
+    /// into one output buffer with zero intermediate `narrow`/`contiguous`/`cat`
+    /// allocations and no wakeup on Candle's global Rayon pool.
+    fn apply_leading_cpu(&self, x: &Tensor, offset: usize, n_rot: usize, d: usize) -> Option<Result<Tensor>> {
+        use candle_core::{CpuStorage, DType, Storage};
+        if !x.is_contiguous() || !self.cos.is_contiguous() || !self.sin.is_contiguous() {
+            return None;
+        }
+        if self.cos.dtype() != DType::F32 || self.sin.dtype() != DType::F32 {
+            return None;
+        }
+        let (b, heads, seq, hd) = x.dims4().ok()?;
+        if hd != d || n_rot > d || !n_rot.is_multiple_of(2) {
+            return None;
+        }
+        let half = n_rot / 2;
+        let max_seq = self.cos.dim(0).ok()?;
+        if offset.checked_add(seq)? > max_seq {
+            return None;
+        }
+        let out = {
+            let (xs, xl) = x.storage_and_layout();
+            let (cs, cl) = self.cos.storage_and_layout();
+            let (ss, sl) = self.sin.storage_and_layout();
+            let (
+                Storage::Cpu(CpuStorage::F32(xdata)),
+                Storage::Cpu(CpuStorage::F32(cdata)),
+                Storage::Cpu(CpuStorage::F32(sdata)),
+            ) = (&*xs, &*cs, &*ss)
+            else {
+                return None;
+            };
+            let xoff = xl.start_offset();
+            let coff = cl.start_offset();
+            let soff = sl.start_offset();
+            let n_rows = b * heads * seq;
+            let style = self.style;
+            let mut out = vec![0f32; n_rows * d];
+            let out_ptr = crate::simd::DstPtr::new(&mut out);
+            let run_row = |row: usize| {
+                let t = row % seq;
+                let pos = offset + t;
+                let src = &xdata[xoff + row * d..xoff + (row + 1) * d];
+                // SAFETY: each row writes a disjoint `d`-element slice.
+                let dst = unsafe { out_ptr.slice_mut(row * d, d) };
+                let cos = &cdata[coff + pos * half..coff + (pos + 1) * half];
+                let sin = &sdata[soff + pos * half..soff + (pos + 1) * half];
+                dst.copy_from_slice(src);
+                apply_rope_row_inplace(dst, cos, sin, style);
+            };
+            if n_rows * d < 32_768 {
+                for row in 0..n_rows {
+                    run_row(row);
+                }
+            } else {
+                crate::simd::dispatch_indexed(n_rows, run_row);
+            }
+            out
+        };
+        Some(Tensor::from_vec(out, (b, heads, seq, d), x.device()))
     }
 
     fn apply_leading_with_cs(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
@@ -295,7 +362,7 @@ impl Rope {
         self.cos.dim(0)
     }
 
-    /// Rotate rows of `x` (`[n, d]`, `d >= n_rot`) at explicit per-row
+        /// Rotate rows of `x` (`[n, d]`, `d >= n_rot`) at explicit per-row
     /// `positions` (`[n]` u32); like [`Self::apply_leading`], only the
     /// leading `n_rot` dims turn.
     pub fn apply_at(&self, x: &Tensor, positions: &Tensor) -> Result<Tensor> {
@@ -310,6 +377,40 @@ impl Rope {
             return Ok(rot);
         }
         Tensor::cat(&[&rot, &x.narrow(1, n_rot, d - n_rot)?.contiguous()?], 1)
+    }
+}
+
+/// Apply RoPE rotation in place to the leading `2 * cos.len()` elements of `row`.
+#[inline]
+pub(super) fn apply_rope_row_inplace(
+    row: &mut [f32],
+    cos: &[f32],
+    sin: &[f32],
+    style: RopeStyle,
+) {
+    let half = cos.len();
+    debug_assert!(sin.len() == half && row.len() >= 2 * half);
+    match style {
+        RopeStyle::Neox => {
+            for i in 0..half {
+                let x0 = row[i];
+                let x1 = row[i + half];
+                let c = cos[i];
+                let s = sin[i];
+                row[i] = x0 * c - x1 * s;
+                row[i + half] = x0 * s + x1 * c;
+            }
+        }
+        RopeStyle::Interleaved => {
+            for i in 0..half {
+                let x0 = row[2 * i];
+                let x1 = row[2 * i + 1];
+                let c = cos[i];
+                let s = sin[i];
+                row[2 * i] = x0 * c - x1 * s;
+                row[2 * i + 1] = x0 * s + x1 * c;
+            }
+        }
     }
 }
 

@@ -316,6 +316,7 @@ pub(crate) fn cached_attention_metal_decode_qk_fused(
             hd,
             q_head_stride,
             q_in.device().is_metal(),
+            256,
         )?
     {
         return Ok(None);

@@ -4745,3 +4745,114 @@ use candle_nn::ops::softmax_last_dim;
         assert_eq!(f32_to_q8_code(-1.5, 1.0), (-2i8) as u8);
     }
 
+    #[test]
+    fn cpu_apply_leading_rope_matches_split_cat_and_styles() -> Result<()> {
+        let dev = Device::Cpu;
+        for style in [RopeStyle::Neox, RopeStyle::Interleaved] {
+            for (d, n_rot, offset, seq) in [(64usize, 32usize, 0usize, 5usize), (64, 48, 17, 9), (64, 64, 11, 4)] {
+                let rope = Rope::new(n_rot, 10000.0, offset + seq + 4, style, &dev)?;
+                let x = det_normal(2 * 4 * seq * d, 42 + d as u64, (2, 4, seq, d), &dev)?;
+                let got = rope.apply_leading(&x, offset)?;
+                let want = if n_rot >= d {
+                    rope.apply(&x, offset)?
+                } else {
+                    let rot = rope.apply(&x.narrow(D::Minus1, 0, n_rot)?, offset)?;
+                    let pass = x.narrow(D::Minus1, n_rot, d - n_rot)?.contiguous()?;
+                    Tensor::cat(&[&rot, &pass], D::Minus1)?
+                };
+                let diff = max_abs_diff(&got, &want)?;
+                assert!(diff <= 1e-5, "{style:?} d={d} n_rot={n_rot} offset={offset}: diff={diff}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_decode_qk_fused_matches_unfused_across_kv_types_and_styles() -> Result<()> {
+        let dev = Device::Cpu;
+        let (n_head, n_kv, hd, prefill) = (4usize, 2usize, 64usize, 7usize);
+        for ty in [KvCacheType::F32, KvCacheType::F16, KvCacheType::Q8] {
+            for style in [RopeStyle::Neox, RopeStyle::Interleaved] {
+                for (n_rot, with_norm, q_stride_mult) in [
+                    (hd, true, 1usize),
+                    (hd / 2, true, 2),
+                    (hd / 2, false, 1),
+                ] {
+                    let rope = Rope::new(n_rot, 10000.0, prefill + 8, style, &dev)?;
+                    let (_, mut kv_fused) = run_typed(
+                        ty,
+                        &det_normal(n_head * (prefill + 1) * hd, 1, (1, n_head, prefill + 1, hd), &dev)?,
+                        &det_normal(n_kv * (prefill + 1) * hd, 2, (1, n_kv, prefill + 1, hd), &dev)?,
+                        &det_normal(n_kv * (prefill + 1) * hd, 3, (1, n_kv, prefill + 1, hd), &dev)?,
+                        prefill,
+                    )?;
+                    truncate_kv(&mut kv_fused, prefill);
+                    let mut kv_ref = fork_kv(&kv_fused, prefill, &dev)?;
+
+                    let q_raw = det_normal(
+                        n_head * q_stride_mult * hd,
+                        11,
+                        (1, 1, n_head, q_stride_mult * hd),
+                        &dev,
+                    )?
+                    .reshape((1, 1, n_head * q_stride_mult * hd))?;
+                    let k_raw = det_normal(n_kv * hd, 12, (1, 1, n_kv, hd), &dev)?
+                        .reshape((1, 1, n_kv * hd))?;
+                    let v_raw = det_normal(n_kv * hd, 13, (1, 1, n_kv, hd), &dev)?
+                        .reshape((1, 1, n_kv * hd))?;
+                    let qw = Tensor::full(1.25f32, hd, &dev)?;
+                    let kw = Tensor::full(0.85f32, hd, &dev)?;
+                    let (qn, kn) = if with_norm {
+                        (Some((&qw, 1e-5f32)), Some((&kw, 1e-5f32)))
+                    } else {
+                        (None, None)
+                    };
+
+                    let got = cached_attention_decode_qk_fused(
+                        &mut kv_fused,
+                        ty,
+                        &q_raw,
+                        &k_raw,
+                        &v_raw,
+                        qn,
+                        kn,
+                        &rope,
+                        prefill,
+                        n_head,
+                        n_kv,
+                        hd,
+                        q_stride_mult * hd,
+                        0.125,
+                    )?
+                    .expect("CPU fused qk decode must engage");
+
+                    // Unfused reference
+                    let mut q_h = q_raw
+                        .reshape((1, 1, n_head, q_stride_mult * hd))?
+                        .narrow(3, 0, hd)?
+                        .transpose(1, 2)?
+                        .contiguous()?;
+                    let mut k_h = k_raw.reshape((1, 1, n_kv, hd))?.transpose(1, 2)?.contiguous()?;
+                    let v_h = v_raw.reshape((1, 1, n_kv, hd))?.transpose(1, 2)?.contiguous()?;
+                    if with_norm {
+                        q_h = candle_nn::ops::rms_norm(&q_h.flatten(0, 2)?, &qw, 1e-5)?
+                            .reshape((1, n_head, 1, hd))?;
+                        k_h = candle_nn::ops::rms_norm(&k_h.flatten(0, 2)?, &kw, 1e-5)?
+                            .reshape((1, n_kv, 1, hd))?;
+                    }
+                    let q_h = rope.apply_leading(&q_h, prefill)?;
+                    let k_h = rope.apply_leading(&k_h, prefill)?;
+                    let want = cached_attention_typed(&mut kv_ref, ty, &q_h, k_h, v_h, None, 0.125)?;
+
+                    let diff = max_abs_diff(&got, &want)?;
+                    assert!(
+                        diff <= 1e-5,
+                        "CPU qk fused mismatch ty={ty} style={style:?} n_rot={n_rot} norm={with_norm} stride={q_stride_mult}: diff={diff}"
+                    );
+                    assert_eq!(kv_fused.as_ref().unwrap().len(), prefill + 1);
+                }
+            }
+        }
+        Ok(())
+    }
+

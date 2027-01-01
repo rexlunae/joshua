@@ -85,6 +85,120 @@ pub(super) fn cached_attention_gemm(
         .reshape((b, seq_len, n_head * dv))
 }
 
+/// Shared GQA decode attention inner loop over contiguous CPU KV cache rows
+/// and a caller-supplied query buffer (`q_data[h * q_head_stride + ..dk]`).
+#[allow(clippy::too_many_arguments)]
+fn cpu_gqa_decode_slice(
+    q_data: &[f32],
+    q_head_stride: usize,
+    k_rows: &KvRows<'_>,
+    v_rows: &KvRows<'_>,
+    k_cap: usize,
+    v_cap: usize,
+    is_compressed: bool,
+    n_head: usize,
+    n_kv: usize,
+    seq_total: usize,
+    dk: usize,
+    dv: usize,
+    scale: f32,
+) -> Vec<f32> {
+    let rep = n_head / n_kv;
+    let mut out = vec![0f32; n_head * dv];
+    let out_ptr = crate::simd::DstPtr::new(&mut out);
+    let dot = crate::simd::dot_fn();
+    let axpy = crate::simd::axpy_fn();
+    let parallel = n_kv > 1 && seq_total.saturating_mul(n_kv).saturating_mul(dk + dv) >= 65_536;
+
+    crate::simd::for_each_head(n_kv, parallel, |kv| {
+        // Row decode scratch for a compressed cache (f32 rows are
+        // borrowed in place and never touch it).
+        let mut k_buf = vec![0f32; if is_compressed { dk } else { 0 }];
+        let mut v_buf = vec![0f32; if is_compressed { dv } else { 0 }];
+        let k0 = kv * k_cap;
+        let v0 = kv * v_cap;
+
+        let needed = rep * seq_total;
+        const STACK_SCORES: usize = 4096;
+        let mut stack_buf = [0f32; STACK_SCORES];
+        let mut heap_buf = Vec::new();
+        let scores: &mut [f32] = if needed <= STACK_SCORES {
+            &mut stack_buf[..needed]
+        } else {
+            heap_buf.resize(needed, 0f32);
+            &mut heap_buf
+        };
+
+        // Pass 1: score each cached key row once against all `rep` query
+        // heads sharing this KV head.
+        let h0 = kv * rep;
+        if rep == 1 {
+            let q_row = &q_data[h0 * q_head_stride..h0 * q_head_stride + dk];
+            for t in 0..seq_total {
+                let k_row = k_rows.row(k0 + t, dk, &mut k_buf);
+                scores[t] = dot(q_row, k_row) * scale;
+            }
+        } else {
+            for t in 0..seq_total {
+                let k_row = k_rows.row(k0 + t, dk, &mut k_buf);
+                for r in 0..rep {
+                    let q_start = (h0 + r) * q_head_stride;
+                    let q_row = &q_data[q_start..q_start + dk];
+                    scores[r * seq_total + t] = dot(q_row, k_row) * scale;
+                }
+            }
+        }
+
+        // Pass 2: max-shifted softmax per query head.
+        for r in 0..rep {
+            let s = &mut scores[r * seq_total..(r + 1) * seq_total];
+            let mut max_v = f32::NEG_INFINITY;
+            for &v in s.iter() {
+                if v > max_v {
+                    max_v = v;
+                }
+            }
+            let mut sum = 0f32;
+            for v in s.iter_mut() {
+                let e = (*v - max_v).exp();
+                *v = e;
+                sum += e;
+            }
+            let inv = 1.0 / sum;
+            for v in s.iter_mut() {
+                *v *= inv;
+            }
+        }
+
+        // Pass 3: stream each cached value row once across all `rep`
+        // output heads belonging to this KV head (disjoint across `kv`).
+        if rep == 1 {
+            let out_h = unsafe { std::slice::from_raw_parts_mut(out_ptr.ptr_at(h0 * dv), dv) };
+            for t in 0..seq_total {
+                let p = scores[t];
+                if p != 0.0 {
+                    let v_row = v_rows.row(v0 + t, dv, &mut v_buf);
+                    axpy(out_h, p, v_row);
+                }
+            }
+        } else {
+            for t in 0..seq_total {
+                let v_row = v_rows.row(v0 + t, dv, &mut v_buf);
+                for r in 0..rep {
+                    let p = scores[r * seq_total + t];
+                    if p != 0.0 {
+                        let out_h = unsafe {
+                            std::slice::from_raw_parts_mut(out_ptr.ptr_at((h0 + r) * dv), dv)
+                        };
+                        axpy(out_h, p, v_row);
+                    }
+                }
+            }
+        }
+    });
+    out
+}
+
 /// Fused single-token (`b = 1, seq_len = 1`) CPU GQA decode attention.
 ///
 /// Streams each cached `K` and `V` row once across all `rep = n_head / n_kv`
@@ -106,7 +220,6 @@ pub(super) fn cached_attention_cpu_decode(
     if n_kv == 0 || n_head == 0 || n_head % n_kv != 0 || seq_total == 0 {
         return None;
     }
-    let rep = n_head / n_kv;
     let out = {
         let (q_s, q_l) = q.storage_and_layout();
         let Storage::Cpu(CpuStorage::F32(q_data)) = &*q_s else {
@@ -145,102 +258,241 @@ pub(super) fn cached_attention_cpu_decode(
         if n_kv * k_cap * dk > k_rows.len(dk) || n_kv * v_cap * dv > v_rows.len(dv) {
             return None;
         }
-
-        let mut out = vec![0f32; n_head * dv];
-        let out_ptr = crate::simd::DstPtr::new(&mut out);
-        let dot = crate::simd::dot_fn();
-        let axpy = crate::simd::axpy_fn();
-        let parallel = n_kv > 1 && seq_total.saturating_mul(n_kv).saturating_mul(dk + dv) >= 65_536;
-
-        crate::simd::for_each_head(n_kv, parallel, |kv| {
-            // Row decode scratch for a compressed cache (f32 rows are
-            // borrowed in place and never touch it).
-            let mut k_buf = vec![0f32; if cache.ty.is_compressed() { dk } else { 0 }];
-            let mut v_buf = vec![0f32; if cache.ty.is_compressed() { dv } else { 0 }];
-            let k0 = kv * k_cap;
-            let v0 = kv * v_cap;
-
-            let needed = rep * seq_total;
-            const STACK_SCORES: usize = 4096;
-            let mut stack_buf = [0f32; STACK_SCORES];
-            let mut heap_buf = Vec::new();
-            let scores: &mut [f32] = if needed <= STACK_SCORES {
-                &mut stack_buf[..needed]
-            } else {
-                heap_buf.resize(needed, 0f32);
-                &mut heap_buf
-            };
-
-            // Pass 1: score each cached key row once against all `rep` query
-            // heads sharing this KV head.
-            let h0 = kv * rep;
-            if rep == 1 {
-                let q_row = &q_data[q_off + h0 * q_head_stride..q_off + h0 * q_head_stride + dk];
-                for t in 0..seq_total {
-                    let k_row = k_rows.row(k0 + t, dk, &mut k_buf);
-                    scores[t] = dot(q_row, k_row) * scale;
-                }
-            } else {
-                for t in 0..seq_total {
-                    let k_row = k_rows.row(k0 + t, dk, &mut k_buf);
-                    for r in 0..rep {
-                        let q_start = q_off + (h0 + r) * q_head_stride;
-                        let q_row = &q_data[q_start..q_start + dk];
-                        scores[r * seq_total + t] = dot(q_row, k_row) * scale;
-                    }
-                }
-            }
-
-            // Pass 2: max-shifted softmax per query head.
-            for r in 0..rep {
-                let s = &mut scores[r * seq_total..(r + 1) * seq_total];
-                let mut max_v = f32::NEG_INFINITY;
-                for &v in s.iter() {
-                    if v > max_v {
-                        max_v = v;
-                    }
-                }
-                let mut sum = 0f32;
-                for v in s.iter_mut() {
-                    let e = (*v - max_v).exp();
-                    *v = e;
-                    sum += e;
-                }
-                let inv = 1.0 / sum;
-                for v in s.iter_mut() {
-                    *v *= inv;
-                }
-            }
-
-            // Pass 3: stream each cached value row once across all `rep`
-            // output heads belonging to this KV head (disjoint across `kv`).
-            if rep == 1 {
-                let out_h = unsafe { std::slice::from_raw_parts_mut(out_ptr.ptr_at(h0 * dv), dv) };
-                for t in 0..seq_total {
-                    let p = scores[t];
-                    if p != 0.0 {
-                        let v_row = v_rows.row(v0 + t, dv, &mut v_buf);
-                        axpy(out_h, p, v_row);
-                    }
-                }
-            } else {
-                for t in 0..seq_total {
-                    let v_row = v_rows.row(v0 + t, dv, &mut v_buf);
-                    for r in 0..rep {
-                        let p = scores[r * seq_total + t];
-                        if p != 0.0 {
-                            let out_h = unsafe {
-                                std::slice::from_raw_parts_mut(out_ptr.ptr_at((h0 + r) * dv), dv)
-                            };
-                            axpy(out_h, p, v_row);
-                        }
-                    }
-                }
-            }
-        });
-        out
+        cpu_gqa_decode_slice(
+            &q_data[q_off..],
+            q_head_stride,
+            &k_rows,
+            &v_rows,
+            k_cap,
+            v_cap,
+            cache.ty.is_compressed(),
+            n_head,
+            n_kv,
+            seq_total,
+            dk,
+            dv,
+            scale,
+        )
     };
     Some(Tensor::from_vec(out, (1, 1, n_head * dv), q.device()))
+}
+
+/// Fused single-token CPU `qk_norm + rope + kv_append + GQA decode attention`.
+///
+/// Writes normalized/rotated `K` and raw `V` directly into `cache` at `offset`
+/// (handling `F32`, `F16`, and `Q8`) and runs [`cpu_gqa_decode_slice`] on the
+/// in-memory rotated query buffer with zero intermediate tensors or Candle
+/// global-pool wakeups.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cached_attention_cpu_decode_qk_fused(
+    kv_cache: &mut super::kv_cache::KvCache,
+    ty: KvCacheType,
+    q_in: &Tensor,
+    k_in: &Tensor,
+    v_in: &Tensor,
+    q_norm: Option<(&Tensor, f32)>,
+    k_norm: Option<(&Tensor, f32)>,
+    rope: &super::rope::Rope,
+    offset: usize,
+    n_head: usize,
+    n_kv: usize,
+    hd: usize,
+    q_head_stride: usize,
+    softmax_scale: f64,
+) -> Result<Option<Tensor>> {
+    if !super::qk_norm_rope_inputs_eligible_on(
+        q_in,
+        k_in,
+        v_in,
+        q_norm,
+        k_norm,
+        rope,
+        n_head,
+        n_kv,
+        hd,
+        q_head_stride,
+        q_in.device().is_cpu(),
+        512,
+    )? {
+        return Ok(None);
+    }
+    let max_seq = rope.cos.dim(0)?;
+    if offset >= max_seq {
+        return Ok(None);
+    }
+    let Some(cache) = super::ensure_decode_qk_fused_cache(
+        kv_cache, ty, q_in, k_in, v_in, offset, n_kv, hd, true,
+    )? else {
+        return Ok(None);
+    };
+    let n_rot = rope.n_rot()?;
+    let half_rot = n_rot / 2;
+    let style = rope.style();
+    let cache_ty = cache.ty;
+    let cap = cache.k.dim(2)?;
+    let nb = q8_blocks(hd);
+
+    // Ensure cache storage starts at offset 0 before direct writes.
+    if cache.k.storage_and_layout().1.start_offset() != 0
+        || cache.v.storage_and_layout().1.start_offset() != 0
+    {
+        return Ok(None);
+    }
+
+    let q_rot = {
+        let (q_s, q_l) = q_in.storage_and_layout();
+        let (cos_s, cos_l) = rope.cos.storage_and_layout();
+        let (sin_s, sin_l) = rope.sin.storage_and_layout();
+        let (
+            Storage::Cpu(CpuStorage::F32(q_data)),
+            Storage::Cpu(CpuStorage::F32(cos_data)),
+            Storage::Cpu(CpuStorage::F32(sin_data)),
+        ) = (&*q_s, &*cos_s, &*sin_s)
+        else {
+            return Ok(None);
+        };
+        let qn_guard = q_norm.map(|(w, eps)| (w.storage_and_layout(), eps));
+        let qn_slice: Option<(&[f32], f32)> = match &qn_guard {
+            Some(((s, l), eps)) => match &**s {
+                Storage::Cpu(CpuStorage::F32(w)) => {
+                    Some((&w[l.start_offset()..l.start_offset() + hd], *eps))
+                }
+                _ => return Ok(None),
+            },
+            None => None,
+        };
+        let q_off = q_l.start_offset();
+        let cos_row = &cos_data[cos_l.start_offset() + offset * half_rot..cos_l.start_offset() + (offset + 1) * half_rot];
+        let sin_row = &sin_data[sin_l.start_offset() + offset * half_rot..sin_l.start_offset() + (offset + 1) * half_rot];
+
+        let mut q_rot = vec![0f32; n_head * hd];
+        for h in 0..n_head {
+            let src = &q_data[q_off + h * q_head_stride..q_off + h * q_head_stride + hd];
+            let dst = &mut q_rot[h * hd..(h + 1) * hd];
+            dst.copy_from_slice(src);
+            if let Some((w, eps)) = qn_slice {
+                crate::simd::rms_norm_row_inplace(dst, w, eps);
+            }
+            super::rope::apply_rope_row_inplace(dst, cos_row, sin_row, style);
+        }
+        q_rot
+    };
+
+    // Transform K (norm + rope) and encode/write K and V directly into `cache` at `offset`.
+    let k_tmp = {
+        let (k_s, k_l) = k_in.storage_and_layout();
+        let (cos_s, cos_l) = rope.cos.storage_and_layout();
+        let (sin_s, sin_l) = rope.sin.storage_and_layout();
+        let (
+            Storage::Cpu(CpuStorage::F32(k_data)),
+            Storage::Cpu(CpuStorage::F32(cos_data)),
+            Storage::Cpu(CpuStorage::F32(sin_data)),
+        ) = (&*k_s, &*cos_s, &*sin_s)
+        else {
+            return Ok(None);
+        };
+        let kn_guard = k_norm.map(|(w, eps)| (w.storage_and_layout(), eps));
+        let kn_slice: Option<(&[f32], f32)> = match &kn_guard {
+            Some(((s, l), eps)) => match &**s {
+                Storage::Cpu(CpuStorage::F32(w)) => {
+                    Some((&w[l.start_offset()..l.start_offset() + hd], *eps))
+                }
+                _ => return Ok(None),
+            },
+            None => None,
+        };
+        let k_off = k_l.start_offset();
+        let cos_row = &cos_data[cos_l.start_offset() + offset * half_rot..cos_l.start_offset() + (offset + 1) * half_rot];
+        let sin_row = &sin_data[sin_l.start_offset() + offset * half_rot..sin_l.start_offset() + (offset + 1) * half_rot];
+
+        let mut k_tmp = vec![0f32; n_kv * hd];
+        for kv in 0..n_kv {
+            let src = &k_data[k_off + kv * hd..k_off + (kv + 1) * hd];
+            let dst = &mut k_tmp[kv * hd..(kv + 1) * hd];
+            dst.copy_from_slice(src);
+            if let Some((w, eps)) = kn_slice {
+                crate::simd::rms_norm_row_inplace(dst, w, eps);
+            }
+            super::rope::apply_rope_row_inplace(dst, cos_row, sin_row, style);
+        }
+        k_tmp
+    };
+
+    // Write rotated K and raw V directly into cache storage at position `offset`.
+    let write_rows = |dst_t: &Tensor, dst_sc: Option<&Tensor>, src: &[f32]| -> Result<()> {
+        let mut st = dst_t.storage_mut_and_layout().0;
+        match (cache_ty, &mut *st, dst_sc) {
+            (KvCacheType::F32, Storage::Cpu(CpuStorage::F32(dst)), None) => {
+                for kv in 0..n_kv {
+                    let row_off = (kv * cap + offset) * hd;
+                    dst[row_off..row_off + hd].copy_from_slice(&src[kv * hd..(kv + 1) * hd]);
+                }
+            }
+            (KvCacheType::F16, Storage::Cpu(CpuStorage::F16(dst)), None) => {
+                for kv in 0..n_kv {
+                    let row_off = (kv * cap + offset) * hd;
+                    crate::kv_compress::encode_f16(&src[kv * hd..(kv + 1) * hd], &mut dst[row_off..row_off + hd]);
+                }
+            }
+            (KvCacheType::Q8, Storage::Cpu(CpuStorage::U8(codes)), Some(sc_t)) => {
+                let mut sc_st = sc_t.storage_mut_and_layout().0;
+                let Storage::Cpu(CpuStorage::F32(scales)) = &mut *sc_st else {
+                    candle_core::bail!("Q8 KV cache scales have unexpected storage");
+                };
+                for kv in 0..n_kv {
+                    let r = kv * cap + offset;
+                    crate::kv_compress::encode_q8(
+                        &src[kv * hd..(kv + 1) * hd],
+                        &mut codes[r * hd..(r + 1) * hd],
+                        &mut scales[r * nb..(r + 1) * nb],
+                    );
+                }
+            }
+            _ => candle_core::bail!("unexpected CPU KV cache storage for {cache_ty}"),
+        }
+        Ok(())
+    };
+
+    write_rows(&cache.k, cache.k_scale.as_ref(), &k_tmp)?;
+    {
+        let (v_s, v_l) = v_in.storage_and_layout();
+        let Storage::Cpu(CpuStorage::F32(v_data)) = &*v_s else {
+            return Ok(None);
+        };
+        let v_off = v_l.start_offset();
+        write_rows(&cache.v, cache.v_scale.as_ref(), &v_data[v_off..v_off + n_kv * hd])?;
+    }
+    cache.len = offset + 1;
+    let seq_total = cache.len;
+
+    let out = {
+        let (k_s, _) = cache.k.storage_and_layout();
+        let (v_s, _) = cache.v.storage_and_layout();
+        let k_sc = cache.k_scale.as_ref().map(|t| t.storage_and_layout());
+        let v_sc = cache.v_scale.as_ref().map(|t| t.storage_and_layout());
+        let Some(k_rows) = kv_rows(cache_ty, &k_s, k_sc.as_ref().map(|(s, _)| &**s), hd) else {
+            return Ok(None);
+        };
+        let Some(v_rows) = kv_rows(cache_ty, &v_s, v_sc.as_ref().map(|(s, _)| &**s), hd) else {
+            return Ok(None);
+        };
+        cpu_gqa_decode_slice(
+            &q_rot,
+            hd,
+            &k_rows,
+            &v_rows,
+            cap,
+            cap,
+            cache_ty.is_compressed(),
+            n_head,
+            n_kv,
+            seq_total,
+            hd,
+            hd,
+            softmax_scale as f32,
+        )
+    };
+    Ok(Some(Tensor::from_vec(out, (1, 1, n_head * hd), q_in.device())?))
 }
 
 /// Borrow a CPU cache buffer (and its Q8 scales) as [`KvRows`] of width `d`;
