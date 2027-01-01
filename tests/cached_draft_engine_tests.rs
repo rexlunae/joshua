@@ -104,11 +104,13 @@ fn cached_draft_matches_plain_decoding() {
     check_engine_equivalence(&dir, true);
     std::fs::remove_dir_all(&dir).ok();
 
-    // A dense model has no experts to cache: the flag is ignored and
-    // decoding is plain.
+    // A dense model has no experts to cache: cached drafting is ignored and
+    // decoding stays plain (do not enable prompt-lookup speculation here,
+    // which native `llama` now supports).
     let dir = common::model_dir("cdraft-llama");
     common::write_tiny_llama_gguf(&dir.join("model.gguf"));
-    let spec = engine(&dir, 4);
+    let spec = Engine::with_options(&dir, EngineOptions::with_n_ctx(128).cached_draft(4))
+        .expect("engine should load tiny model");
     spec.complete_raw("a b c", &greedy(6)).unwrap();
     assert_eq!(spec.speculative_stats().drafted, 0);
     std::fs::remove_dir_all(&dir).ok();

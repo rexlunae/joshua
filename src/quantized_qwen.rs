@@ -470,8 +470,9 @@ impl Config {
         };
 
         let raw_expert = m.u32_or("expert_count", 0) as usize;
-        // Match stock `quantized_llama`: `expert_count <= 1` selects a dense MLP.
-        let n_expert = if raw_expert <= 1 { 0 } else { raw_expert };
+        // Match stock `quantized_llama`: `llama` treats `expert_count == 1` as
+        // a dense MLP; native Qwen MoE checkpoints can still have 1 expert.
+        let n_expert = if arch == "llama" && raw_expert == 1 { 0 } else { raw_expert };
         let n_expert_used = m.u32_or("expert_used_count", 0) as usize;
         if n_expert > 0 && (n_expert_used == 0 || n_expert_used > n_expert) {
             candle_core::bail!(

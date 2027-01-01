@@ -26,8 +26,9 @@ mod route_cuda;
 
 // ─── Tensor naming ───────────────────────────────────────────────────────────
 
-/// Whether a GGUF tensor name belongs to the routed-expert set
-/// (`.ffn_gate_exps` / `.ffn_up_exps` / `.ffn_down_exps`).
+/// Whether a GGUF tensor name belongs to the routed-expert set: stacked
+/// `.ffn_{gate,up,down}_exps` tensors or Mixtral-style per-expert indexed
+/// `blk.<l>.ffn_{gate,up,down}.<e>.weight` tensors.
 ///
 /// These are the only weights touched sparsely: a token routes through a
 /// handful of the model's experts per layer, so readahead/prefetch drags in
@@ -35,10 +36,25 @@ mod route_cuda;
 /// accelerator may leave in host RAM.  Everything else — embeddings, norms,
 /// attention, routers, shared experts, indexer/compressor, output — is dense
 /// and touched on every token.
+fn is_indexed_routed_expert(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".weight") else {
+        return false;
+    };
+    let Some((prefix, idx)) = stem.rsplit_once('.') else {
+        return false;
+    };
+    !idx.is_empty()
+        && idx.bytes().all(|b| b.is_ascii_digit())
+        && (prefix.ends_with(".ffn_gate")
+            || prefix.ends_with(".ffn_up")
+            || prefix.ends_with(".ffn_down"))
+}
+
 pub fn is_routed_expert(name: &str) -> bool {
     name.contains(".ffn_gate_exps")
         || name.contains(".ffn_down_exps")
         || name.contains(".ffn_up_exps")
+        || is_indexed_routed_expert(name)
 }
 
 // ─── Per-session state ───────────────────────────────────────────────────────
@@ -2275,6 +2291,9 @@ mod tests {
             "blk.0.attn_q.weight",
             "blk.0.ffn_norm.weight",
             "blk.0.ffn_gate_inp.weight",
+            "blk.0.ffn_gate.weight",
+            "blk.0.ffn_gate.foo.weight",
+            "blk.0.ffn_gate.0.bias",
             "blk.0.ffn_gate_shexp.weight",
             "blk.0.indexer_compressor_gate.weight",
         ] {
@@ -2284,6 +2303,10 @@ mod tests {
             "blk.0.ffn_gate_exps.weight",
             "blk.12.ffn_up_exps.weight",
             "blk.60.ffn_down_exps.weight",
+            "blk.0.ffn_gate.0.weight",
+            "blk.0.ffn_up.0.weight",
+            "blk.0.ffn_down.0.weight",
+            "blk.12.ffn_down.7.weight",
         ] {
             assert!(is_routed_expert(expert), "{expert} should be an expert");
         }

@@ -800,9 +800,9 @@ mod tests {
             "feed_forward.w1"
         );
 
-        // Mixtral's per-expert matrices (`ffn_gate.<i>`) and lfm2's aliases
-        // are QMatMuls: quantized in both bounds, so a fitting model is never
-        // refused for them.
+        // Mixtral's per-expert matrices (`ffn_gate.<i>`) are routed experts
+        // and lfm2's aliases are dense QMatMuls: quantized in both bounds, so
+        // a fitting model is never refused for them.
         let mut mixtral = base.clone();
         for n in [
             "blk.0.ffn_gate.3.weight",
@@ -811,10 +811,7 @@ mod tests {
         ] {
             mixtral.tensors.insert(n.to_string(), q4k(vec![256, 1]));
         }
-        assert_eq!(
-            fp(&mixtral, llama),
-            known(576 + 576 + 144 + 3 * 144, 2 * 144)
-        );
+        assert_eq!(fp(&mixtral, llama), known(576 + 576 + 144, 5 * 144));
         let mut lfm = base.clone();
         for n in [
             "blk.0.feed_forward.w1.weight",
@@ -935,6 +932,9 @@ mod tests {
             "blk.0.attn_output.weight",
             "blk.0.ffn_norm.weight",
             "blk.0.ffn_gate_inp.weight",
+            "blk.0.ffn_gate.weight",
+            "blk.0.ffn_gate.foo.weight",
+            "blk.0.ffn_gate.0.bias",
             "blk.0.ffn_gate_shexp.weight",
             "blk.0.ffn_up_shexp.weight",
             "blk.0.indexer.proj.weight",
@@ -948,9 +948,58 @@ mod tests {
             "blk.0.ffn_down_exps.weight",
             "blk.0.ffn_up_exps.weight",
             "blk.42.ffn_gate_exps.weight",
+            "blk.0.ffn_gate.0.weight",
+            "blk.0.ffn_up.0.weight",
+            "blk.0.ffn_down.0.weight",
+            "blk.12.ffn_down.7.weight",
         ] {
             assert!(is_routed_expert(expert), "{expert} should be an expert");
         }
+    }
+
+    #[test]
+    fn mixtral_indexed_experts_counted_separately_for_host_placement() {
+        use crate::placement::{
+            resolve_expert_placement, DeviceProfile, ExpertPlacement, ResolvedPlacement,
+        };
+        use std::collections::HashMap;
+
+        let q4k = |dims: Vec<usize>| crate::gguf_ext::RawTensorInfo {
+            dtype: 12,
+            dims,
+            offset: 0,
+        };
+        let header = crate::gguf_ext::GgufHeader {
+            version: 3,
+            metadata: HashMap::new(),
+            tensors: HashMap::from([
+                ("token_embd.weight".to_string(), q4k(vec![256, 4])), // 576 B dense
+                ("output.weight".to_string(), q4k(vec![256, 4])),     // 576 B dense
+                ("blk.0.attn_q.weight".to_string(), q4k(vec![256, 1])), // 144 B dense
+                ("blk.0.ffn_gate.0.weight".to_string(), q4k(vec![256, 10])), // 1440 B expert
+                ("blk.0.ffn_up.0.weight".to_string(), q4k(vec![256, 10])), // 1440 B expert
+                ("blk.0.ffn_down.0.weight".to_string(), q4k(vec![256, 10])), // 1440 B expert
+            ]),
+            tensor_data_offset: 0,
+        };
+        let fp = device_weight_bytes(&header, Some(Architecture::Llama));
+        assert_eq!(fp.dense_lower, 576 + 576 + 144);
+        assert_eq!(fp.dense_upper, fp.dense_lower);
+        assert_eq!(fp.experts, 3 * 1440);
+
+        let profile = DeviceProfile {
+            is_cpu: false,
+            dense_only: false,
+            free_bytes: Some(2048), // dense fits (1296 B), dense + experts does not (5616 B)
+        };
+        assert_eq!(
+            resolve_expert_placement(ExpertPlacement::Host, profile, fp.dense_upper, fp.experts, 0),
+            ResolvedPlacement::Host
+        );
+        assert_eq!(
+            resolve_expert_placement(ExpertPlacement::Auto, profile, fp.dense_upper, fp.experts, 0),
+            ResolvedPlacement::Host
+        );
     }
 
     #[test]
