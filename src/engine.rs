@@ -1036,7 +1036,10 @@ pub struct Engine {
     /// [`EngineOptions::prefix_checkpoints`]).
     prefix_checkpoints: usize,
     /// Parked conversation state (see [`EngineOptions::prefix_cache_bytes`]).
-    prefix_cache: Mutex<crate::prefix_cache::PrefixCache<ModelSnapshot>>,
+    /// Prefix cache of detached snapshots keyed by their token prefix.
+    /// Wrapped in `Arc` so taking a root hit under the mutex is a refcount
+    /// increment instead of a full KV-cache copy.
+    prefix_cache: Mutex<crate::prefix_cache::PrefixCache<Arc<ModelSnapshot>>>,
     /// Shortest prompt head kept as a prefix-cache root (see
     /// [`EngineOptions::prefix_cache_root_min`]).
     prefix_cache_root_min: usize,
@@ -1226,6 +1229,14 @@ enum GenSession {
     Npu(Box<dyn NpuSession>),
 }
 
+/// Output of a speculative verification forward pass.
+enum VerifyOut {
+    /// On-device greedy argmax token ids (`4 * tokens.len()`-byte D2H).
+    Argmax(Vec<u32>),
+    /// Full `[tokens.len(), vocab]` f32 logits on host.
+    Logits(Vec<Vec<f32>>),
+}
+
 enum DecodeStepOut {
     Logits(Vec<f32>),
     Argmax(u32),
@@ -1336,20 +1347,52 @@ impl GenSession {
         device: &Device,
         verify: bool,
     ) -> Result<Vec<Vec<f32>>> {
+        match self.forward_tokens_all_inner(tokens, pos, device, verify, None)? {
+            VerifyOut::Logits(rows) => Ok(rows),
+            VerifyOut::Argmax(_) => unreachable!("argmax requested without scratch"),
+        }
+    }
+
+    /// Like [`Self::forward_tokens_all`], taking a single-D2H batched GPU
+    /// argmax fast path (`4 * tokens.len()` bytes) when `argmax_scratch` is
+    /// `Some` and every row is finite on CUDA.
+    fn forward_tokens_all_inner(
+        &mut self,
+        tokens: &[u32],
+        pos: usize,
+        device: &Device,
+        verify: bool,
+        argmax_scratch: Option<&mut crate::gpu_argmax::GpuArgmaxScratch>,
+    ) -> Result<VerifyOut> {
         match self {
             Self::Candle(model) => {
                 let input_dev = model.input_device(device);
                 let input = Tensor::new(tokens, &input_dev)
                     .and_then(|t| t.unsqueeze(0))
                     .map_err(|e| JoshuaError::Inference(e.to_string()))?;
-                let logits = if verify {
+                let logits = (if verify {
                     model.forward_verify(&input, pos)
                 } else {
                     model.forward_all_logits(&input, pos)
-                };
+                })
+                .and_then(|l| l.squeeze(0))
+                .map_err(|e| JoshuaError::Inference(e.to_string()))?;
+                if let Some(scratch) = argmax_scratch {
+                    if let Some(ids) =
+                        crate::gpu_argmax::gpu_argmax_rows_with_scratch(&logits, scratch)
+                            .map_err(|e| JoshuaError::Inference(e.to_string()))?
+                    {
+                        if ids
+                            .iter()
+                            .all(|&id| id != crate::gpu_argmax::GPU_ARGMAX_INVALID_IDX)
+                        {
+                            return Ok(VerifyOut::Argmax(ids));
+                        }
+                    }
+                }
                 logits
-                    .and_then(|l| l.squeeze(0))
-                    .and_then(|l| l.to_vec2::<f32>())
+                    .to_vec2::<f32>()
+                    .map(VerifyOut::Logits)
                     .map_err(|e| JoshuaError::Inference(e.to_string()))
             }
             Self::Npu(_) => Err(JoshuaError::Inference(
@@ -1515,6 +1558,21 @@ impl GenSession {
                 Ok(ok) => ok,
                 Err(e) => {
                     tracing::debug!(error = %e, "prefix cache: restore failed");
+                    false
+                }
+            },
+            Self::Npu(_) => false,
+        }
+    }
+
+    /// Continue from a borrowed snapshot, copying directly onto the model's
+    /// device in a single hop.
+    fn restore_shared(&mut self, snap: &ModelSnapshot) -> bool {
+        match self {
+            Self::Candle(model) => match model.restore_shared_snapshot(snap) {
+                Ok(ok) => ok,
+                Err(e) => {
+                    tracing::debug!(error = %e, "prefix cache: shared restore failed");
                     false
                 }
             },
@@ -6472,6 +6530,24 @@ impl Engine {
                     return Ok(rows.into_iter().map(BatchStepOut::Logits).collect());
                 }
                 let mut outs = Vec::with_capacity(b);
+                if logits.device().is_cuda() {
+                    if let Some(ids) =
+                        crate::gpu_argmax::gpu_argmax_rows_with_scratch(&logits, self.scratch)
+                            .map_err(|e| JoshuaError::Inference(e.to_string()))?
+                    {
+                        for (i, (&wa, &tok)) in want_argmax.iter().zip(ids.iter()).enumerate() {
+                            if wa && tok != crate::gpu_argmax::GPU_ARGMAX_INVALID_IDX {
+                                outs.push(BatchStepOut::Argmax(tok));
+                            } else {
+                                let row = logits
+                                    .narrow(0, i, 1)
+                                    .map_err(|e| JoshuaError::Inference(e.to_string()))?;
+                                outs.push(BatchStepOut::Logits(squeeze_batch_logits(&row)?));
+                            }
+                        }
+                        return Ok(outs);
+                    }
+                }
                 for (i, &wa) in want_argmax.iter().enumerate() {
                     let row = logits
                         .narrow(0, i, 1)
@@ -6957,10 +7033,16 @@ impl Engine {
             block.reserve(drafts.len() + 1);
             block.push(next_token);
             block.extend_from_slice(&drafts);
-            let mut rows = model_slot
+            let mut verify_out = model_slot
                 .as_mut()
                 .expect("session present")
-                .forward_tokens_all(&block, n_cur, &self.dense_device, true)?;
+                .forward_tokens_all_inner(
+                    &block,
+                    n_cur,
+                    &self.dense_device,
+                    true,
+                    gpu_argmax_eligible.then_some(&mut argmax_scratch),
+                )?;
             fed_tokens.push(next_token);
             n_cur += 1;
             // `drafts[i]` is decided by row i at this absolute position.  An
@@ -6978,13 +7060,29 @@ impl Engine {
                 // Speculation is only enabled when no grammar mask is active
                 // (`constraint.is_none()` gates the n-gram drafter, MTP and
                 // the draft model), so verification never needs a mask.
-                let dist = sampler.distribution(
-                    &rows[i], options, &text.recent_tokens, None, (draft_pos + i) as u64,
-                )?;
-                // `rows[i]` decides the draft at `draft_pos + i`; the draw
-                // depends only on that position, so the outcome does not
-                // depend on how many earlier drafts this pass accepted.
-                match dist.verify_at(draft, seed, (draft_pos + i) as u64)? {
+                let verdict = match &verify_out {
+                    VerifyOut::Argmax(ids) => {
+                        if ids[i] == draft {
+                            Verdict::Accept
+                        } else {
+                            Verdict::Reject(ids[i])
+                        }
+                    }
+                    VerifyOut::Logits(rows) => {
+                        let dist = sampler.distribution(
+                            &rows[i],
+                            options,
+                            &text.recent_tokens,
+                            None,
+                            (draft_pos + i) as u64,
+                        )?;
+                        // `rows[i]` decides the draft at `draft_pos + i`; the draw
+                        // depends only on that position, so the outcome does not
+                        // depend on how many earlier drafts this pass accepted.
+                        dist.verify_at(draft, seed, (draft_pos + i) as u64)?
+                    }
+                };
+                match verdict {
                     Verdict::Accept => {
                         accepted += 1;
                         if !options.ignore_eos && self.eos_token_ids.contains(&draft) {
@@ -7057,7 +7155,10 @@ impl Engine {
             }
             if pending.is_none() {
                 // Whole draft accepted: the last row predicts the next token.
-                logits_vec = rows.swap_remove(drafts.len());
+                match &mut verify_out {
+                    VerifyOut::Argmax(ids) => gpu_next_token = Some(ids[drafts.len()]),
+                    VerifyOut::Logits(rows) => logits_vec = rows.swap_remove(drafts.len()),
+                }
             }
         }
 
@@ -8014,7 +8115,9 @@ impl Engine {
 
     /// Lock the prefix cache (poison is recovered for the same reason as the
     /// pool's: its entries are plain data).
-    fn prefix_cache(&self) -> std::sync::MutexGuard<'_, crate::prefix_cache::PrefixCache<ModelSnapshot>> {
+    fn prefix_cache(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::prefix_cache::PrefixCache<Arc<ModelSnapshot>>> {
         self.prefix_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -8132,7 +8235,7 @@ impl Engine {
         if let Some(snap) = model.snapshot(head.len(), len) {
             let stored = self
                 .prefix_cache()
-                .insert_scoped(head.to_vec(), snap, true, scope);
+                .insert_scoped(head.to_vec(), Arc::new(snap), true, scope);
             tracing::debug!(
                 tokens = head.len(),
                 stored,
@@ -8163,7 +8266,7 @@ impl Engine {
         if let Some(snap) = session.snapshot(tokens.len(), tokens.len()) {
             let stored = self
                 .prefix_cache()
-                .insert_scoped(tokens.to_vec(), snap, false, scope);
+                .insert_scoped(tokens.to_vec(), Arc::new(snap), false, scope);
             tracing::debug!(
                 tokens = tokens.len(),
                 stored,
@@ -8182,16 +8285,13 @@ impl Engine {
         scope: Option<crate::affinity::Scope>,
         adapters: Option<&Arc<crate::lora::ActiveSet>>,
     ) -> Result<Option<(GenSession, usize)>> {
-        let hit = {
-            let mut cache = self.prefix_cache();
-            match cache.take_scoped(prompt_tokens, scope, |s| s.duplicate(&Device::Cpu)) {
-                Ok(hit) => hit,
-                Err(e) => {
-                    tracing::debug!(error = %e, "prefix cache: copying a root failed");
-                    None
-                }
-            }
-        };
+        // Clone only the `Arc` under the cache mutex so concurrent requests
+        // never wait on a full KV-cache copy.
+        let hit = self
+            .prefix_cache()
+            .take_scoped(prompt_tokens, scope, |s| Ok::<_, ()>(Arc::clone(s)))
+            .ok()
+            .flatten();
         let Some(hit) = hit else {
             return Ok(None);
         };
@@ -8199,7 +8299,11 @@ impl Engine {
         // A snapshot restores only into a session running the adapter set
         // it was computed under.
         session.set_adapters(adapters.cloned())?;
-        if !session.restore(hit.snap) {
+        let restored = match Arc::try_unwrap(hit.snap) {
+            Ok(owned) => session.restore(owned),
+            Err(shared) => session.restore_shared(&shared),
+        };
+        if !restored {
             return Ok(None);
         }
         self.kv_reuses.fetch_add(1, Ordering::Relaxed);
@@ -8760,6 +8864,10 @@ fn squeeze_batch_logits(logits: &Tensor) -> Result<Vec<f32>> {
         heap: Vec<(f32, u32)>,
         /// Ids of the top-k survivors after a sparse fill, ascending.
         support: Vec<u32>,
+        /// True when every entry in `probs` outside `support` is guaranteed `0.0`,
+        /// so the next sparse fill clears only `support` instead of memsetting
+        /// the entire vocabulary vector.
+        probs_sparse_clean: bool,
         /// Scratch order for typical-p, XTC and Mirostat.
         order: Vec<usize>,
         /// The request's logit controls and stateful samplers (empty — and
@@ -9046,6 +9154,7 @@ fn squeeze_batch_logits(logits: &Tensor) -> Result<Vec<f32>> {
                         heap: &mut self.heap,
                         support: &mut self.support,
                         probs: &mut self.probs,
+                        probs_sparse_clean: &mut self.probs_sparse_clean,
                         sorted_idx: &mut self.sorted_idx,
                     },
                     logits,
@@ -9058,6 +9167,7 @@ fn squeeze_batch_logits(logits: &Tensor) -> Result<Vec<f32>> {
                 return SamplingKind::Sparse;
             }
 
+            self.probs_sparse_clean = false;
             let probs = &mut self.probs;
             probs.clear();
             probs.extend(logits.iter().map(|&l| ((l - max_logit) * inv_temp).exp()));
@@ -9165,29 +9275,22 @@ struct TopKBuffers<'a> {
     heap: &'a mut Vec<(f32, u32)>,
     support: &'a mut Vec<u32>,
     probs: &'a mut Vec<f32>,
+    probs_sparse_clean: &'a mut bool,
     sorted_idx: &'a mut Vec<usize>,
 }
 
 /// The unmasked top-k path of [`SamplingWorkspace::fill`] without a
-/// vocabulary-wide pass after the exponentials.
+/// vocabulary-wide `exp()` pass or per-token full-vocab zero-fill.
 ///
-/// The dense path keeps exactly the `k` largest probabilities unless the
-/// k-th and (k+1)-th are equal (it then sorts the whole vocabulary, whose
-/// tie order this must not guess) or a probability is not finite.  The one
-/// pass here computes every probability with the same expression and keeps
-/// the `k + 1` largest, so with no tie at the cut the survivors are the
-/// dense path's.  Min-p, top-p and the normalization then visit only the
-/// survivors, in ascending id order: a zeroed entry adds exactly nothing to
-/// a sequential sum, never passes a `> 0` test and stays zero under the
-/// min-p threshold and the division, so `probs` ends bit-identical to the
-/// dense result.  `support` lists the survivors for the draw.
+/// For `inv_temp > 0`, `exp((l - max_logit) * inv_temp)` is monotonically
+/// non-decreasing in raw logit `l`, so the top `k + 1` raw logits contain the
+/// top `k + 1` probabilities. Only those `k + 1` winners are exponentiated.
+/// When `probs_sparse_clean` is set and `probs.len() == logits.len()`, only the
+/// previous `support` indices are cleared before writing the new `k` entries.
 ///
-/// Returns `false`, leaving `probs` unspecified, when the dense path must
-/// decide instead: a non-finite probability, a tie at the cut, or nothing
-/// left after the filters (the dense path's greedy fallback).  That token
-/// then pays for the exponential pass twice, which is small next to the
-/// full sort the dense path does on a tie.  Real f32 logits rarely tie at
-/// the cut; coarsely quantized ones (f16, bf16) can.
+/// Returns `false`, leaving `probs` consistent with `probs_sparse_clean`,
+/// when the dense path must decide instead: non-finite logits/scales, a tie at
+/// the cut, or nothing left after the filters.
 fn fill_top_k(
     bufs: TopKBuffers<'_>,
     logits: &[f32],
@@ -9200,37 +9303,53 @@ fn fill_top_k(
         heap,
         support,
         probs,
+        probs_sparse_clean,
         sorted_idx,
     } = bufs;
-    let mut entries = logits
-        .iter()
-        .enumerate()
-        .map(|(i, &l)| (((l - max_logit) * inv_temp).exp(), i as u32));
+    if !max_logit.is_finite() || !inv_temp.is_finite() || inv_temp <= 0.0 {
+        return false;
+    }
+    let mut entries = logits.iter().enumerate().map(|(i, &l)| (l, i as u32));
     // `k < logits.len()`, so the heap fills to `k + 1` entries.
     heap.clear();
     heap.extend(entries.by_ref().take(k + 1));
-    if heap.iter().any(|(p, _)| !p.is_finite()) {
+    if heap.iter().any(|&(l, _)| l.is_nan() || l == f32::INFINITY) {
         return false;
     }
     for root in (0..heap.len() / 2).rev() {
         sift_down(heap, root);
     }
-    for (p, i) in entries {
+    for (l, i) in entries {
+        if l.is_nan() || l == f32::INFINITY {
+            return false;
+        }
+        if l > heap[0].0 {
+            heap[0] = (l, i);
+            sift_down(heap, 0);
+        }
+    }
+    // Exponentiate only the k + 1 winning logits.
+    for entry in heap.iter_mut() {
+        let p = ((entry.0 - max_logit) * inv_temp).exp();
         if !p.is_finite() {
             return false;
         }
-        if p > heap[0].0 {
-            heap[0] = (p, i);
-            sift_down(heap, 0);
-        }
+        entry.0 = p;
     }
     // Largest first; heap[k] is the largest probability the dense path drops.
     heap.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
     if heap[k - 1].0 == heap[k].0 {
         return false;
     }
-    probs.clear();
-    probs.resize(logits.len(), 0.0);
+    if *probs_sparse_clean && probs.len() == logits.len() {
+        for &i in support.iter() {
+            probs[i as usize] = 0.0;
+        }
+    } else {
+        probs.clear();
+        probs.resize(logits.len(), 0.0);
+        *probs_sparse_clean = true;
+    }
     support.clear();
     for &(p, i) in &heap[..k] {
         probs[i as usize] = p;
@@ -9998,6 +10117,64 @@ mod tests {
             ws.fill(&[3.0, 1.0, 2.0, 1.5], &opts, &[], None),
             SamplingKind::Greedy(0)
         ));
+    }
+
+    #[test]
+    fn sparse_top_k_raw_logit_reuse_transitions_and_special_floats() {
+        let mut ws = SamplingWorkspace::default();
+        let mut dense = SamplingWorkspace {
+            force_dense_sampling: true,
+            ..Default::default()
+        };
+        let opts = GenerationOptions {
+            temperature: 0.7,
+            top_k: 2,
+            top_p: 0.95,
+            min_p: 0.05,
+            repetition_penalty: 1.0,
+            ..Default::default()
+        };
+        // Repeated Sparse -> Sparse calls must zero old support entries only
+        // and leave all non-support entries strictly 0.0.
+        let a = [10.0f32, 1.0, 9.0, 2.0, 3.0, 4.0];
+        assert!(matches!(ws.fill(&a, &opts, &[], None), SamplingKind::Sparse));
+        assert!(matches!(dense.fill(&a, &opts, &[], None), SamplingKind::Probs));
+        assert_eq!(ws.probs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                   dense.probs.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+
+        let b = [0.0f32, 1.0, 0.5, 11.0, 10.5, 2.0];
+        assert!(matches!(ws.fill(&b, &opts, &[], None), SamplingKind::Sparse));
+        assert!(matches!(dense.fill(&b, &opts, &[], None), SamplingKind::Probs));
+        assert_eq!(ws.probs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                   dense.probs.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(ws.probs[0], 0.0);
+        assert_eq!(ws.probs[2], 0.0);
+
+        // Dense -> Sparse transition must re-zero the whole vector cleanly.
+        let dense_opts = GenerationOptions {
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            ..opts.clone()
+        };
+        assert!(matches!(ws.fill(&a, &dense_opts, &[], None), SamplingKind::Probs));
+        assert!(ws.probs[1] > 0.0);
+        assert!(matches!(ws.fill(&b, &opts, &[], None), SamplingKind::Sparse));
+        assert_eq!(ws.probs[1], 0.0);
+        assert_eq!(ws.probs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                   dense.probs.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+
+        // -inf masked logits stay valid on sparse path, while +inf/NaN defer.
+        let neg_inf = [f32::NEG_INFINITY, 5.0, f32::NEG_INFINITY, 4.0, 1.0, f32::NEG_INFINITY];
+        assert!(matches!(ws.fill(&neg_inf, &opts, &[], None), SamplingKind::Sparse));
+        assert!(matches!(dense.fill(&neg_inf, &opts, &[], None), SamplingKind::Probs));
+        assert_eq!(ws.probs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                   dense.probs.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+
+        let pos_inf = [1.0f32, f32::INFINITY, 2.0, 3.0, 4.0, 5.0];
+        assert!(!matches!(ws.fill(&pos_inf, &opts, &[], None), SamplingKind::Sparse));
+        let nan = [1.0f32, 2.0, 3.0, 4.0, 5.0, f32::NAN];
+        assert!(!matches!(ws.fill(&nan, &opts, &[], None), SamplingKind::Sparse));
     }
 
     /// Sampled tokens and survivor counts recorded from the sampler before

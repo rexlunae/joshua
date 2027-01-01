@@ -1380,6 +1380,17 @@ impl QuantizedModel {
         }
     }
 
+    /// Continue from a borrowed snapshot, copying directly onto the model's
+    /// device in a single hop (used for shared prefix-cache roots).
+    pub fn restore_shared_snapshot(&mut self, snap: &ModelSnapshot) -> Result<bool> {
+        match (self, snap) {
+            (Self::Qwen(m), ModelSnapshot::Qwen(s)) => m.restore_shared(s),
+            (Self::DeepSeek2(m), ModelSnapshot::DeepSeek2(s)) => m.restore_shared(s),
+            (Self::NemotronH(m), ModelSnapshot::NemotronH(s)) => m.restore_shared(s),
+            _ => Ok(false),
+        }
+    }
+
     /// Take a prefix checkpoint at `pos` (the tokens fed so far) for a model
     /// with recurrent layers; see
     /// [`crate::native_session::Session::checkpoint_prefix`].

@@ -1422,6 +1422,31 @@ impl Weights {
     }
 }
 
+fn fork_nemotron_state(
+    state: &LayerState,
+    keep: usize,
+    device: &Device,
+    headroom: usize,
+) -> Result<LayerState> {
+    use crate::native_session::tensor_on;
+    if keep == 0 {
+        return Ok(LayerState::default());
+    }
+    // The forward replaces the conv tail and the scan state rather than
+    // writing into them, so only the KV rows need a copy.
+    let ssm = state.ssm.as_ref().map(|s| {
+        Ok::<_, candle_core::Error>(SsmState {
+            conv: s.conv.as_ref().map(|t| tensor_on(t, device)).transpose()?,
+            scan: s.scan.clone(),
+        })
+    });
+    Ok(LayerState {
+        kv: crate::attention::fork_kv_with_headroom(&state.kv, keep, device, headroom)?,
+        ssm: ssm.transpose()?,
+        capture: None,
+    })
+}
+
 impl LayerStack for Weights {
     type State = LayerState;
     type Snapshot = RecurrentSnapshot;
@@ -1623,23 +1648,20 @@ impl LayerStack for Weights {
     }
 
     fn fork_state(state: &LayerState, keep: usize, device: &Device) -> Result<LayerState> {
-        use crate::native_session::tensor_on;
-        if keep == 0 {
-            return Ok(LayerState::default());
-        }
-        // The forward replaces the conv tail and the scan state rather than
-        // writing into them, so only the KV rows need a copy.
-        let ssm = state.ssm.as_ref().map(|s| {
-            Ok::<_, candle_core::Error>(SsmState {
-                conv: s.conv.as_ref().map(|t| tensor_on(t, device)).transpose()?,
-                scan: s.scan.clone(),
-            })
-        });
-        Ok(LayerState {
-            kv: crate::attention::fork_kv(&state.kv, keep, device)?,
-            ssm: ssm.transpose()?,
-            capture: None,
-        })
+        fork_nemotron_state(state, keep, device, 0)
+    }
+
+    fn fork_state_for_restore(
+        state: &LayerState,
+        keep: usize,
+        device: &Device,
+    ) -> Result<LayerState> {
+        fork_nemotron_state(
+            state,
+            keep,
+            device,
+            crate::attention::restore_headroom(keep),
+        )
     }
 
     fn state_bytes(state: &LayerState) -> u64 {

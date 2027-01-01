@@ -52,6 +52,30 @@ pub(crate) fn gpu_argmax_last_row_with_scratch(
     Ok(None)
 }
 
+/// Sentinel returned by [`gpu_argmax_rows_with_scratch`] for any row that
+/// contains a non-finite logit (NaN / ±inf).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) const GPU_ARGMAX_INVALID_IDX: u32 = u32::MAX;
+
+/// Compute per-row `argmax` of a contiguous F32 `[n_rows, vocab]` GPU logits
+/// tensor in a single D2H transfer (currently CUDA).
+///
+/// Returns `Ok(None)` when unsupported or ineligible. Individual rows with
+/// non-finite logits carry [`GPU_ARGMAX_INVALID_IDX`].
+pub(crate) fn gpu_argmax_rows_with_scratch(
+    logits: &Tensor,
+    scratch: &mut GpuArgmaxScratch,
+) -> Result<Option<Vec<u32>>> {
+    #[cfg(not(feature = "cuda"))]
+    let _ = (logits, scratch);
+
+    #[cfg(feature = "cuda")]
+    if logits.device().is_cuda() {
+        return crate::cuda_argmax::cuda_argmax_rows_with_scratch(logits, &mut scratch.cuda);
+    }
+    Ok(None)
+}
+
 #[cfg(any(feature = "vulkan", feature = "metal"))]
 fn check_logits_1d_row(logits: &Tensor) -> Option<usize> {
     if logits.dtype() != DType::F32 || !logits.is_contiguous() {

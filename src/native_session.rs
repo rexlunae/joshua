@@ -308,6 +308,17 @@ pub trait LayerStack: Send + Sync + 'static {
     /// capture is not carried over.
     fn fork_state(state: &Self::State, keep: usize, device: &Device) -> Result<Self::State>;
 
+    /// Like [`Self::fork_state`], used when restoring a compact snapshot onto
+    /// the session's compute device so implementations can reserve KV headroom
+    /// to avoid an immediate `SeqKvCache::grow` on the first appended token.
+    fn fork_state_for_restore(
+        state: &Self::State,
+        keep: usize,
+        device: &Device,
+    ) -> Result<Self::State> {
+        Self::fork_state(state, keep, device)
+    }
+
     /// Bytes one layer's state holds, for the engine's prefix-cache budget.
     fn state_bytes(state: &Self::State) -> u64;
 
@@ -1392,7 +1403,7 @@ impl<W: LayerStack> Session<W> {
         } else {
             snap.state
                 .iter()
-                .map(|s| W::fork_state(s, snap.pos, &device))
+                .map(|s| W::fork_state_for_restore(s, snap.pos, &device))
                 .collect::<Result<Vec<_>>>()?
         };
         self.state = state;
@@ -1415,6 +1426,38 @@ impl<W: LayerStack> Session<W> {
         self.forget_last_routed();
         // A recurrent model can come back to the restored position only
         // through a checkpoint there.
+        self.take_prefix_checkpoint(snap.pos);
+        Ok(true)
+    }
+
+    /// Continue from a borrowed snapshot (e.g. a shared prefix-cache root),
+    /// copying directly onto the weights' device in one hop with restore KV
+    /// headroom instead of duplicating host-to-host under the cache mutex.
+    pub fn restore_shared(&mut self, snap: &SessionSnapshot<W>) -> Result<bool> {
+        if !Arc::ptr_eq(&self.weights, &snap.weights)
+            || snap.state.len() != self.state.len()
+            || snap.adapters != self.adapter_key()
+        {
+            return Ok(false);
+        }
+        let device = self.weights.device().clone();
+        let state = snap
+            .state
+            .iter()
+            .map(|s| W::fork_state_for_restore(s, snap.pos, &device))
+            .collect::<Result<Vec<_>>>()?;
+        self.state = state;
+        self.tokens = snap.tokens.clone();
+        if let Some(m) = self.mtp.as_mut() {
+            *m = MtpState::new();
+            if let Some((st, seed)) = &snap.mtp {
+                let (state, seed) = fork_mtp::<W>(st, seed.as_ref(), true, snap.pos, &device)?;
+                *m = MtpState { state, len: snap.pos, seed, verify_rows: None };
+            }
+        }
+        self.verify = None;
+        self.prefix.points.clear();
+        self.forget_last_routed();
         self.take_prefix_checkpoint(snap.pos);
         Ok(true)
     }

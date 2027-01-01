@@ -3413,6 +3413,44 @@ pub struct RunningState {
     ple_conv: Option<Tensor>,
 }
 
+fn fork_qwen_state(
+    state: &LayerState,
+    keep: usize,
+    device: &Device,
+    headroom: usize,
+) -> Result<LayerState> {
+    use crate::native_session::tensor_on;
+    if keep == 0 {
+        return Ok(LayerState::default());
+    }
+    // The forward replaces the recurrent tensors and the indexer keys
+    // rather than writing into them, so only the KV rows need a copy.
+    let delta = match &state.delta {
+        Some(d) => Some(DeltaState {
+            conv: tensor_on(&d.conv, device)?,
+            ssm: d.ssm.fork(device)?,
+            #[cfg(feature = "cuda")]
+            owner: if d.conv.device().same_device(device) {
+                Arc::clone(&d.owner)
+            } else {
+                Arc::new(())
+            },
+        }),
+        None => None,
+    };
+    Ok(LayerState {
+        kv: crate::attention::fork_kv_with_headroom(&state.kv, keep, device, headroom)?,
+        delta,
+        index: state.index.fork(keep, device)?,
+        ple_conv: state
+            .ple_conv
+            .as_ref()
+            .map(|t| tensor_on(t, device))
+            .transpose()?,
+        capture: None,
+    })
+}
+
 impl crate::native_session::LayerStack for Weights {
     type State = LayerState;
     type Snapshot = RecurrentSnapshot;
@@ -3756,32 +3794,20 @@ impl crate::native_session::LayerStack for Weights {
     }
 
     fn fork_state(state: &LayerState, keep: usize, device: &Device) -> Result<LayerState> {
-        use crate::native_session::tensor_on;
-        if keep == 0 {
-            return Ok(LayerState::default());
-        }
-        // The forward replaces the recurrent tensors and the indexer keys
-        // rather than writing into them, so only the KV rows need a copy.
-        let delta = match &state.delta {
-            Some(d) => Some(DeltaState {
-                conv: tensor_on(&d.conv, device)?,
-                ssm: d.ssm.fork(device)?,
-                #[cfg(feature = "cuda")]
-                owner: if d.conv.device().same_device(device) {
-                    Arc::clone(&d.owner)
-                } else {
-                    Arc::new(())
-                },
-            }),
-            None => None,
-        };
-        Ok(LayerState {
-            kv: crate::attention::fork_kv(&state.kv, keep, device)?,
-            delta,
-            index: state.index.fork(keep, device)?,
-            ple_conv: state.ple_conv.as_ref().map(|t| tensor_on(t, device)).transpose()?,
-            capture: None,
-        })
+        fork_qwen_state(state, keep, device, 0)
+    }
+
+    fn fork_state_for_restore(
+        state: &LayerState,
+        keep: usize,
+        device: &Device,
+    ) -> Result<LayerState> {
+        fork_qwen_state(
+            state,
+            keep,
+            device,
+            crate::attention::restore_headroom(keep),
+        )
     }
 
     fn state_bytes(state: &LayerState) -> u64 {
