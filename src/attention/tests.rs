@@ -837,6 +837,7 @@ use candle_nn::ops::softmax_last_dim;
                     v_scale: None,
                     ty: KvCacheType::F32,
                     len: target_len,
+                    grow_base: 0,
                     #[cfg(feature = "cuda")]
                     split_scratch: None,
                     #[cfg(feature = "vulkan")]
@@ -1113,6 +1114,7 @@ use candle_nn::ops::softmax_last_dim;
                     v_scale: None,
                     ty: KvCacheType::F32,
                     len: target_len,
+                    grow_base: 0,
                     #[cfg(feature = "cuda")]
                     split_scratch: None,
                     #[cfg(feature = "vulkan")]
@@ -1128,6 +1130,7 @@ use candle_nn::ops::softmax_last_dim;
                     v_scale: None,
                     ty: KvCacheType::F32,
                     len: target_len,
+                    grow_base: 0,
                     #[cfg(feature = "cuda")]
                     split_scratch: None,
                     #[cfg(feature = "vulkan")]
@@ -1168,6 +1171,7 @@ use candle_nn::ops::softmax_last_dim;
                     v_scale: None,
                     ty: KvCacheType::F32,
                     len: seq_check,
+                    grow_base: 0,
                     #[cfg(feature = "cuda")]
                     split_scratch: None,
                     #[cfg(feature = "vulkan")]
@@ -1292,6 +1296,7 @@ use candle_nn::ops::softmax_last_dim;
                             v_scale: None,
                             ty: KvCacheType::F32,
                             len: target_len,
+                            grow_base: 0,
                             #[cfg(feature = "cuda")]
                             split_scratch: None,
                             #[cfg(feature = "vulkan")]
@@ -1323,6 +1328,7 @@ use candle_nn::ops::softmax_last_dim;
                         v_scale: None,
                         ty: KvCacheType::F32,
                         len: max_len,
+                        grow_base: 0,
                         #[cfg(feature = "cuda")]
                         split_scratch: None,
                         #[cfg(feature = "vulkan")]
@@ -1412,6 +1418,7 @@ use candle_nn::ops::softmax_last_dim;
                     v_scale: None,
                     ty: KvCacheType::F32,
                     len: seq_total,
+                    grow_base: 0,
                     split_scratch: None,
                     #[cfg(feature = "vulkan")]
                     vulkan_split_scratch: None,
@@ -1567,6 +1574,7 @@ use candle_nn::ops::softmax_last_dim;
                         v_scale: None,
                         ty: KvCacheType::F32,
                         len: seq_total,
+                        grow_base: 0,
                         split_scratch: None,
                         #[cfg(feature = "vulkan")]
                         vulkan_split_scratch: None,
@@ -1802,6 +1810,7 @@ use candle_nn::ops::softmax_last_dim;
                         v_scale: None,
                         ty: KvCacheType::F32,
                         len: seq_total,
+                        grow_base: 0,
                         split_scratch: None,
                         #[cfg(feature = "vulkan")]
                         vulkan_split_scratch: None,
@@ -1890,6 +1899,7 @@ use candle_nn::ops::softmax_last_dim;
             v_scale: None,
             ty: KvCacheType::F32,
             len: seq_total,
+            grow_base: 0,
             split_scratch: None,
             #[cfg(feature = "vulkan")]
             vulkan_split_scratch: None,
@@ -2130,6 +2140,7 @@ use candle_nn::ops::softmax_last_dim;
             v_scale: Some(Tensor::zeros((1, n_kv, scale_cap, nb), DType::F32, &dev)?),
             ty: KvCacheType::Q8,
             len: 8,
+            grow_base: 0,
             split_scratch: None,
             #[cfg(feature = "vulkan")]
             vulkan_split_scratch: None,
@@ -2284,6 +2295,7 @@ use candle_nn::ops::softmax_last_dim;
                     v_scale: c.v_scale().cloned(),
                     ty: KvCacheType::Q8,
                     len: seq_check,
+                    grow_base: 0,
                     split_scratch: None,
                     #[cfg(feature = "vulkan")]
                     vulkan_split_scratch: None,
@@ -2399,6 +2411,7 @@ use candle_nn::ops::softmax_last_dim;
                         v_scale: None,
                         ty: KvCacheType::F32,
                         len: seq_total,
+                        grow_base: 0,
                         split_scratch: None,
                         #[cfg(feature = "vulkan")]
                         vulkan_split_scratch: None,
@@ -2592,6 +2605,7 @@ use candle_nn::ops::softmax_last_dim;
                     v_scale: None,
                     ty: kv_ty,
                     len: seq_total,
+                    grow_base: 0,
                     split_scratch: None,
                     #[cfg(feature = "vulkan")]
                     vulkan_split_scratch: None,
@@ -2604,6 +2618,7 @@ use candle_nn::ops::softmax_last_dim;
                         v_scale: None,
                         ty: KvCacheType::F32,
                         len: seq_total,
+                        grow_base: 0,
                         split_scratch: None,
                         #[cfg(feature = "vulkan")]
                         vulkan_split_scratch: None,
@@ -2616,6 +2631,7 @@ use candle_nn::ops::softmax_last_dim;
                         v_scale: None,
                         ty: KvCacheType::F32,
                         len: seq_total,
+                        grow_base: 0,
                         split_scratch: None,
                         #[cfg(feature = "vulkan")]
                         vulkan_split_scratch: None,
@@ -2768,6 +2784,7 @@ use candle_nn::ops::softmax_last_dim;
                             v_scale: None,
                             ty: KvCacheType::F32,
                             len: seq_total,
+                            grow_base: 0,
                             split_scratch: None,
                             #[cfg(feature = "vulkan")]
                             vulkan_split_scratch: None,
@@ -2839,6 +2856,7 @@ use candle_nn::ops::softmax_last_dim;
                 v_scale: None,
                 ty: KvCacheType::F32,
                 len: seq_total,
+                grow_base: 0,
                 split_scratch: None,
                 #[cfg(feature = "vulkan")]
                 vulkan_split_scratch: None,
@@ -2993,6 +3011,7 @@ use candle_nn::ops::softmax_last_dim;
                     v_scale: None,
                     ty: KvCacheType::F32,
                     len: seq_total,
+                    grow_base: 0,
                     split_scratch: None,
                     #[cfg(feature = "vulkan")]
                     vulkan_split_scratch: None,
@@ -3287,6 +3306,7 @@ use candle_nn::ops::softmax_last_dim;
                     v_scale: None,
                     ty: KvCacheType::F32,
                     len: target_len,
+                    grow_base: 0,
                     #[cfg(feature = "cuda")]
                     split_scratch: None,
                     #[cfg(feature = "vulkan")]
@@ -3358,6 +3378,7 @@ use candle_nn::ops::softmax_last_dim;
                         v_scale: None,
                         ty: KvCacheType::F32,
                         len: seq_total,
+                        grow_base: 0,
                         #[cfg(feature = "cuda")]
                         split_scratch: None,
                         #[cfg(feature = "vulkan")]
@@ -3436,6 +3457,7 @@ use candle_nn::ops::softmax_last_dim;
             v_scale: None,
             ty: KvCacheType::F32,
             len: seq_total,
+            grow_base: 0,
             #[cfg(feature = "cuda")]
             split_scratch: None,
             #[cfg(feature = "vulkan")]
@@ -3488,6 +3510,7 @@ use candle_nn::ops::softmax_last_dim;
             v_scale: None,
             ty: KvCacheType::F32,
             len: 16,
+            grow_base: 0,
             #[cfg(feature = "cuda")]
             split_scratch: None,
             #[cfg(feature = "vulkan")]
@@ -3527,6 +3550,7 @@ use candle_nn::ops::softmax_last_dim;
             v_scale: None,
             ty: KvCacheType::F32,
             len: 4,
+            grow_base: 0,
             #[cfg(feature = "cuda")]
             split_scratch: None,
             #[cfg(feature = "vulkan")]
@@ -3673,6 +3697,7 @@ use candle_nn::ops::softmax_last_dim;
                     v_scale: None,
                     ty: KvCacheType::F32,
                     len: target_len,
+                    grow_base: 0,
                     #[cfg(feature = "cuda")]
                     split_scratch: None,
                     #[cfg(feature = "vulkan")]
@@ -3764,6 +3789,7 @@ use candle_nn::ops::softmax_last_dim;
                         v_scale: None,
                         ty: KvCacheType::F32,
                         len: seq_total,
+                        grow_base: 0,
                         #[cfg(feature = "cuda")]
                         split_scratch: None,
                         #[cfg(feature = "vulkan")]
@@ -3844,6 +3870,7 @@ use candle_nn::ops::softmax_last_dim;
             v_scale: None,
             ty: KvCacheType::F32,
             len: seq_len,
+            grow_base: 0,
             #[cfg(feature = "cuda")]
             split_scratch: None,
             #[cfg(feature = "vulkan")]
@@ -4006,6 +4033,7 @@ use candle_nn::ops::softmax_last_dim;
                     v_scale: None,
                     ty: KvCacheType::F32,
                     len: target_len,
+                    grow_base: 0,
                     #[cfg(feature = "cuda")]
                     split_scratch: None,
                     #[cfg(feature = "vulkan")]
@@ -4077,6 +4105,7 @@ use candle_nn::ops::softmax_last_dim;
                         v_scale: None,
                         ty: KvCacheType::F32,
                         len: seq_total,
+                        grow_base: 0,
                         #[cfg(feature = "cuda")]
                         split_scratch: None,
                         #[cfg(feature = "vulkan")]
