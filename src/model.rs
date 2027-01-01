@@ -6,12 +6,12 @@
 //!
 //! | `general.architecture`                          | candle loader
 //! |-------------------------------------------------|---------------------------
-//! | `llama` (Llama 1-3, Mistral, Mixtral, TinyLlama, SmolLM, Vicuna, Zephyr, Yi, …) | `quantized_llama`
+//! | `llama` (Llama 1-3, Mistral, Mixtral, TinyLlama, SmolLM, Vicuna, Zephyr, Yi, …) | `quantized_qwen` (Joshua)
 //! | `gemma` / `gemma2` / `gemma3` / `gemma-embedding` | `quantized_gemma3`
 //! | `lfm2`                                          | `quantized_lfm2`
 //! | `phi2`                                          | `quantized_phi`
-//! | `phi3`                                          | `quantized_phi3`
-//! | `qwen2`                                         | `quantized_qwen2`
+//! | `phi3`                                          | `quantized_qwen` (Joshua)
+//! | `qwen2`                                         | `quantized_qwen` (Joshua)
 //! | `qwen`, `qwen2moe`, `qwen2vl`, `qwen3`, `qwen3moe`, `qwen3vl`, `qwen3vlmoe`, `qwen3next`, `qwen35`, `qwen35moe`, `qwen4exp` | `quantized_qwen` (Joshua)
 //! | `chatglm` (ChatGLM2/3, GLM-4-9B-Chat), `glm4` (GLM-4-0414, GLM-4.1V, GLM-OCR), `glm4moe` (GLM-4.5/4.6/4.7, Solar-Open) | `quantized_qwen` (Joshua)
 //! | `deepseek` (DeepSeek-MoE)                        | `quantized_deepseek2` (Joshua)
@@ -36,10 +36,7 @@ use std::io::{Read, Seek, SeekFrom};
 
 use candle_core::quantized::gguf_file;
 use candle_core::{Device, Result, Tensor};
-use candle_transformers::models::{
-    quantized_gemma3, quantized_lfm2, quantized_llama, quantized_phi, quantized_phi3,
-    quantized_qwen2,
-};
+use candle_transformers::models::{quantized_gemma3, quantized_lfm2, quantized_phi};
 
 // ─── Architecture enum ──────────────────────────────────────────────────────
 
@@ -326,15 +323,7 @@ impl Architecture {
     /// and output head quantized, hold MoE routers in f32, and share weights
     /// across sessions.
     pub fn is_native(&self) -> bool {
-        !matches!(
-            self,
-            Self::Llama
-                | Self::Gemma
-                | Self::Lfm2
-                | Self::Phi2
-                | Self::Phi3
-                | Self::Qwen2
-        )
+        !matches!(self, Self::Gemma | Self::Lfm2 | Self::Phi2)
     }
 
     /// Whether this architecture's loader keeps the routed experts in host
@@ -357,7 +346,10 @@ impl Architecture {
     pub fn is_qwen_loader(&self) -> bool {
         matches!(
             self,
-            Self::Qwen
+            Self::Llama
+                | Self::Phi3
+                | Self::Qwen
+                | Self::Qwen2
                 | Self::Qwen3
                 | Self::Qwen2Moe
                 | Self::Qwen2Vl
@@ -389,10 +381,13 @@ impl Architecture {
     /// answers for the loaded instance.
     pub fn unsupported_speculative_reason(&self) -> Option<&'static str> {
         let reason = match self {
-            Self::Llama | Self::Gemma | Self::Lfm2 | Self::Phi2 | Self::Phi3 | Self::Qwen2 => {
+            Self::Gemma | Self::Lfm2 | Self::Phi2 => {
                 "candle's stock loader keeps the KV cache private"
             }
-Self::Qwen
+            Self::Llama
+            | Self::Phi3
+            | Self::Qwen
+            | Self::Qwen2
             | Self::Qwen2Moe
             | Self::Qwen2Vl
             | Self::Qwen3
@@ -512,12 +507,9 @@ Self::Qwen
 // size difference between variants is irrelevant.
 #[allow(clippy::large_enum_variant)]
 pub enum QuantizedModel {
-    Llama(quantized_llama::ModelWeights),
     Gemma(quantized_gemma3::ModelWeights),
     Lfm2(quantized_lfm2::ModelWeights),
     Phi2(quantized_phi::ModelWeights),
-    Phi3(quantized_phi3::ModelWeights),
-    Qwen2(quantized_qwen2::ModelWeights),
     /// Every architecture of the Qwen family loader (see
     /// [`crate::quantized_qwen::ARCHES`]).
     Qwen(crate::quantized_qwen::ModelWeights),
@@ -958,9 +950,6 @@ impl QuantizedModel {
         };
 
         match arch {
-            Architecture::Llama => {
-                quantized_llama::ModelWeights::from_gguf(gguf, reader, device).map(Self::Llama)
-            }
             Architecture::Gemma => {
                 quantized_gemma3::ModelWeights::from_gguf(gguf, reader, device).map(Self::Gemma)
             }
@@ -970,14 +959,10 @@ impl QuantizedModel {
             Architecture::Phi2 => {
                 quantized_phi::ModelWeights::from_gguf(gguf, reader, device).map(Self::Phi2)
             }
-            Architecture::Phi3 => {
-                // CPU-only: flash attention not available.
-                quantized_phi3::ModelWeights::from_gguf(false, gguf, reader, device).map(Self::Phi3)
-            }
-            Architecture::Qwen2 => {
-                quantized_qwen2::ModelWeights::from_gguf(gguf, reader, device).map(Self::Qwen2)
-            }
-            Architecture::Qwen
+            Architecture::Llama
+            | Architecture::Phi3
+            | Architecture::Qwen
+            | Architecture::Qwen2
             | Architecture::Qwen3
             | Architecture::Qwen2Moe
             | Architecture::Qwen2Vl
@@ -1219,17 +1204,12 @@ impl QuantizedModel {
     /// Returns `false` when the architecture has no reset hook — the caller
     /// must build a fresh instance instead.
     pub fn clear_kv_cache(&mut self) -> bool {
-        match self {
-            Self::Llama(m) => m.clear_kv_cache(),
-            Self::Qwen2(m) => m.clear_kv_cache(),
-            other => return native!(other, m => { m.clear_kv_cache(); true }, _ => false),
-        }
-        true
+        native!(self, m => { m.clear_kv_cache(); true }, _ => false)
     }
 
     /// Whether [`QuantizedModel::clear_kv_cache`] can reset this instance.
     pub fn supports_kv_clear(&self) -> bool {
-        matches!(self, Self::Llama(_) | Self::Qwen2(_)) || self.supports_shared_weights()
+        self.supports_shared_weights()
     }
 
     /// Effective storage format of the model's allocated
@@ -1428,10 +1408,7 @@ impl QuantizedModel {
     /// LoRA deltas (see [`candle_transformers::models::lora_hook`]).
     fn vendored_lora_slots(&self) -> Option<candle_transformers::models::lora_hook::LoraSlots> {
         match self {
-            Self::Llama(m) => Some(m.lora_slots()),
-            Self::Qwen2(m) => Some(m.lora_slots()),
             Self::Gemma(m) => Some(m.lora_slots()),
-            Self::Phi3(m) => Some(m.lora_slots()),
             _ => None,
         }
     }
@@ -1441,10 +1418,7 @@ impl QuantizedModel {
         &self,
     ) -> Option<Option<&Arc<dyn candle_transformers::models::lora_hook::LinearDelta>>> {
         match self {
-            Self::Llama(m) => Some(m.lora()),
-            Self::Qwen2(m) => Some(m.lora()),
             Self::Gemma(m) => Some(m.lora()),
-            Self::Phi3(m) => Some(m.lora()),
             _ => None,
         }
     }
@@ -1480,15 +1454,12 @@ impl QuantizedModel {
                     as Arc<dyn candle_transformers::models::lora_hook::LinearDelta>
             });
             match self {
-                Self::Llama(m) => m.set_lora(hook),
-                Self::Qwen2(m) => m.set_lora(hook),
                 Self::Gemma(m) => m.set_lora(hook),
-                Self::Phi3(m) => m.set_lora(hook),
                 _ => unreachable!("vendored_lora answered for this loader"),
             }
             if changed {
-                // Gemma 3 and Phi-3 keep no clearable cache; their next pass
-                // starts at position 0, which resets it.
+                // Gemma 3 keeps no clearable cache; its next pass starts at
+                // position 0, which resets it.
                 self.clear_kv_cache();
             }
             return Ok(changed);
@@ -1634,12 +1605,9 @@ impl QuantizedModel {
     /// the KV cache of the first token in `input`.
     pub fn forward(&mut self, input: &Tensor, index_pos: usize) -> Result<Tensor> {
         match self {
-            Self::Llama(m) => m.forward(input, index_pos),
             Self::Gemma(m) => m.forward(input, index_pos),
             Self::Lfm2(m) => m.forward(input, index_pos),
             Self::Phi2(m) => m.forward(input, index_pos),
-            Self::Phi3(m) => m.forward(input, index_pos),
-            Self::Qwen2(m) => m.forward(input, index_pos),
             Self::Qwen(m) => m.forward(input, index_pos),
             Self::DeepSeek2(m) => m.forward(input, index_pos),
             Self::DeepSeek4(m) => m.forward(input, index_pos),

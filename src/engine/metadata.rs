@@ -125,7 +125,7 @@ pub(crate) fn read_gguf_header(mmap: &[u8]) -> Result<gguf_file::Content> {
     // instead.  (An undetectable architecture is left alone: the load
     // already fails with an accurate architecture error downstream.)
     if let Ok(arch) = Architecture::detect(&header.metadata) {
-        if !arch.is_native() {
+        if !arch.is_deepseek4() {
             let mut unsupported = header.unsupported_tensors();
             unsupported.retain(|(_, d)| !crate::raw_block::is_raw_block(*d));
             if !unsupported.is_empty() {
@@ -136,9 +136,9 @@ pub(crate) fn read_gguf_header(mmap: &[u8]) -> Result<gguf_file::Content> {
                     .join(", ");
                 return Err(crate::JoshuaError::ModelLoad(format!(
                     "GGUF header: model architecture '{}' contains {} tensor(s) in a GGUF \
-                     dtype the engine cannot decode: {}. Only Joshua's native loaders read \
-                     these dtypes; re-quantize this model to a supported format (F16, Q8_0, \
-                     the K-quants, the i-quants, …) or use a loader that decodes them.",
+                     dtype the engine cannot decode: {}. Re-quantize this model to a supported \
+                     format (F16, Q8_0, the K-quants, the i-quants, …) or use a loader that \
+                     decodes them.",
                     arch.display_name(),
                     unsupported.len(),
                     names

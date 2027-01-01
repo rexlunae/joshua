@@ -141,8 +141,8 @@ pub(super) fn has_raw_routed_experts(header: &crate::gguf_ext::GgufHeader) -> bo
 /// gate vectors, the per-projection KDA conv kernels (GLM-5.3-Flash, Kimi)
 /// and Kimi K3's attention-residual scores.
 /// The MoE router (`ffn_gate_inp`) is handled per architecture in
-/// [`residency`]: the joshua-native loaders read it with `f32_tensor`, the
-/// stock `llama` loader (Mixtral) keeps it a quantized `QMatMul`.
+/// [`residency`]: Joshua's native loaders (including Mixtral through `llama`)
+/// read it with `f32_tensor`.
 const F32_STEMS: [&str; 21] = [
     "attn_k_b",
     "attn_v_b",
@@ -211,28 +211,6 @@ enum Residency {
 ///   [`F32_STEMS`] are f32.
 /// * Anything else — or anything at all for a model candle cannot load —
 ///   is [`Residency::Unknown`].
-/// Architectures served by `quantized_qwen` (the loader that keeps raw-dtype
-/// `token_embd.weight` host-resident via `TokenEmbedding::load_host`).
-fn uses_qwen_loader(arch: Architecture) -> bool {
-    matches!(
-        arch,
-        Architecture::Qwen
-            | Architecture::Qwen2Moe
-            | Architecture::Qwen2Vl
-            | Architecture::Qwen3
-            | Architecture::Qwen3Moe
-            | Architecture::Qwen3Vl
-            | Architecture::Qwen3VlMoe
-            | Architecture::Qwen3Next
-            | Architecture::Qwen35
-            | Architecture::Qwen35Moe
-            | Architecture::Qwen4Exp
-            | Architecture::ChatGlm
-            | Architecture::Glm4
-            | Architecture::Glm4Moe
-    )
-}
-
 fn residency(
     arch: Option<Architecture>,
     name: &str,
@@ -266,7 +244,7 @@ fn residency(
         // costing 0 GPU VRAM for the input embedding table.  Other loaders
         // decode raw embeddings to device F32.
         if !crate::gguf_ext::is_candle_supported(info.dtype) {
-            return if uses_qwen_loader(arch) {
+            return if arch.is_qwen_loader() {
                 Residency::Host
             } else {
                 Residency::F32
@@ -291,7 +269,6 @@ fn residency(
     }
     if stem == "ffn_gate_inp" {
         return match arch {
-            Architecture::Llama => Residency::Quantized,
             a if a.is_native() => Residency::F32,
             _ => Residency::Unknown,
         };
@@ -712,10 +689,11 @@ mod tests {
             experts,
         };
 
-        // joshua-native loader, CUDA/Metal: everything known and quantized.
+        // joshua-native loaders, CUDA/Metal: everything known and quantized.
         assert_eq!(fp(&base, q), known(576 + 576 + 144, 2 * 144));
+        assert_eq!(fp(&base, llama), known(576 + 576 + 144, 2 * 144));
         // Stock loader: the embedding table is f32, the head a quantized QMatMul.
-        assert_eq!(fp(&base, llama), known(EMBD_F32 + 576 + 144, 2 * 144));
+        assert_eq!(fp(&base, lfm2), known(EMBD_F32 + 576 + 144, 2 * 144));
         assert_eq!(scanned_head_bytes(&base), 576);
         assert_eq!(resident_head_bytes(&base, q), 576);
 
@@ -731,7 +709,8 @@ mod tests {
             "tied head is the quantized table"
         );
         assert_eq!(fp(&tied, q).dense_lower, 576 + 144 + 576);
-        assert_eq!(fp(&tied, llama), known(EMBD_F32 + 144 + 576, 2 * 144));
+        assert_eq!(fp(&tied, llama), known(576 + 144 + 576, 2 * 144));
+        assert_eq!(fp(&tied, lfm2), known(EMBD_F32 + 144 + 576, 2 * 144));
         // A model candle cannot load: nothing is known, the bounds span
         // quantized..f32 for every tensor (and the check never runs).
         let unknown = fp(&tied, None);
@@ -834,7 +813,7 @@ mod tests {
         }
         assert_eq!(
             fp(&mixtral, llama),
-            known(EMBD_F32 + 576 + 144 + 3 * 144, 2 * 144)
+            known(576 + 576 + 144 + 3 * 144, 2 * 144)
         );
         let mut lfm = base.clone();
         for n in [
@@ -918,16 +897,13 @@ mod tests {
         assert_eq!(t.dense_lower, 576 + 144 + 576 + 144);
         assert_eq!(t.dense_upper, 576 + 144 + 576 + 256 * 4);
 
-        // The MoE router is per loader: Mixtral (llama) keeps it a quantized
-        // QMatMul, the joshua-native loaders read it as f32.
+        // The MoE router is read as f32 by Joshua's native loaders (including
+        // Mixtral through `llama`).
         let mut router = base.clone();
         router
             .tensors
             .insert("blk.0.ffn_gate_inp.weight".to_string(), q4k(vec![256, 1]));
-        assert_eq!(
-            fp(&router, llama),
-            known(EMBD_F32 + 576 + 144 + 144, 2 * 144)
-        );
+        assert_eq!(fp(&router, llama), known(576 + 576 + 144 + 1024, 2 * 144));
         assert_eq!(fp(&router, q), known(576 + 576 + 144 + 1024, 2 * 144));
 
         // Several head names present: only one ends up resident.  Sizing

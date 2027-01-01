@@ -562,9 +562,6 @@ fn kv_compress_unsupported_reason(arch: &str, backend: &Backend, ty: KvCacheType
     if arch == "deepseek4" {
         return Some("deepseek4 does not use SeqKvCache".into());
     }
-    if arch == "llama" {
-        return Some("candle stock Llama loader does not use SeqKvCache".into());
-    }
     if !device_supports_kv_cache_type(&backend.device, ty) {
         return Some(format!(
             "backend '{}' does not support KV cache type {:?}",
@@ -582,7 +579,6 @@ fn kv_truncate_unsupported_reason(arch: &str, model: &QuantizedModel) -> Option<
             Some("deepseek4 only rewinds pending verification checkpoints".into())
         }
         "nemotron" => Some("nemotron tiny fixture carries recurrent Mamba state".into()),
-        "llama" => Some("candle stock Llama loader does not support truncate_kv_cache".into()),
         _ if !model.supports_kv_truncate() => {
             Some("architecture does not support arbitrary KV truncation".into())
         }

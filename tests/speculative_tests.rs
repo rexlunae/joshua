@@ -101,12 +101,23 @@ fn deepseek2_verification_rows_match_incremental_decode() {
 
 #[test]
 fn dense_candle_models_do_not_claim_speculative_support() {
-    let dir = common::model_dir("spec-llama");
+    let dir = common::model_dir("spec-gemma3");
     let model = dir.join("model.gguf");
-    common::write_tiny_llama_gguf(&model);
+    common::write_tiny_gguf(&model, "gemma3");
     let m = load(&model);
     assert!(!m.supports_speculative());
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn llama_qwen2_phi3_verification_rows_match_incremental_decode() {
+    for arch in ["llama", "qwen2", "phi3"] {
+        let dir = common::model_dir(&format!("spec-{arch}-rows"));
+        let model = dir.join("model.gguf");
+        common::write_tiny_gguf(&model, arch);
+        check_verification_and_rollback(&model);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 fn greedy(max_tokens: u32) -> GenerationOptions {
@@ -374,8 +385,8 @@ fn speculative_sampling_matches_plain_for_a_fixed_seed() {
 
 #[test]
 fn unsupported_architecture_falls_back_to_plain_decoding() {
-    let dir = common::model_dir("spec-llama-engine");
-    common::write_tiny_llama_gguf(&dir.join("model.gguf"));
+    let dir = common::model_dir("spec-gemma3-engine");
+    common::write_tiny_gguf(&dir.join("model.gguf"), "gemma3");
     let plain = engine(&dir, None);
     let spec = engine(&dir, Some(SpeculativeConfig::default()));
     // Not silently ignored: the effective configuration reads back `None`
@@ -449,7 +460,10 @@ fn architecture_speculative_map_covers_every_name() {
     use joshua::model::Architecture;
 
     let supported = [
+        "llama",
+        "phi3",
         "qwen",
+        "qwen2",
         "qwen2moe",
         "qwen2vl",
         "qwen3",
@@ -474,15 +488,12 @@ fn architecture_speculative_map_covers_every_name() {
         "deepseek41",
     ];
     let unsupported = [
-        "llama",
         "gemma",
         "gemma2",
         "gemma3",
         "gemma-embedding",
         "lfm2",
         "phi2",
-        "phi3",
-        "qwen2",
     ];
     for name in supported {
         let arch = Architecture::from_name(name).expect("listed name resolves");
@@ -675,13 +686,13 @@ fn draft_model_on_a_stock_loader_is_refused() {
     common::write_tiny_qwen3moe_gguf(&dir.join("model.gguf"));
     let draft_dir = common::model_dir("draft-refused-draft");
     let draft = draft_dir.join("draft.gguf");
-    common::write_tiny_llama_gguf(&draft);
+    common::write_tiny_gguf(&draft, "gemma3");
     let err = Engine::with_options(
         &dir,
         EngineOptions::with_n_ctx(128).draft_model(Some(draft.clone())),
     )
     .err()
-    .expect("a llama draft model cannot cut its KV cache back");
+    .expect("a gemma3 draft model cannot cut its KV cache back");
     assert!(err.to_string().contains("draft model"), "{err}");
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&draft_dir).ok();

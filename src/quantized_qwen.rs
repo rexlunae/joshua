@@ -4,7 +4,10 @@
 //!
 //! | `general.architecture` | Models | Attention | FFN |
 //! |---|---|---|---|
+//! | `llama`      | Llama 1/2/3, Mistral, Mixtral, TinyLlama, SmolLM, Yi | interleaved RoPE | dense or MoE |
+//! | `phi3`       | Phi-3, Phi-3.5, Phi-4             | fused QKV                 | fused SwiGLU |
 //! | `qwen`       | Qwen (1)                          | fused QKV + bias          | dense |
+//! | `qwen2`      | Qwen1.5, Qwen2, Qwen2.5           | QKV bias                  | dense |
 //! | `qwen2moe`   | Qwen1.5-MoE, Qwen2-57B-A14B       | QKV bias                  | MoE + gated shared expert |
 //! | `qwen2vl`    | Qwen2-VL, Qwen2.5-VL (text)       | QKV bias, M-RoPE          | dense |
 //! | `qwen3`      | Qwen3 dense, Bonsai (Q1_0 / Q2_0) | Q/K norm                  | dense |
@@ -16,9 +19,8 @@
 //! | `qwen35moe`  | Qwen3.5-MoE                       | gated / Gated DeltaNet, IM-RoPE | MoE + gated shared expert |
 //! | `qwen4exp`   | Qwen3.8-Flash-Next                | as `qwen35moe` + QSA block-sparse attention | MoE + gated shared expert |
 //!
-//! (`qwen2` dense runs through candle's stock loader.)  Tensors in formats
-//! candle cannot name — the 1-bit Q1_0 and 2-bit Q2_0 that Bonsai models ship
-//! in — load through the raw GGUF header (see [`TensorSource`]).  The
+//! Tensors in formats candle cannot name — the 1-bit Q1_0 and 2-bit Q2_0 that
+//! Bonsai models ship in — load through the raw GGUF header (see [`TensorSource`]).  The
 //! pieces that vary are all optional parts of one decoder layer:
 //!
 //! * **Attention.**  GQA over a fused (`attn_qkv`) or split Q/K/V projection
@@ -238,7 +240,10 @@ mod prof {
 
 /// Every `general.architecture` this loader serves.
 pub const ARCHES: &[&str] = &[
+    "llama",
+    "phi3",
     "qwen",
+    "qwen2",
     "qwen2moe",
     "qwen2vl",
     "qwen3",
@@ -355,7 +360,7 @@ impl Config {
         let n_layer = n_layer as usize;
         let n_nextn = (block_count as usize) - n_layer;
         let n_embd = m.u32("embedding_length")? as usize;
-        let context_length = m.u32("context_length")? as usize;
+        let context_length = m.u32_or("context_length", 4096) as usize;
         let rms_eps = m.f32("attention.layer_norm_rms_epsilon")? as f64;
         if n_head == 0 {
             candle_core::bail!("{arch}: attention.head_count must be positive");
@@ -363,9 +368,16 @@ impl Config {
 
         // Qwen3-Coder decouples head_dim from the embedding width (2048/32 = 64
         // would be wrong; the real value is 128), so `attention.key_length`
-        // must win when present.  Fall back to n_embd/n_head only for GGUFs
-        // that omit it.
-        let head_dim = m.u32_or("attention.key_length", (n_embd / n_head) as u32) as usize;
+        // must win when present.  For `llama` without `key_length`, match
+        // stock `quantized_llama`'s precedence (`rope.dimension_count`, then
+        // `n_embd/n_head`).
+        let head_dim = match m.u32("attention.key_length").ok() {
+            Some(d) => d as usize,
+            None if arch == "llama" => {
+                m.u32_or("rope.dimension_count", (n_embd / n_head) as u32) as usize
+            }
+            None => n_embd / n_head,
+        };
         if head_dim == 0 || !head_dim.is_multiple_of(2) {
             candle_core::bail!("{arch}: invalid head_dim {head_dim} (must be a positive even number)");
         }
@@ -410,6 +422,7 @@ impl Config {
             (s, interleaved)
         });
         let rope_style = match arch {
+            "llama" => RopeStyle::Interleaved,
             "chatglm" | "glm4" if mrope.is_none() => RopeStyle::Interleaved,
             _ => RopeStyle::Neox,
         };
@@ -456,7 +469,9 @@ impl Config {
             (vec![false; n_layer], None)
         };
 
-        let n_expert = m.u32_or("expert_count", 0) as usize;
+        let raw_expert = m.u32_or("expert_count", 0) as usize;
+        // Match stock `quantized_llama`: `expert_count <= 1` selects a dense MLP.
+        let n_expert = if raw_expert <= 1 { 0 } else { raw_expert };
         let n_expert_used = m.u32_or("expert_used_count", 0) as usize;
         if n_expert > 0 && (n_expert_used == 0 || n_expert_used > n_expert) {
             candle_core::bail!(
@@ -3613,6 +3628,9 @@ impl crate::native_session::LayerStack for Weights {
         for (l, layer) in self.layers.iter().enumerate() {
             match &layer.mixer {
                 Mixer::Attention(a) => {
+                    if self.arch == "llama" {
+                        t.set_rope_permute(a.n_head, a.n_kv_head);
+                    }
                     match &a.qkv {
                         Qkv::Fused { qkv, .. } => add(&mut t, l, Proj::AttnQkv, &qkv.w),
                         Qkv::Split { q, k, v } => {
@@ -4077,13 +4095,19 @@ fn supports_whole_expert_cache_on(header: &crate::gguf_ext::GgufHeader, is_metal
             })
     };
     header.tensors.keys().any(|name| {
-        let Some(prefix) = name.strip_suffix(".ffn_up_exps.weight") else {
-            return false;
-        };
-        let gate_name = format!("{prefix}.ffn_gate_exps.weight");
-        let down_name = format!("{prefix}.ffn_down_exps.weight");
-        let gate_ok = !header.tensors.contains_key(&gate_name) || uploadable(&gate_name);
-        gate_ok && uploadable(name) && uploadable(&down_name)
+        if let Some(prefix) = name.strip_suffix(".ffn_up_exps.weight") {
+            let gate_name = format!("{prefix}.ffn_gate_exps.weight");
+            let down_name = format!("{prefix}.ffn_down_exps.weight");
+            let gate_ok = !header.tensors.contains_key(&gate_name) || uploadable(&gate_name);
+            return gate_ok && uploadable(name) && uploadable(&down_name);
+        }
+        if let Some(prefix) = name.strip_suffix(".ffn_up.0.weight") {
+            let gate_name = format!("{prefix}.ffn_gate.0.weight");
+            let down_name = format!("{prefix}.ffn_down.0.weight");
+            let gate_ok = !header.tensors.contains_key(&gate_name) || uploadable(&gate_name);
+            return gate_ok && uploadable(name) && uploadable(&down_name);
+        }
+        false
     })
 }
 
@@ -4154,6 +4178,26 @@ fn attach_host_expert_cache(
     Arc::new(cpu)
 }
 
+fn load_per_expert<R: Read + Seek>(
+    rd: &mut Reader<R>,
+    p: &str,
+    stem: &str,
+    n_expert: usize,
+) -> Result<Vec<ExpertPart>> {
+    let host_experts = rd.expert_device.is_cpu();
+    let mut out = Vec::with_capacity(n_expert);
+    for e in 0..n_expert {
+        let name = format!("{p}.{stem}.{e}.weight");
+        if host_experts {
+            let (qt, prefetch) = rd.src.qtensor_on_cpu_with_prefetch(&name)?;
+            out.push((Weight::Candle(QMatMul::from_qtensor(qt)?), prefetch));
+        } else {
+            out.push((rd.qmatmul(&name)?, None));
+        }
+    }
+    Ok(out)
+}
+
 fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result<Moe> {
     let gate_t = rd
         .f32_tensor(&format!("{p}.ffn_gate_inp.weight"))? // [n_expert, n_embd]
@@ -4167,9 +4211,24 @@ fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result
             rd.arch
         );
     }
-    let gate_exps = split_experts(rd, &format!("{p}.ffn_gate_exps.weight"), cfg.n_expert)?;
-    let up_exps = split_experts(rd, &format!("{p}.ffn_up_exps.weight"), cfg.n_expert)?;
-    let down_exps = split_experts(rd, &format!("{p}.ffn_down_exps.weight"), cfg.n_expert)?;
+    let (gate_exps, up_exps, down_exps) = if rd.has(&format!("{p}.ffn_gate_exps.weight")) {
+        (
+            split_experts(rd, &format!("{p}.ffn_gate_exps.weight"), cfg.n_expert)?,
+            split_experts(rd, &format!("{p}.ffn_up_exps.weight"), cfg.n_expert)?,
+            split_experts(rd, &format!("{p}.ffn_down_exps.weight"), cfg.n_expert)?,
+        )
+    } else if rd.has(&format!("{p}.ffn_gate.0.weight")) {
+        (
+            load_per_expert(rd, p, "ffn_gate", cfg.n_expert)?,
+            load_per_expert(rd, p, "ffn_up", cfg.n_expert)?,
+            load_per_expert(rd, p, "ffn_down", cfg.n_expert)?,
+        )
+    } else {
+        candle_core::bail!(
+            "{}: MoE layer `{p}` has neither stacked `ffn_gate_exps.weight` nor per-expert `ffn_gate.0.weight`",
+            rd.arch
+        );
+    };
     let experts: Vec<Mlp> = gate_exps
         .into_iter()
         .zip(up_exps)
