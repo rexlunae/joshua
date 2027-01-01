@@ -3650,7 +3650,7 @@ impl crate::native_session::LayerStack for Weights {
     fn head(&self, xs: &Tensor) -> Result<Tensor> {
         let _p = prof::Phase::start(prof::Slot::Head);
         let normed = match &self.norm {
-            HeadNorm::Rms(n) => n.forward(xs)?,
+            HeadNorm::Rms(n) => cpu_rms_norm(n, xs)?,
             HeadNorm::Hyper(h) => h.mix(xs)?.0,
         };
         let out = self.output.forward(&normed)?.to_dtype(DType::F32);
@@ -3729,7 +3729,7 @@ impl crate::native_session::LayerStack for Weights {
 
     fn head_norm(&self, xs: &Tensor) -> Result<Tensor> {
         match &self.norm {
-            HeadNorm::Rms(n) => n.forward(xs),
+            HeadNorm::Rms(n) => cpu_rms_norm(n, xs),
             HeadNorm::Hyper(h) => Ok(h.mix(xs)?.0),
         }
     }
@@ -3807,7 +3807,7 @@ impl crate::native_session::LayerStack for Weights {
         let x = m.eh_proj.forward(&x)?;
         let (x, _routed) = m.layer.forward(state, &x, input, None)?;
         match &m.head_norm {
-            MtpHeadNorm::Rms(Some(n)) => n.forward(&x),
+            MtpHeadNorm::Rms(Some(n)) => cpu_rms_norm(n, &x),
             MtpHeadNorm::Rms(None) => self.head_norm(&x),
             MtpHeadNorm::Hyper(_) => unreachable!("streams == 1"),
         }
