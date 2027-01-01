@@ -553,7 +553,7 @@ fn inference_failure_releases_kv_and_admission_and_cannot_be_replayed() {
 #[test]
 fn unsupported_architecture_does_not_leak_admission() {
     let dir = common::model_dir("external-unsupported");
-    common::write_tiny_llama_gguf(&dir.join("model.gguf"));
+    common::write_tiny_gguf(&dir.join("model.gguf"), "gemma3");
     let engine = Engine::with_n_ctx(&dir, 64).unwrap();
     assert!(engine
         .begin_draft_session(PROMPT, &options(), 4, Duration::from_secs(1))
