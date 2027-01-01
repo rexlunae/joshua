@@ -827,23 +827,23 @@ struct Pairs([u64; 2 * MAX_CACHED_ROUTES]);
 // SAFETY: matches the by-value array of device pointers in routed_weights.
 unsafe impl DeviceRepr for Pairs {}
 
-pub(super) fn attach(
+pub(super) fn try_attach(
     layers: &mut [Layer],
     device: &Device,
     budget: u64,
     cpu: CpuResidency,
-) -> Arc<dyn ExpertResidency> {
+) -> std::result::Result<Arc<dyn ExpertResidency>, CpuResidency> {
     let full = full_slots_default(std::env::var_os("JOSHUA_QWEN4_CUDA_DOWN").as_deref());
     let cache = GateUpCache::new(layers, device, budget, full);
     let cache = if full && cache.is_none() {
-        tracing::warn!("qwen4exp: full CUDA slots unavailable (down weights not cacheable here or budget smaller than one slot); trying gate/up only");
+        tracing::warn!("qwen MoE: full CUDA slots unavailable (down weights not cacheable here or budget smaller than one slot); trying gate/up only");
         GateUpCache::new(layers, device, budget, false)
     } else {
         cache
     };
     let Some(cache) = cache else {
-        tracing::warn!("qwen MoE: CUDA cache needs up to 8 routes, matching Q4_K/Q5_K/Q6_K/Q2_K/Q3_K/Q8_0 gate/up weights and at least one slot; using host experts");
-        return Arc::new(cpu);
+        tracing::debug!("qwen MoE: fused CUDA GateUpCache ineligible (needs up to 8 routes, matching Q4_K/Q5_K/Q6_K/Q2_K/Q3_K/Q8_0 gate/up weights and at least one slot); falling back");
+        return Err(cpu);
     };
     let cache = Arc::new(cache);
     for layer in layers {
@@ -855,14 +855,14 @@ pub(super) fn attach(
         .uploader
         .as_ref()
         .expect("dynamic GateUpCache owns uploader");
-    Arc::new(
+    Ok(Arc::new(
         CompositeResidency::with_device_pool(
             cpu,
             uploader.pool().clone(),
             uploader.clone(),
         )
         .advise_device_resident(true),
-    )
+    ))
 }
 
 /// Attach a zero-copy [`GateUpCache`] wrapping already-resident CUDA MoE

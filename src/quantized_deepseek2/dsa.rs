@@ -100,8 +100,17 @@ impl DsaConfig {
 #[derive(Debug, Clone)]
 enum SelectionData {
     Host(Vec<Vec<u32>>),
+    /// Compact `[t, keep]` `u32` candidate indices kept on CUDA across IndexShare
+    /// chunks; the dense `[1, 1, t, mask_len]` additive mask is materialized on
+    /// demand inside [`Selection::mask`].
     #[cfg(feature = "cuda")]
-    CudaMask(Tensor), // [1, 1, t, offset + t] F32 on CUDA
+    CudaIndices {
+        indices: Tensor,
+        t: usize,
+        mask_len: usize,
+        keep: usize,
+        kpool: usize,
+    },
 }
 
 /// The keys each query of one input chunk may attend, as published by a
@@ -120,9 +129,23 @@ impl Selection {
     pub(super) fn mask(&self, dev: &Device) -> Result<Option<Tensor>> {
         let rows = match &self.data {
             #[cfg(feature = "cuda")]
-            SelectionData::CudaMask(m) => {
+            SelectionData::CudaIndices {
+                indices,
+                t,
+                mask_len,
+                keep,
+                kpool,
+            } => {
+                let m = dsa_indices_to_mask_cuda(
+                    indices,
+                    *t,
+                    *mask_len,
+                    self.offset,
+                    *keep,
+                    *kpool,
+                )?;
                 if m.device().same_device(dev) {
-                    return Ok(Some(m.clone()));
+                    return Ok(Some(m));
                 }
                 return Ok(Some(m.to_device(dev)?));
             }
@@ -149,11 +172,10 @@ impl Selection {
 }
 
 #[cfg(feature = "cuda")]
-fn dsa_topk_mask_cuda(
+fn dsa_topk_indices_cuda(
     scores: &Tensor,
     t: usize,
     n_cols: usize,
-    mask_len: usize,
     offset: usize,
     keep: usize,
     kpool: usize,
@@ -163,21 +185,21 @@ fn dsa_topk_mask_cuda(
     use candle_core::{CudaStorage, DType, Storage};
 
     if scores.dtype() != DType::F32 {
-        candle_core::bail!("dsa_topk_mask_cuda expects F32 scores, got {:?}", scores.dtype());
+        candle_core::bail!("dsa_topk_indices_cuda expects F32 scores, got {:?}", scores.dtype());
     }
-    if t == 0 {
-        return Tensor::zeros((1, 1, 0, mask_len), DType::F32, scores.device());
+    if t == 0 || keep == 0 {
+        return Tensor::zeros((t, keep), DType::U32, scores.device());
     }
     let sc = scores.contiguous()?;
     let dev = sc.device().as_cuda_device()?;
-    let func = dev.get_or_load_func("dsa_topk_mask_f32", &kernels::MLP_OPS)?;
+    let func = dev.get_or_load_func("dsa_topk_indices_u32", &kernels::MLP_OPS)?;
     let (ss, sl) = sc.storage_and_layout();
     let Storage::Cuda(ss) = &*ss else {
-        candle_core::bail!("dsa_topk_mask_cuda expects CUDA storage");
+        candle_core::bail!("dsa_topk_indices_cuda expects CUDA storage");
     };
     let sv = ss.as_cuda_slice::<f32>()?.slice(sl.start_offset()..);
-    // SAFETY: kernel writes every element of out[0..t * mask_len].
-    let mut out = unsafe { dev.alloc::<f32>(t * mask_len)? };
+    // Rows with n <= keep are skipped by the kernel and ignored when materializing.
+    let mut out = unsafe { dev.alloc::<u32>(t * keep)? };
     let cfg = LaunchConfig {
         grid_dim: (u32::try_from(t).map_err(candle_core::Error::wrap)?, 1, 1),
         block_dim: (256, 1, 1),
@@ -188,11 +210,65 @@ fn dsa_topk_mask_cuda(
         .arg(&mut out)
         .arg(&t)
         .arg(&n_cols)
+        .arg(&offset)
+        .arg(&keep)
+        .arg(&kpool);
+    // SAFETY: dims match [t, n_cols] and [t, keep]; 1 block per row.
+    unsafe { args.launch(cfg) }.w()?;
+    Ok(Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
+        candle_core::Shape::from((t, keep)),
+        candle_core::op::BackpropOp::none(),
+        false,
+    ))
+}
+
+#[cfg(feature = "cuda")]
+fn dsa_indices_to_mask_cuda(
+    indices: &Tensor,
+    t: usize,
+    mask_len: usize,
+    offset: usize,
+    keep: usize,
+    kpool: usize,
+) -> Result<Tensor> {
+    use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+    use candle_core::cuda_backend::{kernels, CudaStorageSlice, WrapErr};
+    use candle_core::{CudaStorage, DType, Storage};
+
+    if t == 0 {
+        return Tensor::zeros((1, 1, 0, mask_len), DType::F32, indices.device());
+    }
+    if indices.dtype() != DType::U32 {
+        candle_core::bail!("dsa_indices_to_mask_cuda expects U32 indices, got {:?}", indices.dtype());
+    }
+    let ic = indices.contiguous()?;
+    let dev = ic.device().as_cuda_device()?;
+    let func = dev.get_or_load_func("dsa_indices_to_mask_f32", &kernels::MLP_OPS)?;
+    let (is, il) = ic.storage_and_layout();
+    let Storage::Cuda(is) = &*is else {
+        candle_core::bail!("dsa_indices_to_mask_cuda expects CUDA storage");
+    };
+    let CudaStorageSlice::U32(islice) = &is.slice else {
+        candle_core::bail!("dsa_indices_to_mask_cuda expects CUDA u32 slice");
+    };
+    let iv = islice.slice(il.start_offset()..);
+    // SAFETY: kernel writes every element of out[0..t * mask_len].
+    let mut out = unsafe { dev.alloc::<f32>(t * mask_len)? };
+    let cfg = LaunchConfig {
+        grid_dim: (u32::try_from(t).map_err(candle_core::Error::wrap)?, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut args = func.builder();
+    args.arg(&iv)
+        .arg(&mut out)
+        .arg(&t)
         .arg(&mask_len)
         .arg(&offset)
         .arg(&keep)
         .arg(&kpool);
-    // SAFETY: dims match [t, n_cols] and [t, mask_len]; 1 block per row.
+    // SAFETY: dims match [t, keep] and [t, mask_len]; 1 block per row.
     unsafe { args.launch(cfg) }.w()?;
     Ok(Tensor::from_storage(
         Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
@@ -430,10 +506,16 @@ impl Indexer {
                 Keys::Lightning { .. } => 0,
                 Keys::KPool { size, .. } => *size,
             };
-            let mask = dsa_topk_mask_cuda(&scores_t, t, n_cols, len, offset, keep, kpool)?;
+            let indices = dsa_topk_indices_cuda(&scores_t, t, n_cols, offset, keep, kpool)?;
             return Ok(Selection {
                 offset,
-                data: SelectionData::CudaMask(mask),
+                data: SelectionData::CudaIndices {
+                    indices,
+                    t,
+                    mask_len: len,
+                    keep,
+                    kpool,
+                },
             });
         }
 
@@ -565,7 +647,21 @@ mod tests {
             }
             let want = cpu_mask_ref(&rows, offset, keep, kpool)?;
             let scores_gpu = Tensor::from_vec(flat, (t, n_cols), &dev)?;
-            let got_t = dsa_topk_mask_cuda(&scores_gpu, t, n_cols, len, offset, keep, kpool)?;
+            let indices = dsa_topk_indices_cuda(&scores_gpu, t, n_cols, offset, keep, kpool)?;
+            // Retained selection holds compact [t, keep] u32 indices, never a dense mask.
+            assert_eq!(indices.dims(), &[t, keep]);
+            assert_eq!(indices.elem_count(), t * keep);
+            let sel = Selection {
+                offset,
+                data: SelectionData::CudaIndices {
+                    indices,
+                    t,
+                    mask_len: len,
+                    keep,
+                    kpool,
+                },
+            };
+            let got_t = sel.mask(&dev)?.expect("CUDA mask materialized on demand");
             assert_eq!(got_t.dims(), &[1, 1, t, len]);
             let got = got_t.flatten_all()?.to_vec1::<f32>()?;
             assert_eq!(

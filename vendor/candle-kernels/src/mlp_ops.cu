@@ -1825,17 +1825,19 @@ static __device__ __forceinline__ unsigned int f32_total_key(float v) {
     return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 
-// Bit-exact top-k sparse attention mask for DeepSeek Sparse Attention (`dsa.rs`).
+// Bit-exact top-k sparse attention indices for DeepSeek Sparse Attention (`dsa.rs`).
 // One block of 256 threads handles one query row `i in 0..t`. Uses a 4-pass
 // 8-bit radix select over total-order float keys (matching `f32::total_cmp`)
-// and deterministic earliest-index tie-breaking (matching `a.cmp(b)`).
-// Writes `[t, mask_len]` additive mask values (`0.0f` kept, `-INFINITY` masked).
-extern "C" __global__ void dsa_topk_mask_f32(
+// and warp-ballot prefix sums for deterministic earliest-index tie-breaking
+// (matching `a.cmp(b)`). Writes compact `[t, keep]` `u32` candidate indices so
+// streamed IndexShare layers do not retain quadratic dense masks in VRAM.
+// When `n <= keep` or `keep == 0`, selection is skipped and
+// `dsa_indices_to_mask_f32` fills `0..=pos` directly.
+extern "C" __global__ void dsa_topk_indices_u32(
     const float * __restrict__ scores,
-    float * __restrict__ mask,
+    unsigned int * __restrict__ indices,
     size_t t,
     size_t n_cols,
-    size_t mask_len,
     size_t offset,
     size_t keep,
     size_t kpool) {
@@ -1844,36 +1846,19 @@ extern "C" __global__ void dsa_topk_mask_f32(
     const unsigned int tid = threadIdx.x;
     const size_t pos = offset + row;
     const size_t n = (kpool == 0) ? (pos + 1) : ((pos + 1) / kpool);
-    float * __restrict__ out = mask + row * mask_len;
-
-    if (n <= keep) {
-        for (size_t j = tid; j < mask_len; j += blockDim.x) {
-            out[j] = (j <= pos) ? 0.0f : -INFINITY;
-        }
-        return;
-    }
-
-    for (size_t j = tid; j < mask_len; j += blockDim.x) {
-        out[j] = -INFINITY;
-    }
-    if (keep == 0) {
-        if (kpool > 0) {
-            for (size_t j = n * kpool + tid; j <= pos && j < mask_len; j += blockDim.x) {
-                out[j] = 0.0f;
-            }
-        }
-        return;
-    }
+    if (n <= keep || keep == 0) return;
 
     __shared__ unsigned int hist[256];
     __shared__ unsigned int prefix_key;
     __shared__ unsigned int rem_k;
     __shared__ unsigned int eq_base;
+    __shared__ unsigned int sel_base;
 
     if (tid == 0) {
         prefix_key = 0u;
         rem_k = static_cast<unsigned int>(keep);
         eq_base = 0u;
+        sel_base = 0u;
     }
     __syncthreads();
 
@@ -1914,9 +1899,12 @@ extern "C" __global__ void dsa_topk_mask_f32(
     const unsigned int warp = tid >> 5;
     const unsigned int lane = tid & 31u;
     const unsigned int lane_mask = (lane == 31u) ? 0xFFFFFFFFu : ((1u << (lane + 1u)) - 1u);
-    __shared__ unsigned int warp_sums[8];
-    __shared__ unsigned int warp_offsets[8];
+    __shared__ unsigned int eq_warp_sums[8];
+    __shared__ unsigned int eq_warp_offsets[8];
+    __shared__ unsigned int sel_warp_sums[8];
+    __shared__ unsigned int sel_warp_offsets[8];
 
+    unsigned int * __restrict__ out = indices + row * keep;
     for (size_t chunk = 0; chunk < n; chunk += blockDim.x) {
         const size_t j = chunk + tid;
         const bool valid = (j < n);
@@ -1926,34 +1914,89 @@ extern "C" __global__ void dsa_topk_mask_f32(
         }
         const bool is_eq = valid && (my_key == threshold_key);
         const unsigned int eq_ballot = __ballot_sync(0xFFFFFFFFu, is_eq);
-        const unsigned int lane_inclusive = __popc(eq_ballot & lane_mask);
+        const unsigned int eq_lane_inc = __popc(eq_ballot & lane_mask);
         if (lane == 31u) {
-            warp_sums[warp] = __popc(eq_ballot);
+            eq_warp_sums[warp] = __popc(eq_ballot);
         }
         __syncthreads();
         if (tid == 0) {
             unsigned int acc = eq_base;
             for (int w = 0; w < 8; ++w) {
-                warp_offsets[w] = acc;
-                acc += warp_sums[w];
+                eq_warp_offsets[w] = acc;
+                acc += eq_warp_sums[w];
             }
             eq_base = acc;
         }
         __syncthreads();
-        const unsigned int eq_rank = warp_offsets[warp] + lane_inclusive;
-        if (valid && (my_key > threshold_key || (is_eq && eq_rank <= ties_needed))) {
-            if (kpool == 0) {
-                if (j < mask_len) out[j] = 0.0f;
-            } else {
-                const size_t base = j * kpool;
-                for (size_t u = 0; u < kpool; ++u) {
-                    if (base + u < mask_len) out[base + u] = 0.0f;
-                }
+        const unsigned int eq_rank = eq_warp_offsets[warp] + eq_lane_inc;
+        const bool is_sel = valid && (my_key > threshold_key || (is_eq && eq_rank <= ties_needed));
+
+        const unsigned int sel_ballot = __ballot_sync(0xFFFFFFFFu, is_sel);
+        const unsigned int sel_lane_inc = __popc(sel_ballot & lane_mask);
+        if (lane == 31u) {
+            sel_warp_sums[warp] = __popc(sel_ballot);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            unsigned int acc = sel_base;
+            for (int w = 0; w < 8; ++w) {
+                sel_warp_offsets[w] = acc;
+                acc += sel_warp_sums[w];
+            }
+            sel_base = acc;
+        }
+        __syncthreads();
+        if (is_sel) {
+            const unsigned int out_pos = sel_warp_offsets[warp] + sel_lane_inc - 1u;
+            if (out_pos < keep) {
+                out[out_pos] = static_cast<unsigned int>(j);
             }
         }
         __syncthreads();
     }
+}
 
+// Materialize `[t, mask_len]` additive attention mask on demand from compact
+// `[t, keep]` indices produced by `dsa_topk_indices_u32`.
+extern "C" __global__ void dsa_indices_to_mask_f32(
+    const unsigned int * __restrict__ indices,
+    float * __restrict__ mask,
+    size_t t,
+    size_t mask_len,
+    size_t offset,
+    size_t keep,
+    size_t kpool) {
+    const size_t row = size_t(blockIdx.x);
+    if (row >= t) return;
+    const unsigned int tid = threadIdx.x;
+    const size_t pos = offset + row;
+    const size_t n = (kpool == 0) ? (pos + 1) : ((pos + 1) / kpool);
+    float * __restrict__ out = mask + row * mask_len;
+
+    if (n <= keep) {
+        for (size_t j = tid; j < mask_len; j += blockDim.x) {
+            out[j] = (j <= pos) ? 0.0f : -INFINITY;
+        }
+        return;
+    }
+
+    for (size_t j = tid; j < mask_len; j += blockDim.x) {
+        out[j] = -INFINITY;
+    }
+    __syncthreads();
+
+    const unsigned int * __restrict__ idx_row = indices + row * keep;
+    for (size_t i = tid; i < keep; i += blockDim.x) {
+        const size_t p = static_cast<size_t>(idx_row[i]);
+        if (kpool == 0) {
+            if (p < mask_len) out[p] = 0.0f;
+        } else {
+            const size_t base = p * kpool;
+            for (size_t u = 0; u < kpool; ++u) {
+                if (base + u < mask_len) out[base + u] = 0.0f;
+            }
+        }
+    }
     if (kpool > 0) {
         for (size_t j = n * kpool + tid; j <= pos && j < mask_len; j += blockDim.x) {
             out[j] = 0.0f;

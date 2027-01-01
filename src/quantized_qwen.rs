@@ -4116,6 +4116,44 @@ pub(crate) fn supports_gate_up_cache(header: &crate::gguf_ext::GgufHeader) -> bo
         })
 }
 
+/// Attach either the fused CUDA [`cuda::GateUpCache`] (when eligible and
+/// mmap-backed) or the generic whole-expert cache on `target_cache_device`.
+/// Keeping the whole-expert fallback independent of `try_fused_cuda` ensures
+/// non-fused uploadable formats (e.g. `Q4_0`) and streamed loads still honour
+/// a positive VRAM cache budget instead of dropping every expert to CPU.
+#[allow(clippy::too_many_arguments)]
+fn attach_host_expert_cache(
+    layers: &mut [Layer],
+    device: &Device,
+    target_cache_device: &Device,
+    budget: u64,
+    try_fused_cuda: bool,
+    can_whole_expert_cache: bool,
+    cpu: crate::residency::CpuResidency,
+) -> Arc<dyn crate::residency::ExpertResidency> {
+    #[cfg(feature = "cuda")]
+    let cpu = if try_fused_cuda {
+        match cuda::try_attach(layers, device, budget, cpu) {
+            Ok(res) => return res,
+            Err(cpu) => cpu,
+        }
+    } else {
+        cpu
+    };
+    #[cfg(not(feature = "cuda"))]
+    let _ = (device, try_fused_cuda);
+    if can_whole_expert_cache {
+        if let Some((pool, uploader)) =
+            attach_device_cache(layers, target_cache_device, budget, None)
+        {
+            return Arc::new(crate::residency::CompositeResidency::with_device_pool(
+                cpu, pool, uploader,
+            ));
+        }
+    }
+    Arc::new(cpu)
+}
+
 fn load_moe<R: Read + Seek>(rd: &mut Reader<R>, p: &str, cfg: &Config) -> Result<Moe> {
     let gate_t = rd
         .f32_tensor(&format!("{p}.ffn_gate_inp.weight"))? // [n_expert, n_embd]
@@ -4896,26 +4934,14 @@ fn load_parts<R: Read + Seek>(
             _ => None,
         };
         let target_cache_device = cache_device.unwrap_or(device);
-        // CUDA host experts use one model-wide budget, not a pool per layer,
-        // when the cache shares the dense CUDA device.
-        let cuda_budget = if cfg.n_expert > 0
+        let want_cache = device_expert_cache_bytes.filter(|&bytes| bytes > 0);
+        let try_fused_cuda = cfg.n_expert > 0
             && device.is_cuda()
             && target_cache_device.same_device(device)
-            && expert_device.is_cpu()
-        {
-            device_expert_cache_bytes.filter(|&bytes| bytes > 0)
-        } else {
-            None
-        };
-        // Any other accelerator (or a separate secondary GPU) with host experts:
-        // one model-wide cache of whole experts on `target_cache_device`.
-        let cache_budget = device_expert_cache_bytes
-            .filter(|&bytes| bytes > 0 && cuda_budget.is_none())
-            .filter(|_| {
-                !target_cache_device.is_cpu()
-                    && !target_cache_device.is_sycl_cpu()
-                    && expert_device.is_cpu()
-            });
+            && expert_device.is_cpu();
+        let can_whole_expert_cache = !target_cache_device.is_cpu()
+            && !target_cache_device.is_sycl_cpu()
+            && expert_device.is_cpu();
         // The Content owns metadata; move it into our reader together with the
         // underlying file handle (borrowed for the lifetime of the load).
         let mut rd = Reader {
@@ -5003,16 +5029,17 @@ fn load_parts<R: Read + Seek>(
                 })
                 .collect(),
         );
-        let mut residency: Arc<dyn crate::residency::ExpertResidency> = match (cuda_budget, cache_budget) {
-            #[cfg(feature = "cuda")]
-            (Some(budget), _) if rd.src.mmap.is_some() => cuda::attach(&mut layers, device, budget, cpu),
-            (None, Some(budget)) => match attach_device_cache(&mut layers, target_cache_device, budget, None) {
-                Some((pool, uploader)) => {
-                    Arc::new(crate::residency::CompositeResidency::with_device_pool(cpu, pool, uploader))
-                }
-                None => Arc::new(cpu),
-            },
-            _ => Arc::new(cpu),
+        let mut residency: Arc<dyn crate::residency::ExpertResidency> = match want_cache {
+            Some(budget) => attach_host_expert_cache(
+                &mut layers,
+                device,
+                target_cache_device,
+                budget,
+                try_fused_cuda && rd.src.mmap.is_some(),
+                can_whole_expert_cache,
+                cpu,
+            ),
+            None => Arc::new(cpu),
         };
         #[cfg(feature = "cuda")]
         if cfg.n_expert > 0 && device.is_cuda() && expert_device.same_device(device) {
@@ -5859,12 +5886,14 @@ mod tests {
             residual: Residual::PreNorm { attn_norm: norm()?, ffn_norm: norm()? },
             ffn: FeedForward::Moe(moe),
         }];
-        let _res = cuda::attach(
+        let _res = cuda::try_attach(
             &mut layers,
             &dev,
             64u64 << 20,
             crate::residency::CpuResidency::new(Vec::new()),
-        );
+        )
+        .ok()
+        .expect("Q8_0 MoE should attach fused GateUpCache");
         let FeedForward::Moe(ref attached) = layers[0].ffn else {
             unreachable!();
         };
@@ -5883,6 +5912,79 @@ mod tests {
             .max_all()?
             .to_scalar::<f32>()?;
         assert!(diff < 1e-2, "Q8_0 CUDA GateUpCache dispatch vs CPU diff={diff}");
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_non_fused_q4_0_and_streamed_moe_fall_back_to_whole_expert_cache() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let (rows, hidden) = (256usize, 256usize);
+        let mk_moe = |dtype: GgmlDType| -> Result<Vec<Layer>> {
+            let mk_w = |shape: (usize, usize)| -> Result<Weight> {
+                let t = Tensor::randn(0f32, 0.05, shape, &Device::Cpu)?;
+                Ok(Weight::Candle(QMatMul::from_qtensor(QTensor::quantize(&t, dtype)?)?))
+            };
+            let mut moe = tiny_moe(&Device::Cpu, true)?;
+            moe.n_expert_used = 2;
+            for expert in &mut moe.experts {
+                expert.gate = Some(mk_w((rows, hidden))?);
+                expert.up = mk_w((rows, hidden))?;
+                expert.down = mk_w((hidden, rows))?;
+                expert.prefetch = None;
+            }
+            let norm = || rms_from_f32(&[1.0; 8], 8, &Device::Cpu);
+            Ok(vec![Layer {
+                mixer: Mixer::Attention(tiny_attention(&Device::Cpu, false, false)?),
+                residual: Residual::PreNorm {
+                    attn_norm: norm()?,
+                    ffn_norm: norm()?,
+                },
+                ffn: FeedForward::Moe(moe),
+            }])
+        };
+
+        // 1. Q4_0 host experts on CUDA: GateUpCache rejects, must fall back to whole-expert cache.
+        let mut q4_0_layers = mk_moe(GgmlDType::Q4_0)?;
+        let _res = attach_host_expert_cache(
+            &mut q4_0_layers,
+            &dev,
+            &dev,
+            64u64 << 20,
+            true,
+            true,
+            crate::residency::CpuResidency::new(Vec::new()),
+        );
+        let FeedForward::Moe(ref m) = q4_0_layers[0].ffn else {
+            unreachable!()
+        };
+        assert!(m.gate_up_cache.is_none(), "Q4_0 must not attach fused GateUpCache");
+        assert!(
+            m.device_cache.is_some(),
+            "Q4_0 with positive CUDA cache budget must fall back to whole-expert device cache"
+        );
+
+        // 2. Streamed load (try_fused_cuda = false) with Q4_K host experts: must attach whole-expert cache.
+        let mut streamed_layers = mk_moe(GgmlDType::Q4K)?;
+        let _res2 = attach_host_expert_cache(
+            &mut streamed_layers,
+            &dev,
+            &dev,
+            64u64 << 20,
+            false,
+            true,
+            crate::residency::CpuResidency::new(Vec::new()),
+        );
+        let FeedForward::Moe(ref m2) = streamed_layers[0].ffn else {
+            unreachable!()
+        };
+        assert!(m2.gate_up_cache.is_none());
+        assert!(
+            m2.device_cache.is_some(),
+            "streamed Q4_K MoE with positive CUDA cache budget must fall back to whole-expert device cache"
+        );
         Ok(())
     }
 
