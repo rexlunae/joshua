@@ -398,7 +398,14 @@ fn validated_adapter_enables_production_dispatch() {
     if dev.name() == "Intel(R) Arc(tm) Pro B50 Graphics (BMG G21)"
         && std::env::var_os("JOSHUA_VULKAN_QGEMV").is_none()
     {
-        assert_eq!(dev.limits().qgemv, Qgemv::CubeClProduction);
+        assert_eq!(
+            dev.limits().qgemv,
+            if dev.limits().int_dot && dev.limits().subgroup_arithmetic {
+                Qgemv::SubgroupInt8
+            } else {
+                Qgemv::CubeClProduction
+            }
+        );
         assert!(kernels::grouped_q8_eligible(&dev, 8, 8192, 4096));
         for (groups, n, k) in [(4, 8192, 4096), (8, 4096, 8192),
             (8, 8200, 4096), (8, 8192, 8192)] {

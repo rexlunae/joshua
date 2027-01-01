@@ -437,26 +437,20 @@ impl CustomOp2 for Nvfp4Matmul {
         s2: &candle_core::VulkanStorage,
         l2: &Layout,
     ) -> Result<(candle_core::VulkanStorage, Shape)> {
-        use candle_core::vulkan_backend::kernels::{self, Buf, Idx, Push};
+        use candle_core::vulkan_backend::kernels::{self, Idx, Push};
         let g = geometry_t(l1, l2)?;
         let native = vulkan_native_enabled()
             && s1.dtype == DType::U8
             && s2.dtype == DType::F32
+            && s1.buf().byte_off == 0
+            && s2.buf().byte_off == 0
             && l1.start_offset() == 0
             && l1.dims().len() == 2
             && l1.stride() == [g.per_row() * BLOCK_BYTES, 1]
             && l2.is_contiguous();
         if native {
             let out = s1.device.alloc(DType::F32, g.out_len())?;
-            // The shader reads the blocks as a u32 word stream, so it needs the
-            // byte length rounded up to whole words; the last block is 36 bytes
-            // (9 words), so a whole number of blocks is always whole words.
-            let w_bytes = (g.out_dim * g.per_row() * BLOCK_BYTES) as u64;
-            let bufs = [
-                Buf::whole(s2.buffer, (g.rows * g.in_dim) as u64 * 4),
-                Buf::whole(s1.buffer, w_bytes),
-                Buf::whole(out.buffer, (g.rows * g.out_dim) as u64 * 4),
-            ];
+            let bufs = [s2.buf(), s1.buf(), out.buf()];
             let push = Push::default()
                 .i(g.out_dim as i32)
                 .i(g.in_dim as i32)

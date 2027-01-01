@@ -772,3 +772,84 @@ fn zero_scales_do_not_swallow_nonfinite_activations() {
         );
     }
 }
+
+/// Regression test for slab sub-allocation offsets: when `w`, `x`, and `out`
+/// live at nonzero offsets inside a shared Vulkan slab buffer, the native
+/// `nvfp4_matmul_qt` kernel must honor each tensor's descriptor offset and
+/// leave earlier slab allocations untouched.
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_slab_nonzero_offset_matches_cpu() {
+    use candle_core::Storage;
+
+    let dev = match Device::new_vulkan(0) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("nvfp4: skipping Vulkan slab offset test: {e}");
+            return;
+        }
+    };
+    let vk_buf = |t: &Tensor| {
+        let (s, _) = t.storage_and_layout();
+        match &*s {
+            Storage::Vulkan(s) => s.buf(),
+            _ => unreachable!("expected Vulkan storage"),
+        }
+    };
+
+    let sentinel = Tensor::from_vec(vec![999.0f32; 256], (256,), &dev).unwrap();
+    let s_buf = vk_buf(&sentinel);
+
+    let (out_dim, in_dim) = (16usize, 256usize);
+    let blocks = random_blocks(out_dim * (in_dim / QK_NVFP4), 0x51a8);
+    let w = Tensor::from_vec(
+        block_bytes(&blocks),
+        (out_dim, (in_dim / QK_NVFP4) * BLOCK_BYTES),
+        &dev,
+    )
+    .unwrap();
+    let weights = reference_decode(&blocks);
+    let w_buf = vk_buf(&w);
+    assert_eq!(w_buf.buffer, s_buf.buffer, "w should share the slab buffer");
+    assert!(w_buf.offset > 0, "w must have nonzero slab offset, got {}", w_buf.offset);
+
+    for rows in [1usize, 3usize] {
+        let acts: Vec<f32> = (0..rows * in_dim)
+            .map(|i| ((i * 19 % 97) as f32 - 48.0) / 24.0)
+            .collect();
+        let x = Tensor::from_vec(acts.clone(), (rows, in_dim), &dev).unwrap();
+        let x_buf = vk_buf(&x);
+        assert_eq!(x_buf.buffer, s_buf.buffer, "x should share the slab buffer");
+        assert!(x_buf.offset > 0, "x must have nonzero slab offset, got {}", x_buf.offset);
+
+        let fb_before = candle_core::vulkan_backend::kernels::fallback_count();
+        let y = joshua::nvfp4_gemv::nvfp4_matmul_qt(&w, &x).unwrap();
+        let fb_after = candle_core::vulkan_backend::kernels::fallback_count();
+        assert_eq!(fb_after, fb_before, "nvfp4_matmul_qt (rows={rows}) must run natively on Vulkan");
+        let y_buf = vk_buf(&y);
+        assert_eq!(y_buf.buffer, s_buf.buffer, "out should share the slab buffer");
+        assert!(y_buf.offset > 0, "out must have nonzero slab offset, got {}", y_buf.offset);
+
+        let got = y.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let mut worst = 0f64;
+        for r in 0..rows {
+            let (want, mags) = reference_gemv(
+                &weights,
+                &acts[r * in_dim..(r + 1) * in_dim],
+                out_dim,
+                in_dim,
+            );
+            for n in 0..out_dim {
+                let g = got[r * out_dim + n] as f64;
+                worst = worst.max((g - want[n]).abs() / mags[n].max(1e-30));
+            }
+        }
+        assert!(worst < 1e-4, "nvfp4 slab offset mismatch (rows={rows}): rel err {worst:.3e}");
+    }
+
+    let pad = sentinel.to_vec1::<f32>().unwrap();
+    assert!(
+        pad.iter().all(|&v| v == 999.0),
+        "sentinel at slab offset 0 was overwritten by nvfp4_matmul_qt"
+    );
+}

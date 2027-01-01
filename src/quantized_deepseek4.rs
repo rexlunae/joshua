@@ -125,7 +125,11 @@ fn validated_vulkan_device(
         if let Device::Vulkan(d) = device {
             if d.adapter_id() == (0x8086, 0xE212)
                 && d.supports_precise_math()
-                && d.limits().qgemv == candle_core::vulkan_backend::kernels::Qgemv::CubeClProduction
+                && matches!(
+                    d.limits().qgemv,
+                    candle_core::vulkan_backend::kernels::Qgemv::CubeClProduction
+                        | candle_core::vulkan_backend::kernels::Qgemv::SubgroupInt8
+                )
                 && qualified_precision_signature(ct, cfg)
             {
                 tracing::info!("deepseek41: validated B50 precision kernels (context {n_ctx})");
