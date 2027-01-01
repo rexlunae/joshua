@@ -220,6 +220,12 @@ fn matmul_t_rows<B: RawBlock>(
         dst.fill(0.0);
         return Ok(());
     }
+    let level = crate::simd::simd_level();
+    #[cfg(target_arch = "x86_64")]
+    let avx512 =
+        B::DECODE_AVX512 && B::QK.is_multiple_of(32) && level == crate::simd::SimdLevel::Avx512;
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx512 = false;
     if m >= crate::simd::TILED_GEMM_MIN_M
         && n >= crate::simd::TILED_GEMM_MIN_N
         && B::QK <= crate::simd::TILED_GEMM_K_PANEL
@@ -228,6 +234,12 @@ fn matmul_t_rows<B: RawBlock>(
         if crate::simd::try_tiled_gemm((m, k, n), k_step, lhs, dst, parallel, |row, k0, out| {
             let b0 = row * blocks_per_row + k0 / B::QK;
             let nb = out.len() / B::QK;
+            #[cfg(target_arch = "x86_64")]
+            if avx512 {
+                // SAFETY: `avx512` checked above; `out.len() == nb * B::QK`.
+                unsafe { dequant_blocks_avx512(&rhs[b0..b0 + nb], out) };
+                return;
+            }
             for (i, blk) in rhs[b0..b0 + nb].iter().enumerate() {
                 blk.dequantize_block(&mut out[i * B::QK..(i + 1) * B::QK]);
             }
@@ -235,13 +247,7 @@ fn matmul_t_rows<B: RawBlock>(
             return Ok(());
         }
     }
-    let level = crate::simd::simd_level();
     let kernel = B::row_kernel(level);
-    #[cfg(target_arch = "x86_64")]
-    let avx512 =
-        B::DECODE_AVX512 && B::QK.is_multiple_of(32) && level == crate::simd::SimdLevel::Avx512;
-    #[cfg(not(target_arch = "x86_64"))]
-    let avx512 = false;
     // The portable worker sums a row a block at a time, so the destination
     // has to start from zero (the fused kernel assigns every element).
     if !avx512 && kernel.is_none() {
@@ -270,6 +276,27 @@ fn matmul_t_rows<B: RawBlock>(
         (0..n).for_each(worker);
     }
     Ok(())
+}
+
+/// Decode `blocks` into `out` using [`RawBlock::decode_avx512`].
+///
+/// # Safety
+/// AVX-512 must be available, `B::DECODE_AVX512` true, `B::QK % 32 == 0`, and
+/// `out.len() == blocks.len() * B::QK`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma,f16c")]
+unsafe fn dequant_blocks_avx512<B: RawBlock>(blocks: &[B], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    debug_assert!(B::DECODE_AVX512 && B::QK.is_multiple_of(32));
+    let chunks = B::QK / 32;
+    for (i, blk) in blocks.iter().enumerate() {
+        let dst = out.as_mut_ptr().add(i * B::QK);
+        for c in 0..chunks {
+            let [lo, hi] = blk.decode_avx512(c);
+            _mm512_storeu_ps(dst.add(32 * c), lo);
+            _mm512_storeu_ps(dst.add(32 * c + 16), hi);
+        }
+    }
 }
 
 /// Fused AVX-512 per-row worker: each block decodes straight into 16-lane

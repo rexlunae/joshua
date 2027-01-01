@@ -247,6 +247,7 @@ pub(crate) fn cached_attention_vulkan_decode_qk_fused(
             hd,
             q_head_stride,
             q_in.device().is_vulkan(),
+            256,
         )?
     {
         return Ok(None);

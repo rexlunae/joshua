@@ -442,6 +442,7 @@ fn qk_norm_rope_inputs_eligible(
         hd,
         q_head_stride,
         q_in.device().is_cuda(),
+        256,
     )
 }
 
