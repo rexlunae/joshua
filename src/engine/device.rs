@@ -68,6 +68,14 @@ impl From<ComputeBackend> for DeviceSelector {
 /// disabled so single-stream CUDA Graph capture does not record slice events.
 #[cfg(feature = "cuda")]
 fn new_cuda_device(ordinal: usize) -> candle_core::Result<Device> {
+    static TF32_INIT: std::sync::Once = std::sync::Once::new();
+    TF32_INIT.call_once(|| {
+        let enabled = !matches!(std::env::var("JOSHUA_CUDA_TF32").as_deref(), Ok("0"));
+        candle_core::cuda_backend::set_gemm_reduced_precision_f32(enabled);
+        if enabled {
+            tracing::debug!("CUDA cuBLAS TF32 enabled (set JOSHUA_CUDA_TF32=0 to disable)");
+        }
+    });
     let device = Device::new_cuda_with_stream(ordinal)?;
     // SAFETY: Joshua disables cudarc per-slice event tracking at device creation
     // and synchronizes cross-stream transfers and transfer-stream drops explicitly.

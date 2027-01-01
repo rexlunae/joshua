@@ -62,11 +62,6 @@ pub(super) fn delta_rule(
     }
     // V is a column slice of the mixed QKV projection, not a packed matrix.
     let v_stride = v.stride()[0];
-    // Host expf and CUDA exp differ by an ulp for some gates. That is enough
-    // to change later quantized projections and even the greedy token stream.
-    let mut decay = g.narrow(0, 0, tokens)?.flatten_all()?.to_vec1::<f32>()?;
-    decay.iter_mut().for_each(|v| *v = v.exp());
-    let decay = dev.clone_htod(&decay)?;
     let tiled = u32::from(c.share == KeyHeadShare::Tiled);
     // The host SIMD loop uses FMA, but its scalar tail rounds twice.
     let fused_cols = match simd_level() {
@@ -84,21 +79,23 @@ pub(super) fn delta_rule(
         block_dim: (32, 1, 1),
         shared_mem_bytes: 0,
     };
-    let func = dev.get_or_load_func("gated_delta_f32", &kernels::GATED_DELTA)?;
+    // Compute `exp(g)` on-device in FP64 rounded to FP32 (matching
+    // `gated_delta_inplace_f32`) to avoid a blocking DtoH + HtoD sync per layer.
+    let func = dev.get_or_load_func("gated_delta_raw_g_f32", &kernels::GATED_DELTA)?;
     // The kernel writes every output and replaces rather than mutating S:
     // checkpoints, other sessions and pending verification may share it.
     let mut next = unsafe { dev.alloc::<f32>(state.elem_count())? };
     let mut out = unsafe { dev.alloc::<f32>(tokens * nv * dv)? };
     {
-        let guards = [q, k, v, beta, state].map(Tensor::storage_and_layout);
+        let guards = [q, k, v, g, beta, state].map(Tensor::storage_and_layout);
         let slices = guards.each_ref().map(|(s, l)| view(s, l));
-        let [q, k, v, beta, prev] = slices;
-        let (q, k, v, beta, prev) = (q?, k?, v?, beta?, prev?);
+        let [q, k, v, g, beta, prev] = slices;
+        let (q, k, v, g, beta, prev) = (q?, k?, v?, g?, beta?, prev?);
         let mut args = func.builder();
         args.arg(&q)
             .arg(&k)
             .arg(&v)
-            .arg(&decay)
+            .arg(&g)
             .arg(&beta)
             .arg(&prev)
             .arg(&mut next)
@@ -401,7 +398,9 @@ impl GpuSlotScratch {
         Ok(Self {
             gu_ptrs: dev.alloc_zeros::<u64>(2 * max_k)?,
             down_ptrs: dev.alloc_zeros::<u64>(max_k)?,
-            miss_flag: dev.alloc_zeros::<u32>(1)?,
+            // `[0]` holds `miss_flag`; `[1..1 + max_k]` holds packed `topk_idx`
+            // so `decode_row` reads both in one DtoH sync.
+            miss_flag: dev.alloc_zeros::<u32>(1 + max_k)?,
             q8_x: unsafe { dev.alloc::<u32>(q8_x_words)? },
             pairs: unsafe { dev.alloc::<f32>(2 * max_k * rows)? },
             q8_acts: unsafe { dev.alloc::<u32>(q8_acts_words)? },
@@ -2114,12 +2113,17 @@ impl GateUpCache {
                     let tv = view_u32(&ts, tl)?;
                     let (ws, wl) = w_contig.storage_and_layout();
                     let wv = view(&ws, wl)?;
+                    // Pack `topk_idx` right after `miss_flag` so both read back
+                    // in one single blocking DtoH transfer instead of two.
+                    let mut packed_ids = gpu_slot.miss_flag.slice_mut(1..1 + k);
+                    dev.memcpy_dtod(&tv.slice(0..k), &mut packed_ids)?;
                     self.launch_gpu_slot_dispatch(dev, moe.layer, k, &xv, &tv, &wv, gpu_slot)?;
                 }
-                let mut miss = [0u32; 1];
-                dev.memcpy_dtoh(&gpu_slot.miss_flag.slice(0..1), &mut miss)?;
-                let ids: Vec<u32> = topk_idx.flatten_all()?.to_vec1()?;
-                if miss[0] == 0 {
+                let mut host_u32 = vec![0u32; 1 + k];
+                dev.memcpy_dtoh(&gpu_slot.miss_flag.slice(0..1 + k), &mut host_u32)?;
+                let miss = host_u32[0];
+                let ids = host_u32[1..1 + k].to_vec();
+                if miss == 0 {
                     // Copy result out before releasing scratch.
                     let mut out_buf = unsafe { dev.alloc::<f32>(self.hidden)? };
                     {

@@ -853,6 +853,87 @@ extern "C" __global__ void gqa_decode_split_g8_f32(
         n_head, n_kv, seq_total, cap, dk, dv, n_splits, scale);
 }
 
+// Device-position-indirect grouped-GQA CTA-tiled F32 variants for CUDA Graph capture/replay.
+extern "C" __global__ void gqa_decode_split_pos_g4_d128_f32(
+    const float * __restrict__ q,
+    const float * __restrict__ k_cache,
+    const float * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    const unsigned int * __restrict__ pos_ptr,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl<float, 4, 128>(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, (size_t)(*pos_ptr) + 1, cap, dk, dv, n_splits, scale);
+}
+
+extern "C" __global__ void gqa_decode_split_pos_g4_f32(
+    const float * __restrict__ q,
+    const float * __restrict__ k_cache,
+    const float * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    const unsigned int * __restrict__ pos_ptr,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl<float, 4, 256>(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, (size_t)(*pos_ptr) + 1, cap, dk, dv, n_splits, scale);
+}
+
+extern "C" __global__ void gqa_decode_split_pos_g8_d128_f32(
+    const float * __restrict__ q,
+    const float * __restrict__ k_cache,
+    const float * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    const unsigned int * __restrict__ pos_ptr,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl<float, 8, 128>(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, (size_t)(*pos_ptr) + 1, cap, dk, dv, n_splits, scale);
+}
+
+extern "C" __global__ void gqa_decode_split_pos_g8_f32(
+    const float * __restrict__ q,
+    const float * __restrict__ k_cache,
+    const float * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    const unsigned int * __restrict__ pos_ptr,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl<float, 8, 256>(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, (size_t)(*pos_ptr) + 1, cap, dk, dv, n_splits, scale);
+}
+
 // FP16 KV cache variants (outputs and split partials remain F32).
 extern "C" __global__ void gqa_decode_split_f16(
     const float * __restrict__ q,
@@ -972,6 +1053,87 @@ extern "C" __global__ void gqa_decode_split_g8_f16(
     gqa_decode_split_impl<__half, 8, 256>(
         q, k_cache, v_cache, out, partial_ml, partial_v,
         n_head, n_kv, seq_total, cap, dk, dv, n_splits, scale);
+}
+
+// Device-position-indirect grouped-GQA CTA-tiled F16 variants for CUDA Graph capture/replay.
+extern "C" __global__ void gqa_decode_split_pos_g4_d128_f16(
+    const float * __restrict__ q,
+    const __half * __restrict__ k_cache,
+    const __half * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    const unsigned int * __restrict__ pos_ptr,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl<__half, 4, 128>(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, (size_t)(*pos_ptr) + 1, cap, dk, dv, n_splits, scale);
+}
+
+extern "C" __global__ void gqa_decode_split_pos_g4_f16(
+    const float * __restrict__ q,
+    const __half * __restrict__ k_cache,
+    const __half * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    const unsigned int * __restrict__ pos_ptr,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl<__half, 4, 256>(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, (size_t)(*pos_ptr) + 1, cap, dk, dv, n_splits, scale);
+}
+
+extern "C" __global__ void gqa_decode_split_pos_g8_d128_f16(
+    const float * __restrict__ q,
+    const __half * __restrict__ k_cache,
+    const __half * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    const unsigned int * __restrict__ pos_ptr,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl<__half, 8, 128>(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, (size_t)(*pos_ptr) + 1, cap, dk, dv, n_splits, scale);
+}
+
+extern "C" __global__ void gqa_decode_split_pos_g8_f16(
+    const float * __restrict__ q,
+    const __half * __restrict__ k_cache,
+    const __half * __restrict__ v_cache,
+    float * __restrict__ out,
+    float * __restrict__ partial_ml,
+    float * __restrict__ partial_v,
+    size_t n_head,
+    size_t n_kv,
+    const unsigned int * __restrict__ pos_ptr,
+    size_t cap,
+    size_t dk,
+    size_t dv,
+    size_t n_splits,
+    float scale) {
+    gqa_decode_split_impl<__half, 8, 256>(
+        q, k_cache, v_cache, out, partial_ml, partial_v,
+        n_head, n_kv, (size_t)(*pos_ptr) + 1, cap, dk, dv, n_splits, scale);
 }
 
 static __device__ __forceinline__ void gqa_decode_split_q8_impl(
