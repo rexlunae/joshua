@@ -4104,11 +4104,10 @@ pub(super) fn is_routed_cuda_dtype(dt: candle_core::quantized::GgmlDType) -> boo
 }
 
 pub(crate) fn supports_gate_up_cache(header: &crate::gguf_ext::GgufHeader) -> bool {
-    let meta = Meta::new(&header.metadata, "qwen4exp");
+    let arch = header.architecture();
+    let meta = Meta::new(&header.metadata, arch.as_deref().unwrap_or("qwen4exp"));
     let routes = meta.u32_or("expert_used_count", 0) as usize;
     (2..=MAX_CACHED_ROUTES).contains(&routes)
-        && crate::simd::simd_level().is_avx512()
-        && crate::simd::pool_threads() > 1
         && header.tensors.iter().all(|(name, tensor)| {
             if !crate::moe::is_routed_expert(name) {
                 return true;
@@ -4899,7 +4898,7 @@ fn load_parts<R: Read + Seek>(
         let target_cache_device = cache_device.unwrap_or(device);
         // CUDA host experts use one model-wide budget, not a pool per layer,
         // when the cache shares the dense CUDA device.
-        let cuda_budget = if cfg.arch == "qwen4exp"
+        let cuda_budget = if cfg.n_expert > 0
             && device.is_cuda()
             && target_cache_device.same_device(device)
             && expert_device.is_cpu()
@@ -5015,6 +5014,10 @@ fn load_parts<R: Read + Seek>(
             },
             _ => Arc::new(cpu),
         };
+        #[cfg(feature = "cuda")]
+        if cfg.n_expert > 0 && device.is_cuda() && expert_device.same_device(device) {
+            cuda::attach_resident(&mut layers, device);
+        }
         if let Some(ov_spec) = overflow_cache.filter(|s| s.budget_bytes > 0) {
             let ov_dev = &ov_spec.device;
             let ov_budget = ov_spec.budget_bytes;
@@ -5676,11 +5679,6 @@ mod tests {
         assert!(is_routed_cuda_dtype(GgmlDType::Q3K));
         assert!(!is_routed_cuda_dtype(GgmlDType::Q4_0));
 
-        if !crate::simd::simd_level().is_avx512()
-            || crate::simd::pool_threads() <= 1
-        {
-            return;
-        }
         let make_header = |dtype_id: u32| {
             let mut metadata = HashMap::new();
             metadata.insert("qwen4exp.expert_used_count".to_string(), Value::U32(8));
@@ -5709,10 +5707,84 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     #[test]
-    fn cuda_gate_up_cache_rejects_raw_down_for_full_but_keeps_gu_only() -> Result<()> {
-        if !crate::simd::simd_level().is_avx512() {
+    fn cuda_resident_gate_up_cache_matches_unattached_decode_and_verify() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
             return Ok(());
+        };
+        let (rows, hidden) = (256usize, 256usize);
+        let weight = |dtype, shape: (usize, usize)| -> Result<Weight> {
+            let t = Tensor::randn(0f32, 0.05, shape, &Device::Cpu)?;
+            let qt_cpu = QTensor::quantize(&t, dtype)?;
+            let data = qt_cpu.data()?;
+            let st = candle_core::quantized::QStorage::from_data(data, &dev, dtype)?;
+            let qt_gpu = QTensor::new(st, shape)?;
+            Ok(Weight::Candle(QMatMul::from_qtensor(qt_gpu)?))
+        };
+        let mut moe = tiny_moe(&dev, true)?;
+        moe.n_expert_used = 2;
+        moe.expert_device = dev.clone();
+        for expert in &mut moe.experts {
+            expert.gate = Some(weight(GgmlDType::Q4K, (rows, hidden))?);
+            expert.up = weight(GgmlDType::Q4K, (rows, hidden))?;
+            expert.down = weight(GgmlDType::Q6K, (hidden, rows))?;
         }
+        let x1 = Tensor::randn(0f32, 0.5, (1, hidden), &Device::Cpu)?.to_device(&dev)?;
+        let topk1 = Tensor::new(&[[0u32, 2]], &dev)?;
+        let w1 = Tensor::new(&[[0.6f32, 0.4]], &dev)?;
+        let (want1, want_ids1) = moe.dispatch(&x1, &topk1, &w1, 1, false)?;
+
+        let xv = Tensor::randn(0f32, 0.5, (4, hidden), &Device::Cpu)?.to_device(&dev)?;
+        let topkv = Tensor::new(&[[0u32, 1], [1, 1], [2, 3], [3, 0]], &dev)?;
+        let wv = Tensor::new(&[[0.6f32, 0.4], [0.7, 0.3], [0.5, 0.5], [0.2, 0.8]], &dev)?;
+        let (wantv, want_idsv) = moe.dispatch(&xv, &topkv, &wv, 4, false)?;
+
+        let norm = || rms_from_f32(&[1.0; 8], 8, &dev);
+        let mut layers = [Layer {
+            mixer: Mixer::Attention(tiny_attention(&dev, false, false)?),
+            residual: Residual::PreNorm {
+                attn_norm: norm()?,
+                ffn_norm: norm()?,
+            },
+            ffn: FeedForward::Moe(moe),
+        }];
+        assert!(cuda::attach_resident(&mut layers, &dev));
+        let FeedForward::Moe(ref m) = layers[0].ffn else {
+            unreachable!()
+        };
+        let cache = m.gate_up_cache.as_ref().expect("resident GateUpCache attached");
+        assert!(cache.all_experts_permanently_resident());
+
+        let (got1, got_ids1) = m.dispatch(&x1, &topk1, &w1, 1, false)?;
+        assert_eq!(got_ids1, want_ids1);
+        assert!(got1.device().is_cuda());
+        let (gotv, got_idsv) = m.dispatch(&xv, &topkv, &wv, 4, true)?;
+        assert_eq!(got_idsv, want_idsv);
+        assert!(gotv.device().is_cuda());
+
+        for (label, got, want) in [("decode", &got1, &want1), ("verify", &gotv, &wantv)] {
+            let g = got.to_vec2::<f32>()?;
+            let e = want.to_vec2::<f32>()?;
+            for (r, (gr, er)) in g.iter().zip(&e).enumerate() {
+                let ref_norm = er.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+                let err_norm = gr
+                    .iter()
+                    .zip(er)
+                    .map(|(a, b)| (a - b) * (a - b))
+                    .sum::<f32>()
+                    .sqrt();
+                assert!(
+                    err_norm / ref_norm < 3e-2,
+                    "{label} row {r}: rel_err={}",
+                    err_norm / ref_norm
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_gate_up_cache_rejects_raw_down_for_full_but_keeps_gu_only() -> Result<()> {
         let dev = Device::new_cuda(0)?;
         let (rows, hidden) = (256usize, 256usize);
         let q4k = |shape: (usize, usize)| -> Result<Weight> {
@@ -5758,9 +5830,6 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_q8_0_attaches_and_dispatches_without_parallel_decode() -> Result<()> {
-        if !crate::simd::simd_level().is_avx512() {
-            return Ok(());
-        }
         let dev = Device::new_cuda(0)?;
         let (rows, hidden) = (256usize, 256usize);
         let q8 = |shape: (usize, usize)| -> Result<Weight> {
@@ -5820,9 +5889,6 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_q4k_cache_overlap_matches_host_with_duplicates() -> Result<()> {
-        if !crate::simd::simd_level().is_avx512() {
-            return Ok(());
-        }
         let dev = Device::new_cuda(0)?;
         let (rows, hidden) = (512usize, 256usize);
         let weight = |dtype, shape: (usize, usize)| -> Result<Weight> {
@@ -5879,9 +5945,6 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_decode_cached_row_batches_full_hits_and_skips_misses() -> Result<()> {
-        if !crate::simd::simd_level().is_avx512() {
-            return Ok(());
-        }
         let dev = Device::new_cuda(0)?;
         let (rows, hidden) = (512usize, 256usize);
         let weight = |dtype, shape: (usize, usize)| -> Result<Weight> {
@@ -5947,9 +6010,6 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     fn check_cuda_cache(dtype: GgmlDType, full: bool, rows: usize, hidden: usize) -> Result<()> {
-        if !crate::simd::simd_level().is_avx512() {
-            return Ok(());
-        }
         let dev = Device::new_cuda(0)?;
         let weight = |dtype, shape: (usize, usize)| -> Result<Weight> {
             let t = Tensor::randn(0f32, 0.05, shape, &Device::Cpu)?;
@@ -8072,9 +8132,6 @@ mod tests {
     #[test]
     fn cuda_batched_verify_matches_cpu_all_hit_mixed_duplicates_and_prompt_lookup_window()
     -> Result<()> {
-        if !crate::simd::simd_level().is_avx512() {
-            return Ok(());
-        }
         let Ok(dev) = Device::new_cuda(0) else {
             return Ok(());
         };
@@ -8176,9 +8233,6 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn hybrid_cuda_graph_gpu_slot_table_and_greedy_head_matches_eager() -> Result<()> {
-        if !crate::simd::simd_level().is_avx512() {
-            return Ok(());
-        }
         let Ok(dev) = Device::new_cuda_with_stream(0) else {
             return Ok(());
         };

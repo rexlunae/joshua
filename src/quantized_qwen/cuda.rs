@@ -220,12 +220,32 @@ pub(super) fn delta_rule_inplace(
     ))
 }
 
+enum GateUpWeight {
+    Owned(QStorage),
+    Resident(Arc<QTensor>),
+}
+
+impl GateUpWeight {
+    fn device_ptr_with_guard<'a>(
+        &'a self,
+        stream: &'a CudaStream,
+    ) -> Result<(
+        *const u8,
+        candle_core::cuda_backend::cudarc::driver::SyncOnDrop<'a>,
+    )> {
+        match self {
+            Self::Owned(s) => s.device_ptr_with_guard(stream),
+            Self::Resident(q) => q.device_ptr_with_guard(stream),
+        }
+    }
+}
+
 // Full slots run SwiGLU (`routed_silu_mul_q8_1`) and all-hit reduction on-device;
 // gate/up-only slots run SwiGLU on the host alongside the host down projection.
 struct GateUp {
     gate_up_dtype: GgmlDType,
-    weights: [QStorage; 2],
-    down: Option<(GgmlDType, QStorage)>,
+    weights: [GateUpWeight; 2],
+    down: Option<(GgmlDType, GateUpWeight)>,
     /// Cached device addresses `[gate, up, down_or_0]`, valid for the lifetime
     /// of this slot (captured after `load_quantized_transfer` synchronizes).
     ptrs: [u64; 3],
@@ -786,14 +806,18 @@ type RoutedPartition = (
 );
 
 pub(super) struct GateUpCache {
-    uploader: Arc<ExpertUploader<GateUp>>,
+    // Declared before `uploader` / `resident_slots` so `DeviceSlotTable::drop`
+    // synchronizes the CUDA stream before cached or resident weight allocations drop.
+    slot_table: Option<Arc<DeviceSlotTable>>,
+    uploader: Option<Arc<ExpertUploader<GateUp>>>,
+    /// Pre-populated zero-copy CUDA expert slots when all experts already live on the dense GPU.
+    resident_slots: Option<Vec<Vec<Arc<GateUp>>>>,
     rows: usize,
     hidden: usize,
     pub(super) full: bool,
     layer_dtypes: Vec<Option<(GgmlDType, Option<GgmlDType>)>>,
     layer_experts: Vec<usize>,
     total_experts: usize,
-    slot_table: Option<Arc<DeviceSlotTable>>,
     scratch: Mutex<Option<Scratch>>,
     verify_scratch: Mutex<Option<VerifyScratch>>,
 }
@@ -818,7 +842,7 @@ pub(super) fn attach(
         cache
     };
     let Some(cache) = cache else {
-        tracing::warn!("qwen4exp: CUDA cache needs AVX-512 host decode, up to 8 routes, matching Q4_K/Q5_K/Q6_K/Q2_K/Q3_K/Q8_0 gate/up weights and at least one slot; using host experts");
+        tracing::warn!("qwen MoE: CUDA cache needs up to 8 routes, matching Q4_K/Q5_K/Q6_K/Q2_K/Q3_K/Q8_0 gate/up weights and at least one slot; using host experts");
         return Arc::new(cpu);
     };
     let cache = Arc::new(cache);
@@ -827,21 +851,38 @@ pub(super) fn attach(
             m.gate_up_cache = Some(cache.clone());
         }
     }
+    let uploader = cache
+        .uploader
+        .as_ref()
+        .expect("dynamic GateUpCache owns uploader");
     Arc::new(
         CompositeResidency::with_device_pool(
             cpu,
-            cache.uploader.pool().clone(),
-            cache.uploader.clone(),
+            uploader.pool().clone(),
+            uploader.clone(),
         )
         .advise_device_resident(true),
     )
 }
 
+/// Attach a zero-copy [`GateUpCache`] wrapping already-resident CUDA MoE
+/// experts so all-VRAM Qwen MoE models use fused GPU-slot dispatch and CUDA
+/// Graph capture without duplicating expert weights.
+pub(super) fn attach_resident(layers: &mut [Layer], device: &Device) -> bool {
+    let Some(cache) = GateUpCache::from_resident_cuda(layers, device) else {
+        return false;
+    };
+    let cache = Arc::new(cache);
+    for layer in layers {
+        if let FeedForward::Moe(m) = &mut layer.ffn {
+            m.gate_up_cache = Some(cache.clone());
+        }
+    }
+    true
+}
+
 impl GateUpCache {
     pub(super) fn new(layers: &[Layer], device: &Device, budget: u64, full: bool) -> Option<Self> {
-        if !simd_level().is_avx512() {
-            return None;
-        }
         let mut shape = None;
         let mut max_slot_bytes = 0u64;
         let mut projections = Vec::with_capacity(layers.len());
@@ -953,10 +994,13 @@ impl GateUpCache {
             };
             let upload_slot = || -> Result<GateUp> {
                 let gate_up_dtype = gate.dtype();
-                let weights = [transfer(gate)?, transfer(up)?];
+                let weights = [
+                    GateUpWeight::Owned(transfer(gate)?),
+                    GateUpWeight::Owned(transfer(up)?),
+                ];
                 let down = down
                     .as_ref()
-                    .map(|q| transfer(q).map(|w| (q.dtype(), w)))
+                    .map(|q| transfer(q).map(|w| (q.dtype(), GateUpWeight::Owned(w))))
                     .transpose()?;
                 let gu_bytes = matrix_padded_bytes(elements, gate_up_dtype)
                     .ok_or_else(|| candle_core::Error::Msg("invalid gate/up slot size".into()))?
@@ -1010,7 +1054,8 @@ impl GateUpCache {
             }));
         }
         Some(Self {
-            uploader: Arc::new(ExpertUploader::spawn(pool)),
+            uploader: Some(Arc::new(ExpertUploader::spawn(pool))),
+            resident_slots: None,
             rows,
             hidden,
             full,
@@ -1023,39 +1068,212 @@ impl GateUpCache {
         })
     }
 
+    /// Build a zero-copy full-slot cache over experts already resident on CUDA `device`.
+    pub(super) fn from_resident_cuda(layers: &[Layer], device: &Device) -> Option<Self> {
+        let cuda_dev = device.as_cuda_device().ok()?;
+        let stream = cuda_dev.cuda_stream();
+        let mut shape = None;
+        let mut layer_dtypes = Vec::with_capacity(layers.len());
+        let mut layer_experts = Vec::with_capacity(layers.len());
+        let mut raw_slots: Vec<Vec<Arc<GateUp>>> = Vec::with_capacity(layers.len());
+        let mut max_experts = 0usize;
+        let mut total_experts = 0usize;
+        for (layer_idx, layer) in layers.iter().enumerate() {
+            let FeedForward::Moe(m) = &layer.ffn else {
+                layer_dtypes.push(None);
+                layer_experts.push(0);
+                raw_slots.push(Vec::new());
+                continue;
+            };
+            if !m.expert_device.same_device(device)
+                || m.n_expert_used == 0
+                || m.n_expert_used > MAX_CACHED_ROUTES
+                || m.layer as usize != layer_idx
+                || m.experts.is_empty()
+            {
+                return None;
+            }
+            let mut layer_gu_dtype = None;
+            let mut layer_down_dtype = None;
+            let mut slots = Vec::with_capacity(m.experts.len());
+            for expert in &m.experts {
+                let mut check = |w: &Weight, is_down: bool| -> Option<Arc<QTensor>> {
+                    let Weight::Candle(QMatMul::QTensor(q)) = w else {
+                        return None;
+                    };
+                    let dims = q.shape().dims2().ok()?;
+                    let dt = q.dtype();
+                    if !q.device().same_device(device)
+                        || !crate::moe::device_decodable(q)
+                        || !super::is_routed_cuda_dtype(dt)
+                        || dims.0 == 0
+                        || dims.1 == 0
+                        || !dims.0.is_multiple_of(256)
+                        || !dims.1.is_multiple_of(256)
+                    {
+                        return None;
+                    }
+                    if is_down {
+                        let (rows, hidden) = shape?;
+                        if dims != (hidden, rows) || *layer_down_dtype.get_or_insert(dt) != dt {
+                            return None;
+                        }
+                    } else if *shape.get_or_insert(dims) != dims
+                        || *layer_gu_dtype.get_or_insert(dt) != dt
+                    {
+                        return None;
+                    }
+                    Some(Arc::clone(q))
+                };
+                let gate = check(expert.gate.as_ref()?, false)?;
+                let up = check(&expert.up, false)?;
+                let down = check(&expert.down, true)?;
+                let (rows, hidden) = shape?;
+                let elems = rows.checked_mul(hidden)?;
+                let gu_dt = gate.dtype();
+                let down_dt = down.dtype();
+                let gu_bytes = matrix_padded_bytes(elems, gu_dt)?.checked_mul(2)?;
+                let down_bytes = matrix_padded_bytes(elems, down_dt)?;
+                let g_ptr = gate.device_ptr_with_guard(&stream).ok()?.0 as u64;
+                let u_ptr = up.device_ptr_with_guard(&stream).ok()?.0 as u64;
+                let d_ptr = down.device_ptr_with_guard(&stream).ok()?.0 as u64;
+                slots.push(Arc::new(GateUp {
+                    gate_up_dtype: gu_dt,
+                    weights: [GateUpWeight::Resident(gate), GateUpWeight::Resident(up)],
+                    down: Some((down_dt, GateUpWeight::Resident(down))),
+                    ptrs: [g_ptr, u_ptr, d_ptr],
+                    bytes: gu_bytes.checked_add(down_bytes)?,
+                }));
+            }
+            let n_exp = slots.len();
+            max_experts = max_experts.max(n_exp);
+            total_experts = total_experts.saturating_add(n_exp);
+            layer_dtypes.push(layer_gu_dtype.map(|gu| (gu, layer_down_dtype)));
+            layer_experts.push(n_exp);
+            raw_slots.push(slots);
+        }
+        let (rows, hidden) = shape?;
+        let scratch = Scratch::new(cuda_dev, rows, hidden, true).ok();
+        let slot_table = Arc::new(DeviceSlotTable::new(cuda_dev, layers.len(), max_experts)?);
+        for (l, slots) in raw_slots.iter().enumerate() {
+            for (e, payload) in slots.iter().enumerate() {
+                slot_table.on_change(SlotChange::Published {
+                    layer: l as u32,
+                    expert: e as u32,
+                    generation: 1,
+                    payload: Arc::clone(payload),
+                });
+            }
+        }
+        slot_table.sync_on_stream(&stream).ok()?;
+        Some(Self {
+            uploader: None,
+            resident_slots: Some(raw_slots),
+            rows,
+            hidden,
+            full: true,
+            layer_dtypes,
+            layer_experts,
+            total_experts,
+            slot_table: Some(slot_table),
+            scratch: Mutex::new(scratch),
+            verify_scratch: Mutex::new(None),
+        })
+    }
+
     pub(super) fn report(&self) -> DeviceCacheReport {
-        DeviceCacheReport::of(self.uploader.pool(), Some(&self.uploader))
+        if let Some(uploader) = &self.uploader {
+            DeviceCacheReport::of(uploader.pool(), Some(uploader))
+        } else {
+            let bytes: u64 = self
+                .resident_slots
+                .iter()
+                .flat_map(|ls| ls.iter())
+                .flat_map(|es| es.iter())
+                .map(|g| g.bytes)
+                .sum();
+            DeviceCacheReport {
+                slots: self.total_experts,
+                budget_bytes: bytes,
+                resident: self.total_experts,
+                resident_bytes: bytes,
+                stats: Default::default(),
+                upload_requests: 0,
+                upload_drops: 0,
+                host_releases: 0,
+            }
+        }
+    }
+
+    fn resident_slot(&self, layer: u32, id: u32) -> Option<Arc<GateUp>> {
+        self.resident_slots
+            .as_ref()?
+            .get(layer as usize)?
+            .get(id as usize)
+            .cloned()
     }
 
     /// Whether `(layer, id)` has a slot, without touching recency or the
     /// hit/miss counters (cache-aware routing's residency check).
     pub(super) fn contains(&self, layer: u32, id: u32) -> bool {
-        self.uploader.pool().contains(layer, id)
+        if let Some(slots) = &self.resident_slots {
+            return slots
+                .get(layer as usize)
+                .is_some_and(|es| (id as usize) < es.len());
+        }
+        self.uploader
+            .as_ref()
+            .is_some_and(|u| u.pool().contains(layer, id))
     }
 
     /// "Is `(layer, id)` resident" over the slot pool alone, for a Tier-2
     /// overflow cache's admission check: unlike the cache, the pool does not
     /// own Tier-1's uploader, so Tier-2 never keeps that alive.
     pub(super) fn pool_contains(&self) -> Arc<dyn Fn(u32, u32) -> bool + Send + Sync> {
-        let pool = Arc::clone(self.uploader.pool());
+        if let Some(slots) = &self.resident_slots {
+            let counts: Vec<usize> = slots.iter().map(|es| es.len()).collect();
+            return Arc::new(move |layer, id| {
+                counts
+                    .get(layer as usize)
+                    .is_some_and(|&n| (id as usize) < n)
+            });
+        }
+        let pool = Arc::clone(
+            self.uploader
+                .as_ref()
+                .expect("dynamic GateUpCache owns uploader")
+                .pool(),
+        );
         Arc::new(move |layer, id| pool.contains(layer, id))
     }
 
     /// "Is every slot taken" over the slot pool alone (see
     /// [`Self::pool_contains`]).
     pub(super) fn pool_full(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
-        let pool = Arc::clone(self.uploader.pool());
+        if self.resident_slots.is_some() {
+            return Arc::new(|| true);
+        }
+        let pool = Arc::clone(
+            self.uploader
+                .as_ref()
+                .expect("dynamic GateUpCache owns uploader")
+                .pool(),
+        );
         Arc::new(move || pool.resident() >= pool.capacity())
     }
 
     pub(super) fn set_on_publish(&self, cb: Arc<dyn Fn(u32, u32) + Send + Sync>) {
-        self.uploader.pool().set_on_publish(cb);
+        if let Some(uploader) = &self.uploader {
+            uploader.pool().set_on_publish(cb);
+        }
     }
 
     #[cfg(test)]
     pub(super) fn acquire(&self, layer: u32, id: u32) {
-        self.uploader.pool().acquire(layer, id);
-        self.uploader.wait_idle();
+        if let Some(uploader) = &self.uploader {
+            uploader.pool().acquire(layer, id);
+            uploader.wait_idle();
+        }
     }
 
     pub(super) fn dims(&self) -> (usize, usize) {
@@ -1085,15 +1303,22 @@ impl GateUpCache {
     /// published into the GPU slot table (`live_count == total_experts`), AND
     /// the pool's capacity holds all of them without eviction.
     pub(super) fn all_experts_permanently_resident(&self) -> bool {
-        let pool = self.uploader.pool();
+        let table_live = self
+            .slot_table
+            .as_ref()
+            .is_some_and(|t| t.all_live_and_clean(self.total_experts));
+        if self.resident_slots.is_some() {
+            return self.full && self.total_experts > 0 && table_live;
+        }
+        let Some(uploader) = &self.uploader else {
+            return false;
+        };
+        let pool = uploader.pool();
         self.full
             && self.total_experts > 0
             && pool.capacity() >= self.total_experts
             && pool.resident() == self.total_experts
-            && self
-                .slot_table
-                .as_ref()
-                .is_some_and(|t| t.all_live_and_clean(self.total_experts))
+            && table_live
     }
 
     pub(super) fn sync_slot_table(&self, stream: &CudaStream) -> Result<()> {
@@ -1108,7 +1333,9 @@ impl GateUpCache {
     }
 
     pub(super) fn record_gpu_hits(&self, layer: u32, ids: &[u32]) {
-        self.uploader.pool().record_gpu_hits(layer, ids);
+        if let Some(uploader) = &self.uploader {
+            uploader.pool().record_gpu_hits(layer, ids);
+        }
     }
 
     /// Launch GPU-side slot lookup + predicated indirect routed MoE dispatch
@@ -1336,8 +1563,8 @@ impl GateUpCache {
 
         // Partition every (t, s) route to preserve exact per-route hit/miss stats
         // and upload requests, while coalescing duplicate (expert_id, token) work.
-        let pool = self.uploader.pool();
-        let t1_full = pool.resident() >= pool.capacity();
+        let pool = self.uploader.as_ref().map(|u| u.pool());
+        let t1_full = pool.is_none_or(|p| p.resident() >= p.capacity());
         let total_routes = tokens * k;
         #[derive(Clone, Copy)]
         enum RouteSource {
@@ -1371,7 +1598,12 @@ impl GateUpCache {
             for s in 0..k {
                 let r = t * k + s;
                 let id = routes.ids[r];
-                if let Some(slot) = pool.lookup(moe.layer, id) {
+                let hit = if let Some(slot) = self.resident_slot(moe.layer, id) {
+                    Some(slot)
+                } else {
+                    pool.and_then(|p| p.lookup(moe.layer, id))
+                };
+                if let Some(slot) = hit {
                     let u_idx = *t1_pair_map.entry((id, t)).or_insert_with(|| {
                         let idx = n_t1_pairs;
                         n_t1_pairs += 1;
@@ -1386,8 +1618,10 @@ impl GateUpCache {
                     route_src[r] = RouteSource::Tier1(u_idx);
                     continue;
                 }
-                if !t1_full || pool.is_hot(moe.layer, id) {
-                    self.uploader.request(moe.layer, id);
+                if let (Some(u), Some(p)) = (&self.uploader, pool) {
+                    if !t1_full || p.is_hot(moe.layer, id) {
+                        u.request(moe.layer, id);
+                    }
                 }
                 if let Some(t2) = &moe.overflow_cache {
                     let handles = moe.experts.get(id as usize).and_then(|m| m.prefetch.as_ref());
@@ -1894,7 +2128,7 @@ impl GateUpCache {
     /// draft pass: its slot is resident, and with gate/up-only slots the
     /// host `down` projection it still runs has all its pages in RAM.
     pub(super) fn draft_cached(&self, moe: &Moe, e: usize) -> bool {
-        if !self.uploader.pool().contains(moe.layer, e as u32) {
+        if !self.contains(moe.layer, e as u32) {
             return moe
                 .overflow_cache
                 .as_ref()
@@ -1920,14 +2154,19 @@ impl GateUpCache {
         for (s, &e) in ids.iter().enumerate() {
             crate::moe::check_expert_id(moe.arch, e as usize, moe.experts.len(), 0, s)?;
         }
-        let pool = self.uploader.pool();
+        let pool = self.uploader.as_ref().map(|u| u.pool());
         let t1_picked = std::cell::RefCell::new(Vec::<(u32, Arc<GateUp>)>::with_capacity(ids.len()));
         let t2_picked = std::cell::RefCell::new(
             Vec::<(u32, Arc<dyn crate::moe::Expert + Send + Sync>)>::with_capacity(ids.len()),
         );
         let kept = crate::moe::cached_routes(&ids, &w, |e| {
             if self.down_resident(moe, e) {
-                if let Some(slot) = pool.peek(moe.layer, e as u32) {
+                let hit = if let Some(slot) = self.resident_slot(moe.layer, e as u32) {
+                    Some(slot)
+                } else {
+                    pool.and_then(|p| p.peek(moe.layer, e as u32))
+                };
+                if let Some(slot) = hit {
                     t1_picked.borrow_mut().push((e as u32, slot));
                     return true;
                 }
@@ -2033,7 +2272,27 @@ impl GateUpCache {
     }
 
     fn partition_routes(&self, moe: &Moe, ids: &[u32], draft: bool) -> RoutedPartition {
-        let pool = self.uploader.pool();
+        if let Some(slots) = &self.resident_slots {
+            let mut hits = Vec::with_capacity(ids.len());
+            let mut misses = Vec::new();
+            if let Some(layer_slots) = slots.get(moe.layer as usize) {
+                for (slot, &id) in ids.iter().enumerate() {
+                    if let Some(weights) = layer_slots.get(id as usize) {
+                        hits.push((slot, Arc::clone(weights)));
+                    } else {
+                        misses.push(slot);
+                    }
+                }
+            } else {
+                misses.extend(0..ids.len());
+            }
+            return (hits, Vec::new(), misses);
+        }
+        let uploader = self
+            .uploader
+            .as_ref()
+            .expect("dynamic GateUpCache owns uploader");
+        let pool = uploader.pool();
         let t1_full = pool.resident() >= pool.capacity();
         let mut hits = Vec::with_capacity(ids.len());
         let mut t2_hits = Vec::with_capacity(ids.len());
@@ -2045,7 +2304,7 @@ impl GateUpCache {
                 continue;
             }
             if !draft && (!t1_full || pool.is_hot(moe.layer, id)) {
-                self.uploader.request(moe.layer, id);
+                uploader.request(moe.layer, id);
             }
             if let Some(t2) = &moe.overflow_cache {
                 let handles = moe.experts.get(id as usize).and_then(|m| m.prefetch.as_ref());
@@ -2602,7 +2861,10 @@ mod tests {
             };
             Ok(std::sync::Arc::new(super::GateUp {
                 gate_up_dtype: candle_core::quantized::GgmlDType::F32,
-                weights: [mk_s()?, mk_s()?],
+                weights: [
+                    super::GateUpWeight::Owned(mk_s()?),
+                    super::GateUpWeight::Owned(mk_s()?),
+                ],
                 down: None,
                 ptrs: [10, 20, 30],
                 bytes: 0,
