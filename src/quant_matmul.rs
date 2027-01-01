@@ -111,14 +111,20 @@ pub fn decode_raw_to_f32(dtype: u32, bytes: &[u8], elems: usize) -> Result<Optio
 /// * `Some(Err(e))` — the input was accepted but something failed; surface
 ///   the error rather than silently retrying.
 ///
-/// Dtype routing: Q8_0 / Q2_K / Q4_K go to the fused dequant-in-registers
-/// kernels ([`crate::kquant_dot::try_matmul_fused`], AVX2 on x86_64, NEON on
-/// aarch64); Q6_K is also fused on AVX2 and AVX-512, and Q5_K on AVX2.
+/// Dtype routing: `Q8_0` / `Q2_K` / `Q4_K` / `Q5_K` / `Q6_K` go to the fused
+/// dequant-in-registers kernels ([`crate::kquant_dot::try_matmul_fused`])
+/// across AVX-512 VNNI, AVX-512, AVX2, SME, and NEON I8MM/DotProd/NEON.
 /// Other k-quants use candle's `to_float` dequant per row plus the SIMD dot
 /// and rayon row parallelism.
-/// Both paths dot **f32 activations**, matching candle's dequantize-then-gemm
-/// semantics up to FMA rounding (the same contract as the rest of this
-/// module), so results differ from candle by rounding only.
+///
+/// Activation precision:
+/// * `Avx512`, `Avx2`, `Neon`, tiled `Sme`, `Scalar`, and `Avx512Vnni` below
+///   the weight-shape threshold (`k < 512 || n < 512`) dot **f32 activations**,
+///   matching candle's dequantize-then-gemm semantics up to FMA rounding.
+/// * Integer dot-product tiers (`Avx512Vnni` for `k >= 512 && n >= 512`,
+///   independent of `m`; `NeonDotProd`; and `NeonI8mm`) quantize activations
+///   to `Q8_0`, matching candle / llama.cpp k-quant matmul semantics. On VNNI
+///   hosts, `JOSHUA_SIMD=avx512` selects exact f32 activations.
 pub fn try_fast_cpu_qmatmul(qt: &QTensor, xs: &Tensor) -> Option<Result<Tensor>> {
     if !matches!(xs.device(), Device::Cpu) || xs.dtype() != DType::F32 {
         return None;
@@ -438,7 +444,7 @@ unsafe fn dot_row_simd(
     use crate::simd::SimdLevel;
     match crate::simd::simd_level() {
         #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx512 => dot_row_avx512(m, k, n, lhs, wrow, row, dst),
+        SimdLevel::Avx512 | SimdLevel::Avx512Vnni => dot_row_avx512(m, k, n, lhs, wrow, row, dst),
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx2 => dot_row_avx2(m, k, n, lhs, wrow, row, dst),
         #[cfg(target_arch = "aarch64")]
@@ -625,19 +631,25 @@ mod tests {
         blocks.to_vec()
     }
 
-    #[cfg(target_arch = "aarch64")]
-    fn uses_q8_act_fallback(dtype: GgmlDType, m: usize, n: usize) -> bool {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    fn uses_q8_act_fallback(dtype: GgmlDType, m: usize, k: usize, n: usize) -> bool {
+        let q8_supported = matches!(
+            dtype,
+            GgmlDType::Q8_0
+                | GgmlDType::Q4K
+                | GgmlDType::Q5K
+                | GgmlDType::Q6K
+                | GgmlDType::Q2K
+        );
         match crate::simd::simd_level() {
+            #[cfg(target_arch = "x86_64")]
+            crate::simd::SimdLevel::Avx512Vnni => {
+                q8_supported && crate::kquant_dot::avx512_vnni_prefers_vnni(k, n)
+            }
+            #[cfg(target_arch = "aarch64")]
             crate::simd::SimdLevel::NeonDotProd | crate::simd::SimdLevel::NeonI8mm => true,
+            #[cfg(target_arch = "aarch64")]
             crate::simd::SimdLevel::Sme => {
-                let q8_supported = matches!(
-                    dtype,
-                    GgmlDType::Q8_0
-                        | GgmlDType::Q4K
-                        | GgmlDType::Q5K
-                        | GgmlDType::Q6K
-                        | GgmlDType::Q2K
-                );
                 let tiled_sme = m >= crate::simd::TILED_GEMM_MIN_M
                     && n >= crate::simd::TILED_GEMM_MIN_N
                     && q8_supported
@@ -647,11 +659,14 @@ mod tests {
                     && (crate::simd::neon_i8mm_available()
                         || crate::simd::neon_dotprod_available())
             }
-            _ => false,
+            _ => {
+                let _ = (m, k, n);
+                false
+            }
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     fn assert_q8_and_f32_parity(
         label: &str,
         (m, k, n): (usize, usize, usize),
@@ -669,24 +684,29 @@ mod tests {
         }
         for (i, fastv) in got.iter().enumerate() {
             let (ii, jj) = (i / n, i % n);
-            let mut q8_ref = 0f32;
+            let mut q8_ref = 0f64;
+            let mut q8_mag = 0f64;
             let mut f32_ref = 0f64;
             let mut f32_mag = 0f64;
             for bi in 0..act_bpr {
                 let ab = &qact[ii * act_bpr + bi];
-                let mut s = 0f32;
+                let mut s = 0f64;
+                let mut s_mag = 0f64;
                 for t in 0..32 {
                     let wv = weights[jj * k + bi * 32 + t];
-                    s += ab.qs[t] as f32 * wv;
+                    let qterm = ab.qs[t] as f64 * wv as f64;
+                    s += qterm;
+                    s_mag += qterm.abs();
                     let term = lhs[ii * k + bi * 32 + t] as f64 * wv as f64;
                     f32_ref += term;
                     f32_mag += term.abs();
                 }
-                q8_ref += ab.d * s;
+                q8_ref += ab.d as f64 * s;
+                q8_mag += ab.d as f64 * s_mag;
             }
-            let qtol = 1e-5 * q8_ref.abs().max(1.0);
+            let qtol = 1e-5 * q8_mag.max(q8_ref.abs()).max(1.0);
             assert!(
-                (fastv - q8_ref).abs() <= qtol,
+                (*fastv as f64 - q8_ref).abs() <= qtol,
                 "{label}: dst[{i}] fast={fastv} q8-ref={q8_ref} (tol {qtol})"
             );
             let ftol = 2e-3 * f32_mag.max(f32_ref.abs()).max(1.0);
@@ -721,8 +741,8 @@ mod tests {
         let mut w = vec![0f32; n * k];
         T::to_float(&blocks, &mut w);
         let level = crate::simd::simd_level();
-        #[cfg(target_arch = "aarch64")]
-        if uses_q8_act_fallback(dtype, m, n) {
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        if uses_q8_act_fallback(dtype, m, k, n) {
             assert_q8_and_f32_parity(
                 &format!("{dtype:?} ({level:?})"),
                 (m, k, n),
@@ -733,7 +753,7 @@ mod tests {
             return;
         }
         let lanes: usize = match level {
-            crate::simd::SimdLevel::Avx512 => 16,
+            crate::simd::SimdLevel::Avx512 | crate::simd::SimdLevel::Avx512Vnni => 16,
             crate::simd::SimdLevel::Avx2 => 8,
             crate::simd::SimdLevel::Neon
             | crate::simd::SimdLevel::NeonDotProd
@@ -784,19 +804,38 @@ mod tests {
                 matmul_kquant::<$ty>((m, k, n), &lhs, &blocks, &mut fast).unwrap();
                 let mut candle = vec![0f32; m * n];
                 k_quants::matmul((m, k, n), &lhs, &blocks, &mut candle).unwrap();
-                for (i, v) in fast.iter().enumerate() {
-                    // Candle's activation quantisation shifts individual dots
-                    // by up to ~5% on adversarial data; 1e-1 still catches any
-                    // decode/scale bug (those blow past 2x, like the original
-                    // IQ2_XXS block-offset bug did).
-                    let tol = 1e-1 * candle[i].abs().max(1.0);
-                    assert!(
-                        (v - candle[i]).abs() <= tol,
-                        "{:?}: dst[{i}] fast={} candle={} (tol {tol})",
-                        $dt,
-                        fast[i],
-                        candle[i]
+                #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                let skip_candle_tol = if uses_q8_act_fallback($dt, m, k, n) {
+                    let mut weights = vec![0f32; n * k];
+                    <$ty>::to_float(&blocks, &mut weights);
+                    assert_q8_and_f32_parity(
+                        &format!("{:?} candle-cmp", $dt),
+                        (m, k, n),
+                        &lhs,
+                        &weights,
+                        &fast,
                     );
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                let skip_candle_tol = false;
+                if !skip_candle_tol {
+                    for (i, v) in fast.iter().enumerate() {
+                        // Candle's activation quantisation shifts individual dots
+                        // by up to ~5% on adversarial data; 1e-1 still catches any
+                        // decode/scale bug (those blow past 2x, like the original
+                        // IQ2_XXS block-offset bug did).
+                        let tol = 1e-1 * candle[i].abs().max(1.0);
+                        assert!(
+                            (v - candle[i]).abs() <= tol,
+                            "{:?}: dst[{i}] fast={} candle={} (tol {tol})",
+                            $dt,
+                            fast[i],
+                            candle[i]
+                        );
+                    }
                 }
             }};
         }
@@ -948,8 +987,8 @@ mod tests {
                     .map(|i| ((i * 40503 % 997) as f32 - 500.0) / 100.0).collect();
                 let mut got = vec![0f32; m * n];
                 matmul_kquant::<T>((m, k, n), &lhs, &blocks, &mut got).unwrap();
-                #[cfg(target_arch = "aarch64")]
-                if uses_q8_act_fallback(dtype, m, n) {
+                #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                if uses_q8_act_fallback(dtype, m, k, n) {
                     assert_q8_and_f32_parity(
                         &format!("{dtype:?} fused m={m} k={k} n={n}"),
                         (m, k, n),
@@ -1030,8 +1069,8 @@ mod tests {
                     let mut got = vec![0f32; m * n];
                     matmul_kquant::<T>((m, k, n), &lhs, &blocks, &mut got).unwrap();
 
-                    #[cfg(target_arch = "aarch64")]
-                    if uses_q8_act_fallback(dtype, m, n) {
+                    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                    if uses_q8_act_fallback(dtype, m, k, n) {
                         assert_q8_and_f32_parity(
                             &format!("{dtype:?} tiled m={m} k={k} n={n}"),
                             (m, k, n),
@@ -1284,6 +1323,19 @@ mod tests {
                     let fast = out.flatten_all().unwrap().to_vec1::<f32>().unwrap();
                     let refr =
                         reference.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                    if uses_q8_act_fallback(dtype, 3, 256, 48) {
+                        let lhs = xs.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                        let weights = w.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                        assert_q8_and_f32_parity(
+                            &format!("{dtype:?} fast_cpu_qmatmul"),
+                            (3, 256, 48),
+                            &lhs,
+                            &weights,
+                            &fast,
+                        );
+                        continue;
+                    }
                     for (i, (a, b)) in fast.iter().zip(refr.iter()).enumerate() {
                         let tol = 2e-2 * b.abs().max(1.0);
                         assert!(
@@ -1476,5 +1528,72 @@ mod tests {
             .expect("covered dtype")
             .unwrap();
         assert_eq!(out.dims(), &[2, 6, 8]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512_vnni_model_shape_dispatch_parity() {
+        let (m, k, n) = (16usize, 512usize, 512usize);
+        let dev = Device::Cpu;
+        for dtype in [
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+            GgmlDType::Q2K,
+            GgmlDType::Q8_0,
+        ] {
+            let (qt, xs) = qtensor_and_xs(n, k, dtype, m);
+            let xs1 = xs.narrow(0, 0, 1).unwrap().contiguous().unwrap();
+            let out = try_fast_cpu_qmatmul(&qt, &xs)
+                .unwrap_or_else(|| panic!("{dtype:?} must be covered"))
+                .unwrap();
+            let out1 = try_fast_cpu_qmatmul(&qt, &xs1)
+                .unwrap_or_else(|| panic!("{dtype:?} must be covered at m=1"))
+                .unwrap();
+            assert_eq!(out.dims(), &[m, n]);
+            assert_eq!(out1.dims(), &[1, n]);
+            let w = qt.dequantize(&dev).unwrap();
+            let lhs = xs.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let lhs1 = xs1.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let weights = w.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let fast = out.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let fast1 = out1.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            if crate::simd::simd_level() == crate::simd::SimdLevel::Avx512Vnni {
+                assert_q8_and_f32_parity(
+                    &format!("{dtype:?} vnni-m16"),
+                    (m, k, n),
+                    &lhs,
+                    &weights,
+                    &fast,
+                );
+                assert_q8_and_f32_parity(
+                    &format!("{dtype:?} vnni-m1"),
+                    (1, k, n),
+                    &lhs1,
+                    &weights,
+                    &fast1,
+                );
+                // Decode (`m == 1`) and row 0 of batched (`m == 16`) must be bit-identical.
+                for j in 0..n {
+                    assert_eq!(
+                        fast1[j].to_bits(),
+                        fast[j].to_bits(),
+                        "{dtype:?}: col {j} m=1 ({}) != m=16 row 0 ({})",
+                        fast1[j],
+                        fast[j]
+                    );
+                }
+            } else {
+                let reference = xs.matmul(&w.t().unwrap()).unwrap();
+                let refr = reference.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                for (i, (a, b)) in fast.iter().zip(refr.iter()).enumerate() {
+                    let tol = 2e-2 * b.abs().max(1.0);
+                    assert!(
+                        (a - b).abs() <= tol,
+                        "{dtype:?} model shape: dst[{i}] fast={a} candle-gemm={b} (tol {tol})"
+                    );
+                }
+            }
+        }
     }
 }

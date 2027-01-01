@@ -373,7 +373,10 @@ fn matmul_census<T: GgmlType + Clone>(dtype: GgmlDType) -> Census {
 #[test]
 fn quantized_matmul_allocates_only_per_chunk_scratch() {
     let _guard = census_guard();
-    let q6k_fused = matches!(joshua::simd::simd_level(), SimdLevel::Avx2 | SimdLevel::Avx512);
+    let q6k_fused = matches!(
+        joshua::simd::simd_level(),
+        SimdLevel::Avx2 | SimdLevel::Avx512 | SimdLevel::Avx512Vnni
+    );
     for (dtype, census, expected) in [
         (
             GgmlDType::Q6K,

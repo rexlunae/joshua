@@ -222,8 +222,7 @@ fn matmul_t_rows<B: RawBlock>(
     }
     let level = crate::simd::simd_level();
     #[cfg(target_arch = "x86_64")]
-    let avx512 =
-        B::DECODE_AVX512 && B::QK.is_multiple_of(32) && level == crate::simd::SimdLevel::Avx512;
+    let avx512 = B::DECODE_AVX512 && B::QK.is_multiple_of(32) && level.is_avx512();
     #[cfg(not(target_arch = "x86_64"))]
     let avx512 = false;
     if m >= crate::simd::TILED_GEMM_MIN_M

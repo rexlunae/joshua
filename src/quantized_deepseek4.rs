@@ -110,7 +110,7 @@ fn validated_vulkan_device(
     #[cfg(all(feature = "vulkan", target_arch = "x86_64"))]
     if candle_core::vulkan_backend::VALIDATED_B50_PRECISE_MATH
         && qualified_precision_workload(n_ctx, mapped, cache_bytes)
-        && crate::simd::simd_level() == crate::simd::SimdLevel::Avx512
+        && crate::simd::simd_level().is_avx512()
         && candle_core::vulkan_backend::kernels::native_enabled()
         && ![
             "JOSHUA_CPU_DOT_F64",

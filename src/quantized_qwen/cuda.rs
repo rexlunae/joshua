@@ -65,7 +65,7 @@ pub(super) fn delta_rule(
     let tiled = u32::from(c.share == KeyHeadShare::Tiled);
     // The host SIMD loop uses FMA, but its scalar tail rounds twice.
     let fused_cols = match simd_level() {
-        SimdLevel::Avx512 => dv / 16 * 16,
+        SimdLevel::Avx512 | SimdLevel::Avx512Vnni => dv / 16 * 16,
         SimdLevel::Avx2 => dv / 8 * 8,
         SimdLevel::Neon | SimdLevel::NeonDotProd | SimdLevel::NeonI8mm | SimdLevel::Sme => {
             dv / 4 * 4
@@ -166,7 +166,7 @@ pub(super) fn delta_rule_inplace(
     let v_stride = v.stride()[0];
     let tiled = u32::from(c.share == KeyHeadShare::Tiled);
     let fused_cols = match simd_level() {
-        SimdLevel::Avx512 => dv / 16 * 16,
+        SimdLevel::Avx512 | SimdLevel::Avx512Vnni => dv / 16 * 16,
         SimdLevel::Avx2 => dv / 8 * 8,
         SimdLevel::Neon | SimdLevel::NeonDotProd | SimdLevel::NeonI8mm | SimdLevel::Sme => {
             dv / 4 * 4
@@ -839,7 +839,7 @@ pub(super) fn attach(
 
 impl GateUpCache {
     pub(super) fn new(layers: &[Layer], device: &Device, budget: u64, full: bool) -> Option<Self> {
-        if simd_level() != SimdLevel::Avx512 {
+        if !simd_level().is_avx512() {
             return None;
         }
         let mut shape = None;

@@ -77,6 +77,19 @@ pub fn avx512_available() -> bool {
     }
 }
 
+/// Whether this CPU also has AVX-512 VNNI (`vpdpbusd`) on top of the
+/// baseline AVX-512 subset required by [`avx512_available`].
+pub fn avx512_vnni_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        avx512_available() && std::arch::is_x86_feature_detected!("avx512vnni")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 /// A SIMD instruction set the kernels are written for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SimdLevel {
@@ -91,14 +104,26 @@ pub enum SimdLevel {
     Sme,
     /// x86_64 AVX2 + FMA, 8 f32 lanes.
     Avx2,
-    /// x86_64 AVX-512 (F/BW/VL/DQ), 16 f32 lanes.
+    /// x86_64 AVX-512 (F/BW/VL/DQ), 16 f32 lanes (exact F32 activations).
     Avx512,
+    /// x86_64 AVX-512 + VNNI (`vpdpbusd`), Q8_0 activation dot products for
+    /// weight matrices with `k >= 512, n >= 512` (independent of `m`); exact
+    /// F32 AVX-512 below that threshold.
+    Avx512Vnni,
 }
 
 impl SimdLevel {
+    /// Whether `self` uses the 512-bit AVX-512 kernel family (`Avx512` or `Avx512Vnni`).
+    #[inline]
+    pub fn is_avx512(self) -> bool {
+        matches!(self, Self::Avx512 | Self::Avx512Vnni)
+    }
+
     /// The widest level this CPU supports.
     pub fn detect() -> Self {
-        if avx512_available() {
+        if avx512_vnni_available() {
+            Self::Avx512Vnni
+        } else if avx512_available() {
             Self::Avx512
         } else if avx2_fma_available() {
             Self::Avx2
@@ -125,6 +150,7 @@ impl SimdLevel {
             Self::Sme => sme_available(),
             Self::Avx2 => avx2_fma_available(),
             Self::Avx512 => avx512_available(),
+            Self::Avx512Vnni => avx512_vnni_available(),
         }
     }
 
@@ -137,6 +163,7 @@ impl SimdLevel {
             "sme" => Self::Sme,
             "avx2" => Self::Avx2,
             "avx512" | "avx-512" => Self::Avx512,
+            "avx512vnni" | "avx512-vnni" | "avx-512-vnni" => Self::Avx512Vnni,
             _ => return None,
         })
     }
@@ -152,7 +179,7 @@ static LEVEL: LazyLock<SimdLevel> = LazyLock::new(|| {
                 detected
             }
             None => {
-                tracing::warn!("JOSHUA_SIMD={v} is not one of scalar/neon/dotprod/i8mm/sme/avx2/avx512; using {detected:?}");
+                tracing::warn!("JOSHUA_SIMD={v} is not one of scalar/neon/dotprod/i8mm/sme/avx2/avx512/avx512vnni; using {detected:?}");
                 detected
             }
         },
@@ -162,9 +189,9 @@ static LEVEL: LazyLock<SimdLevel> = LazyLock::new(|| {
 
 /// The SIMD level every kernel dispatcher uses: the widest one this CPU
 /// supports, or the one `JOSHUA_SIMD` (`scalar` / `neon` / `dotprod` /
-/// `i8mm` / `sme` / `avx2` / `avx512`) names when the CPU supports it — for
-/// bisecting a numerical difference or a slowdown to one kernel family.
-/// Fixed for the process.
+/// `i8mm` / `sme` / `avx2` / `avx512` / `avx512vnni`) names when the CPU
+/// supports it — for bisecting a numerical difference or a slowdown to one
+/// kernel family. Fixed for the process.
 pub fn simd_level() -> SimdLevel {
     *LEVEL
 }
@@ -917,7 +944,7 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 pub fn dot_fn() -> fn(&[f32], &[f32]) -> f32 {
     match simd_level() {
         #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx512 => |a, b| {
+        SimdLevel::Avx512 | SimdLevel::Avx512Vnni => |a, b| {
             let n = a.len().min(b.len());
             // SAFETY: `simd_level` only reports levels this CPU supports.
             unsafe { dot_avx512(&a[..n], &b[..n]) }
@@ -1573,7 +1600,7 @@ pub(crate) fn try_tiled_gemm_for(
     let dst_ptr = DstPtr::new(dst);
     match level {
         #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx512 => {
+        SimdLevel::Avx512 | SimdLevel::Avx512Vnni => {
             const NR: usize = 32;
             for_each_panel(n, NR, parallel, |n0, nr| {
                 let mut tmp = [[0f32; TILED_GEMM_K_PANEL]; NR];
@@ -1686,7 +1713,7 @@ pub(crate) fn for_each_head(n: usize, parallel: bool, f: impl Fn(usize) + Send +
 pub(crate) fn axpy_fn() -> fn(&mut [f32], f32, &[f32]) {
     match simd_level() {
         #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx512 => |dst, alpha, x| {
+        SimdLevel::Avx512 | SimdLevel::Avx512Vnni => |dst, alpha, x| {
             let n = dst.len().min(x.len());
             unsafe { axpy_avx512(&mut dst[..n], alpha, &x[..n]) }
         },
@@ -1794,7 +1821,7 @@ pub(crate) fn vecmat_f32(x: &[f32], mat: &[f32], n: usize) -> Option<Vec<f32>> {
         return None;
     }
     let level = simd_level();
-    if !matches!(level, SimdLevel::Avx2 | SimdLevel::Avx512) {
+    if !matches!(level, SimdLevel::Avx2 | SimdLevel::Avx512 | SimdLevel::Avx512Vnni) {
         return None;
     }
     let mut out = vec![0f32; n];
@@ -1806,7 +1833,7 @@ pub(crate) fn vecmat_f32(x: &[f32], mat: &[f32], n: usize) -> Option<Vec<f32>> {
         unsafe {
             match level {
                 #[cfg(target_arch = "x86_64")]
-                SimdLevel::Avx512 => vecmat_cols_avx512(x, mat, n, cols, &dst),
+                SimdLevel::Avx512 | SimdLevel::Avx512Vnni => vecmat_cols_avx512(x, mat, n, cols, &dst),
                 #[cfg(target_arch = "x86_64")]
                 SimdLevel::Avx2 => vecmat_cols_avx2(x, mat, n, cols, &dst),
                 _ => vecmat_cols(x, mat, n, cols, &dst),
@@ -1875,7 +1902,7 @@ pub(crate) fn delta_decay_dot(row: &mut [f32], decay: f32, ki: f32, u: &mut [f32
     let n = row.len().min(u.len());
     match simd_level() {
         #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx512 => unsafe { delta_decay_dot_avx512(&mut row[..n], decay, ki, &mut u[..n]) },
+        SimdLevel::Avx512 | SimdLevel::Avx512Vnni => unsafe { delta_decay_dot_avx512(&mut row[..n], decay, ki, &mut u[..n]) },
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx2 => unsafe { delta_decay_dot_avx2(&mut row[..n], decay, ki, &mut u[..n]) },
         #[cfg(target_arch = "aarch64")]
@@ -1897,7 +1924,7 @@ pub(crate) fn delta_rank1_dot(row: &mut [f32], ki: f32, qi: f32, u: &[f32], o: &
     let n = row.len().min(u.len()).min(o.len());
     match simd_level() {
         #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx512 => unsafe { delta_rank1_dot_avx512(&mut row[..n], ki, qi, &u[..n], &mut o[..n]) },
+        SimdLevel::Avx512 | SimdLevel::Avx512Vnni => unsafe { delta_rank1_dot_avx512(&mut row[..n], ki, qi, &u[..n], &mut o[..n]) },
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx2 => unsafe { delta_rank1_dot_avx2(&mut row[..n], ki, qi, &u[..n], &mut o[..n]) },
         #[cfg(target_arch = "aarch64")]
@@ -2205,7 +2232,7 @@ unsafe fn rms_norm_row_dispatch(
 ) {
     match level {
         #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx512 => rms_norm_row_avx512(x, w, eps, dst),
+        SimdLevel::Avx512 | SimdLevel::Avx512Vnni => rms_norm_row_avx512(x, w, eps, dst),
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx2 => rms_norm_row_avx2(x, w, eps, dst),
         _ => {
@@ -2239,7 +2266,7 @@ unsafe fn residual_add_rms_norm_row_dispatch(
 ) {
     match level {
         #[cfg(target_arch = "x86_64")]
-        SimdLevel::Avx512 => residual_add_rms_norm_row_avx512(xs, h, w, eps, sum_dst, norm_dst),
+        SimdLevel::Avx512 | SimdLevel::Avx512Vnni => residual_add_rms_norm_row_avx512(xs, h, w, eps, sum_dst, norm_dst),
         #[cfg(target_arch = "x86_64")]
         SimdLevel::Avx2 => residual_add_rms_norm_row_avx2(xs, h, w, eps, sum_dst, norm_dst),
         _ => {
@@ -2475,6 +2502,9 @@ mod tests {
         assert!(level.supported());
         assert!(level <= SimdLevel::detect());
         assert_eq!(SimdLevel::parse("AVX512"), Some(SimdLevel::Avx512));
+        assert_eq!(SimdLevel::parse("avx512vnni"), Some(SimdLevel::Avx512Vnni));
+        assert_eq!(SimdLevel::parse("avx512-vnni"), Some(SimdLevel::Avx512Vnni));
+        assert_eq!(SimdLevel::parse("AVX-512-VNNI"), Some(SimdLevel::Avx512Vnni));
         assert_eq!(SimdLevel::parse("dotprod"), Some(SimdLevel::NeonDotProd));
         assert_eq!(SimdLevel::parse("neon-dotprod"), Some(SimdLevel::NeonDotProd));
         assert_eq!(SimdLevel::parse("i8mm"), Some(SimdLevel::NeonI8mm));

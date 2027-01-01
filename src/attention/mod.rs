@@ -25,7 +25,10 @@ mod vulkan;
 #[cfg(test)]
 mod tests;
 
-use cpu::{cached_attention_cpu_decode, cached_attention_cpu_decode_qk_fused, cached_attention_gemm};
+use cpu::{
+    cached_attention_cpu_decode, cached_attention_cpu_decode_qk_fused,
+    cached_attention_cpu_flash_prefill, cached_attention_gemm,
+};
 #[cfg(feature = "cuda")]
 use cuda::{
     cached_attention_cuda_decode, cached_attention_cuda_flash_prefill,
@@ -201,6 +204,42 @@ pub fn cached_attention_with_mask(
             cached_attention_cpu_decode(q, cache, n_head, n_kv, seq_total, dk, dv, softmax_scale as f32)
         {
             return res;
+        }
+    }
+    // FlashAttention-2 tiled CPU prefill (`b == 1, seq_len > 1`, F32 queries):
+    // avoids `O(seq_len * seq_total)` score/prob tensors, full compressed-cache
+    // F32 expansion, global-rayon softmax, and the final permute.
+    if q.device().is_cpu()
+        && b == 1
+        && seq_len > 1
+        && q.dtype() == candle_core::DType::F32
+        && !crate::activation_trace::enabled()
+    {
+        let offset = seq_total.saturating_sub(seq_len);
+        let causal = match mask {
+            AttentionMask::None => Some(false),
+            AttentionMask::Causal => Some(true),
+            AttentionMask::Explicit(m) => {
+                (matches!(m.dims4(), Ok((1, 1, s, w)) if s == seq_len && w == seq_total)
+                    && crate::moe::is_causal_mask(m, seq_len, offset))
+                .then_some(true)
+            }
+        };
+        if let Some(causal) = causal {
+            if let Some(res) = cached_attention_cpu_flash_prefill(
+                q,
+                cache,
+                n_head,
+                n_kv,
+                seq_len,
+                seq_total,
+                dk,
+                dv,
+                softmax_scale as f32,
+                causal,
+            ) {
+                return res;
+            }
         }
     }
     #[cfg(feature = "cuda")]

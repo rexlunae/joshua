@@ -792,7 +792,7 @@ fn fused_residual_add_rms_norm(
         if rank >= 2 {
             let d = xs.dim(rank - 1)?;
             let total = xs.elem_count();
-            if d > 0 && total == (total / d) * d && norm.weight().elem_count() == d {
+            if d > 0 && total == (total / d) * d && norm.weight().dims1().ok() == Some(d) {
                 let rows = total / d;
                 let (sum, nm) = {
                     let (xs_s, xs_l) = xs.storage_and_layout();
@@ -859,7 +859,7 @@ fn cpu_rms_norm(norm: &RmsNorm, xs: &Tensor) -> Result<Tensor> {
     {
         let d = xs.dim(xs.rank() - 1)?;
         let total = xs.elem_count();
-        if d > 0 && norm.weight().elem_count() == d {
+        if d > 0 && norm.weight().dims1().ok() == Some(d) {
             let rows = total / d;
             let out = {
                 let (xs_s, xs_l) = xs.storage_and_layout();
@@ -4107,7 +4107,7 @@ pub(crate) fn supports_gate_up_cache(header: &crate::gguf_ext::GgufHeader) -> bo
     let meta = Meta::new(&header.metadata, "qwen4exp");
     let routes = meta.u32_or("expert_used_count", 0) as usize;
     (2..=MAX_CACHED_ROUTES).contains(&routes)
-        && crate::simd::simd_level() == crate::simd::SimdLevel::Avx512
+        && crate::simd::simd_level().is_avx512()
         && crate::simd::pool_threads() > 1
         && header.tensors.iter().all(|(name, tensor)| {
             if !crate::moe::is_routed_expert(name) {
@@ -5676,7 +5676,7 @@ mod tests {
         assert!(is_routed_cuda_dtype(GgmlDType::Q3K));
         assert!(!is_routed_cuda_dtype(GgmlDType::Q4_0));
 
-        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512
+        if !crate::simd::simd_level().is_avx512()
             || crate::simd::pool_threads() <= 1
         {
             return;
@@ -5710,7 +5710,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_gate_up_cache_rejects_raw_down_for_full_but_keeps_gu_only() -> Result<()> {
-        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
+        if !crate::simd::simd_level().is_avx512() {
             return Ok(());
         }
         let dev = Device::new_cuda(0)?;
@@ -5758,7 +5758,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_q8_0_attaches_and_dispatches_without_parallel_decode() -> Result<()> {
-        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
+        if !crate::simd::simd_level().is_avx512() {
             return Ok(());
         }
         let dev = Device::new_cuda(0)?;
@@ -5820,7 +5820,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_q4k_cache_overlap_matches_host_with_duplicates() -> Result<()> {
-        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
+        if !crate::simd::simd_level().is_avx512() {
             return Ok(());
         }
         let dev = Device::new_cuda(0)?;
@@ -5879,7 +5879,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_decode_cached_row_batches_full_hits_and_skips_misses() -> Result<()> {
-        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
+        if !crate::simd::simd_level().is_avx512() {
             return Ok(());
         }
         let dev = Device::new_cuda(0)?;
@@ -5947,7 +5947,7 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     fn check_cuda_cache(dtype: GgmlDType, full: bool, rows: usize, hidden: usize) -> Result<()> {
-        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
+        if !crate::simd::simd_level().is_avx512() {
             return Ok(());
         }
         let dev = Device::new_cuda(0)?;
@@ -8072,7 +8072,7 @@ mod tests {
     #[test]
     fn cuda_batched_verify_matches_cpu_all_hit_mixed_duplicates_and_prompt_lookup_window()
     -> Result<()> {
-        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
+        if !crate::simd::simd_level().is_avx512() {
             return Ok(());
         }
         let Ok(dev) = Device::new_cuda(0) else {
@@ -8176,7 +8176,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn hybrid_cuda_graph_gpu_slot_table_and_greedy_head_matches_eager() -> Result<()> {
-        if crate::simd::simd_level() != crate::simd::SimdLevel::Avx512 {
+        if !crate::simd::simd_level().is_avx512() {
             return Ok(());
         }
         let Ok(dev) = Device::new_cuda_with_stream(0) else {
@@ -8486,6 +8486,27 @@ mod tests {
             _ => panic!("expected Logits fallback on NaN in hybrid fused_decode_greedy"),
         }
         assert!(weights.hybrid_cuda_graph.as_ref().unwrap().replays() > 15);
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_rms_norm_rejects_multidimensional_weight_matching_hidden_width() -> Result<()> {
+        let dev = Device::Cpu;
+        let xs = Tensor::from_vec((0..16).map(|i| i as f32 * 0.1).collect(), (1, 2, 8), &dev)?;
+        let h = Tensor::zeros((1, 2, 8), DType::F32, &dev)?;
+        let bad_w = Tensor::ones((2, 4), DType::F32, &dev)?;
+        let bad_norm = RmsNorm::from_qtensor(
+            candle_core::quantized::QTensor::quantize(&bad_w, GgmlDType::F32)?,
+            1e-5,
+        )?;
+        assert!(
+            cpu_rms_norm(&bad_norm, &xs).is_err(),
+            "cpu_rms_norm must reject a 2D [2, 4] scale for hidden width 8"
+        );
+        assert!(
+            fused_residual_add_rms_norm(&xs, &h, &bad_norm)?.is_none(),
+            "fused_residual_add_rms_norm must fall back on a 2D [2, 4] scale for hidden width 8"
+        );
         Ok(())
     }
 }
