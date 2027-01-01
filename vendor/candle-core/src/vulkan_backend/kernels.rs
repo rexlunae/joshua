@@ -164,6 +164,7 @@ pub struct Pipe {
     pub layout: vk::PipelineLayout,
     pub dsl: vk::DescriptorSetLayout,
     pub nbuf: u32,
+    pub push_desc: bool,
 }
 
 /// Naga 27 lowers GLSL `barrier()` to `Barrier::all()`, which includes
@@ -263,9 +264,10 @@ fn no_contraction(words: Vec<u32>) -> Vec<u32> {
 pub struct Layouts {
     pub dsl: vk::DescriptorSetLayout,
     pub layout: vk::PipelineLayout,
+    pub push_desc: bool,
 }
 
-pub(super) fn create_layouts(device: &ash::Device, nbuf: u32) -> Result<Layouts> {
+pub(super) fn create_layouts(device: &ash::Device, nbuf: u32, push_desc: bool) -> Result<Layouts> {
     let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..=nbuf)
         .map(|b| {
             vk::DescriptorSetLayoutBinding::default()
@@ -275,7 +277,11 @@ pub(super) fn create_layouts(device: &ash::Device, nbuf: u32) -> Result<Layouts>
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
         })
         .collect();
-    let dsl = unsafe { device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None) }
+    let mut dsl_ci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+    if push_desc {
+        dsl_ci = dsl_ci.flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR);
+    }
+    let dsl = unsafe { device.create_descriptor_set_layout(&dsl_ci, None) }
         .map_err(|e| Error::Msg(format!("vulkan create_descriptor_set_layout failed: {e:?}")))?;
     let push = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: PUSH_BYTES }];
     let set_layouts = [dsl];
@@ -289,7 +295,7 @@ pub(super) fn create_layouts(device: &ash::Device, nbuf: u32) -> Result<Layouts>
         unsafe { device.destroy_descriptor_set_layout(dsl, None) };
         Error::Msg(format!("vulkan create_pipeline_layout failed: {e:?}"))
     })?;
-    Ok(Layouts { dsl, layout })
+    Ok(Layouts { dsl, layout, push_desc })
 }
 
 /// Compile a WGSL compute shader (entry point `main`) to SPIR-V — for the
@@ -313,19 +319,25 @@ pub(super) fn wgsl_to_spirv(source: &str) -> Result<Vec<u32>> {
     Ok(words)
 }
 
-pub(super) fn create_pipe(device: &ash::Device, layouts: &Layouts, nbuf: u32, spirv: &[u32]) -> Result<Pipe> {
+pub(super) fn create_pipe(
+    device: &ash::Device,
+    layouts: &Layouts,
+    pipe_cache: vk::PipelineCache,
+    nbuf: u32,
+    spirv: &[u32],
+) -> Result<Pipe> {
     let module = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None) }
         .map_err(|e| Error::Msg(format!("vulkan create_shader_module failed: {e:?}")))?;
     let entry = std::ffi::CString::new("main").unwrap();
     let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(&entry);
     let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layouts.layout)];
-    let pipelines = unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &info, None) };
+    let pipelines = unsafe { device.create_compute_pipelines(pipe_cache, &info, None) };
     unsafe { device.destroy_shader_module(module, None) };
     let pipeline = match pipelines {
         Ok(p) => p[0],
         Err((_, e)) => return Err(Error::Msg(format!("vulkan create_compute_pipelines failed: {e:?}"))),
     };
-    Ok(Pipe { pipeline, layout: layouts.layout, dsl: layouts.dsl, nbuf })
+    Ok(Pipe { pipeline, layout: layouts.layout, dsl: layouts.dsl, nbuf, push_desc: layouts.push_desc })
 }
 
 // ─── Command batching ────────────────────────────────────────────────────────
@@ -342,9 +354,9 @@ pub(super) const MAX_LAUNCHES: usize = 1024;
 // activations. Submission stays at the existing post-dispatch boundary.
 pub(super) const PREFILL_MAX_LAUNCHES: usize = 64;
 
-/// A device buffer or imported host chunk that must outlive the batch that references it.
+/// A device sub-allocation or imported host chunk that must outlive the batch that references it.
 pub enum Garbage {
-    Buffer { buffer: vk::Buffer, alloc: Alloc },
+    Buffer { alloc: Alloc },
     HostChunk(std::sync::Arc<super::HostImportChunk>),
 }
 
@@ -402,40 +414,73 @@ fn push_unique(list: &mut Vec<BufSpan>, span: BufSpan) {
     }
 }
 
-/// The recording state of one device: a command buffer, its descriptor
-/// pool, the parameter ring and the buffers awaiting release.
+/// Stack-array capacity for descriptor writes in [`Exec::record`] so common
+/// dispatches avoid heap allocations.
+const MAX_STACK_BUFS: usize = 16;
+
+struct CmdSlot {
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    desc_pool: vk::DescriptorPool,
+    params_base: usize,
+    params_off: usize,
+    recording: bool,
+    in_flight: bool,
+    used_desc_pool: bool,
+    launches: usize,
+    garbage: Vec<Garbage>,
+}
+
+/// The recording state of one device: two command-buffer slots (double
+/// buffered so batch N+1 records while batch N executes on the GPU), optional
+/// `VK_KHR_push_descriptor` dispatch, parameter ring, fault/flag buffers, and
+/// deferred frees.
 pub struct Exec {
     device: ash::Device,
     queue: vk::Queue,
     cmd_pool: vk::CommandPool,
-    cmd: vk::CommandBuffer,
-    fence: vk::Fence,
-    desc_pool: vk::DescriptorPool,
+    push_desc: Option<ash::khr::push_descriptor::Device>,
+    slots: [CmdSlot; 2],
+    cur: usize,
     params_buf: vk::Buffer,
     params_mem: vk::DeviceMemory,
     params_map: *mut u8,
-    params_off: usize,
     /// The device's fault buffer (see `glsl.rs`, one word per thread slot
     /// of `crate::fault_slot`): indexing kernels set the calling thread's
     /// slot on an out-of-range id; [`Exec::take_fault`] reads and clears it.
     fault_buf: vk::Buffer,
     fault_mem: vk::DeviceMemory,
     fault_map: *mut u8,
+    fault_dirty: [u64; crate::fault_slot::SLOTS / 64],
+    /// Persistent per-thread-slot overflow flags reused across `coop_mat` /
+    /// `qmm_fused_f16` dispatches so prefill never allocates per-matmul flag
+    /// buffers and concurrent threads on the same device never clobber each
+    /// other's overflow state.
+    coop_flag_buf: vk::Buffer,
+    coop_flag_mem: vk::DeviceMemory,
+    #[allow(dead_code)]
+    coop_flag_map: *mut u8,
+    coop_flag_stride: u64,
+    coop_flag_slots: usize,
     pending_reads: Vec<BufSpan>,
     pending_writes: Vec<BufSpan>,
     strict_barriers: bool,
     #[cfg(test)]
     barriers: usize,
-    pub(super) recording: bool,
-    launches: usize,
     pub(super) batch_limit: usize,
-    pub(super) garbage: Vec<Garbage>,
 }
 
 unsafe impl Send for Exec {}
 
 impl Exec {
-    pub(super) fn new(device: &ash::Device, queue: vk::Queue, queue_family: u32, host_mem_type: u32) -> Result<Self> {
+    pub(super) fn new(
+        device: &ash::Device,
+        queue: vk::Queue,
+        queue_family: u32,
+        host_mem_type: u32,
+        min_storage_offset_align: u64,
+        push_desc: Option<ash::khr::push_descriptor::Device>,
+    ) -> Result<Self> {
         let cmd_pool = unsafe {
             device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
@@ -445,24 +490,35 @@ impl Exec {
             )
         }
         .map_err(|e| Error::Msg(format!("vulkan create_command_pool failed: {e:?}")))?;
-        let cmd = unsafe {
+        let cmds = unsafe {
             device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default().command_pool(cmd_pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(cmd_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(2),
             )
         }
-        .map_err(|e| Error::Msg(format!("vulkan allocate_command_buffers failed: {e:?}")))?[0];
-        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+        .map_err(|e| Error::Msg(format!("vulkan allocate_command_buffers failed: {e:?}")))?;
+        let fence0 = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
             .map_err(|e| Error::Msg(format!("vulkan create_fence failed: {e:?}")))?;
-        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: (MAX_LAUNCHES * 8) as u32 }];
-        let desc_pool = unsafe {
-            device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(MAX_LAUNCHES as u32).pool_sizes(&sizes), None)
-        }
-        .map_err(|e| Error::Msg(format!("vulkan create_descriptor_pool failed: {e:?}")))?;
-        // The parameter ring: one host-visible buffer, bump-allocated.
+        let fence1 = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+            .map_err(|e| Error::Msg(format!("vulkan create_fence failed: {e:?}")))?;
+        let sizes = [vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::STORAGE_BUFFER,
+            descriptor_count: (MAX_LAUNCHES * 8) as u32,
+        }];
+        let dp_ci = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(MAX_LAUNCHES as u32)
+            .pool_sizes(&sizes);
+        let desc_pool0 = unsafe { device.create_descriptor_pool(&dp_ci, None) }
+            .map_err(|e| Error::Msg(format!("vulkan create_descriptor_pool failed: {e:?}")))?;
+        let desc_pool1 = unsafe { device.create_descriptor_pool(&dp_ci, None) }
+            .map_err(|e| Error::Msg(format!("vulkan create_descriptor_pool failed: {e:?}")))?;
+        // Double-buffered parameter ring: one host-visible buffer split into two halves.
         let params_buf = unsafe {
             device.create_buffer(
                 &vk::BufferCreateInfo::default()
-                    .size(PARAMS_BYTES as u64)
+                    .size((PARAMS_BYTES * 2) as u64)
                     .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
                     .sharing_mode(vk::SharingMode::EXCLUSIVE),
                 None,
@@ -471,7 +527,12 @@ impl Exec {
         .map_err(|e| Error::Msg(format!("vulkan create_buffer(params) failed: {e:?}")))?;
         let req = unsafe { device.get_buffer_memory_requirements(params_buf) };
         let params_mem = unsafe {
-            device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(host_mem_type), None)
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(host_mem_type),
+                None,
+            )
         }
         .map_err(|e| Error::Msg(format!("vulkan allocate_memory(params) failed: {e:?}")))?;
         unsafe { device.bind_buffer_memory(params_buf, params_mem, 0) }
@@ -480,96 +541,200 @@ impl Exec {
             .map_err(|e| Error::Msg(format!("vulkan map_memory(params) failed: {e:?}")))? as *mut u8;
         let (fault_buf, fault_mem, fault_map) = host_buffer(device, FAULT_BYTES as u64, host_mem_type, "fault")?;
         unsafe { std::ptr::write_bytes(fault_map, 0, FAULT_BYTES) };
+        let coop_flag_stride = min_storage_offset_align.max(4).next_multiple_of(4);
+        let coop_flag_slots = crate::fault_slot::SLOTS
+            .min((1usize << 20) / coop_flag_stride as usize)
+            .max(1);
+        let coop_flag_bytes = (coop_flag_slots as u64) * coop_flag_stride;
+        let (coop_flag_buf, coop_flag_mem, coop_flag_map) =
+            host_buffer(device, coop_flag_bytes, host_mem_type, "coop_flag")?;
+        unsafe { std::ptr::write_bytes(coop_flag_map, 0, coop_flag_bytes as usize) };
+        let make_slot = |cmd, fence, desc_pool, params_base| CmdSlot {
+            cmd,
+            fence,
+            desc_pool,
+            params_base,
+            params_off: 0,
+            recording: false,
+            in_flight: false,
+            used_desc_pool: false,
+            launches: 0,
+            garbage: Vec::new(),
+        };
         Ok(Exec {
             device: device.clone(),
             queue,
             cmd_pool,
-            cmd,
-            fence,
-            desc_pool,
+            push_desc,
+            slots: [
+                make_slot(cmds[0], fence0, desc_pool0, 0),
+                make_slot(cmds[1], fence1, desc_pool1, PARAMS_BYTES),
+            ],
+            cur: 0,
             params_buf,
             params_mem,
             params_map,
-            params_off: 0,
             fault_buf,
             fault_mem,
             fault_map,
+            fault_dirty: [0u64; crate::fault_slot::SLOTS / 64],
+            coop_flag_buf,
+            coop_flag_mem,
+            coop_flag_map,
+            coop_flag_stride,
+            coop_flag_slots,
             pending_reads: Vec::new(),
             pending_writes: Vec::new(),
             strict_barriers: strict_barriers(),
             #[cfg(test)]
             barriers: 0,
-            recording: false,
-            launches: 0,
             batch_limit: MAX_LAUNCHES,
-            garbage: Vec::new(),
         })
     }
 
-    fn begin(&mut self) -> Result<()> {
-        if self.recording {
+    #[cfg(test)]
+    pub(super) fn is_recording(&self) -> bool {
+        self.slots[self.cur].recording
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_garbage_len(&self) -> usize {
+        self.slots[0].garbage.len() + self.slots[1].garbage.len()
+    }
+
+    pub(super) fn defer_garbage(&mut self, g: Garbage) -> bool {
+        if self.slots[self.cur].recording {
+            self.slots[self.cur].garbage.push(g);
+            true
+        } else if self.slots[1 - self.cur].in_flight {
+            self.slots[1 - self.cur].garbage.push(g);
+            true
+        } else if self.slots[self.cur].in_flight {
+            self.slots[self.cur].garbage.push(g);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn wait_slot(device: &ash::Device, slot: &mut CmdSlot) -> Result<Vec<Garbage>> {
+        if slot.in_flight {
+            unsafe {
+                device
+                    .wait_for_fences(&[slot.fence], true, u64::MAX)
+                    .map_err(|e| Error::Msg(format!("vulkan wait_for_fences failed: {e:?}")))?;
+                device
+                    .reset_fences(&[slot.fence])
+                    .map_err(|e| Error::Msg(format!("vulkan reset_fences failed: {e:?}")))?;
+                if slot.used_desc_pool {
+                    device
+                        .reset_descriptor_pool(slot.desc_pool, vk::DescriptorPoolResetFlags::empty())
+                        .map_err(|e| Error::Msg(format!("vulkan reset_descriptor_pool failed: {e:?}")))?;
+                    slot.used_desc_pool = false;
+                }
+            }
+            slot.in_flight = false;
+        }
+        Ok(std::mem::take(&mut slot.garbage))
+    }
+
+    fn submit_slot(device: &ash::Device, queue: vk::Queue, slot: &mut CmdSlot) -> Result<()> {
+        if !slot.recording {
             return Ok(());
+        }
+        slot.recording = false;
+        unsafe {
+            // Make the batch's writes visible to the host and subsequent
+            // compute batches (waiting on the fence alone does not create
+            // a compute-to-compute memory dependency).
+            let barrier = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(
+                    vk::AccessFlags::HOST_READ
+                        | vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::SHADER_WRITE,
+                )];
+            device.cmd_pipeline_barrier(
+                slot.cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &barrier,
+                &[],
+                &[],
+            );
+            device
+                .end_command_buffer(slot.cmd)
+                .map_err(|e| Error::Msg(format!("vulkan end_command_buffer failed: {e:?}")))?;
+            let cmds = [slot.cmd];
+            let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+            device
+                .queue_submit(queue, &submit, slot.fence)
+                .map_err(|e| Error::Msg(format!("vulkan queue_submit failed: {e:?}")))?;
+        }
+        slot.in_flight = true;
+        Ok(())
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        if self.slots[self.cur].recording {
+            return Ok(());
+        }
+        let mut leftover = Vec::new();
+        if self.slots[self.cur].in_flight {
+            debug_assert!(self.slots[self.cur].garbage.is_empty(), "in-flight slot waited before recycling");
+            leftover = Self::wait_slot(&self.device, &mut self.slots[self.cur])?;
+        }
+        let slot = &mut self.slots[self.cur];
+        if !leftover.is_empty() {
+            slot.garbage.append(&mut leftover);
         }
         unsafe {
             self.device
-                .reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())
+                .reset_command_buffer(slot.cmd, vk::CommandBufferResetFlags::empty())
                 .map_err(|e| Error::Msg(format!("vulkan reset_command_buffer failed: {e:?}")))?;
             self.device
-                .begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                .begin_command_buffer(
+                    slot.cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
                 .map_err(|e| Error::Msg(format!("vulkan begin_command_buffer failed: {e:?}")))?;
         }
-        self.recording = true;
-        self.launches = 0;
-        self.params_off = 0;
+        slot.recording = true;
+        slot.launches = 0;
+        slot.params_off = 0;
         self.pending_reads.clear();
         self.pending_writes.clear();
         Ok(())
     }
 
-    /// Submit the open batch (if any), wait for it, and release everything
-    /// it referenced.  Returns the buffers to free to the caller (which
-    /// holds the allocator).
-    pub(super) fn flush(&mut self) -> Result<Vec<Garbage>> {
-        if self.recording {
-            self.recording = false;
-            unsafe {
-                // Make the batch's writes visible to the host and subsequent
-                // compute batches (waiting on the fence alone does not create
-                // a compute-to-compute memory dependency).
-                let barrier = [vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(
-                        vk::AccessFlags::HOST_READ
-                            | vk::AccessFlags::SHADER_READ
-                            | vk::AccessFlags::SHADER_WRITE,
-                    )];
-                self.device.cmd_pipeline_barrier(
-                    self.cmd,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &barrier,
-                    &[],
-                    &[],
-                );
-                self.device.end_command_buffer(self.cmd).map_err(|e| Error::Msg(format!("vulkan end_command_buffer failed: {e:?}")))?;
-                let cmds = [self.cmd];
-                let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
-                self.device
-                    .queue_submit(self.queue, &submit, self.fence)
-                    .map_err(|e| Error::Msg(format!("vulkan queue_submit failed: {e:?}")))?;
-                self.device
-                    .wait_for_fences(&[self.fence], true, u64::MAX)
-                    .map_err(|e| Error::Msg(format!("vulkan wait_for_fences failed: {e:?}")))?;
-                self.device.reset_fences(&[self.fence]).map_err(|e| Error::Msg(format!("vulkan reset_fences failed: {e:?}")))?;
-                self.device
-                    .reset_descriptor_pool(self.desc_pool, vk::DescriptorPoolResetFlags::empty())
-                    .map_err(|e| Error::Msg(format!("vulkan reset_descriptor_pool failed: {e:?}")))?;
-            }
-        }
+    /// Submit the open batch asynchronously, rotate to the other slot, and
+    /// wait only for that older slot if it is still in flight.
+    pub(super) fn submit_current_async(&mut self) -> Result<Vec<Garbage>> {
+        Self::submit_slot(&self.device, self.queue, &mut self.slots[self.cur])?;
         self.pending_reads.clear();
         self.pending_writes.clear();
-        Ok(std::mem::take(&mut self.garbage))
+        self.cur = 1 - self.cur;
+        Self::wait_slot(&self.device, &mut self.slots[self.cur])
+    }
+
+    /// Submit the open batch (if any), wait for both slots, and release
+    /// everything they referenced.
+    pub(super) fn flush(&mut self) -> Result<Vec<Garbage>> {
+        let cur = self.cur;
+        let other = 1 - cur;
+        Self::submit_slot(&self.device, self.queue, &mut self.slots[cur])?;
+        self.pending_reads.clear();
+        self.pending_writes.clear();
+        let mut garbage = Self::wait_slot(&self.device, &mut self.slots[other])?;
+        let mut cur_garbage = Self::wait_slot(&self.device, &mut self.slots[cur])?;
+        if garbage.is_empty() {
+            garbage = cur_garbage;
+        } else {
+            garbage.append(&mut cur_garbage);
+        }
+        Ok(garbage)
     }
 
     #[cfg(test)]
@@ -582,63 +747,100 @@ impl Exec {
         self.barriers
     }
 
-    /// Record one dispatch.  `params` is written to the ring and bound last.
-    /// Bit `i` of `write_mask` marks `bufs[i]` as written (bindings `>= 32`
-    /// default conservatively to [`BufAccess::Write`]).
+    /// Record one dispatch.  `params` is written to the active slot's ring and
+    /// bound last. Bit `i` of `write_mask` marks `bufs[i]` as written (bindings
+    /// `>= 32` default conservatively to [`BufAccess::Write`]).
     fn record(&mut self, pipe: &Pipe, bufs: &[Buf], write_mask: u32, push: &[u8], params: &[u8], groups: [u32; 3]) -> Result<bool> {
         self.begin()?;
         let dev = &self.device;
+        let slot = &mut self.slots[self.cur];
         // Parameter slot.
-        if self.params_off + PARAM_SLOT > PARAMS_BYTES || params.len() > PARAM_SLOT {
+        if slot.params_off + PARAM_SLOT > PARAMS_BYTES || params.len() > PARAM_SLOT {
             return Err(Error::Msg("vulkan: parameter ring exhausted".into()));
         }
-        let slot = self.params_off;
-        unsafe { std::ptr::copy_nonoverlapping(params.as_ptr(), self.params_map.add(slot), params.len()) };
-        self.params_off += PARAM_SLOT;
-        // Descriptor set.
-        let set_layouts = [pipe.dsl];
-        let set = unsafe { dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.desc_pool).set_layouts(&set_layouts)) }
-            .map_err(|e| Error::Msg(format!("vulkan allocate_descriptor_sets failed: {e:?}")))?[0];
-        let accesses: Vec<(BufSpan, BufAccess)> = bufs
-            .iter()
-            .enumerate()
-            .map(|(i, b)| {
-                let span = (b.buffer, b.offset, b.bytes.max(4));
-                let access = if i >= 32 || (write_mask & (1u32 << i)) != 0 {
-                    BufAccess::Write
-                } else {
-                    BufAccess::Read
-                };
-                (span, access)
-            })
-            .collect();
-        let mut infos: Vec<vk::DescriptorBufferInfo> =
-            bufs.iter().map(|b| vk::DescriptorBufferInfo { buffer: b.buffer, offset: b.offset, range: b.bytes.max(4) }).collect();
-        infos.push(vk::DescriptorBufferInfo { buffer: self.params_buf, offset: slot as u64, range: PARAM_SLOT as u64 });
-        let writes: Vec<vk::WriteDescriptorSet> = infos
-            .iter()
-            .enumerate()
-            .map(|(i, bi)| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(i as u32)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(std::slice::from_ref(bi))
-            })
-            .collect();
+        let ring_off = slot.params_base + slot.params_off;
+        unsafe { std::ptr::copy_nonoverlapping(params.as_ptr(), self.params_map.add(ring_off), params.len()) };
+        slot.params_off += PARAM_SLOT;
+
+        let n_infos = bufs.len() + 1;
         let need_barrier = if self.strict_barriers {
-            self.launches > 0
+            slot.launches > 0
         } else {
-            has_hazard(&accesses, &self.pending_reads, &self.pending_writes)
+            let mut hazard = false;
+            for (i, b) in bufs.iter().enumerate() {
+                let span = (b.buffer, b.offset, b.bytes.max(4));
+                let is_write = i >= 32 || (write_mask & (1u32 << i)) != 0;
+                if is_write {
+                    if self.pending_writes.iter().any(|&w| ranges_overlap(span, w))
+                        || self.pending_reads.iter().any(|&r| ranges_overlap(span, r))
+                    {
+                        hazard = true;
+                        break;
+                    }
+                } else if self.pending_writes.iter().any(|&w| ranges_overlap(span, w)) {
+                    hazard = true;
+                    break;
+                }
+            }
+            hazard
         };
+
+        let use_push_desc = pipe.push_desc && self.push_desc.is_some();
+        let set = if use_push_desc {
+            vk::DescriptorSet::null()
+        } else {
+            let set_layouts = [pipe.dsl];
+            slot.used_desc_pool = true;
+            unsafe {
+                dev.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(slot.desc_pool)
+                        .set_layouts(&set_layouts),
+                )
+            }
+            .map_err(|e| Error::Msg(format!("vulkan allocate_descriptor_sets failed: {e:?}")))?[0]
+        };
+
+        let mut stack_infos = [vk::DescriptorBufferInfo::default(); MAX_STACK_BUFS];
+        let mut heap_infos = Vec::new();
+        let infos: &mut [vk::DescriptorBufferInfo] = if n_infos <= MAX_STACK_BUFS {
+            &mut stack_infos[..n_infos]
+        } else {
+            heap_infos.resize(n_infos, vk::DescriptorBufferInfo::default());
+            &mut heap_infos[..n_infos]
+        };
+        for (i, b) in bufs.iter().enumerate() {
+            infos[i] = vk::DescriptorBufferInfo { buffer: b.buffer, offset: b.offset, range: b.bytes.max(4) };
+        }
+        infos[bufs.len()] = vk::DescriptorBufferInfo {
+            buffer: self.params_buf,
+            offset: ring_off as u64,
+            range: PARAM_SLOT as u64,
+        };
+
+        let mut stack_writes = [vk::WriteDescriptorSet::default(); MAX_STACK_BUFS];
+        let mut heap_writes = Vec::new();
+        let writes: &mut [vk::WriteDescriptorSet] = if n_infos <= MAX_STACK_BUFS {
+            &mut stack_writes[..n_infos]
+        } else {
+            heap_writes.resize(n_infos, vk::WriteDescriptorSet::default());
+            &mut heap_writes[..n_infos]
+        };
+        for i in 0..n_infos {
+            writes[i] = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(i as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(&infos[i]));
+        }
+
         unsafe {
-            dev.update_descriptor_sets(&writes, &[]);
             if need_barrier {
                 let barrier = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
                 dev.cmd_pipeline_barrier(
-                    self.cmd,
+                    slot.cmd,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),
@@ -647,12 +849,31 @@ impl Exec {
                     &[],
                 );
             }
-            dev.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
-            dev.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[set], &[]);
+            dev.cmd_bind_pipeline(slot.cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+            if use_push_desc {
+                let pd = self.push_desc.as_ref().unwrap();
+                pd.cmd_push_descriptor_set(
+                    slot.cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    pipe.layout,
+                    0,
+                    writes,
+                );
+            } else {
+                dev.update_descriptor_sets(writes, &[]);
+                dev.cmd_bind_descriptor_sets(
+                    slot.cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    pipe.layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+            }
             let mut pc = [0u8; PUSH_BYTES as usize];
             pc[..push.len()].copy_from_slice(push);
-            dev.cmd_push_constants(self.cmd, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
-            dev.cmd_dispatch(self.cmd, groups[0], groups[1], groups[2]);
+            dev.cmd_push_constants(slot.cmd, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+            dev.cmd_dispatch(slot.cmd, groups[0], groups[1], groups[2]);
         }
         if need_barrier {
             self.pending_reads.clear();
@@ -663,22 +884,47 @@ impl Exec {
                 self.barriers += 1;
             }
         }
-        for (span, access) in accesses {
-            match access {
-                BufAccess::Read => push_unique(&mut self.pending_reads, span),
-                BufAccess::Write => push_unique(&mut self.pending_writes, span),
+        for (i, b) in bufs.iter().enumerate() {
+            let span = (b.buffer, b.offset, b.bytes.max(4));
+            let is_write = i >= 32 || (write_mask & (1u32 << i)) != 0;
+            if is_write {
+                push_unique(&mut self.pending_writes, span);
+            } else {
+                push_unique(&mut self.pending_reads, span);
             }
         }
-        self.launches += 1;
+        slot.launches += 1;
         note_native_exec();
-        Ok(self.launches >= self.batch_limit)
+        Ok(slot.launches >= self.batch_limit)
     }
 }
 
 impl Exec {
     /// The fault word as a kernel argument.
-    pub(super) fn fault(&self) -> Buf {
+    pub(super) fn fault(&mut self) -> Buf {
+        let slot = crate::fault_slot::current();
+        self.fault_dirty[slot / 64] |= 1u64 << (slot % 64);
         Buf::whole(self.fault_buf, FAULT_BYTES as u64)
+    }
+
+    /// Clear and return whether `slot` was ever bound to an indexing kernel on this device.
+    pub(super) fn take_fault_dirty(&mut self, slot: usize) -> bool {
+        let word = &mut self.fault_dirty[slot / 64];
+        let mask = 1u64 << (slot % 64);
+        let dirty = (*word & mask) != 0;
+        *word &= !mask;
+        dirty
+    }
+
+    /// Persistent per-thread-slot cooperative-matrix overflow flag buffer.
+    pub(super) fn coop_flag(&self) -> Buf {
+        let slot = crate::fault_slot::current() % self.coop_flag_slots;
+        Buf {
+            buffer: self.coop_flag_buf,
+            offset: (slot as u64) * self.coop_flag_stride,
+            bytes: 4,
+            byte_off: 0,
+        }
     }
 
     /// Clear fault `slot` (after a flush).
@@ -728,14 +974,19 @@ impl Drop for Exec {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.device.unmap_memory(self.coop_flag_mem);
+            self.device.destroy_buffer(self.coop_flag_buf, None);
+            self.device.free_memory(self.coop_flag_mem, None);
             self.device.unmap_memory(self.fault_mem);
             self.device.destroy_buffer(self.fault_buf, None);
             self.device.free_memory(self.fault_mem, None);
             self.device.unmap_memory(self.params_mem);
             self.device.destroy_buffer(self.params_buf, None);
             self.device.free_memory(self.params_mem, None);
-            self.device.destroy_descriptor_pool(self.desc_pool, None);
-            self.device.destroy_fence(self.fence, None);
+            for slot in &self.slots {
+                self.device.destroy_descriptor_pool(slot.desc_pool, None);
+                self.device.destroy_fence(slot.fence, None);
+            }
             self.device.destroy_command_pool(self.cmd_pool, None);
         }
     }
@@ -819,7 +1070,39 @@ impl VulkanDevice {
         ix: &[Idx],
         groups: [u32; 3],
     ) -> Result<()> {
-        self.launch_spirv_writes(key, |wg| glsl_to_spirv(&src(wg)), bufs, write_mask, push, ix, groups)
+        let cached_src = |wg: usize| {
+            let source = src(wg);
+            if let Some(words) = self.disk_cache().load_spv(key, &source) {
+                return Ok(words);
+            }
+            let words = glsl_to_spirv(&source)?;
+            self.disk_cache().store_spv(key, &source, &words);
+            Ok(words)
+        };
+        self.launch_spirv_writes(key, cached_src, bufs, write_mask, push, ix, groups)
+    }
+
+    /// [`Self::launch_writes`] for a WGSL shader cached via [`super::cache::Cache`].
+    pub(crate) fn launch_wgsl_writes(
+        &self,
+        key: &str,
+        src: impl FnOnce(usize) -> String,
+        bufs: &[Buf],
+        write_mask: u32,
+        push: Push,
+        ix: &[Idx],
+        groups: [u32; 3],
+    ) -> Result<()> {
+        let cached_src = |wg: usize| {
+            let source = src(wg);
+            if let Some(words) = self.disk_cache().load_spv(key, &source) {
+                return Ok(words);
+            }
+            let words = wgsl_to_spirv(&source)?;
+            self.disk_cache().store_spv(key, &source, &words);
+            Ok(words)
+        };
+        self.launch_spirv_writes(key, cached_src, bufs, write_mask, push, ix, groups)
     }
 
     /// [`Self::launch`] for a kernel whose `src` yields SPIR-V directly
@@ -880,7 +1163,8 @@ impl VulkanDevice {
         let mut exec = self.exec();
         let full = exec.record(&pipe, bufs, write_mask, &push.0, params, groups)?;
         if full {
-            let garbage = exec.flush()?;
+            let garbage = exec.submit_current_async()?;
+            drop(exec);
             self.free_garbage(garbage);
         }
         Ok(())
@@ -894,7 +1178,8 @@ impl VulkanDevice {
         }
         let wg = self.limits().wg;
         let layouts = self.layouts(nbuf)?;
-        let pipe = create_pipe(self.ash(), &layouts, nbuf, &src(wg)?)?;
+        let pipe = create_pipe(self.ash(), &layouts, self.vk_pipe_cache(), nbuf, &src(wg)?)?;
+        self.mark_pipe_cache_dirty();
         let pipe = std::sync::Arc::new(pipe);
         pipes.insert(key.to_string(), pipe.clone());
         Ok(pipe)
@@ -1390,6 +1675,12 @@ pub enum Qgemv {
     /// native `w_byte_off` support across all block-quantized formats
     /// (including `IQ2_XXS`).
     AppleAgx,
+    /// Discrete GPUs (`NVIDIA`, `Intel Arc`, `AMD`) with `shaderIntegerDotProduct`
+    /// and compute `subgroupAdd`: coalesced 32-lane warp-per-row `OpSDot`
+    /// kernels specialized for `Q4_K`, `Q6_K`, and `Q8_0`, plus generic
+    /// `OpSDot` fallback for other block-quantized formats (`IQ2_XXS` delegates
+    /// to `k_qgemv_agx`).
+    SubgroupInt8,
 }
 
 impl Qgemv {
@@ -1397,12 +1688,23 @@ impl Qgemv {
     pub const ARM_VENDOR_ID: u32 = 0x13B5;
     /// Apple's PCI vendor id, as `VkPhysicalDeviceProperties::vendorID`.
     pub const APPLE_VENDOR_ID: u32 = 0x106B;
+    /// Mesa software rasterizer (`llvmpipe`) vendor id.
+    pub const SOFTWARE_VENDOR_ID: u32 = 0x10005;
 
-    /// Default to the Rust-authored kernel only on the adapter validated by
-    /// tiny-model parity, decode timing and memory checks. Other adapters keep
-    /// their existing selection; an explicit environment override wins.
+    /// Default to `SubgroupInt8` on discrete/integrated hardware GPUs that
+    /// advertise both `shaderIntegerDotProduct` and compute subgroup
+    /// arithmetic (excluding Arm/Apple/software llvmpipe).  Otherwise keep the
+    /// historical selection; an explicit `JOSHUA_VULKAN_QGEMV` override wins.
     pub fn for_adapter(vendor_id: u32, device_id: u32, int_dot: bool, subgroup_arithmetic: bool) -> Self {
-        if vendor_id == 0x8086 && device_id == 0xE212
+        if std::env::var_os("JOSHUA_VULKAN_QGEMV").is_none()
+            && int_dot
+            && subgroup_arithmetic
+            && vendor_id != Self::ARM_VENDOR_ID
+            && vendor_id != Self::APPLE_VENDOR_ID
+            && vendor_id != Self::SOFTWARE_VENDOR_ID
+        {
+            Self::SubgroupInt8
+        } else if vendor_id == 0x8086 && device_id == 0xE212
             && std::env::var_os("JOSHUA_VULKAN_QGEMV").is_none() {
             Self::CubeClProduction
         } else {
@@ -1412,12 +1714,14 @@ impl Qgemv {
 
     /// The kernel for a device with `int_dot` (`shaderIntegerDotProduct`) and
     /// `subgroup_arithmetic` (compute `VK_SUBGROUP_FEATURE_ARITHMETIC_BIT`):
-    /// `JOSHUA_VULKAN_QGEMV=apple-agx|cubecl-next|cubecl-packed|cubecl-expanded|cubecl|mali-int8|mali|generic`
+    /// `JOSHUA_VULKAN_QGEMV=subgroup-int8|apple-agx|cubecl-next|cubecl-packed|cubecl-expanded|cubecl|mali-int8|mali|generic`
     /// when set (to force one on any capable device), else Apple AGX when
     /// `vendor_id == 0x106B && subgroup_arithmetic`, and Arm GPUs select Mali
     /// int8 or float as before.
     pub fn for_device(vendor_id: u32, int_dot: bool, subgroup_arithmetic: bool) -> Self {
         match std::env::var("JOSHUA_VULKAN_QGEMV").as_deref() {
+            Ok("subgroup-int8") if int_dot && subgroup_arithmetic => Self::SubgroupInt8,
+            Ok("subgroup-int8") => Self::Generic,
             Ok("apple-agx") if subgroup_arithmetic => Self::AppleAgx,
             Ok("apple-agx") => Self::Generic,
             Ok("mali-int8") => Self::MaliInt8 { hw_dot: int_dot },
@@ -1567,10 +1871,83 @@ pub fn run_qgemv_with(
             m.div_ceil(super::wgsl::QGEMV_AGX_ROWS),
             lim.max_groups_x,
         );
-        return d.launch_spirv(
+        return d.launch_wgsl_writes(
             "qgemv_agx",
-            |_| wgsl_to_spirv(&super::wgsl::k_qgemv_agx()),
+            |_| super::wgsl::k_qgemv_agx(),
             &[x, w, out],
+            default_write_mask(3),
+            push,
+            &[],
+            groups,
+        );
+    }
+    if kernel == Qgemv::SubgroupInt8 {
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        if dtype == crate::quantized::GgmlDType::Iq2Xxs {
+            return run_qgemv_with(d, Qgemv::AppleAgx, dtype, x, w, out, m, n, k, xoff);
+        }
+        if matches!(
+            dtype,
+            crate::quantized::GgmlDType::F32
+                | crate::quantized::GgmlDType::F16
+                | crate::quantized::GgmlDType::BF16
+        ) {
+            return Err(Error::Msg(format!(
+                "vulkan SubgroupInt8 GEMV: unsupported non-block dtype {dtype:?}"
+            )));
+        }
+        if !lim.int_dot || !lim.subgroup_arithmetic {
+            return Err(Error::Msg(
+                "vulkan SubgroupInt8 GEMV requires shaderIntegerDotProduct and compute subgroup arithmetic".into(),
+            ));
+        }
+        // Quantize activations once per 32 elements (slab sub-allocated, zero syscalls).
+        let nblk = m * k / 32;
+        let xq = d.alloc(crate::DType::U32, m * k / 4)?;
+        let xs = d.alloc(crate::DType::F32, nblk)?;
+        let xsum = d.alloc(crate::DType::U32, 2 * nblk)?;
+        let qpush = Push::default().us(nblk)?.us(xoff)?;
+        d.launch_writes(
+            "quant_x8",
+            glsl::k_quant_x8,
+            &[x, xq.buf(), xs.buf(), xsum.buf()],
+            (1 << 1) | (1 << 2) | (1 << 3),
+            qpush,
+            &[],
+            grid(nblk, lim.wg, 1, lim.max_groups_x),
+        )?;
+        let rows = if m == 1 { 1usize } else { 4usize };
+        let push = Push::default()
+            .us(n)?
+            .us(k)?
+            .i(qtype_code(dtype))
+            .us(dtype.block_size())?
+            .us(dtype.type_size())?
+            .i(0)
+            .us(m)?
+            .u(w.byte_off);
+        let groups = row_grid(
+            n.div_ceil(super::wgsl::QGEMV_SDOT_COLS),
+            m.div_ceil(rows),
+            lim.max_groups_x,
+        );
+        let (key, src): (&str, fn(usize) -> String) = match dtype {
+            crate::quantized::GgmlDType::Q4K if rows == 1 => ("q4k_sdot_r1", super::wgsl::k_q4k_sdot),
+            crate::quantized::GgmlDType::Q4K => ("q4k_sdot_r4", super::wgsl::k_q4k_sdot),
+            crate::quantized::GgmlDType::Q6K if rows == 1 => ("q6k_sdot_r1", super::wgsl::k_q6k_sdot),
+            crate::quantized::GgmlDType::Q6K => ("q6k_sdot_r4", super::wgsl::k_q6k_sdot),
+            crate::quantized::GgmlDType::Q8_0 if rows == 1 => ("q8_0_sdot_r1", super::wgsl::k_q8_0_sdot),
+            crate::quantized::GgmlDType::Q8_0 => ("q8_0_sdot_r4", super::wgsl::k_q8_0_sdot),
+            _ if rows == 1 => ("qgemv_sdot_gen_r1", super::wgsl::k_qgemv_sdot_gen),
+            _ => ("qgemv_sdot_gen_r4", super::wgsl::k_qgemv_sdot_gen),
+        };
+        return d.launch_wgsl_writes(
+            key,
+            move |_| src(rows),
+            &[xq.buf(), xs.buf(), xsum.buf(), w, out],
+            default_write_mask(5),
             push,
             &[],
             groups,
@@ -1639,7 +2016,7 @@ pub fn run_qgemv_with(
             let key = if hw_dot { "qgemv_mali_i8_hw" } else { "qgemv_mali_i8" };
             d.launch_spirv(key, |_| wgsl_to_spirv(&super::wgsl::k_qgemv_mali_i8(hw_dot)), &[xq.buf(), xs.buf(), xsum.buf(), w, out], push, &[], groups)
         }
-        Qgemv::AppleAgx => unreachable!("AppleAgx handled above"),
+        Qgemv::AppleAgx | Qgemv::SubgroupInt8 => unreachable!("AppleAgx/SubgroupInt8 handled above"),
     }
 }
 
@@ -1700,7 +2077,7 @@ pub fn grouped_q8_eligible(d: &VulkanDevice, groups: usize, n: usize, k: usize) 
     // B50 gate: X[8,4096], W[8192,4096], 1024 selected outputs per group.
     // Other geometries remain available only through the explicit Next opt-in.
     let selected = match lim.qgemv {
-        Qgemv::CubeClProduction => (groups, n, k) == (8, 8192, 4096),
+        Qgemv::CubeClProduction | Qgemv::SubgroupInt8 => (groups, n, k) == (8, 8192, 4096),
         Qgemv::CubeClNext => true,
         _ => false,
     };
@@ -1903,14 +2280,14 @@ pub fn run_qmm_fused(
         .u(w.byte_off);
     let groups = [gx as u32, gy as u32, 1];
     if use_f16 && lim.shader_float16 {
-        let flag = d.alloc(crate::DType::U32, 1)?;
-        run_fill(d, 4, flag.buf(), 1, &Layout::contiguous(1), 0)?;
+        let flag = d.coop_flag_buf();
+        run_fill(d, 4, flag, 1, &Layout::contiguous(1), 0)?;
         let push_fb = Push(push.0.clone());
         // Writes out (2) and flag (3).
         d.launch_spirv_writes(
             "qmm_fused_f16",
             |_| wgsl_to_spirv(&super::wgsl::k_qmm_fused_f16()),
-            &[x, w, out, flag.buf()],
+            &[x, w, out, flag],
             (1 << 2) | (1 << 3),
             push,
             &[],
@@ -1920,7 +2297,7 @@ pub fn run_qmm_fused(
         d.launch_spirv_writes(
             "qmm_fused_f32_cond",
             |_| wgsl_to_spirv(&super::wgsl::k_qmm_fused_f32(true)),
-            &[x, w, out, flag.buf()],
+            &[x, w, out, flag],
             1 << 2,
             push_fb,
             &[],
@@ -1940,9 +2317,10 @@ pub fn run_qmm_fused(
 
 /// Pure policy helper for `VK_KHR_cooperative_matrix` prefill dispatch.
 ///
-/// Auto-enables only on Apple AGX (`0x106B`) when the device has negotiated
-/// cooperative matrix support (`coop_mat.is_some()`) and `!precise_math`;
-/// overridable with `JOSHUA_VULKAN_COOP_MAT=0|1`.
+/// Auto-enables on hardware GPUs (excluding software `llvmpipe` `0x10005`)
+/// when the device has negotiated cooperative matrix support
+/// (`coop_mat.is_some()`) and `!precise_math`; overridable with
+/// `JOSHUA_VULKAN_COOP_MAT=0|1`.
 pub(crate) fn coop_mat_policy(
     vendor_id: u32,
     has_coop_mat: bool,
@@ -1955,7 +2333,7 @@ pub(crate) fn coop_mat_policy(
     match override_val {
         Some("0") => false,
         Some("1") => true,
-        _ => vendor_id == Qgemv::APPLE_VENDOR_ID,
+        _ => vendor_id != Qgemv::SOFTWARE_VENDOR_ID,
     }
 }
 
@@ -2096,15 +2474,15 @@ pub fn run_coop_gemm_f16(
         "coop_gemm_f16",
     )?;
     let sg = d.limits().subgroup_size;
-    let flag = d.alloc(crate::DType::U32, 1)?;
-    run_fill(d, 4, flag.buf(), 1, &Layout::contiguous(1), 0)?;
+    let flag = d.coop_flag_buf();
+    run_fill(d, 4, flag, 1, &Layout::contiguous(1), 0)?;
     let push_fb = Push(push.0.clone());
     let key = format!("coop_gemm_f16_{}x{}x{}_sg{sg}", cfg.m_tile, cfg.n_tile, cfg.k_tile);
     // Writes out (2) and flag (3).
     d.launch_spirv_writes(
         &key,
         |_| Ok(super::coop_mat::build_coop_gemm_f16_f32(cfg, sg)),
-        &[x, w, out, flag.buf()],
+        &[x, w, out, flag],
         (1 << 2) | (1 << 3),
         push,
         &[],
@@ -2122,7 +2500,7 @@ pub fn run_coop_gemm_f16(
     d.launch_spirv_writes(
         "coop_hgemm_f32_cond_f16",
         |_| Ok(super::coop_mat::build_hgemm_f32_cond(false)),
-        &[x, w, out, flag.buf()],
+        &[x, w, out, flag],
         1 << 2,
         push_fb,
         &[],
@@ -2131,8 +2509,9 @@ pub fn run_coop_gemm_f16(
 }
 
 /// Pure-Rust SPIR-V `VK_KHR_cooperative_matrix` quantized/BF16 prefill GEMM:
-/// `C[m, n] = sum_k X[m, k] * dequant(W[n, k])` for `Q4K`, `Q6K`, `Q8_0`,
-/// `Q2K`, and `BF16`, honoring `w.byte_off` with zero global F32 weight scratch.
+/// `C[m, n] = sum_k X[m, k] * dequant(W[n, k])` for `Q4_0`, `Q4K`, `Q5K`, `Q6K`,
+/// `Q8_0`, `Q2K`, `Q3K`, and `BF16`, honoring `w.byte_off` with zero global F32
+/// weight scratch.
 ///
 /// Any activation or dequantized weight outside finite FP16 range sets an
 /// atomic flag and triggers a zero-sync conditional F32 fallback in the same
@@ -2150,7 +2529,7 @@ pub fn run_coop_qmm_f16(
     xoff: usize,
 ) -> Result<()> {
     use crate::quantized::GgmlDType::*;
-    if !matches!(dtype, Q4K | Q6K | Q8_0 | Q2K | BF16) {
+    if !matches!(dtype, Q4_0 | Q4K | Q5K | Q6K | Q8_0 | Q2K | Q3K | BF16) {
         return Err(Error::Msg(format!("vulkan coop_qmm_f16: unsupported dtype {dtype:?}")));
     }
     if m == 0 || n == 0 {
@@ -2163,8 +2542,8 @@ pub fn run_coop_qmm_f16(
     let (cfg, push, groups) =
         validate_and_push_coop(d, dtype, x, w, out, m, n, k, xoff, "coop_qmm_f16")?;
     let sg = d.limits().subgroup_size;
-    let flag = d.alloc(crate::DType::U32, 1)?;
-    run_fill(d, 4, flag.buf(), 1, &Layout::contiguous(1), 0)?;
+    let flag = d.coop_flag_buf();
+    run_fill(d, 4, flag, 1, &Layout::contiguous(1), 0)?;
     let push_fb = Push(push.0.clone());
     let key = format!(
         "coop_qmm_f16_{dtype:?}_{}x{}x{}_sg{sg}",
@@ -2177,7 +2556,7 @@ pub fn run_coop_qmm_f16(
             super::coop_mat::build_coop_qmm_f16_f32(cfg, sg, dtype)
                 .ok_or_else(|| Error::Msg(format!("vulkan coop_qmm_f16: unsupported dtype {dtype:?}")))
         },
-        &[x, w, out, flag.buf()],
+        &[x, w, out, flag],
         (1 << 2) | (1 << 3),
         push,
         &[],
@@ -2196,7 +2575,7 @@ pub fn run_coop_qmm_f16(
         d.launch_spirv_writes(
             "coop_hgemm_f32_cond_bf16",
             |_| Ok(super::coop_mat::build_hgemm_f32_cond(true)),
-            &[x, w, out, flag.buf()],
+            &[x, w, out, flag],
             1 << 2,
             push_fb,
             &[],
@@ -2219,7 +2598,7 @@ pub fn run_coop_qmm_f16(
         d.launch_spirv_writes(
             "qmm_fused_f32_cond",
             |_| wgsl_to_spirv(&super::wgsl::k_qmm_fused_f32(true)),
-            &[x, w, out, flag.buf()],
+            &[x, w, out, flag],
             1 << 2,
             push_fb,
             &[],
@@ -2390,6 +2769,7 @@ mod barrier_tests {
             storage_buffer_16bit: true,
             min_storage_offset_align: 16,
             host_memory_import_align: None,
+            max_push_descriptors: 0,
             coop_mat,
         };
         let cfg = super::super::CoopMatConfig {

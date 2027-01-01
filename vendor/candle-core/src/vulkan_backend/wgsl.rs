@@ -818,3 +818,544 @@ fn main(
         dequant_sub = DEQUANT_SUB_F32_FN,
     )
 }
+
+// ─── High-bandwidth SubgroupInt8 (OpSDot, 32-lane warp per row) ──────────────
+
+/// Work-group size of the `SubgroupInt8` kernels (four 32-lane teams).
+pub const QGEMV_SDOT_WG: usize = 128;
+/// Lanes cooperating on one output row (`QGEMV_SDOT_WG / QGEMV_SDOT_COLS`).
+pub const QGEMV_SDOT_TEAM: usize = 32;
+/// Output rows computed per work-group.
+pub const QGEMV_SDOT_COLS: usize = QGEMV_SDOT_WG / QGEMV_SDOT_TEAM;
+
+fn sdot_epilogue(rows: usize) -> String {
+    if rows == 1 {
+        r#"
+    // Call subgroupAdd outside all branches so every subgroup executes uniformly.
+    let sum = subgroupAdd(acc);
+    if (sg_size == TEAM) {
+        if (lane == 0u && n < pc.N) {
+            C[pc.coff + m0 * pc.N + n] = sum;
+        }
+    } else if (sg_size < TEAM && (TEAM % sg_size == 0u)) {
+        let sg_per_col = TEAM / sg_size;
+        let sg_in_col = sg_id % sg_per_col;
+        if (sg_lane == 0u) {
+            sh1[col * sg_per_col + sg_in_col] = sum;
+        }
+        workgroupBarrier();
+        if (lane == 0u && n < pc.N) {
+            var total = 0.0;
+            let base = col * sg_per_col;
+            for (var i = 0u; i < sg_per_col; i++) {
+                total += sh1[base + i];
+            }
+            C[pc.coff + m0 * pc.N + n] = total;
+        }
+    } else {
+        sh1[t] = acc;
+        workgroupBarrier();
+        if (lane == 0u && n < pc.N) {
+            var total = 0.0;
+            let base = col * TEAM;
+            for (var i = 0u; i < TEAM; i++) {
+                total += sh1[base + i];
+            }
+            C[pc.coff + m0 * pc.N + n] = total;
+        }
+    }
+"#
+        .to_string()
+    } else {
+        r#"
+    // Call subgroupAdd outside all branches so every subgroup executes uniformly.
+    let sum = vec4<f32>(
+        subgroupAdd(acc.x),
+        subgroupAdd(acc.y),
+        subgroupAdd(acc.z),
+        subgroupAdd(acc.w),
+    );
+    if (sg_size == TEAM) {
+        if (lane == 0u && n < pc.N) {
+            for (var r = 0; r < 4; r++) {
+                if (m0 + r < pc.M) {
+                    C[pc.coff + (m0 + r) * pc.N + n] = sum[u32(r)];
+                }
+            }
+        }
+    } else if (sg_size < TEAM && (TEAM % sg_size == 0u)) {
+        let sg_per_col = TEAM / sg_size;
+        let sg_in_col = sg_id % sg_per_col;
+        if (sg_lane == 0u) {
+            sh4[col * sg_per_col + sg_in_col] = sum;
+        }
+        workgroupBarrier();
+        if (lane == 0u && n < pc.N) {
+            var total = vec4<f32>(0.0);
+            let base = col * sg_per_col;
+            for (var i = 0u; i < sg_per_col; i++) {
+                total += sh4[base + i];
+            }
+            for (var r = 0; r < 4; r++) {
+                if (m0 + r < pc.M) {
+                    C[pc.coff + (m0 + r) * pc.N + n] = total[u32(r)];
+                }
+            }
+        }
+    } else {
+        sh4[t] = acc;
+        workgroupBarrier();
+        if (lane == 0u && n < pc.N) {
+            var total = vec4<f32>(0.0);
+            let base = col * TEAM;
+            for (var i = 0u; i < TEAM; i++) {
+                total += sh4[base + i];
+            }
+            for (var r = 0; r < 4; r++) {
+                if (m0 + r < pc.M) {
+                    C[pc.coff + (m0 + r) * pc.N + n] = total[u32(r)];
+                }
+            }
+        }
+    }
+"#
+        .to_string()
+    }
+}
+
+fn sdot_header(rows: usize) -> String {
+    let sh_decl = if rows == 1 {
+        format!("var<workgroup> sh1: array<f32, {QGEMV_SDOT_WG}>;")
+    } else {
+        format!("var<workgroup> sh4: array<vec4<f32>, {QGEMV_SDOT_WG}>;")
+    };
+    format!(
+        r#"
+struct PC {{ N: i32, K: i32, qt: i32, qk: i32, bsz: i32, coff: i32, M: i32, w_byte_off: u32 }}
+var<push_constant> pc: PC;
+@group(0) @binding(0) var<storage, read> XQ: array<u32>;
+@group(0) @binding(1) var<storage, read> XS: array<f32>;
+@group(0) @binding(2) var<storage, read> XSUM: array<i32>;
+@group(0) @binding(3) var<storage, read> W: array<u32>;
+@group(0) @binding(4) var<storage, read_write> C: array<f32>;
+const WG: u32 = {QGEMV_SDOT_WG}u;
+const TEAM: u32 = {QGEMV_SDOT_TEAM}u;
+const COLS: u32 = {QGEMV_SDOT_COLS}u;
+{sh_decl}
+{UNPACK_FN}
+"#
+    )
+}
+
+/// Coalesced 32-lane-per-row `Q4_K` `OpSDot` GEMV.
+/// Each 256-weight `Q4_K` block holds 32 `u32` words of `qs` — one word per
+/// lane for a fully coalesced 128-byte warp load.
+pub fn k_q4k_sdot(rows: usize) -> String {
+    assert!(rows == 1 || rows == 4);
+    let hdr = sdot_header(rows);
+    let epi = sdot_epilogue(rows);
+    let body = if rows == 1 {
+        r#"
+    var acc: f32 = 0.0;
+    if (n < pc.N && m0 < pc.M) {
+        let nb = u32(pc.K / 256);
+        let row = pc.w_byte_off + u32(n) * nb * 144u;
+        let g = lane >> 3u;
+        let i = lane & 7u;
+        let is_lo = 2u * g;
+        let is_hi = is_lo + 1u;
+        let xq_base = u32(m0) * u32(pc.K / 4);
+        let xs_base = u32(m0) * u32(pc.K / 32);
+        let hs_base = u32(m0) * u32(pc.K / 16);
+        for (var b = 0u; b < nb; b++) {
+            let p = row + b * 144u;
+            let dm_w = word_at(p);
+            let d = unpack2x16float(dm_w & 0xFFFFu).x;
+            let dmin = unpack2x16float(dm_w >> 16u).x;
+            let sm_lo = k4_scale(p + 4u, is_lo);
+            let sm_hi = k4_scale(p + 4u, is_hi);
+            let d1_lo = d * f32(sm_lo.x);
+            let m1_lo = dmin * f32(sm_lo.y);
+            let d1_hi = d * f32(sm_hi.x);
+            let m1_hi = dmin * f32(sm_hi.y);
+            let qs = word_at(p + 16u + lane * 4u);
+            let q_lo = qs & 0x0F0F0F0Fu;
+            let q_hi = (qs >> 4u) & 0x0F0F0F0Fu;
+            let xq_g = xq_base + b * 64u + g * 16u + i;
+            let xs_g = xs_base + b * 8u + g * 2u;
+            let dx_lo = XS[xs_g];
+            let dx_hi = XS[xs_g + 1u];
+            let dot_lo = dot4I8Packed(q_lo, XQ[xq_g]);
+            let dot_hi = dot4I8Packed(q_hi, XQ[xq_g + 8u]);
+            acc += dx_lo * d1_lo * f32(dot_lo) + dx_hi * d1_hi * f32(dot_hi);
+            if (i == 0u) {
+                let hs_g = hs_base + b * 16u + g * 4u;
+                acc -= dx_lo * m1_lo * f32(XSUM[hs_g] + XSUM[hs_g + 1u])
+                     + dx_hi * m1_hi * f32(XSUM[hs_g + 2u] + XSUM[hs_g + 3u]);
+            }
+        }
+    }
+"#
+    } else {
+        r#"
+    var acc = vec4<f32>(0.0);
+    if (n < pc.N && m0 < pc.M) {
+        let nb = u32(pc.K / 256);
+        let row = pc.w_byte_off + u32(n) * nb * 144u;
+        let g = lane >> 3u;
+        let i = lane & 7u;
+        let is_lo = 2u * g;
+        let is_hi = is_lo + 1u;
+        let last = pc.M - 1 - m0;
+        let rm = vec4<u32>(u32(m0), u32(m0 + min(1, last)), u32(m0 + min(2, last)), u32(m0 + min(3, last)));
+        let xq_stride = u32(pc.K / 4);
+        let xs_stride = u32(pc.K / 32);
+        let hs_stride = u32(pc.K / 16);
+        for (var b = 0u; b < nb; b++) {
+            let p = row + b * 144u;
+            let dm_w = word_at(p);
+            let d = unpack2x16float(dm_w & 0xFFFFu).x;
+            let dmin = unpack2x16float(dm_w >> 16u).x;
+            let sm_lo = k4_scale(p + 4u, is_lo);
+            let sm_hi = k4_scale(p + 4u, is_hi);
+            let d1_lo = d * f32(sm_lo.x);
+            let m1_lo = dmin * f32(sm_lo.y);
+            let d1_hi = d * f32(sm_hi.x);
+            let m1_hi = dmin * f32(sm_hi.y);
+            let qs = word_at(p + 16u + lane * 4u);
+            let q_lo = qs & 0x0F0F0F0Fu;
+            let q_hi = (qs >> 4u) & 0x0F0F0F0Fu;
+            let b_xq = b * 64u + g * 16u + i;
+            let b_xs = b * 8u + g * 2u;
+            let b_hs = b * 16u + g * 4u;
+            for (var r = 0u; r < 4u; r++) {
+                let rr = rm[r];
+                let xq_g = rr * xq_stride + b_xq;
+                let xs_g = rr * xs_stride + b_xs;
+                let dx_lo = XS[xs_g];
+                let dx_hi = XS[xs_g + 1u];
+                let dot_lo = dot4I8Packed(q_lo, XQ[xq_g]);
+                let dot_hi = dot4I8Packed(q_hi, XQ[xq_g + 8u]);
+                var v = dx_lo * d1_lo * f32(dot_lo) + dx_hi * d1_hi * f32(dot_hi);
+                if (i == 0u) {
+                    let hs_g = rr * hs_stride + b_hs;
+                    v -= dx_lo * m1_lo * f32(XSUM[hs_g] + XSUM[hs_g + 1u])
+                       + dx_hi * m1_hi * f32(XSUM[hs_g + 2u] + XSUM[hs_g + 3u]);
+                }
+                acc[r] += v;
+            }
+        }
+    }
+"#
+    };
+    format!(
+        r#"
+{hdr}
+@compute @workgroup_size({QGEMV_SDOT_WG}, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) sg_lane: u32,
+    @builtin(subgroup_id) sg_id: u32,
+) {{
+    let t = lid.x;
+    let col = t / TEAM;
+    let lane = t % TEAM;
+    let n = i32((wid.x + wid.y * nwg.x) * COLS + col);
+    let m0 = i32(wid.z * {rows}u);
+{body}
+{epi}
+}}
+"#
+    )
+}
+
+/// Coalesced 32-lane-per-row `Q6_K` `OpSDot` GEMV.
+pub fn k_q6k_sdot(rows: usize) -> String {
+    assert!(rows == 1 || rows == 4);
+    let hdr = sdot_header(rows);
+    let epi = sdot_epilogue(rows);
+    let body = if rows == 1 {
+        r#"
+    var acc: f32 = 0.0;
+    if (n < pc.N && m0 < pc.M) {
+        let nb = u32(pc.K / 256);
+        let row = pc.w_byte_off + u32(n) * nb * 210u;
+        let hh = lane >> 4u;
+        let pair = (lane >> 3u) & 1u;
+        let i = lane & 7u;
+        let hi = i >> 2u;
+        let s_a = hh * 4u + pair;
+        let s_b = s_a + 2u;
+        let qh_sh_a = 2u * pair;
+        let qh_sh_b = 2u * (pair + 2u);
+        let xq_base = u32(m0) * u32(pc.K / 4);
+        let xs_base = u32(m0) * u32(pc.K / 32);
+        let hs_base = u32(m0) * u32(pc.K / 16);
+        for (var b = 0u; b < nb; b++) {
+            let p = row + b * 210u;
+            let d = f16_at(p + 208u);
+            let ql_w = word_at(p + 64u * hh + 32u * pair + 4u * i);
+            let qh_w = word_at(p + 128u + 32u * hh + 4u * i);
+            let qa = (ql_w & 0x0F0F0F0Fu) | (((qh_w >> qh_sh_a) & 0x03030303u) << 4u);
+            let qb = ((ql_w >> 4u) & 0x0F0F0F0Fu) | (((qh_w >> qh_sh_b) & 0x03030303u) << 4u);
+            let dl_a = d * f32(i8_at(p + 192u + 8u * hh + 2u * pair + hi));
+            let dl_b = d * f32(i8_at(p + 192u + 8u * hh + 2u * (pair + 2u) + hi));
+            let dx_a = XS[xs_base + b * 8u + s_a];
+            let dx_b = XS[xs_base + b * 8u + s_b];
+            let da = dot4I8Packed(qa, XQ[xq_base + b * 64u + s_a * 8u + i]);
+            let db = dot4I8Packed(qb, XQ[xq_base + b * 64u + s_b * 8u + i]);
+            acc += dx_a * dl_a * f32(da) + dx_b * dl_b * f32(db);
+            if ((i & 3u) == 0u) {
+                let hs_a = hs_base + b * 16u + s_a * 2u + hi;
+                let hs_b = hs_base + b * 16u + s_b * 2u + hi;
+                acc -= 32.0 * (dx_a * dl_a * f32(XSUM[hs_a]) + dx_b * dl_b * f32(XSUM[hs_b]));
+            }
+        }
+    }
+"#
+    } else {
+        r#"
+    var acc = vec4<f32>(0.0);
+    if (n < pc.N && m0 < pc.M) {
+        let nb = u32(pc.K / 256);
+        let row = pc.w_byte_off + u32(n) * nb * 210u;
+        let hh = lane >> 4u;
+        let pair = (lane >> 3u) & 1u;
+        let i = lane & 7u;
+        let hi = i >> 2u;
+        let s_a = hh * 4u + pair;
+        let s_b = s_a + 2u;
+        let qh_sh_a = 2u * pair;
+        let qh_sh_b = 2u * (pair + 2u);
+        let last = pc.M - 1 - m0;
+        let rm = vec4<u32>(u32(m0), u32(m0 + min(1, last)), u32(m0 + min(2, last)), u32(m0 + min(3, last)));
+        let xq_stride = u32(pc.K / 4);
+        let xs_stride = u32(pc.K / 32);
+        let hs_stride = u32(pc.K / 16);
+        for (var b = 0u; b < nb; b++) {
+            let p = row + b * 210u;
+            let d = f16_at(p + 208u);
+            let ql_w = word_at(p + 64u * hh + 32u * pair + 4u * i);
+            let qh_w = word_at(p + 128u + 32u * hh + 4u * i);
+            let qa = (ql_w & 0x0F0F0F0Fu) | (((qh_w >> qh_sh_a) & 0x03030303u) << 4u);
+            let qb = ((ql_w >> 4u) & 0x0F0F0F0Fu) | (((qh_w >> qh_sh_b) & 0x03030303u) << 4u);
+            let dl_a = d * f32(i8_at(p + 192u + 8u * hh + 2u * pair + hi));
+            let dl_b = d * f32(i8_at(p + 192u + 8u * hh + 2u * (pair + 2u) + hi));
+            let b_xq_a = b * 64u + s_a * 8u + i;
+            let b_xq_b = b * 64u + s_b * 8u + i;
+            let b_xs_a = b * 8u + s_a;
+            let b_xs_b = b * 8u + s_b;
+            let b_hs_a = b * 16u + s_a * 2u + hi;
+            let b_hs_b = b * 16u + s_b * 2u + hi;
+            for (var r = 0u; r < 4u; r++) {
+                let rr = rm[r];
+                let dx_a = XS[rr * xs_stride + b_xs_a];
+                let dx_b = XS[rr * xs_stride + b_xs_b];
+                let da = dot4I8Packed(qa, XQ[rr * xq_stride + b_xq_a]);
+                let db = dot4I8Packed(qb, XQ[rr * xq_stride + b_xq_b]);
+                var v = dx_a * dl_a * f32(da) + dx_b * dl_b * f32(db);
+                if ((i & 3u) == 0u) {
+                    v -= 32.0 * (dx_a * dl_a * f32(XSUM[rr * hs_stride + b_hs_a])
+                               + dx_b * dl_b * f32(XSUM[rr * hs_stride + b_hs_b]));
+                }
+                acc[r] += v;
+            }
+        }
+    }
+"#
+    };
+    format!(
+        r#"
+{hdr}
+@compute @workgroup_size({QGEMV_SDOT_WG}, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) sg_lane: u32,
+    @builtin(subgroup_id) sg_id: u32,
+) {{
+    let t = lid.x;
+    let col = t / TEAM;
+    let lane = t % TEAM;
+    let n = i32((wid.x + wid.y * nwg.x) * COLS + col);
+    let m0 = i32(wid.z * {rows}u);
+{body}
+{epi}
+}}
+"#
+    )
+}
+
+/// Coalesced 32-lane-per-row `Q8_0` `OpSDot` GEMV (4 blocks = 128 weights per warp step).
+pub fn k_q8_0_sdot(rows: usize) -> String {
+    assert!(rows == 1 || rows == 4);
+    let hdr = sdot_header(rows);
+    let epi = sdot_epilogue(rows);
+    let body = if rows == 1 {
+        r#"
+    var acc: f32 = 0.0;
+    if (n < pc.N && m0 < pc.M) {
+        let nb = u32(pc.K / 32);
+        let row = pc.w_byte_off + u32(n) * nb * 34u;
+        let blk_step = lane >> 3u;
+        let i = lane & 7u;
+        let xq_base = u32(m0) * u32(pc.K / 4);
+        let xs_base = u32(m0) * nb;
+        for (var b0 = 0u; b0 < nb; b0 += 4u) {
+            let b = b0 + blk_step;
+            if (b < nb) {
+                let p = row + b * 34u;
+                let d = f16_at(p);
+                let qw = word_at(p + 2u + 4u * i);
+                let dp = dot4I8Packed(qw, XQ[xq_base + b * 8u + i]);
+                acc += d * XS[xs_base + b] * f32(dp);
+            }
+        }
+    }
+"#
+    } else {
+        r#"
+    var acc = vec4<f32>(0.0);
+    if (n < pc.N && m0 < pc.M) {
+        let nb = u32(pc.K / 32);
+        let row = pc.w_byte_off + u32(n) * nb * 34u;
+        let blk_step = lane >> 3u;
+        let i = lane & 7u;
+        let last = pc.M - 1 - m0;
+        let rm = vec4<u32>(u32(m0), u32(m0 + min(1, last)), u32(m0 + min(2, last)), u32(m0 + min(3, last)));
+        let xq_stride = u32(pc.K / 4);
+        for (var b0 = 0u; b0 < nb; b0 += 4u) {
+            let b = b0 + blk_step;
+            if (b < nb) {
+                let p = row + b * 34u;
+                let d = f16_at(p);
+                let qw = word_at(p + 2u + 4u * i);
+                for (var r = 0u; r < 4u; r++) {
+                    let rr = rm[r];
+                    let dp = dot4I8Packed(qw, XQ[rr * xq_stride + b * 8u + i]);
+                    acc[r] += d * XS[rr * nb + b] * f32(dp);
+                }
+            }
+        }
+    }
+"#
+    };
+    format!(
+        r#"
+{hdr}
+@compute @workgroup_size({QGEMV_SDOT_WG}, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) sg_lane: u32,
+    @builtin(subgroup_id) sg_id: u32,
+) {{
+    let t = lid.x;
+    let col = t / TEAM;
+    let lane = t % TEAM;
+    let n = i32((wid.x + wid.y * nwg.x) * COLS + col);
+    let m0 = i32(wid.z * {rows}u);
+{body}
+{epi}
+}}
+"#
+    )
+}
+
+/// Generic 32-lane-per-row `OpSDot` GEMV for all remaining affine block-quantized
+/// formats (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q5_K`, `Q2_K`, `Q3_K`, `Q8_1`, `Q8_K`),
+/// honoring `w_byte_off` with dedicated `M == 1` scalar and 4-row prefill paths.
+pub fn k_qgemv_sdot_gen(rows: usize) -> String {
+    assert!(rows == 1 || rows == 4);
+    let hdr = sdot_header(rows);
+    let epi = sdot_epilogue(rows);
+    let body = if rows == 1 {
+        r#"
+    var acc: f32 = 0.0;
+    if (n < pc.N && m0 < pc.M) {
+        let spb = pc.qk / 32;
+        let nsub = pc.K / 32;
+        let row = pc.w_byte_off + u32(n) * u32(pc.K / pc.qk) * u32(pc.bsz);
+        let xq_base = u32(m0) * u32(pc.K / 4);
+        let xs_base = u32(m0) * u32(nsub);
+        let hs_base = u32(m0) * u32(pc.K / 16);
+        for (var s = i32(lane); s < nsub; s += i32(TEAM)) {
+            let b = s / spb;
+            let sub = unpack_sub(pc.qt, row + u32(b) * u32(pc.bsz), u32(s - b * spb));
+            let xw = xq_base + u32(s) * 8u;
+            var d0 = 0;
+            var d1 = 0;
+            for (var i = 0u; i < 4u; i++) {
+                d0 += dot4I8Packed(sub.q[i], XQ[xw + i]);
+                d1 += dot4I8Packed(sub.q[i + 4u], XQ[xw + 4u + i]);
+            }
+            let hs = hs_base + u32(s) * 2u;
+            let dx = XS[xs_base + u32(s)];
+            acc += dx * ((sub.a.x * f32(d0) + sub.b.x * f32(XSUM[hs]))
+                       + (sub.a.y * f32(d1) + sub.b.y * f32(XSUM[hs + 1u])));
+        }
+    }
+"#
+    } else {
+        r#"
+    var acc = vec4<f32>(0.0);
+    if (n < pc.N && m0 < pc.M) {
+        let spb = pc.qk / 32;
+        let nsub = pc.K / 32;
+        let row = pc.w_byte_off + u32(n) * u32(pc.K / pc.qk) * u32(pc.bsz);
+        let last = pc.M - 1 - m0;
+        let rm = vec4<u32>(u32(m0), u32(m0 + min(1, last)), u32(m0 + min(2, last)), u32(m0 + min(3, last)));
+        let xq_stride = u32(pc.K / 4);
+        let xs_stride = u32(nsub);
+        let hs_stride = u32(pc.K / 16);
+        for (var s = i32(lane); s < nsub; s += i32(TEAM)) {
+            let b = s / spb;
+            let sub = unpack_sub(pc.qt, row + u32(b) * u32(pc.bsz), u32(s - b * spb));
+            for (var r = 0u; r < 4u; r++) {
+                let rr = rm[r];
+                let xw = rr * xq_stride + u32(s) * 8u;
+                var d0 = 0;
+                var d1 = 0;
+                for (var i = 0u; i < 4u; i++) {
+                    d0 += dot4I8Packed(sub.q[i], XQ[xw + i]);
+                    d1 += dot4I8Packed(sub.q[i + 4u], XQ[xw + 4u + i]);
+                }
+                let hs = rr * hs_stride + u32(s) * 2u;
+                let dx = XS[rr * xs_stride + u32(s)];
+                acc[r] += dx * ((sub.a.x * f32(d0) + sub.b.x * f32(XSUM[hs]))
+                              + (sub.a.y * f32(d1) + sub.b.y * f32(XSUM[hs + 1u])));
+            }
+        }
+    }
+"#
+    };
+    format!(
+        r#"
+{hdr}
+@compute @workgroup_size({QGEMV_SDOT_WG}, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) sg_lane: u32,
+    @builtin(subgroup_id) sg_id: u32,
+) {{
+    let t = lid.x;
+    let col = t / TEAM;
+    let lane = t % TEAM;
+    let n = i32((wid.x + wid.y * nwg.x) * COLS + col);
+    let m0 = i32(wid.z * {rows}u);
+{body}
+{epi}
+}}
+"#
+    )
+}

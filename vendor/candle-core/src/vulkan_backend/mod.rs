@@ -17,6 +17,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub mod argmax;
+pub mod cache;
 pub mod coop_mat;
 pub mod fusions;
 pub mod glsl;
@@ -98,6 +99,9 @@ pub struct Limits {
     pub min_storage_offset_align: u64,
     /// `minImportedHostPointerAlignment` when `VK_EXT_external_memory_host` is enabled.
     pub host_memory_import_align: Option<u64>,
+    /// `VkPhysicalDevicePushDescriptorPropertiesKHR::maxPushDescriptors` when
+    /// `VK_KHR_push_descriptor` is enabled (0 otherwise).
+    pub max_push_descriptors: u32,
     /// Selected `SUBGROUP`-scope `F16 × F16 → F32` cooperative-matrix tile when
     /// `VK_KHR_cooperative_matrix` is enabled.
     pub coop_mat: Option<CoopMatConfig>,
@@ -126,9 +130,12 @@ pub struct Alloc {
     block: usize,
     offset: u64,
     size: u64,
+    #[allow(dead_code)]
+    dedicated: bool,
 }
 
 struct Block {
+    buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     mapped: *mut u8,
     size: u64,
@@ -140,6 +147,8 @@ struct Block {
 unsafe impl Send for Block {}
 
 /// First-fit sub-allocator over large `VkDeviceMemory` blocks.
+/// Non-dedicated blocks own one shared slab `vk::Buffer` so sub-allocations
+/// never pay `vkCreateBuffer` / `vkBindBufferMemory` / `vkDestroyBuffer`.
 struct Allocator {
     blocks: Vec<Option<Block>>,
     chunk: u64,
@@ -158,7 +167,7 @@ fn align_up(v: u64, a: u64) -> u64 {
 }
 
 impl Allocator {
-    fn alloc(&mut self, device: &ash::Device, size: u64, align: u64) -> Result<(Alloc, *mut u8)> {
+    fn alloc(&mut self, device: &ash::Device, size: u64, align: u64) -> Result<(vk::Buffer, Alloc, *mut u8)> {
         let size = size.max(1);
         let dedicated = size > self.chunk / 4;
         if !dedicated {
@@ -183,24 +192,62 @@ impl Allocator {
                     }
                     b.free.splice(fi..fi + 1, repl);
                     let ptr = unsafe { b.mapped.add(start as usize) };
-                    return Ok((Alloc { block: bi, offset: start, size }, ptr));
+                    return Ok((b.buffer, Alloc { block: bi, offset: start, size, dedicated: false }, ptr));
                 }
             }
         }
         let bsize = if dedicated { size } else { self.chunk };
-        let memory = unsafe {
-            device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(bsize).memory_type_index(self.mem_type), None)
+        let buffer = unsafe {
+            device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(bsize)
+                    .usage(TENSOR_USAGE)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )
         }
-        .map_err(|e| Error::Msg(format!("vulkan allocate_memory({bsize} bytes) failed: {e:?}")))?;
+        .map_err(|e| Error::Msg(format!("vulkan create_buffer({bsize} bytes) failed: {e:?}")))?;
+        let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+        if req.memory_type_bits & (1 << self.mem_type) == 0 {
+            unsafe { device.destroy_buffer(buffer, None) };
+            return Err(Error::Msg(format!(
+                "vulkan: a {bsize}-byte buffer cannot use memory type {} (memoryTypeBits {:#x})",
+                self.mem_type, req.memory_type_bits
+            )));
+        }
+        let memory = match unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(self.mem_type),
+                None,
+            )
+        } {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { device.destroy_buffer(buffer, None) };
+                return Err(Error::Msg(format!("vulkan allocate_memory({} bytes) failed: {e:?}", req.size)));
+            }
+        };
+        if let Err(e) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
+            unsafe {
+                device.destroy_buffer(buffer, None);
+                device.free_memory(memory, None);
+            }
+            return Err(Error::Msg(format!("vulkan bind_buffer_memory failed: {e:?}")));
+        }
         let mapped = match unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
             Ok(p) => p as *mut u8,
             Err(e) => {
-                unsafe { device.free_memory(memory, None) };
+                unsafe {
+                    device.destroy_buffer(buffer, None);
+                    device.free_memory(memory, None);
+                }
                 return Err(Error::Msg(format!("vulkan map_memory failed: {e:?}")));
             }
         };
         let free = if bsize > size { vec![(size, bsize - size)] } else { Vec::new() };
-        let block = Block { memory, mapped, size: bsize, free, dedicated };
+        let block = Block { buffer, memory, mapped, size: bsize, free, dedicated };
         let bi = match self.blocks.iter().position(|b| b.is_none()) {
             Some(i) => {
                 self.blocks[i] = Some(block);
@@ -211,7 +258,7 @@ impl Allocator {
                 self.blocks.len() - 1
             }
         };
-        Ok((Alloc { block: bi, offset: 0, size }, mapped))
+        Ok((buffer, Alloc { block: bi, offset: 0, size, dedicated }, mapped))
     }
 
     fn free(&mut self, device: &ash::Device, a: Alloc) {
@@ -236,6 +283,7 @@ impl Allocator {
             if dedicated || another_empty {
                 let b = self.blocks[a.block].take().unwrap();
                 unsafe {
+                    device.destroy_buffer(b.buffer, None);
                     device.unmap_memory(b.memory);
                     device.free_memory(b.memory, None);
                 }
@@ -250,6 +298,7 @@ impl Allocator {
 /// VulkanDevice/Arc: storing a VulkanStorage in its device would form a cycle.
 struct QuantGemmScratch {
     buffer: vk::Buffer,
+    offset: u64,
     alloc: Alloc,
     capacity: u64,
 }
@@ -329,6 +378,9 @@ struct VulkanContext {
     exec: std::mem::ManuallyDrop<Mutex<kernels::Exec>>,
     pipes: Mutex<kernels::PipeMap>,
     layouts: Mutex<HashMap<u32, Arc<kernels::Layouts>>>,
+    disk_cache: cache::Cache,
+    vk_pipe_cache: vk::PipelineCache,
+    pipe_cache_dirty: std::sync::atomic::AtomicBool,
 }
 
 unsafe impl Send for VulkanContext {}
@@ -338,12 +390,12 @@ impl Drop for VulkanContext {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
-            // The recorder owns its command pool / fence / ring: destroy it
+            // The recorder owns its command pool / fences / ring: destroy it
             // before the device.
             std::mem::ManuallyDrop::drop(&mut self.exec);
-            if let Some(scratch) = self.quant_gemm_scratch.get_mut().unwrap_or_else(|p| p.into_inner()).take() {
-                self.device.destroy_buffer(scratch.buffer, None);
-            }
+            // Scratch owns only a sub-allocation or dedicated block; release via
+            // the block loop below so shared slab buffers are destroyed once.
+            let _ = self.quant_gemm_scratch.get_mut().unwrap_or_else(|p| p.into_inner()).take();
             for (_, p) in self.pipes.lock().unwrap_or_else(|p| p.into_inner()).drain() {
                 self.device.destroy_pipeline(p.pipeline, None);
             }
@@ -351,13 +403,28 @@ impl Drop for VulkanContext {
                 self.device.destroy_pipeline_layout(l.layout, None);
                 self.device.destroy_descriptor_set_layout(l.dsl, None);
             }
+            if self.vk_pipe_cache != vk::PipelineCache::null() {
+                if self.pipe_cache_dirty.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok(data) = self.device.get_pipeline_cache_data(self.vk_pipe_cache) {
+                        self.disk_cache.store_pipeline(&data);
+                    }
+                }
+                self.device.destroy_pipeline_cache(self.vk_pipe_cache, None);
+            }
             let mut mem = self.mem.lock().unwrap_or_else(|p| p.into_inner());
             for b in mem.blocks.drain(..).flatten() {
+                self.device.destroy_buffer(b.buffer, None);
                 self.device.unmap_memory(b.memory);
                 self.device.free_memory(b.memory, None);
             }
+            drop(mem);
+            // Serialize teardown with `init_vulkan` so loader/ICD global locks
+            // cannot invert between `create_instance` and `destroy_device`
+            // (observed on NVIDIA ICD under parallel test teardown).
+            let _guard = INIT.lock().unwrap_or_else(|p| p.into_inner());
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
+            drop(_guard);
         }
     }
 }
@@ -480,17 +547,28 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
     // and non-discrete GPUs so ReBAR discrete adapters never attempt automatic zero-copy import.
     let has_ext_mem_host = has_vk11 && !is_discrete && has_ext(ash::ext::external_memory_host::NAME);
     let coop_mat_ext = has_ext(ash::khr::cooperative_matrix::NAME);
+    let push_desc_ext = has_vk11 && has_ext(ash::khr::push_descriptor::NAME);
 
-    // Query subgroup properties (Vulkan 1.1 core) and optional host-memory import alignment.
+    // Query subgroup properties (Vulkan 1.1 core), optional host-memory import
+    // alignment, and optional push-descriptor limit.
     let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
     let mut ext_mem_host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+    let mut push_desc_props = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
     if has_vk11 {
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup_props);
         if has_ext_mem_host {
             p2 = p2.push_next(&mut ext_mem_host_props);
         }
+        if push_desc_ext {
+            p2 = p2.push_next(&mut push_desc_props);
+        }
         unsafe { instance.get_physical_device_properties2(physical, &mut p2) };
     }
+    let max_push_descriptors = if push_desc_ext && push_desc_props.max_push_descriptors >= 16 {
+        push_desc_props.max_push_descriptors
+    } else {
+        0
+    };
     let subgroup_size = if has_vk11 { subgroup_props.subgroup_size } else { 0 };
     let subgroup_arithmetic = has_vk11
         && subgroup_props.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
@@ -566,6 +644,9 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
     }
     if coop_mat.is_some() {
         enabled_exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+    }
+    if max_push_descriptors > 0 {
+        enabled_exts.push(ash::khr::push_descriptor::NAME.as_ptr());
     }
     let mut v11_on = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(storage_buffer_16bit);
     let mut v12_on = vk::PhysicalDeviceVulkan12Features::default()
@@ -674,15 +755,44 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
         storage_buffer_16bit,
         min_storage_offset_align: lim.min_storage_buffer_offset_alignment.max(1),
         host_memory_import_align,
+        max_push_descriptors,
         coop_mat,
     };
-    let exec = match kernels::Exec::new(&device, queue, queue_family, mem_type) {
+    let push_desc_dev = (max_push_descriptors > 0)
+        .then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
+    let disk_cache = cache::Cache::new(
+        &name,
+        props.vendor_id,
+        props.driver_version,
+        api_version,
+        &props.pipeline_cache_uuid,
+    );
+    let init_pipe_data = disk_cache.load_pipeline();
+    let mut pc_info = vk::PipelineCacheCreateInfo::default();
+    if let Some(ref data) = init_pipe_data {
+        pc_info = pc_info.initial_data(data);
+    }
+    let vk_pipe_cache = unsafe { device.create_pipeline_cache(&pc_info, None) }
+        .or_else(|_| unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) })
+        .unwrap_or(vk::PipelineCache::null());
+    let exec = match kernels::Exec::new(
+        &device,
+        queue,
+        queue_family,
+        mem_type,
+        limits.min_storage_offset_align,
+        push_desc_dev,
+    ) {
         Ok(e) => e,
         Err(e) => {
+            if vk_pipe_cache != vk::PipelineCache::null() {
+                unsafe { device.destroy_pipeline_cache(vk_pipe_cache, None) };
+            }
             unsafe { device.destroy_device(None) };
             fail!("{e}")
         }
     };
+    let chunk = CHUNK_BYTES.min(lim.max_storage_buffer_range as u64).max(4096);
     let device = VulkanDevice {
         gpu_id,
         precise_math: false,
@@ -696,20 +806,30 @@ fn init_vulkan(gpu_id: usize, qgemv: Option<kernels::Qgemv>) -> Result<VulkanDev
             limits,
             buffer_align: req.alignment.max(16),
             mem_props,
-            mem: Mutex::new(Allocator { blocks: Vec::new(), chunk: CHUNK_BYTES, mem_type }),
+            mem: Mutex::new(Allocator { blocks: Vec::new(), chunk, mem_type }),
             host_imports: Mutex::new(HashMap::new()),
             quant_gemm_scratch: Mutex::new(None),
             exec: std::mem::ManuallyDrop::new(Mutex::new(exec)),
             pipes: Mutex::new(HashMap::new()),
             layouts: Mutex::new(HashMap::new()),
+            disk_cache,
+            vk_pipe_cache,
+            pipe_cache_dirty: std::sync::atomic::AtomicBool::new(false),
         }),
     };
+    // Release INIT before registering the drain hook so INIT stays a leaf lock
+    // (never nests INIT -> DRAINS).
+    drop(_guard);
     let weak = Arc::downgrade(&device.inner);
     crate::fault_slot::register_drain(Box::new(move |slot| match weak.upgrade() {
         Some(inner) => {
-            // A throwaway handle: flush the pending batch, then clear the slot.
+            // A throwaway handle: flush only when `slot` actually bound the
+            // fault buffer on this device so unrelated exiting threads do not
+            // interrupt in-flight batches.
             let d = VulkanDevice { gpu_id: 0, inner, precise_math: false };
-            let _ = d.flush();
+            if d.exec().take_fault_dirty(slot) {
+                let _ = d.flush();
+            }
             d.exec().clear_fault(slot);
             true
         }
@@ -1072,6 +1192,23 @@ impl VulkanDevice {
         self.exec().fault()
     }
 
+    /// Persistent 4-byte overflow flag reused across `coop_mat` / `qmm_fused_f16` dispatches.
+    pub(crate) fn coop_flag_buf(&self) -> kernels::Buf {
+        self.exec().coop_flag()
+    }
+
+    pub(crate) fn disk_cache(&self) -> &cache::Cache {
+        &self.inner.disk_cache
+    }
+
+    pub(crate) fn vk_pipe_cache(&self) -> vk::PipelineCache {
+        self.inner.vk_pipe_cache
+    }
+
+    pub(crate) fn mark_pipe_cache_dirty(&self) {
+        self.inner.pipe_cache_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Report (and clear) an out-of-range id an indexing kernel launched by
     /// this thread flagged in the batches completed so far.  Called at
     /// every host read-back and `synchronize`, the points where the CPU
@@ -1094,12 +1231,13 @@ impl VulkanDevice {
         if let Some(l) = map.get(&nbuf) {
             return Ok(l.clone());
         }
-        let l = Arc::new(kernels::create_layouts(&self.inner.device, nbuf)?);
+        let push_desc = self.inner.limits.max_push_descriptors >= nbuf + 1;
+        let l = Arc::new(kernels::create_layouts(&self.inner.device, nbuf, push_desc)?);
         map.insert(nbuf, l.clone());
         Ok(l)
     }
 
-    /// Submit and wait for the pending batch, then release the buffers it
+    /// Submit and wait for the pending batch(es), then release the buffers they
     /// referenced.
     pub fn flush(&self) -> Result<()> {
         // Exclude another dequantize/GEMM pair until this batch has completed
@@ -1110,7 +1248,7 @@ impl VulkanDevice {
         exec.batch_limit = kernels::MAX_LAUNCHES;
         drop(exec);
         if let Some(s) = scratch.take() {
-            garbage.push(kernels::Garbage::Buffer { buffer: s.buffer, alloc: s.alloc });
+            garbage.push(kernels::Garbage::Buffer { alloc: s.alloc });
         }
         self.free_garbage(garbage);
         Ok(())
@@ -1124,8 +1262,7 @@ impl VulkanDevice {
         let mut mem = self.inner.mem.lock().unwrap_or_else(|p| p.into_inner());
         for g in garbage {
             match g {
-                kernels::Garbage::Buffer { buffer, alloc } => {
-                    unsafe { self.inner.device.destroy_buffer(buffer, None) };
+                kernels::Garbage::Buffer { alloc } => {
                     mem.free(&self.inner.device, alloc);
                 }
                 kernels::Garbage::HostChunk(chunk) => host_chunks.push(chunk),
@@ -1135,25 +1272,22 @@ impl VulkanDevice {
         drop(host_chunks);
     }
 
-    /// Release a storage's buffer: at once when nothing is recorded, else
-    /// after the open batch completes.
-    fn release(&self, buffer: vk::Buffer, alloc: Alloc) {
+    /// Release a storage's sub-allocation: at once when nothing is recorded or
+    /// in flight, else after the active batch slot completes.
+    fn release(&self, alloc: Alloc) {
         let mut exec = self.exec();
-        if exec.recording {
-            exec.garbage.push(kernels::Garbage::Buffer { buffer, alloc });
+        if exec.defer_garbage(kernels::Garbage::Buffer { alloc }) {
             return;
         }
         drop(exec);
         let mut mem = self.inner.mem.lock().unwrap_or_else(|p| p.into_inner());
-        unsafe { self.inner.device.destroy_buffer(buffer, None) };
         mem.free(&self.inner.device, alloc);
     }
 
-    /// Retain an imported host-memory chunk until the open batch finishes.
+    /// Retain an imported host-memory chunk until the active batch finishes.
     fn release_host_chunk(&self, chunk: Arc<HostImportChunk>) {
         let mut exec = self.exec();
-        if exec.recording {
-            exec.garbage.push(kernels::Garbage::HostChunk(chunk));
+        if exec.defer_garbage(kernels::Garbage::HostChunk(chunk.clone())) {
             return;
         }
         drop(exec);
@@ -1285,7 +1419,7 @@ impl VulkanDevice {
             buffer,
             alloc: Some(alloc),
             host_chunk: None,
-            buf_offset: 0,
+            buf_offset: alloc.offset,
             buf_bytes: capacity as u64,
             buf_byte_off: 0,
             mapped,
@@ -1298,36 +1432,10 @@ impl VulkanDevice {
 
     fn alloc_raw(&self, capacity: u64) -> Result<(vk::Buffer, Alloc, *mut u8)> {
         let dev = &self.inner.device;
-        let buffer = unsafe {
-            dev.create_buffer(
-                &vk::BufferCreateInfo::default().size(capacity).usage(TENSOR_USAGE).sharing_mode(vk::SharingMode::EXCLUSIVE),
-                None,
-            )
-        }
-        .map_err(|e| Error::Msg(format!("vulkan create_buffer failed: {e:?}")))?;
-        let req = unsafe { dev.get_buffer_memory_requirements(buffer) };
+        let align = self.inner.limits.min_storage_offset_align.max(self.inner.buffer_align).max(16);
+        let size = align_up(capacity, 4).max(4);
         let mut mem = self.inner.mem.lock().unwrap_or_else(|p| p.into_inner());
-        if req.memory_type_bits & (1 << mem.mem_type) == 0 {
-            unsafe { dev.destroy_buffer(buffer, None) };
-            return Err(Error::Msg(format!(
-                "vulkan: a {capacity}-byte tensor buffer cannot use memory type {} (memoryTypeBits {:#x})",
-                mem.mem_type, req.memory_type_bits
-            )));
-        }
-        let (alloc, mapped) = match mem.alloc(dev, req.size, req.alignment.max(self.inner.buffer_align)) {
-            Ok(a) => a,
-            Err(e) => {
-                unsafe { dev.destroy_buffer(buffer, None) };
-                return Err(e);
-            }
-        };
-        let memory = mem.blocks[alloc.block].as_ref().map(|b| b.memory).unwrap_or(vk::DeviceMemory::null());
-        if let Err(e) = unsafe { dev.bind_buffer_memory(buffer, memory, alloc.offset) } {
-            unsafe { dev.destroy_buffer(buffer, None) };
-            mem.free(dev, alloc);
-            return Err(Error::Msg(format!("vulkan bind_buffer_memory failed: {e:?}")));
-        }
-        Ok((buffer, alloc, mapped))
+        mem.alloc(dev, size, align)
     }
 }
 
@@ -1370,7 +1478,7 @@ impl Drop for VulkanStorage {
         if let Some(chunk) = self.host_chunk.take() {
             self.device.release_host_chunk(chunk);
         } else if let Some(alloc) = self.alloc.take() {
-            self.device.release(self.buffer, alloc);
+            self.device.release(alloc);
         }
     }
 }
@@ -2069,7 +2177,7 @@ impl VulkanStorage {
         let dim_stride = src_strides[dim];
         src_strides[dim] = 0;
         let ix = Idx::new(ids_l.dims())?
-            .with_layout(0, if ids_s.buffer == ids.buffer { ids_l } else { &ids_layout })?
+            .with_layout(0, if matches!(ids_s, std::borrow::Cow::Borrowed(_)) { ids_l } else { &ids_layout })?
             .with_strides(1, &src_strides, l.start_offset())?;
         let out = self.device.alloc(self.dtype, n)?;
         kernels::run_gather(&self.device, self.buf(), ids_s.buf(), out.buf(), n, ix, dim_stride, dims[dim])?;
@@ -2084,7 +2192,7 @@ impl VulkanStorage {
         }
         let (ids_s, ids_off) = ids.ids_u32(ids_l)?;
         let ids_layout = Layout::new(ids_l.shape().clone(), ids_l.stride().to_vec(), ids_off);
-        let ids_l = if ids_s.buffer == ids.buffer { ids_l } else { &ids_layout };
+        let ids_l = if matches!(ids_s, std::borrow::Cow::Borrowed(_)) { ids_l } else { &ids_layout };
         // Enumerate the ids space with `dim` collapsed; the kernel walks
         // `dim` itself, in order.
         let mut cdims = ids_l.dims().to_vec();
@@ -2485,7 +2593,14 @@ impl QVulkanStorage {
             dt if coop_mat_on
                 && matches!(
                     dt,
-                    GgmlDType::Q4K | GgmlDType::Q6K | GgmlDType::Q8_0 | GgmlDType::Q2K | GgmlDType::BF16
+                    GgmlDType::Q4_0
+                        | GgmlDType::Q4K
+                        | GgmlDType::Q5K
+                        | GgmlDType::Q6K
+                        | GgmlDType::Q8_0
+                        | GgmlDType::Q2K
+                        | GgmlDType::Q3K
+                        | GgmlDType::BF16
                 )
                 && k % dt.block_size() == 0 =>
             {
@@ -2509,13 +2624,14 @@ impl QVulkanStorage {
                 dev.exec().batch_limit = kernels::PREFILL_MAX_LAUNCHES;
                 if scratch.as_ref().is_none_or(|s| s.capacity < bytes) {
                     let (buffer, alloc, _) = dev.alloc_raw(bytes)?;
-                    if let Some(old) = scratch.replace(QuantGemmScratch { buffer, alloc, capacity: bytes }) {
+                    let capacity = alloc.size;
+                    if let Some(old) = scratch.replace(QuantGemmScratch { buffer, offset: alloc.offset, alloc, capacity }) {
                         // The previous capacity may still be read by queued work.
-                        dev.release(old.buffer, old.alloc);
+                        dev.release(old.alloc);
                     }
                 }
                 let s = scratch.as_ref().unwrap();
-                let wf = Buf::whole(s.buffer, s.capacity);
+                let wf = Buf { buffer: s.buffer, offset: s.offset, bytes: s.capacity, byte_off: 0 };
                 // The existing compute->compute barrier orders the previous
                 // GEMM's reads before this overwrite, then makes the new
                 // dequantized weights visible to GEMM. The recorder still governs submission; no additional copy.
@@ -2825,7 +2941,8 @@ mod tests {
         assert_eq!((whole.offset, whole.bytes, whole.byte_off), (0, storage.capacity_bytes as u64, 0));
 
         // `run_fill` ignores `byte_off`; keep it 0 so this test focuses on descriptor `offset`.
-        let slice = Buf { buffer: storage.buffer, offset: align, bytes: 16, byte_off: 0 };
+        let base = storage.buf().offset;
+        let slice = Buf { buffer: storage.buffer, offset: base + align, bytes: 16, byte_off: 0 };
         assert_eq!(slice.byte_off, 0);
         let fill_bits = 42.5f32.to_bits() as u64;
         kernels::run_fill(vd, 4, slice, 4, &Layout::contiguous(4), fill_bits)?;
@@ -3016,8 +3133,45 @@ mod tests {
             let refm = xm.matmul(&w_ref.t()?)?;
             let dev1 = mm_dev.forward(&x1.to_device(&dev)?)?;
             let devm = mm_dev.forward(&xm.to_device(&dev)?)?;
-            close(&dev1, &ref1, 1e-4, &format!("{what} gemv vs f32"));
-            close(&devm, &refm, 1e-4, &format!("{what} gemm vs f32"));
+            let vd = dev.as_vulkan_device().unwrap();
+            let int8_gemv = matches!(
+                vd.limits().qgemv,
+                kernels::Qgemv::SubgroupInt8 | kernels::Qgemv::MaliInt8 { .. }
+            );
+            let fp16_gemm = kernels::coop_mat_enabled_on(vd)
+                && matches!(
+                    dtype,
+                    GgmlDType::F16
+                        | GgmlDType::BF16
+                        | GgmlDType::Q4_0
+                        | GgmlDType::Q4K
+                        | GgmlDType::Q5K
+                        | GgmlDType::Q6K
+                        | GgmlDType::Q8_0
+                        | GgmlDType::Q2K
+                        | GgmlDType::Q3K
+                );
+            if !int8_gemv {
+                close(&dev1, &ref1, 1e-4, &format!("{what} gemv vs f32"));
+            }
+            if !fp16_gemm {
+                close(&devm, &refm, 1e-4, &format!("{what} gemm vs f32"));
+            } else {
+                // Hardware coop_mat (NVIDIA Tensor Core / Intel XMX) stages inputs in FP16
+                // (OpFConvert rounding on unscaled k=512 sin/cos can differ slightly from CPU f16/f32).
+                let round_f16 = |t: &Tensor| -> crate::Result<Tensor> {
+                    let v: Vec<f32> = t
+                        .flatten_all()?
+                        .to_vec1::<f32>()?
+                        .into_iter()
+                        .map(|x| half::f16::from_f32(x).to_f32())
+                        .collect();
+                    Tensor::from_vec(v, t.shape(), &cpu)
+                };
+                let refm_f16 = round_f16(&xm)?.matmul(&round_f16(&w_ref)?.t()?)?;
+                close(&devm, &refm_f16, 1e-3, &format!("{what} coop_mat gemm vs f16_ref"));
+                close(&devm, &refm, 3e-3, &format!("{what} coop_mat gemm vs f32"));
+            }
             close(&dev1, &mm_cpu.forward(&x1)?, 2e-2, &format!("{what} gemv vs cpu"));
             close(&devm, &mm_cpu.forward(&xm)?, 2e-2, &format!("{what} gemm vs cpu"));
             let ids = Tensor::new(&[3u32, 0, 11, 3], &cpu)?;
@@ -3069,8 +3223,28 @@ mod tests {
                     .affine(scale, -0.5)?.cos()?.reshape((n, 512))?;
                 let q = QTensor::quantize(&w, GgmlDType::Q8_0)?;
                 let q = QTensor::new(QStorage::from_data(q.data()?, &dev, GgmlDType::Q8_0)?, (n, 512))?;
-                expected.push(x.matmul(&q.dequantize(&dev)?.t()?)?.flatten_all()?.to_vec1::<f32>()?);
-                matrices.push(QMatMul::from_qtensor(q)?);
+                let w_deq = q.dequantize(&Device::Cpu)?;
+                let ref_f32 = x.matmul(&q.dequantize(&dev)?.t()?)?;
+                let mm = QMatMul::from_qtensor(q)?;
+                if kernels::coop_mat_enabled_on(&vk) {
+                    let round_f16 = |t: &Tensor| -> crate::Result<Tensor> {
+                        let v: Vec<f32> = t
+                            .to_device(&Device::Cpu)?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?
+                            .into_iter()
+                            .map(|x| half::f16::from_f32(x).to_f32())
+                            .collect();
+                        Tensor::from_vec(v, t.shape(), &Device::Cpu)
+                    };
+                    let ref_f16 = round_f16(&x)?.matmul(&round_f16(&w_deq)?.t()?)?;
+                    let single = mm.forward(&x)?;
+                    close(&single, &ref_f16, 5e-4, "coop_mat Q8_0 vs f16_ref");
+                    expected.push(single.flatten_all()?.to_vec1::<f32>()?);
+                } else {
+                    expected.push(ref_f32.flatten_all()?.to_vec1::<f32>()?);
+                }
+                matrices.push(mm);
             }
             vk.flush()?;
             let before = vk.memory_stats();
@@ -3112,8 +3286,8 @@ mod tests {
         for _ in 0..33 {
             drop(vk.alloc(DType::U8, 4 << 20)?);
         }
-        assert!(vk.exec().recording, "allocation submitted pending arguments");
-        assert_eq!(vk.exec().garbage.len(), 34, "allocation retired prepared buffers");
+        assert!(vk.exec().is_recording(), "allocation submitted pending arguments");
+        assert_eq!(vk.exec().pending_garbage_len(), 34, "allocation retired prepared buffers");
         vk.flush()?;
         Ok(())
     }
@@ -3122,7 +3296,8 @@ mod tests {
     fn vulkan_quantized_gemm_scratch_is_shared_safely_between_threads() -> crate::Result<()> {
         use crate::quantized::{QMatMul, QStorage, QTensor};
         use crate::Module;
-        let dev = Device::Vulkan(VulkanDevice::new(0)?);
+        let vk = VulkanDevice::new(0)?;
+        let dev = Device::Vulkan(vk.clone());
         let x = Tensor::arange(0f32, (32 * 512) as f32, &Device::Cpu)?
             .affine(0.001, -0.5)?.sin()?.reshape((32, 512))?.to_device(&dev)?;
         let mut jobs = Vec::new();
@@ -3132,8 +3307,28 @@ mod tests {
                 .affine(scale, -1.0)?.cos()?.reshape((512, 512))?;
             let q = QTensor::quantize(&w, GgmlDType::Q8_0)?;
             let q = QTensor::new(QStorage::from_data(q.data()?, &dev, GgmlDType::Q8_0)?, (512, 512))?;
-            let expected = x.matmul(&q.dequantize(&dev)?.t()?)?.flatten_all()?.to_vec1::<f32>()?;
-            jobs.push((QMatMul::from_qtensor(q)?, expected));
+            let w_deq = q.dequantize(&Device::Cpu)?;
+            let ref_f32 = x.matmul(&q.dequantize(&dev)?.t()?)?;
+            let mm = QMatMul::from_qtensor(q)?;
+            let expected = if kernels::coop_mat_enabled_on(&vk) {
+                let round_f16 = |t: &Tensor| -> crate::Result<Tensor> {
+                    let v: Vec<f32> = t
+                        .to_device(&Device::Cpu)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?
+                        .into_iter()
+                        .map(|x| half::f16::from_f32(x).to_f32())
+                        .collect();
+                    Tensor::from_vec(v, t.shape(), &Device::Cpu)
+                };
+                let ref_f16 = round_f16(&x)?.matmul(&round_f16(&w_deq)?.t()?)?;
+                let single = mm.forward(&x)?;
+                close(&single, &ref_f16, 5e-4, "coop_mat concurrent Q8_0 vs f16_ref");
+                single.flatten_all()?.to_vec1::<f32>()?
+            } else {
+                ref_f32.flatten_all()?.to_vec1::<f32>()?
+            };
+            jobs.push((mm, expected));
         }
         let threads: Vec<_> = jobs.into_iter().map(|(mm, expected)| {
             let x = x.clone(); let barrier = barrier.clone();
@@ -3311,15 +3506,21 @@ mod tests {
         use crate::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
         use crate::Module;
         let Some(dev) = device() else { return Ok(()) };
+        let vd = dev.as_vulkan_device().unwrap();
         let cpu = Device::Cpu;
         let (n, k) = (5usize, 96usize);
         let w = Tensor::arange(0f32, (n * k) as f32, &cpu)?.affine(0.01, -0.3)?.reshape((n, k))?;
         let q_cpu = QTensor::quantize(&w, GgmlDType::Q8_0)?;
         let q_dev = QTensor::new(QStorage::from_data(q_cpu.data()?, &dev, GgmlDType::Q8_0)?, (n, k))?;
         let (mm_cpu, mm_dev) = (QMatMul::from_qtensor(q_cpu)?, QMatMul::from_qtensor(q_dev)?);
+        let tol = if matches!(vd.limits().qgemv, kernels::Qgemv::SubgroupInt8 | kernels::Qgemv::MaliInt8 { .. }) {
+            5e-3
+        } else {
+            2e-3
+        };
         for m in [1usize, 20] {
             let x = Tensor::arange(0f32, (m * k) as f32, &cpu)?.affine(0.002, -0.1)?.reshape((m, k))?;
-            close(&mm_dev.forward(&x.to_device(&dev)?)?, &mm_cpu.forward(&x)?, 2e-3, "quantized matmul k=96");
+            close(&mm_dev.forward(&x.to_device(&dev)?)?, &mm_cpu.forward(&x)?, tol, "quantized matmul k=96");
         }
         Ok(())
     }
@@ -3600,7 +3801,7 @@ mod tests {
         // Enqueue matmul and drop the zero-copy QTensor BEFORE flush().
         let out = mm.forward(&x_dev)?;
         drop(mm);
-        assert!(vk.exec().recording, "expected batch to still be recording before flush");
+        assert!(vk.exec().is_recording(), "expected batch to still be recording before flush");
         assert!(
             !dropped.load(std::sync::atomic::Ordering::Acquire),
             "host mapping was dropped before queued GPU batch flushed"
@@ -3628,6 +3829,18 @@ mod tests {
             assert_eq!(
                 kernels::Qgemv::for_adapter(0x8086, 0xE212, false, true),
                 kernels::Qgemv::CubeClProduction
+            );
+            assert_eq!(
+                kernels::Qgemv::for_adapter(0x8086, 0xE212, true, true),
+                kernels::Qgemv::SubgroupInt8
+            );
+            assert_eq!(
+                kernels::Qgemv::for_adapter(0x10DE, 0x2D04, true, true),
+                kernels::Qgemv::SubgroupInt8
+            );
+            assert_eq!(
+                kernels::Qgemv::for_adapter(0x10005, 0, true, true),
+                kernels::Qgemv::Generic
             );
             assert_eq!(
                 kernels::Qgemv::for_adapter(0x13B5, 0, true, true),
@@ -3954,7 +4167,9 @@ mod tests {
                         let mm_dev = QMatMul::from_qtensor(q_dev)?;
                         let xr = x_all.narrow(0, 0, 40 * k)?.reshape((40, k))?;
                         let got = mm_dev.forward(&xr.to_device(&dev)?)?;
-                        if kernels::prefill_fp16_enabled_on(&vd) {
+                        if kernels::prefill_fp16_enabled_on(&vd)
+                            || (kernels::coop_mat_enabled_on(&vd) && dtype != GgmlDType::Iq2Xxs)
+                        {
                             let round_f16 = |t: &Tensor| -> crate::Result<Tensor> {
                                 let v: Vec<f32> = t
                                     .flatten_all()?
@@ -4246,7 +4461,7 @@ mod tests {
             }
             assert!(coop_mat::build_coop_qmm_f16_f32(cfg, sg, GgmlDType::F32).is_none());
             assert!(coop_mat::build_coop_qmm_f16_f32(cfg, sg, GgmlDType::F16).is_none());
-            assert!(coop_mat::build_coop_qmm_f16_f32(cfg, sg, GgmlDType::Q4_0).is_none());
+            assert!(coop_mat::build_coop_qmm_f16_f32(cfg, sg, GgmlDType::Q4_1).is_none());
 
             for (label, words) in modules {
                 assert!(words.len() > 5, "{label} {cfg:?} too short");
@@ -4321,17 +4536,20 @@ mod tests {
                 cursor += count;
             }
         }
-        // Policy check: auto-enable on Apple AGX (0x106B) only, env override 0|1.
+        // Policy check: auto-enable on hardware GPUs (excluding software llvmpipe 0x10005), env override 0|1.
         let apple = kernels::Qgemv::APPLE_VENDOR_ID;
+        let sw = kernels::Qgemv::SOFTWARE_VENDOR_ID;
         assert!(kernels::coop_mat_policy(apple, true, false, None));
         assert!(!kernels::coop_mat_policy(apple, true, false, Some("0")));
         assert!(!kernels::coop_mat_policy(apple, false, false, None));
         assert!(!kernels::coop_mat_policy(apple, false, false, Some("1")));
         assert!(!kernels::coop_mat_policy(apple, true, true, None));
         assert!(!kernels::coop_mat_policy(apple, true, true, Some("1")));
-        assert!(!kernels::coop_mat_policy(0x8086, true, false, None));
+        assert!(kernels::coop_mat_policy(0x8086, true, false, None));
         assert!(kernels::coop_mat_policy(0x8086, true, false, Some("1")));
         assert!(!kernels::coop_mat_policy(0x10DE, true, false, Some("0")));
+        assert!(!kernels::coop_mat_policy(sw, true, false, None));
+        assert!(kernels::coop_mat_policy(sw, true, false, Some("1")));
     }
 
     #[test]
@@ -4349,9 +4567,12 @@ mod tests {
             GgmlDType::F16,
             GgmlDType::BF16,
             GgmlDType::Q8_0,
+            GgmlDType::Q4_0,
             GgmlDType::Q4K,
+            GgmlDType::Q5K,
             GgmlDType::Q6K,
             GgmlDType::Q2K,
+            GgmlDType::Q3K,
         ];
         let round_f16 = |t: &Tensor| -> crate::Result<Tensor> {
             let v: Vec<f32> = t
@@ -4789,6 +5010,145 @@ mod tests {
             "barrier parity OK on {}: relaxed={relaxed_barriers} strict={strict_barriers}",
             vd.name()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn subgroup_int8_wgsl_compiles_and_emits_sdot() {
+        let count_sdot = |src: String| -> usize {
+            let words = kernels::wgsl_to_spirv(&src).expect("SubgroupInt8 WGSL must compile");
+            assert_eq!(words[0], 0x0723_0203);
+            let (mut cursor, mut n) = (5, 0);
+            while cursor < words.len() {
+                let count = (words[cursor] >> 16) as usize;
+                assert!(count > 0 && cursor + count <= words.len());
+                n += usize::from(words[cursor] & 0xffff == 4450); // OpSDot
+                cursor += count;
+            }
+            n
+        };
+        for rows in [1usize, 4] {
+            assert!(count_sdot(wgsl::k_q4k_sdot(rows)) > 0, "q4k_sdot r={rows} must emit OpSDot");
+            assert!(count_sdot(wgsl::k_q6k_sdot(rows)) > 0, "q6k_sdot r={rows} must emit OpSDot");
+            assert!(count_sdot(wgsl::k_q8_0_sdot(rows)) > 0, "q8_0_sdot r={rows} must emit OpSDot");
+            assert!(count_sdot(wgsl::k_qgemv_sdot_gen(rows)) > 0, "qgemv_sdot_gen r={rows} must emit OpSDot");
+        }
+    }
+
+    #[test]
+    fn vulkan_subgroup_int8_parity() -> crate::Result<()> {
+        use crate::backend::BackendStorage;
+        use crate::quantized::{QStorage, QTensor};
+
+        let Some(vd) = find_vulkan_device(
+            Some(kernels::Qgemv::SubgroupInt8),
+            |d| d.limits().int_dot && d.limits().subgroup_arithmetic,
+        ) else {
+            eprintln!("SKIP: no Vulkan adapter with int_dot + subgroup_arithmetic");
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        let dtypes = [
+            GgmlDType::Q4K,
+            GgmlDType::Q6K,
+            GgmlDType::Q8_0,
+            GgmlDType::Q4_0,
+            GgmlDType::Q5K,
+            GgmlDType::Q2K,
+            GgmlDType::Q3K,
+            GgmlDType::Iq2Xxs,
+        ];
+        for dtype in dtypes {
+            let k = 256usize;
+            for &n in &[13usize, 64] {
+                let bytes = raw_bytes_for(dtype, n, k);
+                let wref = QTensor::new(
+                    QStorage::from_data(std::borrow::Cow::Borrowed(&bytes), &cpu, dtype)?,
+                    (n, k),
+                )?
+                .dequantize(&cpu)?;
+                let w_aligned = vd.storage_from_slice(&bytes)?;
+                let mut padded = vec![0xA5u8; 34];
+                padded.extend_from_slice(&bytes);
+                let w_off_store = vd.storage_from_slice(&padded)?;
+                let mut w_off = w_off_store.buf();
+                w_off.byte_off = 34;
+
+                for &m in &[1usize, 4, 7] {
+                    let xr = Tensor::arange(0f32, (m * k) as f32, &cpu)?
+                        .affine(0.013, -0.7)?
+                        .sin()?
+                        .reshape((m, k))?;
+                    let xbuf = vd.storage_from_slice(&xr.flatten_all()?.to_vec1::<f32>()?)?;
+                    let want = xr.matmul(&wref.t()?)?;
+                    for (label, wbuf) in [("aligned", w_aligned.buf()), ("byte_off=34", w_off)] {
+                        let out = vd.alloc(DType::F32, m * n)?;
+                        kernels::run_qgemv_with(
+                            &vd,
+                            kernels::Qgemv::SubgroupInt8,
+                            dtype,
+                            xbuf.buf(),
+                            wbuf,
+                            out.buf(),
+                            m,
+                            n,
+                            k,
+                            0,
+                        )?;
+                        let got = match out.to_cpu_storage()? {
+                            crate::CpuStorage::F32(v) => Tensor::from_vec(v, (m, n), &cpu)?,
+                            _ => unreachable!(),
+                        };
+                        // Q8_0 activation quantization differs slightly from F32 dot products.
+                        let tol = 0.05;
+                        close(&got, &want, tol, &format!("SubgroupInt8 {dtype:?} {label} m={m} n={n}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_slab_suballoc_and_double_buffer_order() -> crate::Result<()> {
+        use crate::backend::BackendStorage;
+        // Dedicated device so mutating batch_limit=1 cannot perturb parallel tests on device().
+        let vd = match VulkanDevice::new(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skipping vulkan slab test: {e}");
+                return Ok(());
+            }
+        };
+        let a = vd.alloc(DType::F32, 64)?;
+        let b = vd.alloc(DType::F32, 64)?;
+        assert!(!a.alloc.unwrap().dedicated);
+        assert!(!b.alloc.unwrap().dedicated);
+        assert_eq!(a.buffer, b.buffer, "small allocations must share one slab vk::Buffer");
+        assert_ne!(a.buf_offset, b.buf_offset, "slab sub-allocations must not overlap");
+
+        let n = 128usize;
+        let l = Layout::contiguous(n);
+        let add_op = kernels::binary_code("add").unwrap();
+        let init: Vec<f32> = (0..n).map(|i| i as f32).collect();
+        let one: Vec<f32> = vec![1.0f32; n];
+        let ones = vd.storage_from_slice(&one)?;
+        let mut cur = vd.storage_from_slice(&init)?;
+        {
+            vd.exec().batch_limit = 1;
+        }
+        // 6 async double-buffered batches chaining producer -> consumer.
+        for _ in 0..6 {
+            let next = vd.alloc(DType::F32, n)?;
+            kernels::run_binary(&vd, add_op, cur.buf(), ones.buf(), next.buf(), n, &l, &l, false)?;
+            cur = next;
+        }
+        let crate::CpuStorage::F32(got) = cur.to_cpu_storage()? else {
+            unreachable!()
+        };
+        for (i, &v) in got.iter().enumerate() {
+            assert_eq!(v, i as f32 + 6.0, "double-buffer chain mismatch at {i}");
+        }
         Ok(())
     }
 }
