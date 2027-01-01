@@ -853,3 +853,79 @@ fn the_vulkan_capability_flag_matches_the_build() {
         );
     }
 }
+
+/// Regression test for slab sub-allocation offsets: when `x`, `w`, `b`, and
+/// `out` live at nonzero offsets inside a shared Vulkan slab buffer, the
+/// native `conv1d` kernel must read/write at each tensor's descriptor offset
+/// and leave earlier slab allocations untouched.
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_slab_nonzero_offset_matches_cpu() {
+    use candle_core::Storage;
+
+    let Some(dev) = vulkan_device() else {
+        eprintln!("conv1d: no Vulkan device, skipping slab offset test");
+        return;
+    };
+    let vk_buf = |t: &Tensor| {
+        let (s, _) = t.storage_and_layout();
+        match &*s {
+            Storage::Vulkan(s) => s.buf(),
+            _ => unreachable!("expected Vulkan storage"),
+        }
+    };
+
+    // Pin a live sentinel at the start of the slab so every tensor below lands
+    // at a nonzero byte offset in the same slab buffer.
+    let sentinel = Tensor::from_vec(vec![999.0f32; 256], (256,), &dev).unwrap();
+    let s_buf = vk_buf(&sentinel);
+
+    let (t_n, c_n, d_conv) = (7usize, 32usize, 4usize);
+    let rows = t_n + d_conv - 1;
+    let x_data = values(rows * c_n, 0x91);
+    let w_data = values(d_conv * c_n, 0x92);
+    let b_data = values(c_n, 0x93);
+
+    let x_dev = Tensor::from_vec(x_data.clone(), (rows, c_n), &dev).unwrap();
+    let w_dev = Tensor::from_vec(w_data.clone(), (d_conv, c_n), &dev).unwrap();
+    let b_dev = Tensor::from_vec(b_data.clone(), (c_n,), &dev).unwrap();
+
+    let x_buf = vk_buf(&x_dev);
+    let w_buf = vk_buf(&w_dev);
+    let b_buf = vk_buf(&b_dev);
+    assert_eq!(x_buf.buffer, s_buf.buffer, "x should share the slab buffer");
+    assert!(x_buf.offset > 0, "x must have nonzero slab offset, got {}", x_buf.offset);
+    assert!(w_buf.offset > 0, "w must have nonzero slab offset, got {}", w_buf.offset);
+    assert!(b_buf.offset > 0, "b must have nonzero slab offset, got {}", b_buf.offset);
+
+    let x_cpu = Tensor::from_vec(x_data, (rows, c_n), &Device::Cpu).unwrap();
+    let w_cpu = Tensor::from_vec(w_data, (d_conv, c_n), &Device::Cpu).unwrap();
+    let b_cpu = Tensor::from_vec(b_data, (c_n,), &Device::Cpu).unwrap();
+
+    for with_bias in [true, false] {
+        let cfg = Conv1d::new(d_conv, true, with_bias);
+        let fb_before = candle_core::vulkan_backend::kernels::fallback_count();
+        let y_dev = conv1d(&x_dev, &w_dev, with_bias.then_some(&b_dev), cfg).unwrap();
+        let fb_after = candle_core::vulkan_backend::kernels::fallback_count();
+        assert_eq!(fb_after, fb_before, "conv1d (bias={with_bias}) must run natively on Vulkan");
+        let y_buf = vk_buf(&y_dev);
+        assert_eq!(y_buf.buffer, s_buf.buffer, "out should share the slab buffer");
+        assert!(y_buf.offset > 0, "out must have nonzero slab offset, got {}", y_buf.offset);
+
+        let got = y_dev.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let want = conv1d(&x_cpu, &w_cpu, with_bias.then_some(&b_cpu), cfg)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let err = worst_rel(&got, &want);
+        assert!(err < 1e-5, "conv1d slab offset mismatch (bias={with_bias}): rel err {err:.3e}");
+    }
+
+    let pad = sentinel.to_vec1::<f32>().unwrap();
+    assert!(
+        pad.iter().all(|&v| v == 999.0),
+        "sentinel at slab offset 0 was overwritten by conv1d"
+    );
+}

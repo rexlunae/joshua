@@ -160,18 +160,25 @@ impl Cache {
 
     /// The driver's pipeline-cache blob saved by a previous process, if any.
     pub fn load_pipeline(&self) -> Option<Vec<u8>> {
+        const MIN_HEADER_SIZE: usize = 32; // sizeof(VkPipelineCacheHeaderVersionOne)
         let path = self.pipeline_path()?;
         let data = read_bounded(&path, MAX_PIPELINE_BYTES)?;
-        // `VkPipelineCacheHeaderVersionOne::header_version` comes first; a
-        // blob that does not start with it would be rejected (or, worse,
-        // silently mis-parsed) by the driver.
-        let version = u32::from_le_bytes(data.get(..4)?.try_into().ok()?);
-        (version == PIPELINE_CACHE_HEADER_VERSION_ONE).then_some(data)
+        if data.len() < MIN_HEADER_SIZE {
+            return None;
+        }
+        // `VkPipelineCacheHeaderVersionOne` starts with `headerSize` (bytes 0..4)
+        // followed by `headerVersion` (bytes 4..8).
+        let header_size = u32::from_le_bytes(data.get(0..4)?.try_into().ok()?) as usize;
+        let version = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?);
+        (header_size >= MIN_HEADER_SIZE
+            && header_size <= data.len()
+            && version == PIPELINE_CACHE_HEADER_VERSION_ONE)
+            .then_some(data)
     }
 
     /// Save the driver's pipeline-cache blob for the next process.
     pub fn store_pipeline(&self, data: &[u8]) {
-        if data.len() < 4 {
+        if data.len() < 32 {
             return;
         }
         if let Some(path) = self.pipeline_path() {
@@ -459,13 +466,39 @@ mod tests {
         let dir = temp_dir("pipe");
         let cache = Cache::at(&dir);
         assert!(cache.load_pipeline().is_none());
-        let mut blob = PIPELINE_CACHE_HEADER_VERSION_ONE.to_le_bytes().to_vec();
+        // Valid VkPipelineCacheHeaderVersionOne layout: headerSize=32, version=1,
+        // 24 remaining header bytes, plus payload.
+        let mut blob = 32u32.to_le_bytes().to_vec();
+        blob.extend_from_slice(&PIPELINE_CACHE_HEADER_VERSION_ONE.to_le_bytes());
         blob.extend_from_slice(&[7u8; 32]);
         cache.store_pipeline(&blob);
         assert_eq!(cache.load_pipeline(), Some(blob));
 
-        // A blob with the wrong header version is not trusted.
-        cache.store_pipeline(&[9u8; 40]);
+        // Wrong headerVersion is rejected.
+        let mut bad_ver = 32u32.to_le_bytes().to_vec();
+        bad_ver.extend_from_slice(&9u32.to_le_bytes());
+        bad_ver.extend_from_slice(&[7u8; 32]);
+        cache.store_pipeline(&bad_ver);
+        assert!(cache.load_pipeline().is_none());
+
+        // headerSize exceeding blob length is rejected.
+        let mut big_hdr = 64u32.to_le_bytes().to_vec();
+        big_hdr.extend_from_slice(&PIPELINE_CACHE_HEADER_VERSION_ONE.to_le_bytes());
+        big_hdr.extend_from_slice(&[7u8; 32]);
+        cache.store_pipeline(&big_hdr);
+        assert!(cache.load_pipeline().is_none());
+
+        // headerSize smaller than VkPipelineCacheHeaderVersionOne (32) is rejected.
+        let mut small_hdr = 16u32.to_le_bytes().to_vec();
+        small_hdr.extend_from_slice(&PIPELINE_CACHE_HEADER_VERSION_ONE.to_le_bytes());
+        small_hdr.extend_from_slice(&[7u8; 32]);
+        cache.store_pipeline(&small_hdr);
+        assert!(cache.load_pipeline().is_none());
+
+        // Old inverted layout (version first, size/payload second) is rejected.
+        let mut inverted = PIPELINE_CACHE_HEADER_VERSION_ONE.to_le_bytes().to_vec();
+        inverted.extend_from_slice(&[7u8; 36]);
+        cache.store_pipeline(&inverted);
         assert!(cache.load_pipeline().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

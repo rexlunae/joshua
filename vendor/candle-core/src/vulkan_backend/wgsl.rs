@@ -831,26 +831,30 @@ pub const QGEMV_SDOT_COLS: usize = QGEMV_SDOT_WG / QGEMV_SDOT_TEAM;
 fn sdot_epilogue(rows: usize) -> String {
     if rows == 1 {
         r#"
-    // Call subgroupAdd outside all branches so every subgroup executes uniformly.
-    let sum = subgroupAdd(acc);
-    if (sg_size == TEAM) {
-        if (lane == 0u && n < pc.N) {
-            C[pc.coff + m0 * pc.N + n] = sum;
-        }
-    } else if (sg_size < TEAM && (TEAM % sg_size == 0u)) {
-        let sg_per_col = TEAM / sg_size;
-        let sg_in_col = sg_id % sg_per_col;
-        if (sg_lane == 0u) {
-            sh1[col * sg_per_col + sg_in_col] = sum;
-        }
-        workgroupBarrier();
-        if (lane == 0u && n < pc.N) {
-            var total = 0.0;
-            let base = col * sg_per_col;
-            for (var i = 0u; i < sg_per_col; i++) {
-                total += sh1[base + i];
+    // Only use subgroupAdd when subgroups densely partition the workgroup and
+    // each subgroup sits wholly inside a single TEAM (column). Otherwise fall
+    // back to a pure shared-memory reduction keyed by local_invocation_id.
+    if (sg_packed) {
+        let sum = subgroupAdd(acc);
+        if (sg_size == TEAM) {
+            if (sg_lane == 0u && n < pc.N) {
+                C[pc.coff + m0 * pc.N + n] = sum;
             }
-            C[pc.coff + m0 * pc.N + n] = total;
+        } else {
+            let sg_per_col = TEAM / sg_size;
+            let sg_in_col = sg_id % sg_per_col;
+            if (sg_lane == 0u) {
+                sh1[col * sg_per_col + sg_in_col] = sum;
+            }
+            workgroupBarrier();
+            if (lane == 0u && n < pc.N) {
+                var total = 0.0;
+                let base = col * sg_per_col;
+                for (var i = 0u; i < sg_per_col; i++) {
+                    total += sh1[base + i];
+                }
+                C[pc.coff + m0 * pc.N + n] = total;
+            }
         }
     } else {
         sh1[t] = acc;
@@ -868,37 +872,41 @@ fn sdot_epilogue(rows: usize) -> String {
         .to_string()
     } else {
         r#"
-    // Call subgroupAdd outside all branches so every subgroup executes uniformly.
-    let sum = vec4<f32>(
-        subgroupAdd(acc.x),
-        subgroupAdd(acc.y),
-        subgroupAdd(acc.z),
-        subgroupAdd(acc.w),
-    );
-    if (sg_size == TEAM) {
-        if (lane == 0u && n < pc.N) {
-            for (var r = 0; r < 4; r++) {
-                if (m0 + r < pc.M) {
-                    C[pc.coff + (m0 + r) * pc.N + n] = sum[u32(r)];
+    // Only use subgroupAdd when subgroups densely partition the workgroup and
+    // each subgroup sits wholly inside a single TEAM (column). Otherwise fall
+    // back to a pure shared-memory reduction keyed by local_invocation_id.
+    if (sg_packed) {
+        let sum = vec4<f32>(
+            subgroupAdd(acc.x),
+            subgroupAdd(acc.y),
+            subgroupAdd(acc.z),
+            subgroupAdd(acc.w),
+        );
+        if (sg_size == TEAM) {
+            if (sg_lane == 0u && n < pc.N) {
+                for (var r = 0; r < 4; r++) {
+                    if (m0 + r < pc.M) {
+                        C[pc.coff + (m0 + r) * pc.N + n] = sum[u32(r)];
+                    }
                 }
             }
-        }
-    } else if (sg_size < TEAM && (TEAM % sg_size == 0u)) {
-        let sg_per_col = TEAM / sg_size;
-        let sg_in_col = sg_id % sg_per_col;
-        if (sg_lane == 0u) {
-            sh4[col * sg_per_col + sg_in_col] = sum;
-        }
-        workgroupBarrier();
-        if (lane == 0u && n < pc.N) {
-            var total = vec4<f32>(0.0);
-            let base = col * sg_per_col;
-            for (var i = 0u; i < sg_per_col; i++) {
-                total += sh4[base + i];
+        } else {
+            let sg_per_col = TEAM / sg_size;
+            let sg_in_col = sg_id % sg_per_col;
+            if (sg_lane == 0u) {
+                sh4[col * sg_per_col + sg_in_col] = sum;
             }
-            for (var r = 0; r < 4; r++) {
-                if (m0 + r < pc.M) {
-                    C[pc.coff + (m0 + r) * pc.N + n] = total[u32(r)];
+            workgroupBarrier();
+            if (lane == 0u && n < pc.N) {
+                var total = vec4<f32>(0.0);
+                let base = col * sg_per_col;
+                for (var i = 0u; i < sg_per_col; i++) {
+                    total += sh4[base + i];
+                }
+                for (var r = 0; r < 4; r++) {
+                    if (m0 + r < pc.M) {
+                        C[pc.coff + (m0 + r) * pc.N + n] = total[u32(r)];
+                    }
                 }
             }
         }
@@ -1059,8 +1067,10 @@ fn main(
     @builtin(subgroup_size) sg_size: u32,
     @builtin(subgroup_invocation_id) sg_lane: u32,
     @builtin(subgroup_id) sg_id: u32,
+    @builtin(num_subgroups) num_sg: u32,
 ) {{
-    let t = lid.x;
+    let sg_packed = (num_sg * sg_size == WG) && (sg_size <= TEAM) && ((TEAM % sg_size) == 0u);
+    let t = select(lid.x, sg_id * sg_size + sg_lane, sg_packed);
     let col = t / TEAM;
     let lane = t % TEAM;
     let n = i32((wid.x + wid.y * nwg.x) * COLS + col);
@@ -1178,8 +1188,10 @@ fn main(
     @builtin(subgroup_size) sg_size: u32,
     @builtin(subgroup_invocation_id) sg_lane: u32,
     @builtin(subgroup_id) sg_id: u32,
+    @builtin(num_subgroups) num_sg: u32,
 ) {{
-    let t = lid.x;
+    let sg_packed = (num_sg * sg_size == WG) && (sg_size <= TEAM) && ((TEAM % sg_size) == 0u);
+    let t = select(lid.x, sg_id * sg_size + sg_lane, sg_packed);
     let col = t / TEAM;
     let lane = t % TEAM;
     let n = i32((wid.x + wid.y * nwg.x) * COLS + col);
@@ -1256,8 +1268,10 @@ fn main(
     @builtin(subgroup_size) sg_size: u32,
     @builtin(subgroup_invocation_id) sg_lane: u32,
     @builtin(subgroup_id) sg_id: u32,
+    @builtin(num_subgroups) num_sg: u32,
 ) {{
-    let t = lid.x;
+    let sg_packed = (num_sg * sg_size == WG) && (sg_size <= TEAM) && ((TEAM % sg_size) == 0u);
+    let t = select(lid.x, sg_id * sg_size + sg_lane, sg_packed);
     let col = t / TEAM;
     let lane = t % TEAM;
     let n = i32((wid.x + wid.y * nwg.x) * COLS + col);
@@ -1347,8 +1361,10 @@ fn main(
     @builtin(subgroup_size) sg_size: u32,
     @builtin(subgroup_invocation_id) sg_lane: u32,
     @builtin(subgroup_id) sg_id: u32,
+    @builtin(num_subgroups) num_sg: u32,
 ) {{
-    let t = lid.x;
+    let sg_packed = (num_sg * sg_size == WG) && (sg_size <= TEAM) && ((TEAM % sg_size) == 0u);
+    let t = select(lid.x, sg_id * sg_size + sg_lane, sg_packed);
     let col = t / TEAM;
     let lane = t % TEAM;
     let n = i32((wid.x + wid.y * nwg.x) * COLS + col);
