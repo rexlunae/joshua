@@ -653,6 +653,15 @@ pub(crate) fn sample_support_at(p: &[f32], support: &[u32], seed: u64, pos: u64)
     )
 }
 
+/// Inverse-CDF draw over `(token_id, probability)` pairs sorted in ascending
+/// token ID order, matching [`sample_support_at`] bit-for-bit.
+pub(crate) fn sample_pairs_at(pairs: &[(u32, f32)], seed: u64, pos: u64) -> Result<u32> {
+    sample_entries(
+        pairs.iter().map(|&(id, p)| (id as usize, p)),
+        splitmix_uniform(seed, pos, SAMPLE_STREAM),
+    )
+}
+
 /// Inverse-CDF draw over `(id, probability)` pairs in ascending id order.
 fn sample_entries(entries: impl Iterator<Item = (usize, f32)> + Clone, u: f64) -> Result<u32> {
     let total: f64 = entries.clone().map(|(_, x)| x as f64).sum();

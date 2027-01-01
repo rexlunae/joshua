@@ -18,10 +18,66 @@ use candle_core::{DType, Storage};
 pub(crate) struct GpuArgmaxScratch {
     #[cfg(feature = "cuda")]
     cuda: Option<crate::cuda_argmax::ArgmaxScratch>,
+    #[cfg(feature = "cuda")]
+    cuda_topk: Option<crate::cuda_argmax::TopKScratch>,
     #[cfg(feature = "vulkan")]
     vulkan: Option<candle_core::vulkan_backend::VulkanArgmaxScratch>,
     #[cfg(feature = "metal")]
     metal: Option<metal_imp::MetalArgmaxScratch>,
+}
+
+/// Maximum candidate count `m` supported by [`gpu_topk_last_row_with_scratch`]
+/// and [`gpu_topk_rows_with_scratch`].
+pub(crate) const GPU_TOPK_MAX_M: usize = 193;
+
+/// Extract the `m` largest `(logit, token_id)` pairs from a contiguous F32
+/// `[1, vocab]` GPU logits tensor with a single small D2H copy (currently CUDA).
+///
+/// Returns `Ok(None)` when unsupported, ineligible, or when any logit is
+/// non-finite (NaN / ±inf).
+pub(crate) fn gpu_topk_last_row_with_scratch(
+    logits: &Tensor,
+    m: usize,
+    scratch: &mut GpuArgmaxScratch,
+) -> Result<Option<Vec<(f32, u32)>>> {
+    #[cfg(not(feature = "cuda"))]
+    let _ = (logits, m, scratch);
+
+    #[cfg(feature = "cuda")]
+    if logits.device().is_cuda() {
+        return crate::cuda_argmax::cuda_topk_last_row_with_scratch(
+            logits,
+            m,
+            &mut scratch.cuda_topk,
+        );
+    }
+    Ok(None)
+}
+
+/// Per-row top-k candidate rows: `None` indicates a skipped or non-finite row.
+pub(crate) type TopKRows = Vec<Option<Vec<(f32, u32)>>>;
+
+/// Extract per-row top-`row_ms[r]` `(logit, token_id)` pairs from a contiguous
+/// F32 `[n_rows, vocab]` GPU logits tensor in a single D2H copy (currently CUDA).
+///
+/// Rows with `row_ms[r] == 0` or non-finite logits return `None`.
+pub(crate) fn gpu_topk_rows_with_scratch(
+    logits: &Tensor,
+    row_ms: &[usize],
+    scratch: &mut GpuArgmaxScratch,
+) -> Result<Option<TopKRows>> {
+    #[cfg(not(feature = "cuda"))]
+    let _ = (logits, row_ms, scratch);
+
+    #[cfg(feature = "cuda")]
+    if logits.device().is_cuda() {
+        return crate::cuda_argmax::cuda_topk_rows_with_scratch(
+            logits,
+            row_ms,
+            &mut scratch.cuda_topk,
+        );
+    }
+    Ok(None)
 }
 
 /// Compute `argmax` of a contiguous F32 `[1, vocab]` GPU logits tensor, copying

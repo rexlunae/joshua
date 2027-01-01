@@ -71,12 +71,41 @@ pub struct BatchKey {
     pub adapter_key: Option<AdapterKey>,
 }
 
+/// Parameters for on-device GPU Top-K candidate extraction on one non-greedy
+/// decode step. When eligible, the host receives only the `fetch_m` largest raw
+/// logits instead of the full `[vocab]` tensor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GpuTopKSpec {
+    pub k: usize,
+    pub temperature: f32,
+    pub min_p: f32,
+    pub top_p: f32,
+    pub repetition_penalty: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    /// Sliding-window recent token history (empty when all penalties are inactive).
+    pub recent_tokens: Vec<u32>,
+    /// `k + 1 + distinct_recent`, bounded by `GPU_TOPK_MAX_M`.
+    pub fetch_m: usize,
+}
+
+/// Output requested for one single-token decode step.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DecodeOutputRequest {
+    Logits,
+    Argmax,
+    TopK(GpuTopKSpec),
+}
+
 /// Output of one single-token decode step.
 pub enum BatchStepOut {
     /// Full `[vocab]` f32 logits on host.
     Logits(Vec<f32>),
     /// On-device GPU greedy argmax token id (4-byte D2H fast path).
     Argmax(u32),
+    /// Penalty-adjusted, filtered, normalized `(token_id, prob)` pairs sorted
+    /// by ascending `token_id` from the on-device GPU Top-K fast path.
+    TopK(Vec<(u32, f32)>),
 }
 
 /// Point-in-time counters for observability and verification tests.
@@ -109,7 +138,7 @@ struct PendingSlot<M> {
     model: M,
     token: u32,
     pos: usize,
-    want_argmax: bool,
+    output_req: DecodeOutputRequest,
     completion: Arc<Mutex<Option<SlotResult<M>>>>,
 }
 
@@ -191,13 +220,13 @@ impl<M> CoordinatorState<M> {
 /// and the batched `b >= 2` path without double-borrowing closures.
 pub trait DecodeExecutor<M> {
     /// Execute a single-sequence (`b == 1`) decode step (e.g. CUDA Graph /
-    /// fused greedy fast path).
+    /// fused greedy / GPU Top-K fast path).
     fn run_serial(
         &mut self,
         model: &mut M,
         token: u32,
         pos: usize,
-        want_argmax: bool,
+        output_req: &DecodeOutputRequest,
     ) -> Result<BatchStepOut>;
 
     /// Execute a batched (`b >= 2`) decode step across `models`, each at its
@@ -208,7 +237,7 @@ pub trait DecodeExecutor<M> {
         models: &mut [&mut M],
         tokens: &[u32],
         offsets: &[usize],
-        want_argmax: &[bool],
+        output_reqs: &[DecodeOutputRequest],
     ) -> Result<Vec<BatchStepOut>>;
 }
 
@@ -383,7 +412,7 @@ impl<M> BatchDecodeCoordinator<M> {
         key: BatchKey,
         token: u32,
         pos: usize,
-        want_argmax: bool,
+        output_req: DecodeOutputRequest,
         executor: &mut E,
     ) -> (M, Result<BatchStepOut>) {
         // Fast path: single active decoder for this key, coordinator idle and
@@ -397,7 +426,7 @@ impl<M> BatchDecodeCoordinator<M> {
                 st.phase = Phase::Executing;
                 drop(st);
                 let _guard = LeaderGuard::new(self);
-                let out = executor.run_serial(&mut model, token, pos, want_argmax);
+                let out = executor.run_serial(&mut model, token, pos, &output_req);
                 self.record_serial();
                 return (model, out);
             }
@@ -411,7 +440,7 @@ impl<M> BatchDecodeCoordinator<M> {
                 model,
                 token,
                 pos,
-                want_argmax,
+                output_req,
                 completion: Arc::clone(&completion),
             });
             // Wake a coalescing leader immediately when our arrival may satisfy
@@ -468,16 +497,22 @@ impl<M> BatchDecodeCoordinator<M> {
             let b = guard.batch.len();
             if b == 1 {
                 let slot = &mut guard.batch[0];
-                let out = executor.run_serial(&mut slot.model, slot.token, slot.pos, slot.want_argmax);
+                let out = executor.run_serial(
+                    &mut slot.model,
+                    slot.token,
+                    slot.pos,
+                    &slot.output_req,
+                );
                 self.record_serial();
                 guard.deliver_all(vec![out]);
             } else if b >= 2 {
                 let tokens: Vec<u32> = guard.batch.iter().map(|s| s.token).collect();
                 let offsets: Vec<usize> = guard.batch.iter().map(|s| s.pos).collect();
-                let want_arg: Vec<bool> = guard.batch.iter().map(|s| s.want_argmax).collect();
+                let output_reqs: Vec<DecodeOutputRequest> =
+                    guard.batch.iter().map(|s| s.output_req.clone()).collect();
                 let mut models: Vec<&mut M> =
                     guard.batch.iter_mut().map(|s| &mut s.model).collect();
-                let batch_res = executor.run_batch(&mut models, &tokens, &offsets, &want_arg);
+                let batch_res = executor.run_batch(&mut models, &tokens, &offsets, &output_reqs);
                 drop(models);
                 self.record_batch(b);
                 match batch_res {
@@ -532,17 +567,22 @@ mod tests {
 
     impl<M, FS, FB> DecodeExecutor<M> for FnExec<FS, FB>
     where
-        FS: FnMut(&mut M, u32, usize, bool) -> Result<BatchStepOut>,
-        FB: FnMut(&mut [&mut M], &[u32], &[usize], &[bool]) -> Result<Vec<BatchStepOut>>,
+        FS: FnMut(&mut M, u32, usize, &DecodeOutputRequest) -> Result<BatchStepOut>,
+        FB: FnMut(
+            &mut [&mut M],
+            &[u32],
+            &[usize],
+            &[DecodeOutputRequest],
+        ) -> Result<Vec<BatchStepOut>>,
     {
         fn run_serial(
             &mut self,
             model: &mut M,
             token: u32,
             pos: usize,
-            want_argmax: bool,
+            output_req: &DecodeOutputRequest,
         ) -> Result<BatchStepOut> {
-            (self.serial)(model, token, pos, want_argmax)
+            (self.serial)(model, token, pos, output_req)
         }
 
         fn run_batch(
@@ -550,9 +590,9 @@ mod tests {
             models: &mut [&mut M],
             tokens: &[u32],
             offsets: &[usize],
-            want_argmax: &[bool],
+            output_reqs: &[DecodeOutputRequest],
         ) -> Result<Vec<BatchStepOut>> {
-            (self.batch)(models, tokens, offsets, want_argmax)
+            (self.batch)(models, tokens, offsets, output_reqs)
         }
     }
 
@@ -564,12 +604,12 @@ mod tests {
         let _g = coord.enter_decoder(k);
         let start = Instant::now();
         let mut exec = FnExec {
-            serial: |s: &mut MockSession, tok, pos, want_arg: bool| {
-                assert!(want_arg);
+            serial: |s: &mut MockSession, tok, pos, req: &DecodeOutputRequest| {
+                assert_eq!(req, &DecodeOutputRequest::Argmax);
                 s.history.push((tok, pos));
                 Ok(BatchStepOut::Argmax(tok + pos as u32))
             },
-            batch: |_: &mut [&mut MockSession], _: &[u32], _: &[usize], _: &[bool]| {
+            batch: |_: &mut [&mut MockSession], _: &[u32], _: &[usize], _: &[DecodeOutputRequest]| {
                 unreachable!("single decoder must not run batch path")
             },
         };
@@ -581,7 +621,7 @@ mod tests {
             k,
             42,
             7,
-            true,
+            DecodeOutputRequest::Argmax,
             &mut exec,
         );
         // Must not wait for the 5-second coalesce window.
@@ -622,29 +662,37 @@ mod tests {
                         };
                         let base_pos = id * 7 + 1;
                         let mut exec = FnExec {
-                            serial: |m: &mut MockSession, t, p, wa| {
+                            serial: |m: &mut MockSession, t: u32, p: usize, req: &DecodeOutputRequest| {
                                 m.history.push((t, p));
-                                if wa {
-                                    Ok(BatchStepOut::Argmax(t * 10 + p as u32))
-                                } else {
-                                    Ok(BatchStepOut::Logits(vec![t as f32, p as f32, m.id as f32]))
+                                match req {
+                                    DecodeOutputRequest::Argmax => {
+                                        Ok(BatchStepOut::Argmax(t * 10 + p as u32))
+                                    }
+                                    DecodeOutputRequest::Logits => {
+                                        Ok(BatchStepOut::Logits(vec![t as f32, p as f32, m.id as f32]))
+                                    }
+                                    DecodeOutputRequest::TopK(_) => unreachable!(),
                                 }
                             },
-                            batch: |ms: &mut [&mut MockSession], toks: &[u32], offs: &[usize], was: &[bool]| {
+                            batch: |ms: &mut [&mut MockSession], toks: &[u32], offs: &[usize], reqs: &[DecodeOutputRequest]| {
                                 assert!(ms.len() >= 2 && ms.len() <= MAX_DECODE_BATCH);
                                 let mut outs = Vec::with_capacity(ms.len());
                                 for i in 0..ms.len() {
                                     ms[i].history.push((toks[i], offs[i]));
-                                    if was[i] {
-                                        outs.push(BatchStepOut::Argmax(
-                                            toks[i] * 10 + offs[i] as u32,
-                                        ));
-                                    } else {
-                                        outs.push(BatchStepOut::Logits(vec![
-                                            toks[i] as f32,
-                                            offs[i] as f32,
-                                            ms[i].id as f32,
-                                        ]));
+                                    match &reqs[i] {
+                                        DecodeOutputRequest::Argmax => {
+                                            outs.push(BatchStepOut::Argmax(
+                                                toks[i] * 10 + offs[i] as u32,
+                                            ));
+                                        }
+                                        DecodeOutputRequest::Logits => {
+                                            outs.push(BatchStepOut::Logits(vec![
+                                                toks[i] as f32,
+                                                offs[i] as f32,
+                                                ms[i].id as f32,
+                                            ]));
+                                        }
+                                        DecodeOutputRequest::TopK(_) => unreachable!(),
                                     }
                                 }
                                 Ok(outs)
@@ -656,8 +704,13 @@ mod tests {
                             let tok = (id * 100 + s) as u32;
                             let pos = base_pos + s;
                             let want_arg = id % 2 == 0;
+                            let req = if want_arg {
+                                DecodeOutputRequest::Argmax
+                            } else {
+                                DecodeOutputRequest::Logits
+                            };
                             let (returned, out) =
-                                coord.step(sess, k, tok, pos, want_arg, &mut exec);
+                                coord.step(sess, k, tok, pos, req, &mut exec);
                             sess = returned;
                             assert_eq!(sess.id, id, "session identity must be preserved");
                             match out.unwrap() {
@@ -669,6 +722,7 @@ mod tests {
                                     assert!(!want_arg);
                                     assert_eq!(v, vec![tok as f32, pos as f32, id as f32]);
                                 }
+                                BatchStepOut::TopK(_) => panic!("unexpected TopK"),
                             }
                         }
                         assert_eq!(sess.history.len(), steps);
@@ -722,11 +776,11 @@ mod tests {
                         history: Vec::new(),
                     };
                     let mut exec = FnExec {
-                        serial: |m: &mut MockSession, t, p, _| {
+                        serial: |m: &mut MockSession, t: u32, p: usize, _: &DecodeOutputRequest| {
                             m.history.push((t, p));
                             Ok(BatchStepOut::Argmax(t))
                         },
-                        batch: |ms: &mut [&mut MockSession], toks: &[u32], offs: &[usize], _: &[bool]| {
+                        batch: |ms: &mut [&mut MockSession], toks: &[u32], offs: &[usize], _: &[DecodeOutputRequest]| {
                             assert!(ms.len() <= MAX_DECODE_BATCH);
                             for i in 0..ms.len() {
                                 ms[i].history.push((toks[i], offs[i]));
@@ -736,7 +790,14 @@ mod tests {
                     };
                     barrier.wait();
                     for s in 0..4usize {
-                        let (ret, out) = coord.step(sess, k, id as u32, s, true, &mut exec);
+                        let (ret, out) = coord.step(
+                            sess,
+                            k,
+                            id as u32,
+                            s,
+                            DecodeOutputRequest::Argmax,
+                            &mut exec,
+                        );
                         sess = ret;
                         assert!(matches!(out.unwrap(), BatchStepOut::Argmax(v) if v == id as u32));
                     }
@@ -775,11 +836,11 @@ mod tests {
                         history: Vec::new(),
                     };
                     let mut exec = FnExec {
-                        serial: |m: &mut MockSession, t, p, _| {
+                        serial: |m: &mut MockSession, t: u32, p: usize, _: &DecodeOutputRequest| {
                             m.history.push((t, p));
                             Ok(BatchStepOut::Argmax(t))
                         },
-                        batch: |ms: &mut [&mut MockSession], toks: &[u32], offs: &[usize], _: &[bool]| {
+                        batch: |ms: &mut [&mut MockSession], toks: &[u32], offs: &[usize], _: &[DecodeOutputRequest]| {
                             let group0 = ms[0].id < 2;
                             for m in ms.iter() {
                                 assert_eq!(
@@ -796,8 +857,14 @@ mod tests {
                     };
                     barrier.wait();
                     for s in 0..5usize {
-                        let (ret, out) =
-                            coord.step(sess, my_key, (id * 10 + s) as u32, s, true, &mut exec);
+                        let (ret, out) = coord.step(
+                            sess,
+                            my_key,
+                            (id * 10 + s) as u32,
+                            s,
+                            DecodeOutputRequest::Argmax,
+                            &mut exec,
+                        );
                         sess = ret;
                         assert!(matches!(out.unwrap(), BatchStepOut::Argmax(v) if v == (id * 10 + s) as u32));
                     }
@@ -831,8 +898,10 @@ mod tests {
             entered2.wait();
             let start = Instant::now();
             let mut exec = FnExec {
-                serial: |_: &mut MockSession, t, p, _| Ok(BatchStepOut::Argmax(t + p as u32)),
-                batch: |_: &mut [&mut MockSession], _: &[u32], _: &[usize], _: &[bool]| {
+                serial: |_: &mut MockSession, t: u32, p: usize, _: &DecodeOutputRequest| {
+                    Ok(BatchStepOut::Argmax(t + p as u32))
+                },
+                batch: |_: &mut [&mut MockSession], _: &[u32], _: &[usize], _: &[DecodeOutputRequest]| {
                     unreachable!("peer dropped before stepping")
                 },
             };
@@ -844,7 +913,7 @@ mod tests {
                 k,
                 9,
                 3,
-                true,
+                DecodeOutputRequest::Argmax,
                 &mut exec,
             );
             (sess.id, res.unwrap(), start.elapsed())
@@ -883,8 +952,10 @@ mod tests {
                     barrier.wait();
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut exec = FnExec {
-                            serial: |_: &mut MockSession, _, _, _| panic!("boom serial"),
-                            batch: |_: &mut [&mut MockSession], _: &[u32], _: &[usize], _: &[bool]| {
+                            serial: |_: &mut MockSession, _: u32, _: usize, _: &DecodeOutputRequest| {
+                                panic!("boom serial")
+                            },
+                            batch: |_: &mut [&mut MockSession], _: &[u32], _: &[usize], _: &[DecodeOutputRequest]| {
                                 panic!("boom batch")
                             },
                         };
@@ -896,7 +967,7 @@ mod tests {
                             k,
                             id as u32,
                             0,
-                            true,
+                            DecodeOutputRequest::Argmax,
                             &mut exec,
                         )
                     }))
@@ -916,8 +987,10 @@ mod tests {
         // Coordinator remains usable after panic recovery.
         let _g = coord.enter_decoder(k);
         let mut exec = FnExec {
-            serial: |_: &mut MockSession, t, _, _| Ok(BatchStepOut::Argmax(t)),
-            batch: |_: &mut [&mut MockSession], _: &[u32], _: &[usize], _: &[bool]| unreachable!(),
+            serial: |_: &mut MockSession, t: u32, _: usize, _: &DecodeOutputRequest| {
+                Ok(BatchStepOut::Argmax(t))
+            },
+            batch: |_: &mut [&mut MockSession], _: &[u32], _: &[usize], _: &[DecodeOutputRequest]| unreachable!(),
         };
         let (_, res) = coord.step(
             MockSession {
@@ -927,7 +1000,7 @@ mod tests {
             k,
             7,
             1,
-            true,
+            DecodeOutputRequest::Argmax,
             &mut exec,
         );
         assert!(matches!(res.unwrap(), BatchStepOut::Argmax(7)));

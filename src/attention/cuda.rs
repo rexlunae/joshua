@@ -966,12 +966,15 @@ pub(super) fn cuda_device_supports_flash_attn_tc(dev: &candle_core::CudaDevice) 
         "flash_attn_tc_prefill_f32_d64",
         "flash_attn_tc_prefill_f32_d128",
         "flash_attn_tc_prefill_f32_d256",
+        "flash_attn_tc_prefill_f32_dk192_dv128",
         "flash_attn_tc_prefill_f16_d64",
         "flash_attn_tc_prefill_f16_d128",
         "flash_attn_tc_prefill_f16_d256",
+        "flash_attn_tc_prefill_f16_dk192_dv128",
         "flash_attn_tc_prefill_q8_d64",
         "flash_attn_tc_prefill_q8_d128",
         "flash_attn_tc_prefill_q8_d256",
+        "flash_attn_tc_prefill_q8_dk192_dv128",
     ]
     .iter()
     .all(|name| ptx.contains(name));
@@ -999,7 +1002,8 @@ pub(super) fn cached_attention_cuda_flash_tc_prefill(
     n_kv: usize,
     seq_len: usize,
     offset: usize,
-    d: usize,
+    dk: usize,
+    dv: usize,
     scale: f32,
 ) -> Result<Tensor> {
     use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
@@ -1031,8 +1035,10 @@ pub(super) fn cached_attention_cuda_flash_tc_prefill(
     if n_kv == 0 || n_head == 0 || !n_head.is_multiple_of(n_kv) {
         bail!("flash attention requires n_head ({n_head}) % n_kv ({n_kv}) == 0");
     }
-    if !matches!(d, 64 | 128 | 256) {
-        bail!("flash_attn_tc supports dk == dv in {{64, 128, 256}}, got d={d}");
+    if !((dk == dv && matches!(dk, 64 | 128 | 256)) || (dk == 192 && dv == 128)) {
+        bail!(
+            "flash_attn_tc supports (dk, dv) in {{(64,64), (128,128), (256,256), (192,128)}}, got ({dk}, {dv})"
+        );
     }
     let is_q8 = kv_scales.is_some();
     let kv_dtype = k_buf.dtype();
@@ -1059,16 +1065,19 @@ pub(super) fn cached_attention_cuda_flash_tc_prefill(
     };
     let qv = qs.as_cuda_slice::<f32>()?.slice(ql.start_offset()..);
 
-    let kname: &str = match (is_q8, kv_dtype, d) {
-        (true, _, 64) => "flash_attn_tc_prefill_q8_d64",
-        (true, _, 128) => "flash_attn_tc_prefill_q8_d128",
-        (true, _, 256) => "flash_attn_tc_prefill_q8_d256",
-        (false, DType::F32, 64) => "flash_attn_tc_prefill_f32_d64",
-        (false, DType::F32, 128) => "flash_attn_tc_prefill_f32_d128",
-        (false, DType::F32, 256) => "flash_attn_tc_prefill_f32_d256",
-        (false, DType::F16, 64) => "flash_attn_tc_prefill_f16_d64",
-        (false, DType::F16, 128) => "flash_attn_tc_prefill_f16_d128",
-        (false, DType::F16, 256) => "flash_attn_tc_prefill_f16_d256",
+    let kname: &str = match (is_q8, kv_dtype, dk, dv) {
+        (true, _, 64, 64) => "flash_attn_tc_prefill_q8_d64",
+        (true, _, 128, 128) => "flash_attn_tc_prefill_q8_d128",
+        (true, _, 256, 256) => "flash_attn_tc_prefill_q8_d256",
+        (true, _, 192, 128) => "flash_attn_tc_prefill_q8_dk192_dv128",
+        (false, DType::F32, 64, 64) => "flash_attn_tc_prefill_f32_d64",
+        (false, DType::F32, 128, 128) => "flash_attn_tc_prefill_f32_d128",
+        (false, DType::F32, 256, 256) => "flash_attn_tc_prefill_f32_d256",
+        (false, DType::F32, 192, 128) => "flash_attn_tc_prefill_f32_dk192_dv128",
+        (false, DType::F16, 64, 64) => "flash_attn_tc_prefill_f16_d64",
+        (false, DType::F16, 128, 128) => "flash_attn_tc_prefill_f16_d128",
+        (false, DType::F16, 256, 256) => "flash_attn_tc_prefill_f16_d256",
+        (false, DType::F16, 192, 128) => "flash_attn_tc_prefill_f16_dk192_dv128",
         _ => unreachable!(),
     };
     const WARPS: usize = 4;
@@ -1076,17 +1085,17 @@ pub(super) fn cached_attention_cuda_flash_tc_prefill(
     let rep = n_head / n_kv;
     let total_qr = seq_len * rep;
     let grid_x = total_qr.div_ceil(BLOCK_M) as u32;
-    // D=64/128 keep Q in registers and overlap s_q with [s_k, s_v] (BC=64);
+    // D=64/128 and MLA (192, 128) keep Q in registers and overlap s_q with [s_k, s_v] (BC=64);
     // D=256 keeps s_q in smem and streams K then V through a shared [32, 256] tile (48 KiB).
-    let shared_mem_bytes = if d == 256 {
-        ((BLOCK_M + 32) * d * std::mem::size_of::<u16>()) as u32
+    let shared_mem_bytes = if dk == 256 && dv == 256 {
+        ((BLOCK_M + 32) * dk * std::mem::size_of::<u16>()) as u32
     } else {
-        (BLOCK_M.max(2 * 64) * d * std::mem::size_of::<u16>()) as u32
+        ((BLOCK_M * dk).max(64 * (dk + dv)) * std::mem::size_of::<u16>()) as u32
     };
 
     let func = dev.get_or_load_func(kname, &kernels::FLASH_ATTN_TC)?;
-    // SAFETY: kernel writes every element in 0..seq_len * n_head * d before use.
-    let mut out = unsafe { dev.alloc::<f32>(seq_len * n_head * d)? };
+    // SAFETY: kernel writes every element in 0..seq_len * n_head * dv before use.
+    let mut out = unsafe { dev.alloc::<f32>(seq_len * n_head * dv)? };
     let cfg = LaunchConfig {
         grid_dim: (grid_x, n_kv as u32, 1),
         block_dim: ((WARPS * 32) as u32, 1, 1),
@@ -1095,13 +1104,15 @@ pub(super) fn cached_attention_cuda_flash_tc_prefill(
     let mut args = func.builder();
     args.arg(&qv);
     if let Some((k_scale, v_scale)) = kv_scales {
-        let nb = q8_blocks(d);
-        debug_assert_eq!(nb, d / 32);
+        let nb_k = q8_blocks(dk);
+        let nb_v = q8_blocks(dv);
+        debug_assert_eq!(nb_k, dk / 32);
+        debug_assert_eq!(nb_v, dv / 32);
         if !k_scale.is_contiguous() || !v_scale.is_contiguous() {
             bail!("flash_attn_tc Q8 requires contiguous K and V scale tensors");
         }
-        if k_scale.dims() != [k_buf.dim(0)?, n_kv, cap, nb]
-            || v_scale.dims() != [v_buf.dim(0)?, n_kv, v_cap, nb]
+        if k_scale.dims() != [k_buf.dim(0)?, n_kv, cap, nb_k]
+            || v_scale.dims() != [v_buf.dim(0)?, n_kv, v_cap, nb_v]
         {
             bail!(
                 "Q8 KV scale shape mismatch in flash_attn_tc_prefill: k_scale={:?}, v_scale={:?}",
@@ -1168,7 +1179,7 @@ pub(super) fn cached_attention_cuda_flash_tc_prefill(
     }
     Ok(Tensor::from_storage(
         Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
-        candle_core::Shape::from((1, seq_len, n_head * d)),
+        candle_core::Shape::from((1, seq_len, n_head * dv)),
         BackpropOp::none(),
         false,
     ))
@@ -1182,8 +1193,7 @@ pub(super) fn should_use_cuda_flash_attn_tc(
     dv: usize,
 ) -> bool {
     seq_len >= FLASH_ATTN_TC_MIN_SEQ
-        && dk == dv
-        && matches!(dk, 64 | 128 | 256)
+        && ((dk == dv && matches!(dk, 64 | 128 | 256)) || (dk == 192 && dv == 128))
         && cuda_device_supports_flash_attn_tc(dev)
 }
 
@@ -1204,7 +1214,7 @@ pub(super) fn cached_attention_cuda_flash_prefill(
 ) -> Result<Tensor> {
     if should_use_cuda_flash_attn_tc(q.device().as_cuda_device()?, seq_len, dk, dv) {
         return cached_attention_cuda_flash_tc_prefill(
-            q, k_buf, v_buf, kv_scales, n_head, n_kv, seq_len, offset, dk, scale,
+            q, k_buf, v_buf, kv_scales, n_head, n_kv, seq_len, offset, dk, dv, scale,
         );
     }
     cached_attention_cuda_flash_scalar_prefill(

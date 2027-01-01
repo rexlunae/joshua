@@ -214,3 +214,461 @@ extern "C" __global__ void argmax_f32_stage2(
         }
     }
 }
+
+// ── Two-stage 8-bit ordered-float radix Top-K (m in 1..=193) ────────────────
+//
+// Output packing (`out_packed`):
+//   out_packed[0]             = bad_flag (1 if any element in [0, n) is non-finite)
+//   out_packed[1 + 2 * j]     = __float_as_uint(val_j)
+//   out_packed[2 + 2 * j]     = idx_j
+// Exact IEEE-754 order on finite floats with -0.0f canonicalized to +0.0f.
+
+#define TOPK_BLOCK_SIZE 256u
+#define TOPK_NUM_WARPS (TOPK_BLOCK_SIZE / 32u)
+
+static __device__ __forceinline__ uint32_t topk_float_to_ordered_u32(float f) {
+    uint32_t u = __float_as_uint(f);
+    if (u == 0x80000000u) {
+        u = 0u;
+    }
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+static __device__ __forceinline__ void topk_select_bucket(
+    const uint32_t *sh_hist,
+    uint32_t rem,
+    uint32_t *sh_warp_totals,
+    uint32_t &sh_chosen_bucket,
+    uint32_t &sh_strictly_above
+) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+
+    const uint32_t c = sh_hist[255u - tid];
+    uint32_t wsum = c;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t v = __shfl_up_sync(0xFFFFFFFFu, wsum, off);
+        if (lane >= (uint32_t)off) {
+            wsum += v;
+        }
+    }
+    if (lane == 31u) {
+        sh_warp_totals[warp] = wsum;
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        uint32_t wt = (lane < TOPK_NUM_WARPS) ? sh_warp_totals[lane] : 0u;
+        #pragma unroll
+        for (int off = 1; off < TOPK_NUM_WARPS; off <<= 1) {
+            const uint32_t v = __shfl_up_sync(0xFFFFFFFFu, wt, off);
+            if (lane >= (uint32_t)off) {
+                wt += v;
+            }
+        }
+        if (lane < TOPK_NUM_WARPS) {
+            sh_warp_totals[lane] = wt;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t warp_prefix = (warp == 0u) ? 0u : sh_warp_totals[warp - 1u];
+    const uint32_t incl = warp_prefix + wsum;
+    const uint32_t excl = incl - c;
+    if (excl < rem && incl >= rem) {
+        sh_chosen_bucket = 255u - tid;
+        sh_strictly_above = excl;
+    }
+    __syncthreads();
+}
+
+static __device__ __forceinline__ void topk_hist_pass(
+    const float *src,
+    uint32_t start,
+    uint32_t end,
+    bool vec4,
+    uint32_t prefix,
+    uint32_t mask,
+    uint32_t shift,
+    uint32_t *sh_hist
+) {
+    const uint32_t tid = threadIdx.x;
+    sh_hist[tid] = 0u;
+    __syncthreads();
+
+    if (vec4) {
+        const uint32_t len = end - start;
+        const uint32_t n4 = len >> 2;
+        const float4 *src4 = reinterpret_cast<const float4 *>(src + start);
+        for (uint32_t i4 = tid; i4 < n4; i4 += TOPK_BLOCK_SIZE) {
+            const float4 v4 = src4[i4];
+            const uint32_t k0 = topk_float_to_ordered_u32(v4.x);
+            const uint32_t k1 = topk_float_to_ordered_u32(v4.y);
+            const uint32_t k2 = topk_float_to_ordered_u32(v4.z);
+            const uint32_t k3 = topk_float_to_ordered_u32(v4.w);
+            if ((k0 & mask) == prefix) atomicAdd(&sh_hist[(k0 >> shift) & 0xFFu], 1u);
+            if ((k1 & mask) == prefix) atomicAdd(&sh_hist[(k1 >> shift) & 0xFFu], 1u);
+            if ((k2 & mask) == prefix) atomicAdd(&sh_hist[(k2 >> shift) & 0xFFu], 1u);
+            if ((k3 & mask) == prefix) atomicAdd(&sh_hist[(k3 >> shift) & 0xFFu], 1u);
+        }
+        for (uint32_t i = start + (n4 << 2) + tid; i < end; i += TOPK_BLOCK_SIZE) {
+            const uint32_t k = topk_float_to_ordered_u32(src[i]);
+            if ((k & mask) == prefix) atomicAdd(&sh_hist[(k >> shift) & 0xFFu], 1u);
+        }
+    } else {
+        for (uint32_t i = start + tid; i < end; i += TOPK_BLOCK_SIZE) {
+            const uint32_t k = topk_float_to_ordered_u32(src[i]);
+            if ((k & mask) == prefix) atomicAdd(&sh_hist[(k >> shift) & 0xFFu], 1u);
+        }
+    }
+    __syncthreads();
+}
+
+static __device__ __forceinline__ void topk_store_pair(
+    float val,
+    uint32_t idx,
+    uint32_t pos,
+    bool single_block,
+    float *partial_vals,
+    uint32_t *partial_idxs,
+    uint32_t *out_packed,
+    uint32_t base
+) {
+    if (single_block) {
+        out_packed[1u + 2u * pos] = __float_as_uint(val);
+        out_packed[2u + 2u * pos] = idx;
+    } else {
+        partial_vals[base + pos] = val;
+        partial_idxs[base + pos] = idx;
+    }
+}
+
+extern "C" __global__ void topk_f32_stage1(
+    const float *src,
+    float *partial_vals,
+    uint32_t *partial_idxs,
+    uint32_t *partial_flags,
+    uint32_t *out_packed,
+    const uint32_t n,
+    const uint32_t m
+) {
+    __shared__ uint32_t sh_hist[256];
+    __shared__ uint32_t sh_warp_totals[TOPK_NUM_WARPS];
+    __shared__ uint32_t sh_chosen_bucket;
+    __shared__ uint32_t sh_strictly_above;
+    __shared__ uint32_t sh_bad;
+    __shared__ uint32_t sh_gt_pos;
+    __shared__ uint32_t sh_eq_pos;
+
+    const uint32_t tid = threadIdx.x;
+    const bool single_block = (gridDim.x == 1u);
+    const uint32_t chunk = (((n + gridDim.x - 1u) / gridDim.x) + 3u) & ~3u;
+    const uint32_t raw_start = blockIdx.x * chunk;
+    const uint32_t start = (raw_start < n) ? raw_start : n;
+    const uint32_t end = (start + chunk < n) ? (start + chunk) : n;
+    const uint32_t block_count = end - start;
+    const uint32_t base = blockIdx.x * m;
+
+    if (tid == 0u) {
+        sh_bad = 0u;
+    }
+    __syncthreads();
+
+    // Small or empty block: bypass radix select and emit directly (padded when multi-block).
+    if (block_count <= m) {
+        uint32_t local_bad = 0u;
+        for (uint32_t i = tid; i < block_count; i += TOPK_BLOCK_SIZE) {
+            if (!isfinite(src[start + i])) {
+                local_bad = 1u;
+            }
+        }
+        if (local_bad != 0u) {
+            atomicOr(&sh_bad, 1u);
+        }
+        __syncthreads();
+
+        if (single_block) {
+            if (tid == 0u) {
+                out_packed[0] = sh_bad;
+            }
+            if (sh_bad == 0u) {
+                for (uint32_t i = tid; i < block_count; i += TOPK_BLOCK_SIZE) {
+                    out_packed[1u + 2u * i] = __float_as_uint(src[start + i]);
+                    out_packed[2u + 2u * i] = start + i;
+                }
+            }
+        } else {
+            if (tid == 0u) {
+                partial_flags[blockIdx.x] = sh_bad;
+            }
+            if (sh_bad == 0u) {
+                for (uint32_t i = tid; i < m; i += TOPK_BLOCK_SIZE) {
+                    if (i < block_count) {
+                        partial_vals[base + i] = src[start + i];
+                        partial_idxs[base + i] = start + i;
+                    } else {
+                        partial_vals[base + i] = -INFINITY;
+                        partial_idxs[base + i] = ARGMAX_INVALID_IDX;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    const bool vec4 = (((reinterpret_cast<uintptr_t>(src)) & 15u) == 0u) && (block_count >= 4u);
+
+    // Pass 0 (bits 24..31) fused with full finite check.
+    sh_hist[tid] = 0u;
+    __syncthreads();
+
+    uint32_t local_bad = 0u;
+    if (vec4) {
+        const uint32_t n4 = block_count >> 2;
+        const float4 *src4 = reinterpret_cast<const float4 *>(src + start);
+        for (uint32_t i4 = tid; i4 < n4; i4 += TOPK_BLOCK_SIZE) {
+            const float4 v4 = src4[i4];
+            if (isfinite(v4.x)) atomicAdd(&sh_hist[topk_float_to_ordered_u32(v4.x) >> 24], 1u); else local_bad = 1u;
+            if (isfinite(v4.y)) atomicAdd(&sh_hist[topk_float_to_ordered_u32(v4.y) >> 24], 1u); else local_bad = 1u;
+            if (isfinite(v4.z)) atomicAdd(&sh_hist[topk_float_to_ordered_u32(v4.z) >> 24], 1u); else local_bad = 1u;
+            if (isfinite(v4.w)) atomicAdd(&sh_hist[topk_float_to_ordered_u32(v4.w) >> 24], 1u); else local_bad = 1u;
+        }
+        for (uint32_t i = start + (n4 << 2) + tid; i < end; i += TOPK_BLOCK_SIZE) {
+            const float v = src[i];
+            if (isfinite(v)) atomicAdd(&sh_hist[topk_float_to_ordered_u32(v) >> 24], 1u); else local_bad = 1u;
+        }
+    } else {
+        for (uint32_t i = start + tid; i < end; i += TOPK_BLOCK_SIZE) {
+            const float v = src[i];
+            if (isfinite(v)) atomicAdd(&sh_hist[topk_float_to_ordered_u32(v) >> 24], 1u); else local_bad = 1u;
+        }
+    }
+    if (local_bad != 0u) {
+        atomicOr(&sh_bad, 1u);
+    }
+    __syncthreads();
+
+    if (sh_bad != 0u) {
+        if (tid == 0u) {
+            if (single_block) {
+                out_packed[0] = 1u;
+            } else {
+                partial_flags[blockIdx.x] = 1u;
+            }
+        }
+        return;
+    }
+
+    uint32_t rem = m;
+    topk_select_bucket(sh_hist, rem, sh_warp_totals, sh_chosen_bucket, sh_strictly_above);
+    uint32_t prefix = sh_chosen_bucket << 24;
+    uint32_t total_gt = sh_strictly_above;
+    rem -= sh_strictly_above;
+
+    // Passes 1, 2, 3 (bits 16..23, 8..15, 0..7).
+    topk_hist_pass(src, start, end, vec4, prefix, 0xFF000000u, 16u, sh_hist);
+    topk_select_bucket(sh_hist, rem, sh_warp_totals, sh_chosen_bucket, sh_strictly_above);
+    prefix |= sh_chosen_bucket << 16;
+    total_gt += sh_strictly_above;
+    rem -= sh_strictly_above;
+
+    topk_hist_pass(src, start, end, vec4, prefix, 0xFFFF0000u, 8u, sh_hist);
+    topk_select_bucket(sh_hist, rem, sh_warp_totals, sh_chosen_bucket, sh_strictly_above);
+    prefix |= sh_chosen_bucket << 8;
+    total_gt += sh_strictly_above;
+    rem -= sh_strictly_above;
+
+    topk_hist_pass(src, start, end, vec4, prefix, 0xFFFFFF00u, 0u, sh_hist);
+    topk_select_bucket(sh_hist, rem, sh_warp_totals, sh_chosen_bucket, sh_strictly_above);
+    const uint32_t thresh = prefix | sh_chosen_bucket;
+    total_gt += sh_strictly_above;
+    const uint32_t eq_limit = m - total_gt;
+
+    // Pass 4: gather all > thresh and the first eq_limit == thresh elements.
+    if (tid == 0u) {
+        sh_gt_pos = 0u;
+        sh_eq_pos = 0u;
+        if (single_block) {
+            out_packed[0] = 0u;
+        } else {
+            partial_flags[blockIdx.x] = 0u;
+        }
+    }
+    __syncthreads();
+
+    if (vec4) {
+        const uint32_t n4 = block_count >> 2;
+        const float4 *src4 = reinterpret_cast<const float4 *>(src + start);
+        for (uint32_t i4 = tid; i4 < n4; i4 += TOPK_BLOCK_SIZE) {
+            const float4 v4 = src4[i4];
+            const uint32_t b = start + (i4 << 2);
+            const float vals[4] = { v4.x, v4.y, v4.z, v4.w };
+            #pragma unroll
+            for (int lane_i = 0; lane_i < 4; ++lane_i) {
+                const float v = vals[lane_i];
+                const uint32_t k = topk_float_to_ordered_u32(v);
+                if (k > thresh) {
+                    const uint32_t pos = atomicAdd(&sh_gt_pos, 1u);
+                    topk_store_pair(v, b + (uint32_t)lane_i, pos, single_block, partial_vals, partial_idxs, out_packed, base);
+                } else if (k == thresh) {
+                    const uint32_t eq_pos = atomicAdd(&sh_eq_pos, 1u);
+                    if (eq_pos < eq_limit) {
+                        topk_store_pair(v, b + (uint32_t)lane_i, total_gt + eq_pos, single_block, partial_vals, partial_idxs, out_packed, base);
+                    }
+                }
+            }
+        }
+        for (uint32_t i = start + (n4 << 2) + tid; i < end; i += TOPK_BLOCK_SIZE) {
+            const float v = src[i];
+            const uint32_t k = topk_float_to_ordered_u32(v);
+            if (k > thresh) {
+                const uint32_t pos = atomicAdd(&sh_gt_pos, 1u);
+                topk_store_pair(v, i, pos, single_block, partial_vals, partial_idxs, out_packed, base);
+            } else if (k == thresh) {
+                const uint32_t eq_pos = atomicAdd(&sh_eq_pos, 1u);
+                if (eq_pos < eq_limit) {
+                    topk_store_pair(v, i, total_gt + eq_pos, single_block, partial_vals, partial_idxs, out_packed, base);
+                }
+            }
+        }
+    } else {
+        for (uint32_t i = start + tid; i < end; i += TOPK_BLOCK_SIZE) {
+            const float v = src[i];
+            const uint32_t k = topk_float_to_ordered_u32(v);
+            if (k > thresh) {
+                const uint32_t pos = atomicAdd(&sh_gt_pos, 1u);
+                topk_store_pair(v, i, pos, single_block, partial_vals, partial_idxs, out_packed, base);
+            } else if (k == thresh) {
+                const uint32_t eq_pos = atomicAdd(&sh_eq_pos, 1u);
+                if (eq_pos < eq_limit) {
+                    topk_store_pair(v, i, total_gt + eq_pos, single_block, partial_vals, partial_idxs, out_packed, base);
+                }
+            }
+        }
+    }
+}
+
+static __device__ __forceinline__ void topk_stage2_hist_pass(
+    const float *partial_vals,
+    const uint32_t *partial_idxs,
+    uint32_t total_items,
+    uint32_t prefix,
+    uint32_t mask,
+    uint32_t shift,
+    uint32_t *sh_hist
+) {
+    const uint32_t tid = threadIdx.x;
+    sh_hist[tid] = 0u;
+    __syncthreads();
+
+    for (uint32_t i = tid; i < total_items; i += TOPK_BLOCK_SIZE) {
+        if (partial_idxs[i] != ARGMAX_INVALID_IDX) {
+            const uint32_t k = topk_float_to_ordered_u32(partial_vals[i]);
+            if ((k & mask) == prefix) {
+                atomicAdd(&sh_hist[(k >> shift) & 0xFFu], 1u);
+            }
+        }
+    }
+    __syncthreads();
+}
+
+extern "C" __global__ void topk_f32_stage2(
+    const float *partial_vals,
+    const uint32_t *partial_idxs,
+    const uint32_t *partial_flags,
+    uint32_t *out_packed,
+    const uint32_t num_blocks,
+    const uint32_t m
+) {
+    __shared__ uint32_t sh_hist[256];
+    __shared__ uint32_t sh_warp_totals[TOPK_NUM_WARPS];
+    __shared__ uint32_t sh_chosen_bucket;
+    __shared__ uint32_t sh_strictly_above;
+    __shared__ uint32_t sh_bad;
+    __shared__ uint32_t sh_gt_pos;
+    __shared__ uint32_t sh_eq_pos;
+
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) {
+        sh_bad = 0u;
+    }
+    __syncthreads();
+
+    uint32_t local_bad = 0u;
+    for (uint32_t b = tid; b < num_blocks; b += TOPK_BLOCK_SIZE) {
+        if (partial_flags[b] != 0u) {
+            local_bad = 1u;
+        }
+    }
+    if (local_bad != 0u) {
+        atomicOr(&sh_bad, 1u);
+    }
+    __syncthreads();
+
+    if (sh_bad != 0u) {
+        if (tid == 0u) {
+            out_packed[0] = 1u;
+        }
+        return;
+    }
+
+    const uint32_t total_items = num_blocks * m;
+
+    // Pass 0 (bits 24..31).
+    topk_stage2_hist_pass(partial_vals, partial_idxs, total_items, 0u, 0u, 24u, sh_hist);
+    uint32_t rem = m;
+    topk_select_bucket(sh_hist, rem, sh_warp_totals, sh_chosen_bucket, sh_strictly_above);
+    uint32_t prefix = sh_chosen_bucket << 24;
+    uint32_t total_gt = sh_strictly_above;
+    rem -= sh_strictly_above;
+
+    // Passes 1, 2, 3.
+    topk_stage2_hist_pass(partial_vals, partial_idxs, total_items, prefix, 0xFF000000u, 16u, sh_hist);
+    topk_select_bucket(sh_hist, rem, sh_warp_totals, sh_chosen_bucket, sh_strictly_above);
+    prefix |= sh_chosen_bucket << 16;
+    total_gt += sh_strictly_above;
+    rem -= sh_strictly_above;
+
+    topk_stage2_hist_pass(partial_vals, partial_idxs, total_items, prefix, 0xFFFF0000u, 8u, sh_hist);
+    topk_select_bucket(sh_hist, rem, sh_warp_totals, sh_chosen_bucket, sh_strictly_above);
+    prefix |= sh_chosen_bucket << 8;
+    total_gt += sh_strictly_above;
+    rem -= sh_strictly_above;
+
+    topk_stage2_hist_pass(partial_vals, partial_idxs, total_items, prefix, 0xFFFFFF00u, 0u, sh_hist);
+    topk_select_bucket(sh_hist, rem, sh_warp_totals, sh_chosen_bucket, sh_strictly_above);
+    const uint32_t thresh = prefix | sh_chosen_bucket;
+    total_gt += sh_strictly_above;
+    const uint32_t eq_limit = m - total_gt;
+
+    // Pass 4: gather final m pairs.
+    if (tid == 0u) {
+        sh_gt_pos = 0u;
+        sh_eq_pos = 0u;
+        out_packed[0] = 0u;
+    }
+    __syncthreads();
+
+    for (uint32_t i = tid; i < total_items; i += TOPK_BLOCK_SIZE) {
+        const uint32_t idx = partial_idxs[i];
+        if (idx == ARGMAX_INVALID_IDX) {
+            continue;
+        }
+        const float v = partial_vals[i];
+        const uint32_t k = topk_float_to_ordered_u32(v);
+        if (k > thresh) {
+            const uint32_t pos = atomicAdd(&sh_gt_pos, 1u);
+            out_packed[1u + 2u * pos] = __float_as_uint(v);
+            out_packed[2u + 2u * pos] = idx;
+        } else if (k == thresh) {
+            const uint32_t eq_pos = atomicAdd(&sh_eq_pos, 1u);
+            if (eq_pos < eq_limit) {
+                const uint32_t pos = total_gt + eq_pos;
+                out_packed[1u + 2u * pos] = __float_as_uint(v);
+                out_packed[2u + 2u * pos] = idx;
+            }
+        }
+    }
+}
