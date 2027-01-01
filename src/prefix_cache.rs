@@ -34,6 +34,12 @@ impl Snapshot for crate::model::ModelSnapshot {
     }
 }
 
+impl<S: Snapshot> Snapshot for std::sync::Arc<S> {
+    fn bytes(&self) -> u64 {
+        (**self).bytes()
+    }
+}
+
 /// Root entries kept at most: one per distinct system prompt in use, so a
 /// handful of clients (an editor agent, a chat UI, a script) each keep theirs.
 pub const MAX_ROOTS: usize = 4;

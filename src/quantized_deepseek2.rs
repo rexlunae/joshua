@@ -1202,6 +1202,24 @@ impl Weights {
     }
 }
 
+fn fork_ds2_state(
+    state: &LayerState,
+    keep: usize,
+    device: &Device,
+    headroom: usize,
+) -> Result<LayerState> {
+    if keep == 0 {
+        return Ok(LayerState::default());
+    }
+    Ok(LayerState {
+        kv: crate::attention::fork_kv_with_headroom(&state.kv, keep, device, headroom)?,
+        index: state.index.fork(keep, device)?,
+        kda: state.kda.as_ref().map(|k| k.on(device)).transpose()?,
+        capture: None,
+        published: Vec::new(),
+    })
+}
+
 impl crate::native_session::LayerStack for Weights {
     type State = LayerState;
     // A KDA layer's running state — its delta-rule matrices and its three conv
@@ -1361,16 +1379,20 @@ impl crate::native_session::LayerStack for Weights {
     }
 
     fn fork_state(state: &LayerState, keep: usize, device: &Device) -> Result<LayerState> {
-        if keep == 0 {
-            return Ok(LayerState::default());
-        }
-        Ok(LayerState {
-            kv: crate::attention::fork_kv(&state.kv, keep, device)?,
-            index: state.index.fork(keep, device)?,
-            kda: state.kda.as_ref().map(|k| k.on(device)).transpose()?,
-            capture: None,
-            published: Vec::new(),
-        })
+        fork_ds2_state(state, keep, device, 0)
+    }
+
+    fn fork_state_for_restore(
+        state: &LayerState,
+        keep: usize,
+        device: &Device,
+    ) -> Result<LayerState> {
+        fork_ds2_state(
+            state,
+            keep,
+            device,
+            crate::attention::restore_headroom(keep),
+        )
     }
 
     fn state_bytes(state: &LayerState) -> u64 {

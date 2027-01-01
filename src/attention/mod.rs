@@ -38,8 +38,10 @@ pub(crate) use cuda::{
     qk_norm_rope_kv_append_cuda_pos,
 };
 pub use kv_cache::{
-    compact_copy, fork_kv, kv_bytes, rows_on, tensor_bytes, truncate_kv, KvCache, SeqKvCache,
+    compact_copy, fork_kv, fork_kv_with_headroom, kv_bytes, rows_on, tensor_bytes, truncate_kv,
+    KvCache, SeqKvCache,
 };
+pub(crate) use kv_cache::restore_headroom;
 #[cfg(feature = "metal")]
 pub(crate) use metal::{
     metal_sdpa_decode_head_dim_supported, metal_sdpa_prefill_head_dim_supported,

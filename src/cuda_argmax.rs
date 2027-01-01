@@ -14,16 +14,18 @@ use candle_core::{DType, Result, Storage, Tensor};
 const ARGMAX_BLOCK_SIZE: u32 = 256;
 const ARGMAX_ITEMS_PER_THREAD: u32 = 4;
 const ARGMAX_MAX_BLOCKS: u32 = 256;
+const ARGMAX_DEFAULT_BATCH_CAP: usize = 16;
 pub(crate) const ARGMAX_INVALID_IDX: u32 = u32::MAX;
 
 /// Reusable per-session device scratch buffers (~3 KiB total) for the
-/// two-stage CUDA `argmax_f32` reduction.
+/// two-stage CUDA `argmax_f32` reduction across one or more rows.
 pub(crate) struct ArgmaxScratch {
     device_id: DeviceId,
     partial_vals: CudaSlice<f32>,
     partial_idxs: CudaSlice<u32>,
     partial_flags: CudaSlice<u32>,
-    out_idx: CudaSlice<u32>,
+    out_idxs: CudaSlice<u32>,
+    out_cap: usize,
 }
 
 impl ArgmaxScratch {
@@ -33,14 +35,26 @@ impl ArgmaxScratch {
         let partial_vals = unsafe { dev.alloc::<f32>(cap)? };
         let partial_idxs = unsafe { dev.alloc::<u32>(cap)? };
         let partial_flags = unsafe { dev.alloc::<u32>(cap)? };
-        let out_idx = unsafe { dev.alloc::<u32>(1)? };
+        let out_idxs = unsafe { dev.alloc::<u32>(ARGMAX_DEFAULT_BATCH_CAP)? };
         Ok(Self {
             device_id: dev.id(),
             partial_vals,
             partial_idxs,
             partial_flags,
-            out_idx,
+            out_idxs,
+            out_cap: ARGMAX_DEFAULT_BATCH_CAP,
         })
+    }
+
+    fn ensure_out_cap(&mut self, dev: &CudaDevice, rows: usize) -> Result<()> {
+        if self.out_cap >= rows {
+            return Ok(());
+        }
+        let next = rows.max(self.out_cap * 2);
+        // SAFETY: all slots written before D2H copy.
+        self.out_idxs = unsafe { dev.alloc::<u32>(next)? };
+        self.out_cap = next;
+        Ok(())
     }
 
     /// View of the 1-element `u32` result slot after [`launch_argmax_f32_into_scratch`].
@@ -48,9 +62,68 @@ impl ArgmaxScratch {
         if single_block {
             self.partial_idxs.slice(0..1)
         } else {
-            self.out_idx.slice(0..1)
+            self.out_idxs.slice(0..1)
         }
     }
+}
+
+/// Launch stage 1 (and stage 2 when `num_blocks > 1`) for one contiguous
+/// row view `src` of length `vocab`, writing the result to `dst_idx` (must
+/// have length >= 1).
+#[allow(clippy::too_many_arguments)]
+fn launch_row_argmax(
+    dev: &CudaDevice,
+    src: &CudaView<'_, f32>,
+    vocab: u32,
+    partial_vals: &mut CudaSlice<f32>,
+    partial_idxs: &mut CudaSlice<u32>,
+    partial_flags: &mut CudaSlice<u32>,
+    dst_idx: &mut candle_core::cuda_backend::cudarc::driver::CudaViewMut<'_, u32>,
+    reject_non_finite: bool,
+    single_block_direct_dst: bool,
+) -> Result<bool> {
+    let elems_per_block = ARGMAX_BLOCK_SIZE * ARGMAX_ITEMS_PER_THREAD;
+    let num_blocks = vocab.div_ceil(elems_per_block).clamp(1, ARGMAX_MAX_BLOCKS);
+    let reject_u: u32 = reject_non_finite.into();
+
+    let stage1 = dev.get_or_load_func("argmax_f32_stage1", &kernels::ARGMAX)?;
+    let cfg1 = LaunchConfig {
+        grid_dim: (num_blocks, 1, 1),
+        block_dim: (ARGMAX_BLOCK_SIZE, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut args1 = stage1.builder();
+    args1.arg(src).arg(&mut *partial_vals);
+    if num_blocks == 1 && single_block_direct_dst {
+        args1.arg(&mut *dst_idx);
+    } else {
+        args1.arg(&mut *partial_idxs);
+    }
+    args1.arg(&mut *partial_flags).arg(&vocab).arg(&reject_u);
+    // SAFETY: shapes, dtypes, and buffer capacities checked by caller.
+    unsafe { args1.launch(cfg1) }.w()?;
+
+    if num_blocks > 1 {
+        let stage2 = dev.get_or_load_func("argmax_f32_stage2", &kernels::ARGMAX)?;
+        let cfg2 = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (ARGMAX_BLOCK_SIZE, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args2 = stage2.builder();
+        args2
+            .arg(src)
+            .arg(&*partial_vals)
+            .arg(&*partial_idxs)
+            .arg(&*partial_flags)
+            .arg(&vocab)
+            .arg(&num_blocks)
+            .arg(&reject_u)
+            .arg(&mut *dst_idx);
+        // SAFETY: `num_blocks <= ARGMAX_MAX_BLOCKS` and scratch buffers hold `ARGMAX_MAX_BLOCKS`.
+        unsafe { args2.launch(cfg2) }.w()?;
+    }
+    Ok(num_blocks == 1)
 }
 
 /// Whether `vocab` completes in a single stage-1 kernel launch.
@@ -82,11 +155,6 @@ pub(crate) fn launch_argmax_f32_into_scratch(
         return Ok(None);
     }
 
-    let n = vocab as u32;
-    let elems_per_block = ARGMAX_BLOCK_SIZE * ARGMAX_ITEMS_PER_THREAD;
-    let num_blocks = n.div_ceil(elems_per_block).clamp(1, ARGMAX_MAX_BLOCKS);
-    let reject_u: u32 = reject_non_finite.into();
-
     let (storage, layout) = logits.storage_and_layout();
     let Storage::Cuda(cuda_storage) = &*storage else {
         unreachable!("checked logits.device().is_cuda()");
@@ -95,44 +163,85 @@ pub(crate) fn launch_argmax_f32_into_scratch(
         .as_cuda_slice::<f32>()?
         .slice(layout.start_offset()..);
 
-    let stage1 = dev.get_or_load_func("argmax_f32_stage1", &kernels::ARGMAX)?;
-    let cfg1 = LaunchConfig {
-        grid_dim: (num_blocks, 1, 1),
-        block_dim: (ARGMAX_BLOCK_SIZE, 1, 1),
-        shared_mem_bytes: 0,
-    };
-    let mut args1 = stage1.builder();
-    args1
-        .arg(&src)
-        .arg(&mut scratch.partial_vals)
-        .arg(&mut scratch.partial_idxs)
-        .arg(&mut scratch.partial_flags)
-        .arg(&n)
-        .arg(&reject_u);
-    // SAFETY: shapes, dtypes, and buffer capacities checked above.
-    unsafe { args1.launch(cfg1) }.w()?;
+    let mut dst = scratch.out_idxs.slice_mut(0..1);
+    let single_block = launch_row_argmax(
+        dev,
+        &src,
+        vocab as u32,
+        &mut scratch.partial_vals,
+        &mut scratch.partial_idxs,
+        &mut scratch.partial_flags,
+        &mut dst,
+        reject_non_finite,
+        false,
+    )?;
+    Ok(Some(single_block))
+}
 
-    if num_blocks > 1 {
-        let stage2 = dev.get_or_load_func("argmax_f32_stage2", &kernels::ARGMAX)?;
-        let cfg2 = LaunchConfig {
-            grid_dim: (1, 1, 1),
-            block_dim: (ARGMAX_BLOCK_SIZE, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut args2 = stage2.builder();
-        args2
-            .arg(&src)
-            .arg(&scratch.partial_vals)
-            .arg(&scratch.partial_idxs)
-            .arg(&scratch.partial_flags)
-            .arg(&n)
-            .arg(&num_blocks)
-            .arg(&reject_u)
-            .arg(&mut scratch.out_idx);
-        // SAFETY: `num_blocks <= ARGMAX_MAX_BLOCKS` and scratch buffers hold `ARGMAX_MAX_BLOCKS`.
-        unsafe { args2.launch(cfg2) }.w()?;
+/// Compute per-row `argmax` of a contiguous CUDA F32 `[n_rows, vocab]` tensor
+/// with a SINGLE `4 * n_rows`-byte D2H copy.
+///
+/// Returns `Ok(None)` when ineligible (non-CUDA, non-F32, non-contiguous,
+/// rank != 2, `vocab >= u32::MAX`). Rows containing non-finite logits (NaN /
+/// ±inf) hold [`ARGMAX_INVALID_IDX`] in the returned vector so callers can
+/// fall back to CPU `check_finite_logits` verbatim.
+pub(crate) fn cuda_argmax_rows_with_scratch(
+    logits: &Tensor,
+    scratch: &mut Option<ArgmaxScratch>,
+) -> Result<Option<Vec<u32>>> {
+    if !logits.device().is_cuda() || logits.dtype() != DType::F32 || !logits.is_contiguous() {
+        return Ok(None);
     }
-    Ok(Some(num_blocks == 1))
+    let dims = logits.dims();
+    if dims.len() != 2 {
+        return Ok(None);
+    }
+    let (n_rows, vocab) = (dims[0], dims[1]);
+    if n_rows == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    if vocab == 0 {
+        return Ok(Some(vec![0u32; n_rows]));
+    }
+    if vocab >= ARGMAX_INVALID_IDX as usize {
+        return Ok(None);
+    }
+
+    let dev = logits.device().as_cuda_device()?;
+    let needs_alloc = match scratch.as_ref() {
+        Some(s) => s.device_id != dev.id(),
+        None => true,
+    };
+    if needs_alloc {
+        *scratch = Some(ArgmaxScratch::new(dev)?);
+    }
+    let scratch = scratch.as_mut().expect("scratch initialized");
+    scratch.ensure_out_cap(dev, n_rows)?;
+
+    let (storage, layout) = logits.storage_and_layout();
+    let Storage::Cuda(cuda_storage) = &*storage else {
+        unreachable!("checked logits.device().is_cuda()");
+    };
+    let base = cuda_storage.as_cuda_slice::<f32>()?;
+    let start = layout.start_offset();
+    for r in 0..n_rows {
+        let row_src = base.slice(start + r * vocab..start + (r + 1) * vocab);
+        let mut dst = scratch.out_idxs.slice_mut(r..r + 1);
+        launch_row_argmax(
+            dev,
+            &row_src,
+            vocab as u32,
+            &mut scratch.partial_vals,
+            &mut scratch.partial_idxs,
+            &mut scratch.partial_flags,
+            &mut dst,
+            true,
+            true,
+        )?;
+    }
+    let mut out = vec![0u32; n_rows];
+    dev.memcpy_dtoh(&scratch.out_idxs.slice(0..n_rows), &mut out)?;
+    Ok(Some(out))
 }
 
 /// Compute `argmax` of a contiguous CUDA F32 `[1, vocab]` logits tensor,
@@ -471,5 +580,55 @@ mod tests {
             cpu_us / gpu_us
         );
         assert!(gpu_us > 0.0 && cpu_us > 0.0);
+    }
+
+    #[test]
+    fn cuda_argmax_rows_batched_parity_ties_and_non_finite() {
+        let dev = cuda_dev();
+        let mut scratch = None;
+        for &n_rows in &[1usize, 4, 8, 9, 20] {
+            for &vocab in &[128usize, 4096] {
+                let mut data = Vec::with_capacity(n_rows * vocab);
+                let mut expected = Vec::with_capacity(n_rows);
+                for r in 0..n_rows {
+                    let mut row: Vec<f32> = (0..vocab)
+                        .map(|i| -5.0 + (((r * 131 + i * 17) % 97) as f32) * 0.05)
+                        .collect();
+                    if r % 3 == 0 {
+                        // Tie: highest index must win.
+                        row[0] = 9.0;
+                        row[vocab - 1] = 9.0;
+                    } else if r % 3 == 1 && vocab >= 4 {
+                        // Signed zeros: -0.0 == +0.0, highest index wins.
+                        row.fill(-1.0);
+                        row[1] = 0.0;
+                        row[vocab - 2] = -0.0;
+                    }
+                    expected.push(cpu_argmax(&row));
+                    data.extend_from_slice(&row);
+                }
+                let t = Tensor::from_slice(&data, (n_rows, vocab), &dev).unwrap();
+                let got = cuda_argmax_rows_with_scratch(&t, &mut scratch)
+                    .unwrap()
+                    .expect("batched argmax should run");
+                assert_eq!(got, expected, "n_rows={n_rows} vocab={vocab}");
+            }
+        }
+
+        // Only the row containing a non-finite value reports ARGMAX_INVALID_IDX.
+        let vocab = 2048usize;
+        let mut data = vec![-1.0f32; 4 * vocab];
+        data[0 * vocab + 10] = 5.0;
+        data[1 * vocab + 777] = f32::NAN;
+        data[2 * vocab + 1900] = 8.0;
+        data[3 * vocab + 5] = f32::INFINITY;
+        let t = Tensor::from_slice(&data, (4, vocab), &dev).unwrap();
+        let got = cuda_argmax_rows_with_scratch(&t, &mut scratch)
+            .unwrap()
+            .expect("batched argmax should run");
+        assert_eq!(
+            got,
+            vec![10, ARGMAX_INVALID_IDX, 1900, ARGMAX_INVALID_IDX]
+        );
     }
 }

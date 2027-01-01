@@ -39,6 +39,10 @@ pub struct SeqKvCache {
     /// The storage format actually in use.
     pub(super) ty: KvCacheType,
     pub(super) len: usize,
+    /// Unpadded row count used as the doubling base on the first `grow()` after
+    /// `fork_with_headroom`, so restore headroom never inflates subsequent
+    /// reallocations (`0` means double `old_cap` as usual).
+    pub(super) grow_base: usize,
     #[cfg(feature = "cuda")]
     pub(super) split_scratch: Option<CudaSplitScratch>,
     #[cfg(feature = "vulkan")]
@@ -54,6 +58,7 @@ impl Clone for SeqKvCache {
             v_scale: self.v_scale.clone(),
             ty: self.ty,
             len: self.len,
+            grow_base: self.grow_base,
             #[cfg(feature = "cuda")]
             split_scratch: None,
             #[cfg(feature = "vulkan")]
@@ -87,8 +92,30 @@ pub fn truncate_kv(kv_cache: &mut KvCache, keep: usize) {
 /// original never disturb the other (a plain clone shares the buffers; see
 /// [`SeqKvCache`]).  `None` when nothing is cached or `keep == 0`.
 pub fn fork_kv(kv_cache: &KvCache, keep: usize, device: &Device) -> Result<KvCache> {
+    fork_kv_with_headroom(kv_cache, keep, device, 0)
+}
+
+/// Default headroom added when restoring a compact snapshot onto the active
+/// compute device so the first suffix prompt / decode tokens do not immediately
+/// trigger [`SeqKvCache::grow`].
+pub(crate) fn restore_headroom(keep: usize) -> usize {
+    if keep == 0 {
+        0
+    } else {
+        (keep / 4).clamp(64, 512)
+    }
+}
+
+/// Like [`fork_kv`], reserving `headroom` extra rows beyond `keep` in the
+/// destination buffers on `device`.
+pub fn fork_kv_with_headroom(
+    kv_cache: &KvCache,
+    keep: usize,
+    device: &Device,
+    headroom: usize,
+) -> Result<KvCache> {
     match kv_cache {
-        Some(cache) if keep > 0 => cache.fork(keep, device).map(Some),
+        Some(cache) if keep > 0 => cache.fork_with_headroom(keep, device, headroom).map(Some),
         _ => Ok(None),
     }
 }
@@ -187,6 +214,7 @@ impl SeqKvCache {
             v_scale: scales(dv)?,
             ty,
             len: 0,
+            grow_base: 0,
             #[cfg(feature = "cuda")]
             split_scratch: None,
             #[cfg(feature = "vulkan")]
@@ -507,19 +535,36 @@ impl SeqKvCache {
     }
 
     /// A cache holding a private copy of the first `keep` positions on
-    /// `device`, with buffers of exactly `keep` rows (the next append grows
-    /// them).  See [`fork_kv`].
-    fn fork(&self, keep: usize, device: &Device) -> Result<Self> {
+    /// `device`, with buffers of `keep + headroom` rows (`headroom == 0`
+    /// keeps snapshots compact; restoring onto a compute device passes
+    /// [`restore_headroom`] so the first appended token skips `grow()`).
+    fn fork_with_headroom(&self, keep: usize, device: &Device, headroom: usize) -> Result<Self> {
         let keep = keep.min(self.len);
+        let cap = keep.saturating_add(headroom);
         let rows = |t: &Tensor| -> Result<Tensor> {
-            // Fresh buffers of exactly `keep` rows, sharing nothing with the
-            // live cache, which is written in place.
-            let rows = compact_copy(&t.narrow(2, 0, keep)?)?;
-            if rows.device().same_device(device) {
-                Ok(rows)
-            } else {
-                rows.to_device(device)
+            let (b, n_kv, src_cap, d) = t.dims4()?;
+            if headroom == 0 {
+                // Fresh buffers of exactly `keep` rows, sharing nothing with
+                // the live cache, which is written in place.
+                let rows = compact_copy(&t.narrow(2, 0, keep)?)?;
+                return if rows.device().same_device(device) {
+                    Ok(rows)
+                } else {
+                    rows.to_device(device)
+                };
             }
+            let dst = Tensor::zeros((b, n_kv, cap, d), t.dtype(), device)?;
+            if t.device().same_device(device) {
+                copy_rows(t, src_cap, &dst, cap, 0, keep)?;
+            } else {
+                let on_dev = if src_cap == keep && t.is_contiguous() {
+                    t.to_device(device)?
+                } else {
+                    compact_copy(&t.narrow(2, 0, keep)?)?.to_device(device)?
+                };
+                copy_rows(&on_dev, keep, &dst, cap, 0, keep)?;
+            }
+            Ok(dst)
         };
         let scales = |t: &Option<Tensor>| t.as_ref().map(rows).transpose();
         Ok(Self {
@@ -529,6 +574,7 @@ impl SeqKvCache {
             v_scale: scales(&self.v_scale)?,
             ty: self.ty,
             len: keep,
+            grow_base: if headroom > 0 { keep } else { 0 },
             #[cfg(feature = "cuda")]
             split_scratch: None,
             #[cfg(feature = "vulkan")]
@@ -548,7 +594,12 @@ impl SeqKvCache {
                 self.v.dims()
             );
         }
-        let cap = needed.max(old_cap * 2);
+        let base = if self.grow_base > 0 {
+            self.grow_base
+        } else {
+            old_cap
+        };
+        let cap = needed.max(base * 2);
         let dev = self.k.device().clone();
         let (dt_k, dt_v) = (self.k.dtype(), self.v.dtype());
         let grow_scale = |sc: &Option<Tensor>, label: &str| -> Result<Option<Tensor>> {
@@ -578,6 +629,7 @@ impl SeqKvCache {
         self.v = v;
         self.k_scale = k_scale;
         self.v_scale = v_scale;
+        self.grow_base = 0;
         Ok(())
     }
 }
@@ -739,6 +791,70 @@ mod tests {
         let v_f16 = Tensor::zeros((1, 2, 4, 8), DType::F16, &dev)?;
         let fallback = SeqKvCache::new_typed(&k_f16, &v_f16, KvCacheType::Q8)?;
         assert_eq!(fallback.cache_type(), KvCacheType::F32);
+        Ok(())
+    }
+
+    #[test]
+    fn fork_with_headroom_avoids_grow_on_append_while_fork_stays_compact() -> Result<()> {
+        let dev = Device::Cpu;
+        let k = Tensor::randn(0f32, 1.0, (1, 2, 16, 8), &dev)?;
+        let v = Tensor::randn(0f32, 1.0, (1, 2, 16, 8), &dev)?;
+        let mut live = SeqKvCache::new_typed(&k, &v, KvCacheType::F32)?;
+        live.append(&k, &v)?;
+        let kv = Some(live);
+
+        let compact = fork_kv(&kv, 10, &dev)?.expect("compact fork");
+        assert_eq!(compact.len, 10);
+        assert_eq!(compact.k.dim(2)?, 10);
+
+        let hr = restore_headroom(10);
+        assert!(hr >= 64);
+        let mut restored = fork_kv_with_headroom(&kv, 10, &dev, hr)?.expect("headroom fork");
+        assert_eq!(restored.len, 10);
+        assert_eq!(restored.k.dim(2)?, 10 + hr);
+
+        let k_ptr_before = {
+            let (s, _) = restored.k.storage_and_layout();
+            let Storage::Cpu(CpuStorage::F32(data)) = &*s else {
+                unreachable!()
+            };
+            data.as_ptr()
+        };
+        let one_k = Tensor::randn(0f32, 1.0, (1, 2, 1, 8), &dev)?;
+        let one_v = Tensor::randn(0f32, 1.0, (1, 2, 1, 8), &dev)?;
+        restored.append(&one_k, &one_v)?;
+        assert_eq!(restored.len, 11);
+        assert_eq!(restored.k.dim(2)?, 10 + hr);
+        let k_ptr_after = {
+            let (s, _) = restored.k.storage_and_layout();
+            let Storage::Cpu(CpuStorage::F32(data)) = &*s else {
+                unreachable!()
+            };
+            data.as_ptr()
+        };
+        assert_eq!(k_ptr_before, k_ptr_after, "append should not reallocate");
+
+        // Overflowing restore headroom must grow from the unpadded `keep` base,
+        // never doubling the reserved headroom rows.
+        let mut big_live = SeqKvCache::new_typed(
+            &Tensor::zeros((1, 2, 2048, 8), DType::F32, &dev)?,
+            &Tensor::zeros((1, 2, 2048, 8), DType::F32, &dev)?,
+            KvCacheType::F32,
+        )?;
+        big_live.len = 2048;
+        let big_kv = Some(big_live);
+        let mut compact_2k = fork_kv(&big_kv, 2048, &dev)?.expect("compact 2k fork");
+        let hr_2k = restore_headroom(2048);
+        assert_eq!(hr_2k, 512);
+        let mut restored_2k =
+            fork_kv_with_headroom(&big_kv, 2048, &dev, hr_2k)?.expect("headroom 2k fork");
+        assert_eq!(restored_2k.k.dim(2)?, 2560);
+        let suffix_k = Tensor::zeros((1, 2, hr_2k + 1, 8), DType::F32, &dev)?;
+        let suffix_v = Tensor::zeros((1, 2, hr_2k + 1, 8), DType::F32, &dev)?;
+        compact_2k.append(&suffix_k, &suffix_v)?;
+        restored_2k.append(&suffix_k, &suffix_v)?;
+        assert_eq!(compact_2k.k.dim(2)?, 4096);
+        assert_eq!(restored_2k.k.dim(2)?, 4096);
         Ok(())
     }
 }
