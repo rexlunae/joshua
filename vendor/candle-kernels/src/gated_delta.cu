@@ -39,6 +39,42 @@ extern "C" __global__ void gated_delta_f32(
     }
 }
 
+// Out-of-place variant computing `exp(g)` on-device in FP64 rounded to FP32
+// (matching `gated_delta_inplace_f32` and host `f32::exp`) so callers avoid
+// a blocking DtoH + HtoD sync per layer.
+extern "C" __global__ void gated_delta_raw_g_f32(
+    const float *q, const float *k, const float *v, const float *g,
+    const float *beta, const float *prev, float *next, float *out,
+    size_t tokens, size_t nk, size_t nv, size_t dk, size_t dv,
+    size_t v_stride, size_t fused_cols, unsigned tiled, float scale) {
+    const size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col >= nv * dv) return;
+    const size_t h = col / dv;
+    const size_t kh = tiled ? h % nk : h / (nv / nk);
+    const size_t base = h * dk * dv + col % dv;
+    const bool fused = col % dv < fused_cols;
+    for (size_t t = 0; t < tokens; ++t) {
+        const size_t key = (t * nk + kh) * dk;
+        const size_t gate = t * nv + h;
+        const float decay = (float)exp((double)g[gate]);
+        float dot = 0.f;
+        for (size_t i = 0; i < dk; ++i) {
+            const float s = __fmul_rn(prev[base + i * dv], decay);
+            dot = delta_madd(s, k[key + i], dot, fused);
+        }
+        const float u = beta[gate] * (v[t * v_stride + col] - dot);
+        float y = 0.f;
+        for (size_t i = 0; i < dk; ++i) {
+            const size_t idx = base + i * dv;
+            const float s = delta_madd(k[key + i], u, __fmul_rn(prev[idx], decay), fused);
+            next[idx] = s;
+            y = delta_madd(s, __fmul_rn(q[key + i], scale), y, fused);
+        }
+        out[t * nv * dv + col] = y;
+        prev = next;
+    }
+}
+
 // In-place variant with on-device decay `exp(g)` (evaluated in FP64 then
 // rounded to FP32 to match host `f32::exp` without a DtoH/HtoD sync) for
 // CUDA Graph capture/replay when the session uniquely owns `state`.

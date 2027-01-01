@@ -1162,7 +1162,7 @@ use candle_nn::ops::softmax_last_dim;
                 let mut pv = cuda_dev.alloc_zeros::<f32>(need_v)?;
                 let pos_dev = cuda_dev.cuda_stream().clone_htod(&[(seq_check - 1) as u32]).map_err(candle_core::Error::wrap)?;
                 let got_pos = cached_attention_cuda_decode_pos(
-                    &q_gpu, c.k(), c.v(), None, n_head, n_kv, &pos_dev, n_splits, dk, dv, scale as f32, &mut ml, &mut pv,
+                    &q_gpu, c.k(), c.v(), None, n_head, n_kv, &pos_dev, n_splits, 1, dk, dv, scale as f32, &mut ml, &mut pv,
                 )?.to_device(&cpu)?;
                 let ref_rounded = SeqKvCache {
                     k: k_f16_ref.narrow(2, 0, seq_check)?.contiguous()?,
@@ -2281,6 +2281,7 @@ use candle_nn::ops::softmax_last_dim;
                     n_kv,
                     &pos_dev,
                     n_splits,
+                    1,
                     dk,
                     dv,
                     scale as f32,
@@ -2310,6 +2311,191 @@ use candle_nn::ops::softmax_last_dim;
                     "q8 pos kernel shape=({n_head},{n_kv},{dk},{dv}) seq={seq_check} n_splits={n_splits}: max_abs_diff={diff}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn gqa_decode_split_pos_grouped_matches_host_and_cpu() -> Result<()> {
+        use candle_core::backend::BackendDevice;
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let cuda = dev.as_cuda_device()?;
+        let cpu = Device::Cpu;
+        let max_splits = 32usize;
+        let mut ml = unsafe { cuda.alloc::<f32>(32 * max_splits * 2)? };
+        let mut pv = unsafe { cuda.alloc::<f32>(32 * max_splits * 128)? };
+
+        let configs: &[(usize, usize, usize)] = &[
+            (16, 4, 64),  // rep=4 (g4)
+            (16, 4, 128), // rep=4 (g4_d128)
+            (32, 4, 128), // rep=8 (g8_d128)
+        ];
+        for &(n_head, n_kv, d) in configs {
+            let scale = 1.0f32 / (d as f32).sqrt();
+            let cap = 1024usize;
+            let q_vec: Vec<f32> = (0..n_head * d)
+                .map(|i| ((i as f32) * 0.071 + 0.3).sin() * 0.5)
+                .collect();
+            let k_vec: Vec<f32> = (0..n_kv * cap * d)
+                .map(|i| ((i as f32) * 0.037 - 0.2).cos() * 0.4)
+                .collect();
+            let v_vec: Vec<f32> = (0..n_kv * cap * d)
+                .map(|i| ((i as f32) * 0.053 + 0.7).sin() * 0.4)
+                .collect();
+            let q_cpu = Tensor::from_vec(q_vec.clone(), (1, n_head, 1, d), &cpu)?;
+            let k_cpu = Tensor::from_vec(k_vec.clone(), (1, n_kv, cap, d), &cpu)?;
+            let v_cpu = Tensor::from_vec(v_vec.clone(), (1, n_kv, cap, d), &cpu)?;
+            let q_dev = q_cpu.to_device(&dev)?;
+            let k_f32 = k_cpu.to_device(&dev)?;
+            let v_f32 = v_cpu.to_device(&dev)?;
+            let k_f16 = k_f32.to_dtype(DType::F16)?;
+            let v_f16 = v_f32.to_dtype(DType::F16)?;
+
+            for &seq_total in &[16usize, 128, 513, 1024] {
+                let n_splits = if seq_total <= 128 {
+                    1
+                } else {
+                    256usize.div_ceil(n_head).clamp(2, max_splits)
+                };
+                let g_tile = select_gqa_decode_tile(1, n_head, n_kv, seq_total);
+                let pos_dev = cuda.clone_htod(&[(seq_total - 1) as u32])?;
+
+                for (dt_label, k_dev, v_dev) in [
+                    ("f32", &k_f32, &v_f32),
+                    ("f16", &k_f16, &v_f16),
+                ] {
+                    let got_pos = cached_attention_cuda_decode_pos(
+                        &q_dev,
+                        k_dev,
+                        v_dev,
+                        None,
+                        n_head,
+                        n_kv,
+                        &pos_dev,
+                        n_splits,
+                        g_tile,
+                        d,
+                        d,
+                        scale,
+                        &mut ml,
+                        &mut pv,
+                    )?;
+                    let got_host = super::cuda::launch_gqa_decode_split(
+                        cuda,
+                        &q_dev,
+                        k_dev,
+                        v_dev,
+                        1,
+                        n_head,
+                        n_kv,
+                        super::cuda::GqaPosArg::Host(seq_total),
+                        d,
+                        d,
+                        g_tile,
+                        n_splits,
+                        scale,
+                        &mut ml,
+                        &mut pv,
+                    )?;
+                    let p_vec = got_pos.flatten_all()?.to_vec1::<f32>()?;
+                    let h_vec = got_host.flatten_all()?.to_vec1::<f32>()?;
+                    assert_eq!(
+                        p_vec.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        h_vec.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "pos vs host mismatch ({dt_label}, n_head={n_head}, n_kv={n_kv}, d={d}, seq={seq_total}, g_tile={g_tile})"
+                    );
+
+                    // Verify against CPU reference (narrowed cache).
+                    let ref_cache = SeqKvCache {
+                        k: k_cpu.clone(),
+                        v: v_cpu.clone(),
+                        k_scale: None,
+                        v_scale: None,
+                        ty: KvCacheType::F32,
+                        len: seq_total,
+                        grow_base: 0,
+                        split_scratch: None,
+                        #[cfg(feature = "vulkan")]
+                        vulkan_split_scratch: None,
+                    };
+                    let want = cached_attention_cpu_decode(
+                        &q_cpu,
+                        &ref_cache,
+                        n_head,
+                        n_kv,
+                        seq_total,
+                        d,
+                        d,
+                        scale,
+                    )
+                    .expect("cpu decode")?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                    let tol = if dt_label == "f16" { 5e-3 } else { 1e-4 };
+                    let max_diff = p_vec
+                        .iter()
+                        .zip(&want)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_diff < tol,
+                        "pos vs cpu mismatch ({dt_label}, n_head={n_head}, n_kv={n_kv}, d={d}, seq={seq_total}, g_tile={g_tile}): {max_diff} >= {tol}"
+                    );
+                }
+            }
+        }
+
+        // Quick microbenchmark: g_tile=1 vs g_tile=8 pos-indirect on 32/4 d=128 F16 KV.
+        let (n_head, n_kv, d, cap) = (32usize, 4usize, 128usize, 2048usize);
+        let scale = 1.0f32 / (d as f32).sqrt();
+        let q_dev = Tensor::randn(0f32, 0.5, (1, n_head, 1, d), &cpu)?.to_device(&dev)?;
+        let k_f16 = Tensor::randn(0f32, 0.5, (1, n_kv, cap, d), &cpu)?
+            .to_device(&dev)?
+            .to_dtype(DType::F16)?;
+        let v_f16 = Tensor::randn(0f32, 0.5, (1, n_kv, cap, d), &cpu)?
+            .to_device(&dev)?
+            .to_dtype(DType::F16)?;
+        for &seq_total in &[1024usize, 2048] {
+            let n_splits_g1 = 256usize.div_ceil(n_head).clamp(2, max_splits);
+            let n_splits_g8 = select_gqa_pos_splits(n_head, n_kv, seq_total, false, max_splits);
+            let pos_dev = cuda.clone_htod(&[(seq_total - 1) as u32])?;
+            for _ in 0..20 {
+                let _ = cached_attention_cuda_decode_pos(
+                    &q_dev, &k_f16, &v_f16, None, n_head, n_kv, &pos_dev, n_splits_g1, 1, d, d,
+                    scale, &mut ml, &mut pv,
+                )?;
+                let _ = cached_attention_cuda_decode_pos(
+                    &q_dev, &k_f16, &v_f16, None, n_head, n_kv, &pos_dev, n_splits_g8, 8, d, d,
+                    scale, &mut ml, &mut pv,
+                )?;
+            }
+            cuda.synchronize()?;
+            let iters = 200usize;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                let _ = cached_attention_cuda_decode_pos(
+                    &q_dev, &k_f16, &v_f16, None, n_head, n_kv, &pos_dev, n_splits_g1, 1, d, d,
+                    scale, &mut ml, &mut pv,
+                )?;
+            }
+            cuda.synchronize()?;
+            let g1_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                let _ = cached_attention_cuda_decode_pos(
+                    &q_dev, &k_f16, &v_f16, None, n_head, n_kv, &pos_dev, n_splits_g8, 8, d, d,
+                    scale, &mut ml, &mut pv,
+                )?;
+            }
+            cuda.synchronize()?;
+            let g8_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            eprintln!(
+                "[bench] gqa_decode_pos f16 (32/4 d=128 seq={seq_total}): g1(s={n_splits_g1})={g1_us:.2} us, g8(s={n_splits_g8})={g8_us:.2} us, speedup={:.2}x",
+                g1_us / g8_us
+            );
         }
         Ok(())
     }

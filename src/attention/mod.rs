@@ -35,7 +35,7 @@ use cuda::{
 #[cfg(feature = "cuda")]
 pub(crate) use cuda::{
     cached_attention_cuda_decode_pos, cached_attention_cuda_decode_qk_fused,
-    qk_norm_rope_kv_append_cuda_pos,
+    qk_norm_rope_kv_append_cuda_pos, select_gqa_decode_tile, select_gqa_pos_splits,
 };
 pub use kv_cache::{
     compact_copy, fork_kv, fork_kv_with_headroom, kv_bytes, rows_on, tensor_bytes, truncate_kv,

@@ -57,7 +57,7 @@ pub(super) fn split_scratch_lens(b: usize, n_head: usize, n_splits: usize, dv: u
 }
 
 #[cfg(feature = "cuda")]
-pub(super) fn select_gqa_decode_tile(b: usize, n_head: usize, n_kv: usize, seq_total: usize) -> usize {
+pub(crate) fn select_gqa_decode_tile(b: usize, n_head: usize, n_kv: usize, seq_total: usize) -> usize {
     let rep = n_head / n_kv;
     if rep <= 1 {
         return 1;
@@ -81,6 +81,28 @@ pub(super) fn gqa_decode_grid_x(n_head: usize, n_kv: usize, g_tile: usize) -> us
         let rep = n_head / n_kv;
         n_kv * rep.div_ceil(g_tile)
     }
+}
+
+/// Choose `n_splits` for single-request CUDA Graph decode so grouped-GQA CTAs
+/// (`grid_x < n_head`) keep SMs saturated once `seq_total > 512`.
+#[cfg(feature = "cuda")]
+pub(crate) fn select_gqa_pos_splits(
+    n_head: usize,
+    n_kv: usize,
+    seq_total: usize,
+    is_q8: bool,
+    max_splits: usize,
+) -> usize {
+    if seq_total <= 128 {
+        return 1;
+    }
+    let g_tile = if is_q8 {
+        1
+    } else {
+        select_gqa_decode_tile(1, n_head, n_kv, seq_total)
+    };
+    let grid_x = gqa_decode_grid_x(n_head, n_kv, g_tile).max(1);
+    256usize.div_ceil(grid_x).clamp(2, max_splits)
 }
 
 #[cfg(feature = "cuda")]
@@ -178,8 +200,16 @@ pub(super) fn launch_gqa_decode_split(
     let (need_ml, need_v) = split_scratch_lens(b, n_head, n_splits, dv);
     let d128 = dk <= 128 && dv <= 128;
     let (kname, eff_tile) = match (k_buf.dtype(), &pos_arg, g_tile, d128) {
-        (DType::F32, GqaPosArg::Device(_), _, _) => ("gqa_decode_split_pos_f32", 1),
-        (DType::F16, GqaPosArg::Device(_), _, _) => ("gqa_decode_split_pos_f16", 1),
+        (DType::F32, GqaPosArg::Device(_), 1, _) => ("gqa_decode_split_pos_f32", 1),
+        (DType::F32, GqaPosArg::Device(_), 4, true) => ("gqa_decode_split_pos_g4_d128_f32", 4),
+        (DType::F32, GqaPosArg::Device(_), 4, false) => ("gqa_decode_split_pos_g4_f32", 4),
+        (DType::F32, GqaPosArg::Device(_), 8, true) => ("gqa_decode_split_pos_g8_d128_f32", 8),
+        (DType::F32, GqaPosArg::Device(_), 8, false) => ("gqa_decode_split_pos_g8_f32", 8),
+        (DType::F16, GqaPosArg::Device(_), 1, _) => ("gqa_decode_split_pos_f16", 1),
+        (DType::F16, GqaPosArg::Device(_), 4, true) => ("gqa_decode_split_pos_g4_d128_f16", 4),
+        (DType::F16, GqaPosArg::Device(_), 4, false) => ("gqa_decode_split_pos_g4_f16", 4),
+        (DType::F16, GqaPosArg::Device(_), 8, true) => ("gqa_decode_split_pos_g8_d128_f16", 8),
+        (DType::F16, GqaPosArg::Device(_), 8, false) => ("gqa_decode_split_pos_g8_f16", 8),
         (DType::F32, GqaPosArg::Host(_), 1, _) => ("gqa_decode_split_f32", 1),
         (DType::F32, GqaPosArg::Host(_), 4, true) => ("gqa_decode_split_g4_d128_f32", 4),
         (DType::F32, GqaPosArg::Host(_), 4, false) => ("gqa_decode_split_g4_f32", 4),
@@ -737,6 +767,7 @@ pub(crate) fn cached_attention_cuda_decode_pos(
     n_kv: usize,
     pos_dev: &candle_core::cuda_backend::cudarc::driver::CudaSlice<u32>,
     n_splits: usize,
+    g_tile: usize,
     dk: usize,
     dv: usize,
     scale: f32,
@@ -774,7 +805,7 @@ pub(crate) fn cached_attention_cuda_decode_pos(
             GqaPosArg::Device(pos_dev),
             dk,
             dv,
-            1,
+            g_tile,
             n_splits,
             scale,
             ml_scratch,

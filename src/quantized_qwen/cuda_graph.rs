@@ -72,6 +72,7 @@ struct KvKey {
 struct GraphKey {
     kv: Vec<KvKey>,
     n_splits: usize,
+    g_long: bool,
     greedy: bool,
 }
 
@@ -215,7 +216,15 @@ impl CudaDecodeGraph {
             "kv_append_pos_f16",
             "kv_append_pos_q8",
             "gqa_decode_split_pos_f32",
+            "gqa_decode_split_pos_g4_d128_f32",
+            "gqa_decode_split_pos_g4_f32",
+            "gqa_decode_split_pos_g8_d128_f32",
+            "gqa_decode_split_pos_g8_f32",
             "gqa_decode_split_pos_f16",
+            "gqa_decode_split_pos_g4_d128_f16",
+            "gqa_decode_split_pos_g4_f16",
+            "gqa_decode_split_pos_g8_d128_f16",
+            "gqa_decode_split_pos_g8_f16",
             "gqa_decode_split_pos_q8",
             "gqa_decode_reduce_f32",
         ] {
@@ -398,9 +407,11 @@ impl CudaDecodeGraph {
         } else {
             256usize.div_ceil(st.max_n_head).clamp(2, MAX_SPLITS)
         };
+        let g_long = offset + 1 > 512;
         let key = GraphKey {
             kv: kv_sig,
             n_splits,
+            g_long,
             greedy,
         };
 
@@ -425,7 +436,7 @@ impl CudaDecodeGraph {
             let cap_blas = st.capture_blas.clone();
             let _stream_guard = dev.push_capture_stream(cap_stream.clone(), cap_blas);
             let _htod_guard = dev.enable_cuda_graph_htod_cache();
-            self.run_forward(dev, weights, states, &mut st, n_splits, greedy)?;
+            self.run_forward(dev, weights, states, &mut st, n_splits, g_long, greedy)?;
             cap_stream.synchronize().w()?;
             st.warmed_threads.insert(tid);
         } else {
@@ -436,9 +447,9 @@ impl CudaDecodeGraph {
                 st.captured = None;
             }
 
-            let mut captured = self.capture(dev, weights, states, &mut st, n_splits, greedy);
+            let mut captured = self.capture(dev, weights, states, &mut st, n_splits, g_long, greedy);
             if matches!(&captured, Err(e) if is_transient_capture_invalidation(e)) {
-                captured = self.capture(dev, weights, states, &mut st, n_splits, greedy);
+                captured = self.capture(dev, weights, states, &mut st, n_splits, g_long, greedy);
             }
             match captured {
                 Ok(Some(graph)) => {
@@ -497,6 +508,7 @@ impl CudaDecodeGraph {
         states: &mut [LayerState],
         st: &mut GraphState,
         n_splits: usize,
+        g_long: bool,
         greedy: bool,
     ) -> Result<Option<CudaGraph>> {
         let cap_stream = st.capture_stream.clone();
@@ -513,7 +525,7 @@ impl CudaDecodeGraph {
             return Ok(None);
         }
 
-        let body = self.run_forward(dev, weights, states, st, n_splits, greedy);
+        let body = self.run_forward(dev, weights, states, st, n_splits, g_long, greedy);
 
         let flags = CUgraphInstantiate_flags_enum::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH;
         let ended = cap_stream.end_capture(flags);
@@ -537,6 +549,7 @@ impl CudaDecodeGraph {
         states: &mut [LayerState],
         st: &mut GraphState,
         n_splits: usize,
+        g_long: bool,
         greedy: bool,
     ) -> Result<()> {
         let mut xs = st.input_tensor.clone();
@@ -564,6 +577,7 @@ impl CudaDecodeGraph {
                 &normed,
                 &st.pos_dev,
                 n_splits,
+                g_long,
                 &mut st.split_ml,
                 &mut st.split_v,
             )?;
@@ -620,6 +634,7 @@ fn run_attn_pos(
     normed: &Tensor,
     pos_dev: &CudaSlice<u32>,
     n_splits: usize,
+    g_long: bool,
     split_ml: &mut CudaSlice<f32>,
     split_v: &mut CudaSlice<f32>,
 ) -> Result<Tensor> {
@@ -678,6 +693,29 @@ fn run_attn_pos(
         (Some(ks), Some(vs)) if kv.cache_type() == KvCacheType::Q8 => Some((ks, vs)),
         _ => None,
     };
+    let n_splits = crate::attention::select_gqa_pos_splits(
+        a.n_head,
+        a.n_kv_head,
+        if g_long {
+            513
+        } else if n_splits > 1 {
+            129
+        } else {
+            1
+        },
+        kv_scales.is_some(),
+        MAX_SPLITS,
+    );
+    let g_tile = if kv_scales.is_some() {
+        1
+    } else {
+        crate::attention::select_gqa_decode_tile(
+            1,
+            a.n_head,
+            a.n_kv_head,
+            if g_long { 513 } else { 1 },
+        )
+    };
     let mut ctx_out = cached_attention_cuda_decode_pos(
         &q,
         kv.k(),
@@ -687,6 +725,7 @@ fn run_attn_pos(
         a.n_kv_head,
         pos_dev,
         n_splits,
+        g_tile,
         hd,
         hd,
         a.scale as f32,
@@ -841,6 +880,7 @@ enum StateKey {
         cap: usize,
         ty: KvCacheType,
         n_splits: usize,
+        g_long: bool,
     },
     None,
 }
@@ -1131,7 +1171,15 @@ impl HybridCudaGraph {
             (&candle_core::cuda_backend::kernels::MLP_OPS, "kv_append_pos_f16"),
             (&candle_core::cuda_backend::kernels::MLP_OPS, "kv_append_pos_q8"),
             (&candle_core::cuda_backend::kernels::MLP_OPS, "gqa_decode_split_pos_f32"),
+            (&candle_core::cuda_backend::kernels::MLP_OPS, "gqa_decode_split_pos_g4_d128_f32"),
+            (&candle_core::cuda_backend::kernels::MLP_OPS, "gqa_decode_split_pos_g4_f32"),
+            (&candle_core::cuda_backend::kernels::MLP_OPS, "gqa_decode_split_pos_g8_d128_f32"),
+            (&candle_core::cuda_backend::kernels::MLP_OPS, "gqa_decode_split_pos_g8_f32"),
             (&candle_core::cuda_backend::kernels::MLP_OPS, "gqa_decode_split_pos_f16"),
+            (&candle_core::cuda_backend::kernels::MLP_OPS, "gqa_decode_split_pos_g4_d128_f16"),
+            (&candle_core::cuda_backend::kernels::MLP_OPS, "gqa_decode_split_pos_g4_f16"),
+            (&candle_core::cuda_backend::kernels::MLP_OPS, "gqa_decode_split_pos_g8_d128_f16"),
+            (&candle_core::cuda_backend::kernels::MLP_OPS, "gqa_decode_split_pos_g8_f16"),
             (&candle_core::cuda_backend::kernels::MLP_OPS, "gqa_decode_split_pos_q8"),
             (&candle_core::cuda_backend::kernels::MLP_OPS, "gqa_decode_reduce_f32"),
             (&candle_core::cuda_backend::kernels::SWIGLU, "swiglu_f32"),
@@ -1771,7 +1819,7 @@ impl HybridCudaGraph {
         }
 
         // Build state key (performing CoW detach for DeltaNet or reserve(1) for KV).
-        let (state_key, n_splits, advances_kv) = match kind {
+        let (state_key, n_splits, g_long, advances_kv) = match kind {
             SegmentKind::DeltaNet => {
                 let delta = state.delta.as_mut().expect("checked above");
                 delta.ensure_unique_cuda()?;
@@ -1780,7 +1828,7 @@ impl HybridCudaGraph {
                     return Ok(None);
                 };
                 let ssm_ptr = kv_ptr(ssm, &main_stream)?;
-                (StateKey::Delta { conv_ptr, ssm_ptr }, 1, false)
+                (StateKey::Delta { conv_ptr, ssm_ptr }, 1, false, false)
             }
             SegmentKind::DenseAttn | SegmentKind::QsaDenseAttn => {
                 let kv = state.kv.as_mut().expect("checked above");
@@ -1803,6 +1851,7 @@ impl HybridCudaGraph {
                 } else {
                     256usize.div_ceil(n_head).clamp(2, MAX_SPLITS)
                 };
+                let g_long = offset + 1 > 512;
                 (
                     StateKey::Kv {
                         k_ptr,
@@ -1812,12 +1861,14 @@ impl HybridCudaGraph {
                         cap,
                         ty,
                         n_splits,
+                        g_long,
                     },
                     n_splits,
+                    g_long,
                     true,
                 )
             }
-            SegmentKind::PostMixer => (StateKey::None, 1, false),
+            SegmentKind::PostMixer => (StateKey::None, 1, false, false),
         };
         let key = LayerGraphKey {
             kind,
@@ -1873,6 +1924,7 @@ impl HybridCudaGraph {
                 &mut st,
                 kind,
                 n_splits,
+                g_long,
                 include_route,
                 gpu_moe_dispatch,
                 layout,
@@ -1892,6 +1944,7 @@ impl HybridCudaGraph {
                 &mut st,
                 kind,
                 n_splits,
+                g_long,
                 include_route,
                 gpu_moe_dispatch,
                 layout,
@@ -1904,6 +1957,7 @@ impl HybridCudaGraph {
                     &mut st,
                     kind,
                     n_splits,
+                    g_long,
                     include_route,
                     gpu_moe_dispatch,
                     layout,
@@ -2226,6 +2280,7 @@ fn capture_layer_segment(
     st: &mut HybridGraphState,
     kind: SegmentKind,
     n_splits: usize,
+    g_long: bool,
     include_route: bool,
     gpu_moe_dispatch: bool,
     layout: &PackedLayout,
@@ -2250,6 +2305,7 @@ fn capture_layer_segment(
         st,
         kind,
         n_splits,
+        g_long,
         include_route,
         gpu_moe_dispatch,
         layout,
@@ -2276,6 +2332,7 @@ fn run_layer_segment(
     st: &mut HybridGraphState,
     kind: SegmentKind,
     n_splits: usize,
+    g_long: bool,
     include_route: bool,
     gpu_moe_dispatch: bool,
     layout: &PackedLayout,
@@ -2316,6 +2373,7 @@ fn run_layer_segment(
                 &h,
                 &st.pos_dev,
                 n_splits,
+                g_long,
                 &mut st.split_ml,
                 &mut st.split_v,
             )?;
@@ -2332,6 +2390,7 @@ fn run_layer_segment(
                 &st.h_in,
                 &st.pos_dev,
                 n_splits,
+                g_long,
                 &mut st.split_ml,
                 &mut st.split_v,
             )?;
